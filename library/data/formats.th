@@ -1,0 +1,822 @@
+// Monolithic TOML and YAML configuration parser & serializer.
+// Uses a shared typed DataValue AST (DataNull, DataBool, DataInt, DataFloat,
+// DataString, DataArray, DataTable) with lookup helpers and clean round-trip output.
+from option import Optional, Some, None, Result, Ok, Err
+from bytes import byte_buffer
+from strings import trim, split, starts_with, ends_with
+
+public
+class DataEntry
+  key: String
+  value: DataValue
+
+type DataValue
+  DataNull()
+  DataBool(value: Bool)
+  DataInt(value: Int)
+  DataFloat(value: Float)
+  DataString(value: String)
+  DataArray(items: List[DataValue])
+  DataTable(entries: List[DataEntry])
+
+private
+// ============================================================================
+// Lookup & Table Helpers
+// ============================================================================
+
+table_lookup(entries: List[DataEntry], key: String) -> Optional[DataValue]
+  for e in entries
+    if e.key == key
+      return Some(e.value)
+  None()
+
+table_set(entries: List[DataEntry], key: String, val: DataValue) -> List[DataEntry]
+  mut out: List[DataEntry] = []
+  mut replaced = false
+  for e in entries
+    if e.key == key
+      out = [DataEntry(key, val)] + out
+      replaced = true
+    else
+      out = [e] + out
+  if not replaced
+    out = [DataEntry(key, val)] + out
+  list_reverse(out)
+
+table_set_path(entries: List[DataEntry], path: List[String], val: DataValue) -> List[DataEntry]
+  if len(path) == 0
+    entries
+  elif len(path) == 1
+    table_set(entries, head(path), val)
+  else
+    k = head(path)
+    rest = tail(path)
+    existing = match table_lookup(entries, k)
+      Some(v)
+        match v
+          DataTable(sub)
+            sub
+          _
+            []
+      None()
+        []
+    updated = table_set_path(existing, rest, val)
+    table_set(entries, k, DataTable(updated))
+
+public
+data_get(v: DataValue, key: String) -> Optional[DataValue]
+  match v
+    DataTable(entries)
+      table_lookup(entries, key)
+    _
+      None()
+
+data_get_str(v: DataValue, key: String) -> Optional[String]
+  match data_get(v, key)
+    Some(inner)
+      match inner
+        DataString(s)
+          Some(s)
+        _
+          None()
+    None()
+      None()
+
+data_get_int(v: DataValue, key: String) -> Optional[Int]
+  match data_get(v, key)
+    Some(inner)
+      match inner
+        DataInt(n)
+          Some(n)
+        _
+          None()
+    None()
+      None()
+
+data_get_bool(v: DataValue, key: String) -> Optional[Bool]
+  match data_get(v, key)
+    Some(inner)
+      match inner
+        DataBool(b)
+          Some(b)
+        _
+          None()
+    None()
+      None()
+
+data_get_float(v: DataValue, key: String) -> Optional[Float]
+  match data_get(v, key)
+    Some(inner)
+      match inner
+        DataFloat(f)
+          Some(f)
+        DataInt(n)
+          Some(Float(n))
+        _
+          None()
+    None()
+      None()
+
+data_get_list(v: DataValue, key: String) -> Optional[List[DataValue]]
+  match data_get(v, key)
+    Some(inner)
+      match inner
+        DataArray(xs)
+          Some(xs)
+        _
+          None()
+    None()
+      None()
+
+data_get_table(v: DataValue, key: String) -> Optional[DataValue]
+  match data_get(v, key)
+    Some(inner)
+      match inner
+        DataTable(_es)
+          Some(inner)
+        _
+          None()
+    None()
+      None()
+
+private
+// ============================================================================
+// Shared Scalar & String Parsing Helpers
+// ============================================================================
+
+strip_comment(line: String) -> String
+  n = len(line)
+  mut in_dq = false
+  mut in_sq = false
+  mut esc = false
+  mut i = 0
+  while i < n
+    b = byte_at(line, i)
+    if esc
+      esc = false
+    elif in_dq
+      if b == 92
+        esc = true
+      elif b == 34
+        in_dq = false
+    elif in_sq
+      if b == 39
+        in_sq = false
+    else
+      if b == 34
+        in_dq = true
+      elif b == 39
+        in_sq = true
+      elif b == 35
+        return line[0:i]
+    i += 1
+  line
+
+unescape_double_quoted(raw: String) -> Result[String, String]
+  n = len(raw)
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < n
+    b = byte_at(raw, i)
+    if b == 92 and i + 1 < n
+      nx = byte_at(raw, i + 1)
+      if nx == 110
+        buf = buf.append("\n")
+      elif nx == 114
+        buf = buf.append("\r")
+      elif nx == 116
+        buf = buf.append("\t")
+      elif nx == 34
+        buf = buf.append("\"")
+      elif nx == 92
+        buf = buf.append("\\")
+      else
+        buf = buf.append(byte_text(nx))
+      i += 2
+    else
+      buf = buf.append(byte_text(b))
+      i += 1
+  Ok(buf.finish())
+
+escape_double_quoted(s: String) -> String
+  mut buf = byte_buffer().append("\"")
+  mut i = 0
+  n = len(s)
+  while i < n
+    b = byte_at(s, i)
+    if b == 34
+      buf = buf.append("\\\"")
+    elif b == 92
+      buf = buf.append("\\\\")
+    elif b == 10
+      buf = buf.append("\\n")
+    elif b == 13
+      buf = buf.append("\\r")
+    elif b == 9
+      buf = buf.append("\\t")
+    else
+      buf = buf.append(byte_text(b))
+    i += 1
+  buf.append("\"").finish()
+
+is_int_lexeme(s: String) -> Bool
+  n = len(s)
+  if n == 0
+    return false
+  mut i = 0
+  if byte_at(s, 0) == 45 or byte_at(s, 0) == 43
+    i = 1
+  if i >= n
+    return false
+  mut has_digit = false
+  while i < n
+    b = byte_at(s, i)
+    if b >= 48 and b <= 57
+      has_digit = true
+    elif b == 95
+      unit
+    else
+      return false
+    i += 1
+  has_digit
+
+strip_underscores(s: String) -> String
+  mut buf = byte_buffer()
+  mut i = 0
+  n = len(s)
+  while i < n
+    b = byte_at(s, i)
+    if b != 95
+      buf = buf.append(byte_text(b))
+    i += 1
+  buf.finish()
+
+is_float_lexeme(s: String) -> Bool
+  n = len(s)
+  if n == 0
+    return false
+  mut i = 0
+  if byte_at(s, 0) == 45 or byte_at(s, 0) == 43
+    i = 1
+  mut saw_dot_or_e = false
+  mut saw_digit = false
+  while i < n
+    b = byte_at(s, i)
+    if b >= 48 and b <= 57
+      saw_digit = true
+    elif b == 46 or b == 101 or b == 69
+      saw_dot_or_e = true
+    elif b == 45 or b == 43 or b == 95
+      unit
+    else
+      return false
+    i += 1
+  saw_digit and saw_dot_or_e
+
+split_top_level_commas(text: String) -> List[String]
+  n = len(text)
+  mut parts: List[String] = []
+  mut start = 0
+  mut depth = 0
+  mut in_dq = false
+  mut in_sq = false
+  mut esc = false
+  mut i = 0
+  while i < n
+    b = byte_at(text, i)
+    if esc
+      esc = false
+    elif in_dq
+      if b == 92
+        esc = true
+      elif b == 34
+        in_dq = false
+    elif in_sq
+      if b == 39
+        in_sq = false
+    else
+      if b == 34
+        in_dq = true
+      elif b == 39
+        in_sq = true
+      elif b == 91 or b == 123
+        depth += 1
+      elif b == 93 or b == 125
+        depth -= 1
+      elif b == 44 and depth == 0
+        parts = [trim(text[start:i])] + parts
+        start = i + 1
+    i += 1
+  tail_part = trim(text[start:n])
+  if len(tail_part) > 0
+    parts = [tail_part] + parts
+  list_reverse(parts)
+
+find_top_level_byte(text: String, target: Int) -> Int
+  n = len(text)
+  mut depth = 0
+  mut in_dq = false
+  mut in_sq = false
+  mut esc = false
+  mut i = 0
+  while i < n
+    b = byte_at(text, i)
+    if esc
+      esc = false
+    elif in_dq
+      if b == 92
+        esc = true
+      elif b == 34
+        in_dq = false
+    elif in_sq
+      if b == 39
+        in_sq = false
+    else
+      if b == 34
+        in_dq = true
+      elif b == 39
+        in_sq = true
+      elif b == 91 or b == 123
+        depth += 1
+      elif b == 93 or b == 125
+        depth -= 1
+      elif b == target and depth == 0
+        return i
+    i += 1
+  -1
+
+unquote_key(raw: String) -> String
+  t = trim(raw)
+  n = len(t)
+  if n >= 2 and ((byte_at(t, 0) == 34 and byte_at(t, n - 1) == 34) or (byte_at(t, 0) == 39 and byte_at(t, n - 1) == 39))
+    t[1:n - 1]
+  else
+    t
+
+split_dotted_key(raw: String) -> List[String]
+  mut out: List[String] = []
+  for part in split(raw, ".")
+    k = unquote_key(part)
+    if len(k) > 0
+      out = [k] + out
+  list_reverse(out)
+
+// ============================================================================
+// TOML Parser & Serializer
+// ============================================================================
+
+parse_toml_value(raw: String) -> Result[DataValue, String]
+  t = trim(raw)
+  n = len(t)
+  if n == 0
+    return Err("empty TOML value")
+  if t == "true"
+    Ok(DataBool(true))
+  elif t == "false"
+    Ok(DataBool(false))
+  elif n >= 2 and byte_at(t, 0) == 34 and byte_at(t, n - 1) == 34
+    match unescape_double_quoted(t[1:n - 1])
+      Ok(s)
+        Ok(DataString(s))
+      Err(e)
+        Err(e)
+  elif n >= 2 and byte_at(t, 0) == 39 and byte_at(t, n - 1) == 39
+    Ok(DataString(t[1:n - 1]))
+  elif n >= 2 and byte_at(t, 0) == 91 and byte_at(t, n - 1) == 93
+    inner = trim(t[1:n - 1])
+    if len(inner) == 0
+      Ok(DataArray([]))
+    else
+      mut items: List[DataValue] = []
+      for piece in split_top_level_commas(inner)
+        match parse_toml_value(piece)
+          Ok(v)
+            items = [v] + items
+          Err(e)
+            return Err(e)
+      Ok(DataArray(list_reverse(items)))
+  elif n >= 2 and byte_at(t, 0) == 123 and byte_at(t, n - 1) == 125
+    inner = trim(t[1:n - 1])
+    mut entries: List[DataEntry] = []
+    if len(inner) > 0
+      for piece in split_top_level_commas(inner)
+        eq = find_top_level_byte(piece, 61)
+        if eq < 0
+          return Err("invalid TOML inline table entry: " + piece)
+        kpath = split_dotted_key(piece[0:eq])
+        match parse_toml_value(piece[eq + 1:len(piece)])
+          Ok(v)
+            entries = table_set_path(entries, kpath, v)
+          Err(e)
+            return Err(e)
+    Ok(DataTable(entries))
+  elif is_int_lexeme(t)
+    Ok(DataInt(parse_number(strip_underscores(t))))
+  elif is_float_lexeme(t)
+    Ok(DataFloat(parse_float(strip_underscores(t))))
+  else
+    Err("unsupported TOML value: " + t)
+
+public
+parse_toml(source: String) -> Result[DataValue, String]
+  lines = split(source, "\n")
+  mut root: List[DataEntry] = []
+  mut cur_section: List[String] = []
+  mut cur_array_table: List[String] = []
+  mut cur_array_entry: List[DataEntry] = []
+  mut in_array_table = false
+  mut line_no = 0
+  for raw_line in lines
+    line_no += 1
+    line = trim(strip_comment(raw_line))
+    if len(line) == 0
+      unit
+    elif starts_with(line, "[[") and ends_with(line, "]]")
+      if in_array_table
+        prev_list = match table_lookup(root, head(cur_array_table))
+          Some(v)
+            match v
+              DataArray(xs)
+                xs
+              _
+                []
+          None()
+            []
+        root = table_set(root, head(cur_array_table), DataArray(prev_list + [DataTable(cur_array_entry)]))
+      sec = split_dotted_key(line[2:len(line) - 2])
+      cur_array_table = sec
+      cur_array_entry = []
+      in_array_table = true
+      cur_section = []
+    elif starts_with(line, "[") and ends_with(line, "]")
+      if in_array_table
+        prev_list = match table_lookup(root, head(cur_array_table))
+          Some(v)
+            match v
+              DataArray(xs)
+                xs
+              _
+                []
+          None()
+            []
+        root = table_set(root, head(cur_array_table), DataArray(prev_list + [DataTable(cur_array_entry)]))
+        in_array_table = false
+      cur_section = split_dotted_key(line[1:len(line) - 1])
+    else
+      eq = find_top_level_byte(line, 61)
+      if eq < 0
+        return Err(f"TOML syntax error on line {line_no}: expected '='")
+      kpath = split_dotted_key(line[0:eq])
+      if len(kpath) == 0
+        return Err(f"TOML syntax error on line {line_no}: empty key")
+      match parse_toml_value(line[eq + 1:len(line)])
+        Ok(val)
+          if in_array_table
+            cur_array_entry = table_set_path(cur_array_entry, kpath, val)
+          else
+            root = table_set_path(root, cur_section + kpath, val)
+        Err(e)
+          return Err(f"TOML error on line {line_no}: {e}")
+  if in_array_table
+    prev_list = match table_lookup(root, head(cur_array_table))
+      Some(v)
+        match v
+          DataArray(xs)
+            xs
+          _
+            []
+      None()
+        []
+    root = table_set(root, head(cur_array_table), DataArray(prev_list + [DataTable(cur_array_entry)]))
+  Ok(DataTable(root))
+
+private
+stringify_toml_val(v: DataValue) -> String
+  match v
+    DataNull()
+      "\"\""
+    DataBool(b)
+      if b then "true" else "false"
+    DataInt(n)
+      number_text(n)
+    DataFloat(f)
+      float_text(f)
+    DataString(s)
+      escape_double_quoted(s)
+    DataArray(items)
+      mut buf = byte_buffer().append("[")
+      mut first = true
+      for it in items
+        if not first
+          buf = buf.append(", ")
+        first = false
+        buf = buf.append(stringify_toml_val(it))
+      buf.append("]").finish()
+    DataTable(entries)
+      mut buf = byte_buffer().append("{ ")
+      mut first = true
+      for e in entries
+        if not first
+          buf = buf.append(", ")
+        first = false
+        buf = buf.append(e.key).append(" = ").append(stringify_toml_val(e.value))
+      buf.append(" }").finish()
+
+stringify_toml_table(entries: List[DataEntry], prefix: String) -> String
+  mut buf = byte_buffer()
+  // Scalars & arrays first
+  for e in entries
+    match e.value
+      DataTable(_sub)
+        unit
+      _
+        buf = buf.append(e.key).append(" = ").append(stringify_toml_val(e.value)).append("\n")
+  // Nested tables after
+  for e in entries
+    match e.value
+      DataTable(sub)
+        full = if len(prefix) == 0 then e.key else prefix + "." + e.key
+        buf = buf.append("\n[").append(full).append("]\n").append(stringify_toml_table(sub, full))
+      _
+        unit
+  buf.finish()
+
+public
+stringify_toml(v: DataValue) -> String
+  match v
+    DataTable(entries)
+      stringify_toml_table(entries, "")
+    _
+      stringify_toml_val(v) + "\n"
+
+private
+// ============================================================================
+// YAML Parser & Serializer (Indentation-structured Mappings, Sequences, Scalars)
+// ============================================================================
+
+class YamlLine
+  indent: Int
+  text: String
+  line_no: Int
+
+yaml_leading_spaces(s: String) -> Int
+  n = len(s)
+  mut i = 0
+  while i < n and byte_at(s, i) == 32
+    i += 1
+  i
+
+yaml_tokenize_lines(source: String) -> List[YamlLine]
+  mut out: List[YamlLine] = []
+  mut lno = 0
+  for raw in split(source, "\n")
+    lno += 1
+    no_comment = strip_comment(raw)
+    t = trim(no_comment)
+    if len(t) > 0 and t != "---" and t != "..."
+      out = [YamlLine(yaml_leading_spaces(no_comment), t, lno)] + out
+  list_reverse(out)
+
+parse_yaml_scalar(raw: String) -> Result[DataValue, String]
+  t = trim(raw)
+  n = len(t)
+  if n == 0 or t == "null" or t == "~"
+    Ok(DataNull())
+  elif t == "true" or t == "True" or t == "TRUE"
+    Ok(DataBool(true))
+  elif t == "false" or t == "False" or t == "FALSE"
+    Ok(DataBool(false))
+  elif n >= 2 and byte_at(t, 0) == 34 and byte_at(t, n - 1) == 34
+    match unescape_double_quoted(t[1:n - 1])
+      Ok(s)
+        Ok(DataString(s))
+      Err(e)
+        Err(e)
+  elif n >= 2 and byte_at(t, 0) == 39 and byte_at(t, n - 1) == 39
+    Ok(DataString(t[1:n - 1]))
+  elif n >= 2 and byte_at(t, 0) == 91 and byte_at(t, n - 1) == 93
+    inner = trim(t[1:n - 1])
+    if len(inner) == 0
+      Ok(DataArray([]))
+    else
+      mut items: List[DataValue] = []
+      for p in split_top_level_commas(inner)
+        match parse_yaml_scalar(p)
+          Ok(v)
+            items = [v] + items
+          Err(e)
+            return Err(e)
+      Ok(DataArray(list_reverse(items)))
+  elif n >= 2 and byte_at(t, 0) == 123 and byte_at(t, n - 1) == 125
+    inner = trim(t[1:n - 1])
+    mut entries: List[DataEntry] = []
+    if len(inner) > 0
+      for p in split_top_level_commas(inner)
+        col = find_top_level_byte(p, 58)
+        if col < 0
+          return Err("invalid YAML flow mapping entry: " + p)
+        k = unquote_key(p[0:col])
+        match parse_yaml_scalar(p[col + 1:len(p)])
+          Ok(v)
+            entries = table_set(entries, k, v)
+          Err(e)
+            return Err(e)
+    Ok(DataTable(entries))
+  elif is_int_lexeme(t)
+    Ok(DataInt(parse_number(strip_underscores(t))))
+  elif is_float_lexeme(t)
+    Ok(DataFloat(parse_float(strip_underscores(t))))
+  else
+    Ok(DataString(t))
+
+parse_yaml_block(lines: List[YamlLine], idx: Int, min_indent: Int) -> Result[(DataValue, Int), String]
+  if idx >= len(lines)
+    return Ok((DataNull(), idx))
+  first = lines[idx]
+  if first.indent < min_indent
+    return Ok((DataNull(), idx))
+  base_indent = first.indent
+  if starts_with(first.text, "- ") or first.text == "-"
+    // Sequence block
+    mut items: List[DataValue] = []
+    mut cur = idx
+    while cur < len(lines) and lines[cur].indent == base_indent and (starts_with(lines[cur].text, "- ") or lines[cur].text == "-")
+      rest_text = if lines[cur].text == "-" then "" else trim(lines[cur].text[2:len(lines[cur].text)])
+      if len(rest_text) == 0
+        match parse_yaml_block(lines, cur + 1, base_indent + 1)
+          Ok(pair)
+            v, nx = pair
+            items = [v] + items
+            cur = nx
+          Err(e)
+            return Err(e)
+      else
+        // Check if inline mapping item like `- name: foo`
+        col = find_top_level_byte(rest_text, 58)
+        is_inline_map = col > 0 and (col + 1 == len(rest_text) or byte_at(rest_text, col + 1) == 32)
+        if is_inline_map
+          k = unquote_key(rest_text[0:col])
+          rhs = trim(rest_text[col + 1:len(rest_text)])
+          mut sub_entries: List[DataEntry] = []
+          if len(rhs) > 0
+            match parse_yaml_scalar(rhs)
+              Ok(sv)
+                sub_entries = table_set(sub_entries, k, sv)
+                cur += 1
+              Err(e)
+                return Err(e)
+          else
+            match parse_yaml_block(lines, cur + 1, base_indent + 2)
+              Ok(pair)
+                sv, nx = pair
+                sub_entries = table_set(sub_entries, k, sv)
+                cur = nx
+              Err(e)
+                return Err(e)
+          // Absorb following indented sibling keys for this sequence item
+          while cur < len(lines) and lines[cur].indent > base_indent
+            sub_line = lines[cur]
+            scol = find_top_level_byte(sub_line.text, 58)
+            if scol < 0
+              break
+            sk = unquote_key(sub_line.text[0:scol])
+            srhs = trim(sub_line.text[scol + 1:len(sub_line.text)])
+            if len(srhs) > 0
+              match parse_yaml_scalar(srhs)
+                Ok(sv)
+                  sub_entries = table_set(sub_entries, sk, sv)
+                  cur += 1
+                Err(e)
+                  return Err(e)
+            else
+              match parse_yaml_block(lines, cur + 1, sub_line.indent + 1)
+                Ok(pair)
+                  sv, nx = pair
+                  sub_entries = table_set(sub_entries, sk, sv)
+                  cur = nx
+                Err(e)
+                  return Err(e)
+          items = [DataTable(sub_entries)] + items
+        else
+          match parse_yaml_scalar(rest_text)
+            Ok(v)
+              items = [v] + items
+              cur += 1
+            Err(e)
+              return Err(e)
+    Ok((DataArray(list_reverse(items)), cur))
+  else
+    // Mapping block
+    mut entries: List[DataEntry] = []
+    mut cur = idx
+    while cur < len(lines) and lines[cur].indent == base_indent
+      cur_line = lines[cur]
+      if starts_with(cur_line.text, "- ") or cur_line.text == "-"
+        break
+      col = find_top_level_byte(cur_line.text, 58)
+      if col < 0
+        return Err(f"YAML syntax error on line {cur_line.line_no}: expected ':'")
+      k = unquote_key(cur_line.text[0:col])
+      rhs = trim(cur_line.text[col + 1:len(cur_line.text)])
+      if len(rhs) > 0
+        match parse_yaml_scalar(rhs)
+          Ok(v)
+            entries = table_set(entries, k, v)
+            cur += 1
+          Err(e)
+            return Err(f"YAML error on line {cur_line.line_no}: {e}")
+      else
+        match parse_yaml_block(lines, cur + 1, base_indent + 1)
+          Ok(pair)
+            v, nx = pair
+            entries = table_set(entries, k, v)
+            cur = nx
+          Err(e)
+            return Err(e)
+    Ok((DataTable(entries), cur))
+
+public
+parse_yaml(source: String) -> Result[DataValue, String]
+  lines = yaml_tokenize_lines(source)
+  if len(lines) == 0
+    Ok(DataNull())
+  else
+    match parse_yaml_block(lines, 0, 0)
+      Ok(pair)
+        v, _nx = pair
+        Ok(v)
+      Err(e)
+        Err(e)
+
+private
+yaml_indent_str(depth: Int) -> String
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < depth
+    buf = buf.append("  ")
+    i += 1
+  buf.finish()
+
+yaml_needs_quotes(s: String) -> Bool
+  if len(s) == 0 or s == "true" or s == "false" or s == "null" or s == "~" or is_int_lexeme(s) or is_float_lexeme(s)
+    return true
+  mut i = 0
+  n = len(s)
+  while i < n
+    b = byte_at(s, i)
+    if b == 58 or b == 35 or b == 10 or b == 13 or b == 34 or b == 39 or b == 91 or b == 93 or b == 123 or b == 125
+      return true
+    i += 1
+  false
+
+stringify_yaml_at(v: DataValue, depth: Int) -> String
+  pad = yaml_indent_str(depth)
+  match v
+    DataNull()
+      "null"
+    DataBool(b)
+      if b then "true" else "false"
+    DataInt(n)
+      number_text(n)
+    DataFloat(f)
+      float_text(f)
+    DataString(s)
+      if yaml_needs_quotes(s) then escape_double_quoted(s) else s
+    DataArray(items)
+      if len(items) == 0
+        "[]"
+      else
+        mut buf = byte_buffer()
+        for it in items
+          match it
+            DataTable(_es)
+              buf = buf.append(pad).append("-\n").append(stringify_yaml_at(it, depth + 1))
+            DataArray(_xs)
+              buf = buf.append(pad).append("-\n").append(stringify_yaml_at(it, depth + 1))
+            _
+              buf = buf.append(pad).append("- ").append(stringify_yaml_at(it, depth + 1)).append("\n")
+        buf.finish()
+    DataTable(entries)
+      if len(entries) == 0
+        "{}"
+      else
+        mut buf = byte_buffer()
+        for e in entries
+          match e.value
+            DataTable(sub)
+              if len(sub) == 0
+                buf = buf.append(pad).append(e.key).append(": {}\n")
+              else
+                buf = buf.append(pad).append(e.key).append(":\n").append(stringify_yaml_at(e.value, depth + 1))
+            DataArray(sub)
+              if len(sub) == 0
+                buf = buf.append(pad).append(e.key).append(": []\n")
+              else
+                buf = buf.append(pad).append(e.key).append(":\n").append(stringify_yaml_at(e.value, depth + 1))
+            _
+              buf = buf.append(pad).append(e.key).append(": ").append(stringify_yaml_at(e.value, depth + 1)).append("\n")
+        buf.finish()
+
+public
+stringify_yaml(v: DataValue) -> String
+  stringify_yaml_at(v, 0)

@@ -1,0 +1,260 @@
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.builtins import thea_c_ffi_name, thea_c_indirect_name, thea_c_ffi_prototype, thea_c_ffi_flat_signature, thea_c_ffi_call_signature_error, thea_c_ffi_signature_error
+from thea.language.source_location import Span
+
+// C FFI prototype scanner for the LLVM backend: collects unique foreign
+// symbols and validates flat/varargs signatures.
+class CAbiPrototype
+  symbol: String
+  signature: String
+  result: String
+
+class CAbiScan
+  prototypes: List[CAbiPrototype]
+  error: String
+  span: Span
+  needs_copy: Bool
+  extra_names: List[String]
+
+c_abi_literal(expression: IrExpr) -> String
+  match expression
+    IrString(text, kind, span)
+      text
+    IrNumber(number, kind, span)
+      ""
+    IrFloat(text, kind, span)
+      ""
+    IrBool(flag, kind, span)
+      ""
+    IrList(values, kind, span)
+      ""
+    IrName(name, kind, span)
+      ""
+    IrConstructor(owner, name, fields, layout, kind, span)
+      ""
+    IrUnary(op, value, kind, span)
+      ""
+    IrBinary(op, left, right, kind, span)
+      ""
+    IrCall(callee, args, kind, span)
+      ""
+    IrRecordBuild(base, owner, name, fields, values, layout, kind, span)
+      ""
+    IrFieldAccess(target, index, name, layout, kind, span)
+      ""
+    IrIndex(sequence, target, index, kind, span)
+      ""
+    IrSlice(sequence, target, start, end, kind, span)
+      ""
+    IrConditional(condition, yes, no, kind, span)
+      ""
+    IrBlockExpr(body, kind, span)
+      ""
+
+c_abi_register(previous: List[CAbiPrototype], scan: CAbiScan, symbol: String, signature: String, result: String, span: Span) -> CAbiScan
+  if scan.error != ""
+    scan
+  elif len(previous) == 0
+    CAbiScan(scan.prototypes + [CAbiPrototype(symbol, signature, result)], "", span, scan.needs_copy, scan.extra_names)
+  else
+    found = head(previous)
+    if found.symbol == symbol
+      if thea_c_ffi_prototype(found.result, found.signature) != thea_c_ffi_prototype(result, signature)
+        CAbiScan(scan.prototypes, "C symbol '" + symbol + "' has conflicting foreign prototypes", span, scan.needs_copy, scan.extra_names)
+      elif found.signature == signature and found.result == result
+        scan
+      else
+        c_abi_register(tail(previous), scan, symbol, signature, result, span)
+    else
+      c_abi_register(tail(previous), scan, symbol, signature, result, span)
+
+c_abi_scan_exprs(values: List[IrExpr], scan: CAbiScan) -> CAbiScan
+  if len(values) == 0 then scan else c_abi_scan_exprs(tail(values), c_abi_scan_expr(head(values), scan))
+
+c_abi_scan_optional(optional: IrOptionalExpr, scan: CAbiScan) -> CAbiScan
+  match optional
+    NoIrExpr()
+      scan
+    SomeIrExpr(value)
+      c_abi_scan_expr(value, scan)
+
+c_abi_scan_named(values: List[IrNamedValue], scan: CAbiScan) -> CAbiScan
+  if len(values) == 0 then scan else c_abi_scan_named(tail(values), c_abi_scan_expr(head(values).value, scan))
+
+c_abi_scan_call(callee: IrExpr, args: List[IrExpr], scan: CAbiScan, span: Span) -> CAbiScan
+  match callee
+    IrName(name, kind, callee_span)
+      if name == "c_async_callback"
+        scan
+      elif name == "c_callback" or name == "c_thread_entry"
+        entered = c_abi_register(scan.prototypes, scan, "thea_c_callback_enter", "p", "c_call_void", span)
+        left = c_abi_register(entered.prototypes, entered, "thea_c_callback_leave", "p", "c_call_void", span)
+        current = c_abi_register(left.prototypes, left, "thea_c_callback_current", "", "c_call_ptr", span)
+        if name == "c_thread_entry"
+          registered = c_abi_register(current.prototypes, current, "thea_thread_register_entry", "ppu", "c_call_u64", span)
+          payload = c_abi_register(registered.prototypes, registered, "thea_thread_payload", "p", "c_call_u64", span)
+          c_abi_register(payload.prototypes, payload, "thea_thread_copy_globals", "pp", "c_call_void", span)
+        else
+          current
+      elif name == "c_copy_string" or name == "c_copy_floats" or name == "c_copy_bytes_from" or name == "c_copy_bytes_to"
+        scan.with(needs_copy = true)
+      elif name == "c_alloc_zero"
+        scan.with(extra_names = c_abi_add_names(scan.extra_names, ["calloc"]))
+      elif name == "c_free"
+        scan.with(extra_names = c_abi_add_names(scan.extra_names, ["free"]))
+      elif thea_c_indirect_name(name)
+        if len(args) < 2
+          CAbiScan(scan.prototypes, "C FFI indirect call requires function pointer and literal signature metadata", span, scan.needs_copy, scan.extra_names)
+        else
+          signature = c_abi_literal(args[1])
+          if len(signature) != len(args) - 2 or thea_c_ffi_signature_error(signature) != ""
+            CAbiScan(scan.prototypes, "C FFI indirect metadata or argument count is invalid", span, scan.needs_copy, scan.extra_names)
+          elif c_abi_contains_string(signature, 0)
+            scan.with(extra_names = c_abi_add_names(scan.extra_names, ["memchr", "malloc", "memcpy", "free"]))
+          else
+            scan
+      elif thea_c_ffi_name(name)
+        if len(args) < 2
+          CAbiScan(scan.prototypes, "C FFI requires literal symbol and signature metadata", span, scan.needs_copy, scan.extra_names)
+        else
+          symbol = c_abi_literal(args[0])
+          signature = c_abi_literal(args[1])
+          if symbol == "" or len(thea_c_ffi_flat_signature(signature)) != len(args) - 2 or thea_c_ffi_call_signature_error(name, signature) != ""
+            CAbiScan(scan.prototypes, "C FFI metadata or argument count is invalid", span, scan.needs_copy, scan.extra_names)
+          else
+            c_abi_register(scan.prototypes, scan, symbol, signature, name, span)
+      else
+        scan
+    IrNumber(number, kind, callee_span)
+      scan
+    IrFloat(text, kind, callee_span)
+      scan
+    IrBool(flag, kind, callee_span)
+      scan
+    IrString(text, kind, callee_span)
+      scan
+    IrList(values, kind, callee_span)
+      scan
+    IrConstructor(owner, name, fields, layout, kind, callee_span)
+      scan
+    IrUnary(op, value, kind, callee_span)
+      scan
+    IrBinary(op, left, right, kind, callee_span)
+      scan
+    IrCall(inner, values, kind, callee_span)
+      scan
+    IrRecordBuild(base, owner, name, fields, values, layout, kind, callee_span)
+      scan
+    IrFieldAccess(target, index, name, layout, kind, callee_span)
+      scan
+    IrIndex(sequence, target, index, kind, callee_span)
+      scan
+    IrSlice(sequence, target, start, end, kind, callee_span)
+      scan
+    IrConditional(condition, yes, no, kind, callee_span)
+      scan
+    IrBlockExpr(body, kind, callee_span)
+      scan
+
+c_abi_scan_expr(expression: IrExpr, scan: CAbiScan) -> CAbiScan
+  if scan.error != ""
+    scan
+  else
+    match expression
+      IrNumber(number, kind, span)
+        scan
+      IrFloat(text, kind, span)
+        scan
+      IrBool(flag, kind, span)
+        scan
+      IrString(text, kind, span)
+        scan
+      IrList(values, kind, span)
+        c_abi_scan_exprs(values, scan)
+      IrName(name, kind, span)
+        scan
+      IrConstructor(owner, name, fields, layout, kind, span)
+        scan
+      IrUnary(op, value, kind, span)
+        c_abi_scan_expr(value, scan)
+      IrBinary(op, left, right, kind, span)
+        c_abi_scan_expr(right, c_abi_scan_expr(left, scan))
+      IrCall(callee, args, kind, span)
+        c_abi_scan_exprs(args, c_abi_scan_expr(callee, c_abi_scan_call(callee, args, scan, span)))
+      IrRecordBuild(base, owner, name, fields, values, layout, kind, span)
+        c_abi_scan_named(values, c_abi_scan_optional(base, scan))
+      IrFieldAccess(target, index, name, layout, kind, span)
+        c_abi_scan_expr(target, scan)
+      IrIndex(sequence, target, index, kind, span)
+        c_abi_scan_expr(index, c_abi_scan_expr(target, scan))
+      IrSlice(sequence, target, start, end, kind, span)
+        c_abi_scan_optional(end, c_abi_scan_optional(start, c_abi_scan_expr(target, scan)))
+      IrConditional(condition, yes, no, kind, span)
+        c_abi_scan_expr(no, c_abi_scan_expr(yes, c_abi_scan_expr(condition, scan)))
+      IrBlockExpr(body, kind, span)
+        c_abi_scan_statements(body, scan)
+
+c_abi_scan_arms(values: List[IrMatchArm], scan: CAbiScan) -> CAbiScan
+  if len(values) == 0 then scan else c_abi_scan_arms(tail(values), c_abi_scan_statements(head(values).body, scan))
+
+c_abi_scan_statement(statement: IrStmt, scan: CAbiScan) -> CAbiScan
+  match statement
+    IrBind(name, value, kind, span)
+      c_abi_scan_expr(value, scan)
+    IrFunction(name, params, body, kind, fn_no_alloc, span)
+      c_abi_scan_statements(body, scan)
+    IrExprStmt(value, kind, span)
+      c_abi_scan_expr(value, scan)
+    IrIf(condition, yes, no, kind, span)
+      c_abi_scan_statements(no, c_abi_scan_statements(yes, c_abi_scan_expr(condition, scan)))
+    IrType(name, variants, layout, kind, span)
+      scan
+    IrMatch(target, arms, kind, span)
+      c_abi_scan_arms(arms, c_abi_scan_expr(target, scan))
+    IrAssign(name, value, kind, span)
+      c_abi_scan_expr(value, scan)
+    IrWhile(condition, body, kind, span)
+      c_abi_scan_statements(body, c_abi_scan_expr(condition, scan))
+    IrReturn(value, kind, span)
+      c_abi_scan_expr(value, scan)
+    IrBreak(kind, span)
+      scan
+    IrContinue(kind, span)
+      scan
+
+c_abi_scan_statements(values: List[IrStmt], scan: CAbiScan) -> CAbiScan
+  if len(values) == 0 or scan.error != "" then scan else c_abi_scan_statements(tail(values), c_abi_scan_statement(head(values), scan))
+
+c_abi_scan(statements: List[IrStmt]) -> CAbiScan
+  c_abi_scan_statements(statements, CAbiScan([], "", Span("", 0, 0, 0, 0), false, []))
+
+c_abi_contains(names: List[String], name: String) -> Bool
+  len(names) > 0 and (head(names) == name or c_abi_contains(tail(names), name))
+
+c_abi_needs_strings(prototypes: List[CAbiPrototype]) -> Bool
+  if len(prototypes) == 0
+    false
+  else
+    c_abi_contains_string(head(prototypes).signature, 0) or c_abi_needs_strings(tail(prototypes))
+
+c_abi_contains_string(signature: String, index: Int) -> Bool
+  index < len(signature) and (signature[index] == "s" or c_abi_contains_string(signature, index + 1))
+
+c_abi_symbol_names(prototypes: List[CAbiPrototype], names: List[String]) -> List[String]
+  if len(prototypes) == 0
+    names
+  else
+    symbol = head(prototypes).symbol
+    c_abi_symbol_names(tail(prototypes), if c_abi_contains(names, symbol) then names else names + [symbol])
+
+c_abi_add_names(names: List[String], additions: List[String]) -> List[String]
+  if len(additions) == 0
+    names
+  else
+    name = head(additions)
+    c_abi_add_names(if c_abi_contains(names, name) then names else names + [name], tail(additions))
+
+c_abi_names(scan: CAbiScan) -> List[String]
+  names = c_abi_add_names(c_abi_symbol_names(scan.prototypes, []), scan.extra_names)
+  strings = if c_abi_needs_strings(scan.prototypes) then c_abi_add_names(names, ["memchr", "malloc", "memcpy", "free"]) else names
+  if scan.needs_copy then c_abi_add_names(strings, ["memcpy"]) else strings

@@ -1,0 +1,3601 @@
+from thea.compiler.ir.closures import convert_closures, closure_prepend_receiver
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.checker_expression import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.generic_functions import generic_instance_owner
+from thea.compiler.analysis.generic_methods import generic_nominal_method_owner
+from thea.compiler.ir.nominal_specialization import specialize_nominal_ir, nominal_type_key, nominal_type_key_list
+from thea.compiler.analysis.checker_context import symbol_map_lookup, symbol_map_put, nominal_layout_for_fields, string_member, trait_display_name
+from thea.language.program.builtins import THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME, THEA_U8_ARRAY_FILLED_RUNTIME, THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME, THEA_SCALAR_ARRAY_FILLED_RUNTIME, THEA_F32_ARRAY_CONSTRUCTOR_RUNTIME, THEA_F32_ARRAY_FILLED_RUNTIME, THEA_I8_ARRAY_CONSTRUCTOR_RUNTIME, THEA_I8_ARRAY_FILLED_RUNTIME, THEA_U16_ARRAY_CONSTRUCTOR_RUNTIME, THEA_U16_ARRAY_FILLED_RUNTIME, THEA_I16_ARRAY_CONSTRUCTOR_RUNTIME, THEA_I16_ARRAY_FILLED_RUNTIME, THEA_U32_ARRAY_CONSTRUCTOR_RUNTIME, THEA_U32_ARRAY_FILLED_RUNTIME, THEA_I32_ARRAY_CONSTRUCTOR_RUNTIME, THEA_I32_ARRAY_FILLED_RUNTIME, THEA_U64_ARRAY_CONSTRUCTOR_RUNTIME, THEA_U64_ARRAY_FILLED_RUNTIME, THEA_I64_ARRAY_CONSTRUCTOR_RUNTIME, THEA_I64_ARRAY_FILLED_RUNTIME
+from thea.language.program.exact_width import EXACT_I8, EXACT_U8, EXACT_I16, EXACT_U16, EXACT_I32, EXACT_U32, EXACT_I64, EXACT_U64
+from thea.language.program.tokens import *
+from thea.language.source_location import Span
+
+reverse_ir_exprs(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+reverse_ir_named_values(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+reverse_ir_statements(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+reverse_ir_fields(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+reverse_ir_variants(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+u8_array_type(value_type, state)
+  match prune_type(value_type, state)
+    ArrayType(element)
+      match element
+        FixedIntType(kind)
+          kind == EXACT_U8
+        VariableType(id)
+          false
+        NumberType()
+          false
+        FloatType()
+          false
+        F32Type()
+          false
+        SimdType(sk)
+          false
+        BoolType()
+          false
+        StringType()
+          false
+        ListType(inner)
+          false
+        ArrayType(inner)
+          false
+        FixedArrayType(inner, length)
+          false
+        FunctionType(params, result)
+          false
+        NominalType(name)
+          false
+        AppliedNominalType(name, type_arguments)
+          false
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      false
+
+    AppliedNominalType(name, type_arguments)
+      false
+
+u8_array_function_type(value_type, state)
+  match prune_type(value_type, state)
+    FunctionType(params, result)
+      u8_array_type(result, state)
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    NominalType(name)
+      false
+
+    AppliedNominalType(name, type_arguments)
+      false
+
+// Structural keys distinguish unresolved variables from nominal names and
+// preserve the complete ABI, including nested callbacks and fixed-array sizes.
+generic_type_key_list(values, state, output)
+  nominal_type_key_list(values, state, output)
+
+generic_type_key(value, state)
+  nominal_type_key(value, state)
+
+generic_specialization_owner(name)
+  ordinary = generic_instance_owner(name)
+  if ordinary == ""
+    generic_nominal_method_owner(name)
+  else
+    ordinary
+
+generic_specialized_name(name, value_type, state)
+  owner = generic_specialization_owner(name)
+  if owner == ""
+    name
+  else
+    "@specialized:" + number_text(len(owner)) + ":" + owner + ":" + generic_type_key(value_type, state)
+
+scalar_array_type(value_type, state)
+  match prune_type(value_type, state)
+    ArrayType(element)
+      match element
+        FloatType()
+          false
+        F32Type()
+          false
+        SimdType(sk)
+          false
+        FixedIntType(kind)
+          kind != EXACT_U8
+        NumberType()
+          true
+        BoolType()
+          true
+        VariableType(id)
+          false
+        StringType()
+          false
+        ListType(inner)
+          false
+        ArrayType(inner)
+          false
+        FixedArrayType(inner, length)
+          false
+        FunctionType(params, result)
+          false
+        NominalType(name)
+          false
+        AppliedNominalType(name, type_arguments)
+          false
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(name, type_arguments)
+      false
+
+scalar_array_function_type(value_type, state)
+  match prune_type(value_type, state)
+    FunctionType(params, result)
+      scalar_array_type(result, state)
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(name, type_arguments)
+      false
+
+packed_array_ctor_for_element(element: TypeNode) -> String
+  match element
+    F32Type()
+      THEA_F32_ARRAY_CONSTRUCTOR_RUNTIME
+    FixedIntType(kind)
+      if kind == EXACT_U8
+        THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_I8
+        THEA_I8_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_U16
+        THEA_U16_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_I16
+        THEA_I16_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_U32
+        THEA_U32_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_I32
+        THEA_I32_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_U64
+        THEA_U64_ARRAY_CONSTRUCTOR_RUNTIME
+      elif kind == EXACT_I64
+        THEA_I64_ARRAY_CONSTRUCTOR_RUNTIME
+      else
+        THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME
+    FloatType()
+      "Array"
+    NumberType()
+      THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME
+    BoolType()
+      THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME
+    SimdType(_)
+      THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME
+    NominalType(_)
+      THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME
+    _
+      ""
+
+packed_array_filled_for_element(element: TypeNode) -> String
+  match element
+    F32Type()
+      THEA_F32_ARRAY_FILLED_RUNTIME
+    FixedIntType(kind)
+      if kind == EXACT_U8
+        THEA_U8_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_I8
+        THEA_I8_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_U16
+        THEA_U16_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_I16
+        THEA_I16_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_U32
+        THEA_U32_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_I32
+        THEA_I32_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_U64
+        THEA_U64_ARRAY_FILLED_RUNTIME
+      elif kind == EXACT_I64
+        THEA_I64_ARRAY_FILLED_RUNTIME
+      else
+        THEA_SCALAR_ARRAY_FILLED_RUNTIME
+    FloatType()
+      "array_filled"
+    NumberType()
+      THEA_SCALAR_ARRAY_FILLED_RUNTIME
+    BoolType()
+      THEA_SCALAR_ARRAY_FILLED_RUNTIME
+    SimdType(_)
+      THEA_SCALAR_ARRAY_FILLED_RUNTIME
+    NominalType(_)
+      THEA_SCALAR_ARRAY_FILLED_RUNTIME
+    _
+      ""
+
+packed_array_runtime_for_result(name: String, result_type: TypeNode, state: TypeState) -> String
+  if name != "Array" and name != "array_filled"
+    ""
+  else
+    match prune_type(result_type, state)
+      ArrayType(element)
+        elem = prune_type(element, state)
+        if name == "Array" then packed_array_ctor_for_element(elem) else packed_array_filled_for_element(elem)
+      _
+        ""
+
+packed_array_runtime_for_fn(name: String, fn_type: TypeNode, state: TypeState) -> String
+  if name != "Array" and name != "array_filled"
+    ""
+  else
+    match prune_type(fn_type, state)
+      FunctionType(params, result)
+        packed_array_runtime_for_result(name, result, state)
+      _
+        ""
+
+lower_checked_name(name, value_type, value_span, state)
+  resolved_type = prune_type(value_type, state)
+  packed_name = packed_array_runtime_for_fn(name, resolved_type, state)
+  if name == "unit"
+    IrNumber(0, unit_type(), value_span)
+  elif (name == "u64_bits" or name == "i64_bits") and resolved_type == FunctionType(if name == "u64_bits" then [NumberType()] else [FixedIntType(EXACT_U64)], if name == "u64_bits" then FixedIntType(EXACT_U64) else NumberType())
+    IrName("@lang:" + name, resolved_type, value_span)
+  elif name == "f32_bits" and resolved_type == FunctionType([F32Type()], FixedIntType(EXACT_U32))
+    IrName("@lang:f32_bits", resolved_type, value_span)
+  elif name == "from_f32_bits" and resolved_type == FunctionType([FixedIntType(EXACT_U32)], F32Type())
+    IrName("@lang:from_f32_bits", resolved_type, value_span)
+  elif name == "f64_bits" and resolved_type == FunctionType([FloatType()], FixedIntType(EXACT_U64))
+    IrName("@lang:f64_bits", resolved_type, value_span)
+  elif name == "from_f64_bits" and resolved_type == FunctionType([FixedIntType(EXACT_U64)], FloatType())
+    IrName("@lang:from_f64_bits", resolved_type, value_span)
+  elif (name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul") and resolved_type == FunctionType([NumberType(), NumberType()], NumberType())
+    IrName("@lang:" + name, resolved_type, value_span)
+  elif packed_name != ""
+    IrName(packed_name, resolved_type, value_span)
+  else
+    IrName(generic_specialized_name(name, resolved_type, state), resolved_type, value_span)
+
+lower_call_callee(callee, result_type, state)
+  match callee
+    CheckedName(name, value_type, value_span)
+      packed_name = packed_array_runtime_for_result(name, result_type, state)
+      if name == "u64_bits" or name == "i64_bits" or name == "f32_bits" or name == "from_f32_bits" or name == "f64_bits" or name == "from_f64_bits" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul"
+        IrName(name, prune_type(value_type, state), value_span)
+      elif packed_name != ""
+        IrName(packed_name, prune_type(value_type, state), value_span)
+      else
+        lower_checked_expr(callee, state)
+    CheckedNumber(number, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedFloat(text, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedBool(flag, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedString(text, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedList(elements, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedConstructor(type_name, name, field_names, layout, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedUnary(op, right, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedBinary(op, left, right, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedCall(inner, args, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedFieldAccess(target, index, name, layout, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedIndex(target, index, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedSlice(target, start, end, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedConditional(condition, consequent, alternative, value_type, value_span)
+      lower_checked_expr(callee, state)
+    CheckedBlockExpr(body, value_type, value_span)
+      lower_checked_expr(callee, state)
+
+lang_helper_span() = Span("", 1, 1, 1, 1)
+
+ir_int(value, value_span) = IrNumber(value, NumberType(), value_span)
+ir_int_name(name, value_span) = IrName(name, NumberType(), value_span)
+ir_less_int(left, right, value_span) = IrBinary(IR_LESS_NUMBER, left, right, BoolType(), value_span)
+ir_le_int(left, right, value_span) = IrBinary(IR_LESS_EQUAL_NUMBER, left, right, BoolType(), value_span)
+ir_ge_int(left, right, value_span) = IrBinary(IR_GREATER_EQUAL_NUMBER, left, right, BoolType(), value_span)
+ir_and_bool(left, right, value_span) = IrBinary(IR_AND, left, right, BoolType(), value_span)
+ir_or_bool(left, right, value_span) = IrBinary(IR_OR, left, right, BoolType(), value_span)
+ir_add_int(left, right, value_span) = IrBinary(IR_ADD_NUMBER, left, right, NumberType(), value_span)
+ir_sub_int(left, right, value_span) = IrBinary(IR_SUB_NUMBER, left, right, NumberType(), value_span)
+ir_mul_int(left, right, value_span) = IrBinary(IR_MUL_NUMBER, left, right, NumberType(), value_span)
+ir_len_call(sequence, sequence_type, value_span)
+  IrCall(IrName("len", FunctionType([sequence_type], NumberType()), value_span), [sequence], NumberType(), value_span)
+ir_byte_at_call(text, index, value_span)
+  IrCall(IrName("byte_at", FunctionType([StringType(), NumberType()], NumberType()), value_span), [text, index], NumberType(), value_span)
+ir_utf8_cont(b, value_span)
+  ir_and_bool(ir_ge_int(b, ir_int(128, value_span), value_span), ir_less_int(b, ir_int(192, value_span), value_span), value_span)
+
+lang_decode_two_bytes(lead, b1, value_span)
+  ir_add_int(ir_mul_int(ir_sub_int(lead, ir_int(192, value_span), value_span), ir_int(64, value_span), value_span), ir_sub_int(b1, ir_int(128, value_span), value_span), value_span)
+
+lang_decode_three_bytes(lead, b1, b2, value_span)
+  mid = ir_mul_int(ir_sub_int(b1, ir_int(128, value_span), value_span), ir_int(64, value_span), value_span)
+  last = ir_sub_int(b2, ir_int(128, value_span), value_span)
+  ir_add_int(ir_add_int(ir_mul_int(ir_sub_int(lead, ir_int(224, value_span), value_span), ir_int(4096, value_span), value_span), mid, value_span), last, value_span)
+
+lang_decode_four_bytes(lead, b1, b2, b3, value_span)
+  p1 = ir_mul_int(ir_sub_int(b1, ir_int(128, value_span), value_span), ir_int(4096, value_span), value_span)
+  p2 = ir_mul_int(ir_sub_int(b2, ir_int(128, value_span), value_span), ir_int(64, value_span), value_span)
+  p3 = ir_sub_int(b3, ir_int(128, value_span), value_span)
+  ir_add_int(ir_add_int(ir_add_int(ir_mul_int(ir_sub_int(lead, ir_int(240, value_span), value_span), ir_int(262144, value_span), value_span), p1, value_span), p2, value_span), p3, value_span)
+
+lang_scalar_count_function()
+  value_span = lang_helper_span()
+  text = IrName("text", StringType(), value_span)
+  i = ir_int_name("i", value_span)
+  n = ir_int_name("n", value_span)
+  length = ir_int_name("length", value_span)
+  lead = ir_int_name("lead", value_span)
+  b1 = ir_int_name("b1", value_span)
+  b2 = ir_int_name("b2", value_span)
+  b3 = ir_int_name("b3", value_span)
+  cp = ir_int_name("cp", value_span)
+  step1 = [IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+  step2 = [IrAssign("i", ir_add_int(i, ir_int(2, value_span), value_span), NumberType(), value_span)]
+  step3 = [IrAssign("i", ir_add_int(i, ir_int(3, value_span), value_span), NumberType(), value_span)]
+  step4 = [IrAssign("i", ir_add_int(i, ir_int(4, value_span), value_span), NumberType(), value_span)]
+  branch2 = [IrIf(ir_less_int(ir_add_int(i, ir_int(1, value_span), value_span), length, value_span), [IrBind("b1", ir_byte_at_call(text, ir_add_int(i, ir_int(1, value_span), value_span), value_span), NumberType(), value_span), IrIf(ir_utf8_cont(b1, value_span), step2, step1, unit_type(), value_span)], step1, unit_type(), value_span)]
+  valid3 = ir_and_bool(ir_ge_int(cp, ir_int(2048, value_span), value_span), ir_or_bool(ir_less_int(cp, ir_int(55296, value_span), value_span), ir_ge_int(cp, ir_int(57344, value_span), value_span), value_span), value_span)
+  branch3 = [IrIf(ir_less_int(ir_add_int(i, ir_int(2, value_span), value_span), length, value_span), [IrBind("b1", ir_byte_at_call(text, ir_add_int(i, ir_int(1, value_span), value_span), value_span), NumberType(), value_span), IrBind("b2", ir_byte_at_call(text, ir_add_int(i, ir_int(2, value_span), value_span), value_span), NumberType(), value_span), IrIf(ir_and_bool(ir_utf8_cont(b1, value_span), ir_utf8_cont(b2, value_span), value_span), [IrBind("cp", lang_decode_three_bytes(lead, b1, b2, value_span), NumberType(), value_span), IrIf(valid3, step3, step1, unit_type(), value_span)], step1, unit_type(), value_span)], step1, unit_type(), value_span)]
+  valid4 = ir_and_bool(ir_ge_int(cp, ir_int(65536, value_span), value_span), ir_le_int(cp, ir_int(1114111, value_span), value_span), value_span)
+  branch4 = [IrIf(ir_less_int(ir_add_int(i, ir_int(3, value_span), value_span), length, value_span), [IrBind("b1", ir_byte_at_call(text, ir_add_int(i, ir_int(1, value_span), value_span), value_span), NumberType(), value_span), IrBind("b2", ir_byte_at_call(text, ir_add_int(i, ir_int(2, value_span), value_span), value_span), NumberType(), value_span), IrBind("b3", ir_byte_at_call(text, ir_add_int(i, ir_int(3, value_span), value_span), value_span), NumberType(), value_span), IrIf(ir_and_bool(ir_utf8_cont(b1, value_span), ir_and_bool(ir_utf8_cont(b2, value_span), ir_utf8_cont(b3, value_span), value_span), value_span), [IrBind("cp", lang_decode_four_bytes(lead, b1, b2, b3, value_span), NumberType(), value_span), IrIf(valid4, step4, step1, unit_type(), value_span)], step1, unit_type(), value_span)], step1, unit_type(), value_span)]
+  c2 = ir_and_bool(ir_ge_int(lead, ir_int(194, value_span), value_span), ir_le_int(lead, ir_int(223, value_span), value_span), value_span)
+  c3 = ir_and_bool(ir_ge_int(lead, ir_int(224, value_span), value_span), ir_le_int(lead, ir_int(239, value_span), value_span), value_span)
+  c4 = ir_and_bool(ir_ge_int(lead, ir_int(240, value_span), value_span), ir_le_int(lead, ir_int(244, value_span), value_span), value_span)
+  advance = IrIf(ir_less_int(lead, ir_int(128, value_span), value_span), step1, [IrIf(c2, branch2, [IrIf(c3, branch3, [IrIf(c4, branch4, step1, unit_type(), value_span)], unit_type(), value_span)], unit_type(), value_span)], unit_type(), value_span)
+  body = [IrBind("i", ir_int(0, value_span), NumberType(), value_span), IrBind("n", ir_int(0, value_span), NumberType(), value_span), IrBind("length", ir_len_call(text, StringType(), value_span), NumberType(), value_span), IrWhile(ir_less_int(i, length, value_span), [IrBind("lead", ir_byte_at_call(text, i, value_span), NumberType(), value_span), advance, IrAssign("n", ir_add_int(n, ir_int(1, value_span), value_span), NumberType(), value_span)], unit_type(), value_span), IrExprStmt(n, NumberType(), value_span)]
+  IrFunction("@lang:scalar_count", ["text"], body, FunctionType([StringType()], NumberType()), false, value_span)
+
+lang_push_scalar(out_name, value, value_span)
+  IrAssign(out_name, IrBinary(IR_CONCAT_LIST, IrName(out_name, ListType(NumberType()), value_span), IrList([value], ListType(NumberType()), value_span), ListType(NumberType()), value_span), ListType(NumberType()), value_span)
+
+lang_scalars_function()
+  value_span = lang_helper_span()
+  text = IrName("text", StringType(), value_span)
+  i = ir_int_name("i", value_span)
+  length = ir_int_name("length", value_span)
+  out_name = "out"
+  out = IrName(out_name, ListType(NumberType()), value_span)
+  lead = ir_int_name("lead", value_span)
+  b1 = ir_int_name("b1", value_span)
+  b2 = ir_int_name("b2", value_span)
+  b3 = ir_int_name("b3", value_span)
+  cp = ir_int_name("cp", value_span)
+  one = [lang_push_scalar(out_name, lead, value_span), IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+  bad = [lang_push_scalar(out_name, ir_int(65533, value_span), value_span), IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+  two = [lang_push_scalar(out_name, lang_decode_two_bytes(lead, b1, value_span), value_span), IrAssign("i", ir_add_int(i, ir_int(2, value_span), value_span), NumberType(), value_span)]
+  three = [lang_push_scalar(out_name, cp, value_span), IrAssign("i", ir_add_int(i, ir_int(3, value_span), value_span), NumberType(), value_span)]
+  four = [lang_push_scalar(out_name, cp, value_span), IrAssign("i", ir_add_int(i, ir_int(4, value_span), value_span), NumberType(), value_span)]
+  branch2 = [IrIf(ir_less_int(ir_add_int(i, ir_int(1, value_span), value_span), length, value_span), [IrBind("b1", ir_byte_at_call(text, ir_add_int(i, ir_int(1, value_span), value_span), value_span), NumberType(), value_span), IrIf(ir_utf8_cont(b1, value_span), two, bad, unit_type(), value_span)], bad, unit_type(), value_span)]
+  valid3 = ir_and_bool(ir_ge_int(cp, ir_int(2048, value_span), value_span), ir_or_bool(ir_less_int(cp, ir_int(55296, value_span), value_span), ir_ge_int(cp, ir_int(57344, value_span), value_span), value_span), value_span)
+  branch3 = [IrIf(ir_less_int(ir_add_int(i, ir_int(2, value_span), value_span), length, value_span), [IrBind("b1", ir_byte_at_call(text, ir_add_int(i, ir_int(1, value_span), value_span), value_span), NumberType(), value_span), IrBind("b2", ir_byte_at_call(text, ir_add_int(i, ir_int(2, value_span), value_span), value_span), NumberType(), value_span), IrIf(ir_and_bool(ir_utf8_cont(b1, value_span), ir_utf8_cont(b2, value_span), value_span), [IrBind("cp", lang_decode_three_bytes(lead, b1, b2, value_span), NumberType(), value_span), IrIf(valid3, three, bad, unit_type(), value_span)], bad, unit_type(), value_span)], bad, unit_type(), value_span)]
+  valid4 = ir_and_bool(ir_ge_int(cp, ir_int(65536, value_span), value_span), ir_le_int(cp, ir_int(1114111, value_span), value_span), value_span)
+  branch4 = [IrIf(ir_less_int(ir_add_int(i, ir_int(3, value_span), value_span), length, value_span), [IrBind("b1", ir_byte_at_call(text, ir_add_int(i, ir_int(1, value_span), value_span), value_span), NumberType(), value_span), IrBind("b2", ir_byte_at_call(text, ir_add_int(i, ir_int(2, value_span), value_span), value_span), NumberType(), value_span), IrBind("b3", ir_byte_at_call(text, ir_add_int(i, ir_int(3, value_span), value_span), value_span), NumberType(), value_span), IrIf(ir_and_bool(ir_utf8_cont(b1, value_span), ir_and_bool(ir_utf8_cont(b2, value_span), ir_utf8_cont(b3, value_span), value_span), value_span), [IrBind("cp", lang_decode_four_bytes(lead, b1, b2, b3, value_span), NumberType(), value_span), IrIf(valid4, four, bad, unit_type(), value_span)], bad, unit_type(), value_span)], bad, unit_type(), value_span)]
+  c2 = ir_and_bool(ir_ge_int(lead, ir_int(194, value_span), value_span), ir_le_int(lead, ir_int(223, value_span), value_span), value_span)
+  c3 = ir_and_bool(ir_ge_int(lead, ir_int(224, value_span), value_span), ir_le_int(lead, ir_int(239, value_span), value_span), value_span)
+  c4 = ir_and_bool(ir_ge_int(lead, ir_int(240, value_span), value_span), ir_le_int(lead, ir_int(244, value_span), value_span), value_span)
+  decode = IrIf(ir_less_int(lead, ir_int(128, value_span), value_span), one, [IrIf(c2, branch2, [IrIf(c3, branch3, [IrIf(c4, branch4, bad, unit_type(), value_span)], unit_type(), value_span)], unit_type(), value_span)], unit_type(), value_span)
+  body = [IrBind("i", ir_int(0, value_span), NumberType(), value_span), IrBind("length", ir_len_call(text, StringType(), value_span), NumberType(), value_span), IrBind(out_name, IrList([], ListType(NumberType()), value_span), ListType(NumberType()), value_span), IrWhile(ir_less_int(i, length, value_span), [IrBind("lead", ir_byte_at_call(text, i, value_span), NumberType(), value_span), decode], unit_type(), value_span), IrExprStmt(out, ListType(NumberType()), value_span)]
+  IrFunction("@lang:scalars", ["text"], body, FunctionType([StringType()], ListType(NumberType())), false, value_span)
+
+lang_u64_const(value: Int, value_span: Span) -> IrExpr
+  IrCall(IrName("U64", FunctionType([NumberType()], FixedIntType(EXACT_U64)), value_span), [ir_int(value, value_span)], FixedIntType(EXACT_U64), value_span)
+
+lang_u64_text_function()
+  value_span = lang_helper_span()
+  u64_t = FixedIntType(EXACT_U64)
+  n = IrName("n", u64_t, value_span)
+  v = IrName("v", u64_t, value_span)
+  out = IrName("out", StringType(), value_span)
+  zero = lang_u64_const(0, value_span)
+  ten = lang_u64_const(10, value_span)
+  rem = IrBinary(IR_REMAINDER_FIXED, v, ten, u64_t, value_span)
+  digit = IrCall(IrName("Int", FunctionType([u64_t], NumberType()), value_span), [rem], NumberType(), value_span)
+  ch = IrCall(IrName("byte_text", FunctionType([NumberType()], StringType()), value_span), [ir_add_int(ir_int(48, value_span), digit, value_span)], StringType(), value_span)
+  next_out = IrBinary(IR_CONCAT_STRING, ch, out, StringType(), value_span)
+  next_v = IrBinary(IR_DIV_FIXED, v, ten, u64_t, value_span)
+  loop_body = [IrAssign("out", next_out, StringType(), value_span), IrAssign("v", next_v, u64_t, value_span)]
+  loop = IrWhile(IrBinary(IR_NOT_EQUAL, v, zero, BoolType(), value_span), loop_body, unit_type(), value_span)
+  nonzero = [IrBind("v", n, u64_t, value_span), IrBind("out", IrString("", StringType(), value_span), StringType(), value_span), loop, IrExprStmt(out, StringType(), value_span)]
+  body = [IrIf(IrBinary(IR_EQUAL, n, zero, BoolType(), value_span), [IrExprStmt(IrString("0", StringType(), value_span), StringType(), value_span)], nonzero, StringType(), value_span)]
+  IrFunction("@lang:u64_text", ["n"], body, FunctionType([u64_t], StringType()), false, value_span)
+
+lang_u64_bits_function() -> IrStmt
+  sp = lang_helper_span()
+  u64_t = FixedIntType(EXACT_U64)
+  sig = FunctionType([NumberType()], u64_t)
+  call = IrCall(IrName("u64_bits", sig, sp), [IrName("x", NumberType(), sp)], u64_t, sp)
+  IrFunction("@lang:u64_bits", ["x"], [IrExprStmt(call, u64_t, sp)], sig, true, sp)
+
+lang_i64_bits_function() -> IrStmt
+  sp = lang_helper_span()
+  u64_t = FixedIntType(EXACT_U64)
+  sig = FunctionType([u64_t], NumberType())
+  call = IrCall(IrName("i64_bits", sig, sp), [IrName("x", u64_t, sp)], NumberType(), sp)
+  IrFunction("@lang:i64_bits", ["x"], [IrExprStmt(call, NumberType(), sp)], sig, true, sp)
+
+lang_f32_bits_function() -> IrStmt
+  sp = lang_helper_span()
+  u32_t = FixedIntType(EXACT_U32)
+  sig = FunctionType([F32Type()], u32_t)
+  call = IrCall(IrName("f32_bits", sig, sp), [IrName("x", F32Type(), sp)], u32_t, sp)
+  IrFunction("@lang:f32_bits", ["x"], [IrExprStmt(call, u32_t, sp)], sig, true, sp)
+
+lang_from_f32_bits_function() -> IrStmt
+  sp = lang_helper_span()
+  u32_t = FixedIntType(EXACT_U32)
+  sig = FunctionType([u32_t], F32Type())
+  call = IrCall(IrName("from_f32_bits", sig, sp), [IrName("x", u32_t, sp)], F32Type(), sp)
+  IrFunction("@lang:from_f32_bits", ["x"], [IrExprStmt(call, F32Type(), sp)], sig, true, sp)
+
+lang_f64_bits_function() -> IrStmt
+  sp = lang_helper_span()
+  u64_t = FixedIntType(EXACT_U64)
+  sig = FunctionType([FloatType()], u64_t)
+  call = IrCall(IrName("f64_bits", sig, sp), [IrName("x", FloatType(), sp)], u64_t, sp)
+  IrFunction("@lang:f64_bits", ["x"], [IrExprStmt(call, u64_t, sp)], sig, true, sp)
+
+lang_from_f64_bits_function() -> IrStmt
+  sp = lang_helper_span()
+  u64_t = FixedIntType(EXACT_U64)
+  sig = FunctionType([u64_t], FloatType())
+  call = IrCall(IrName("from_f64_bits", sig, sp), [IrName("x", u64_t, sp)], FloatType(), sp)
+  IrFunction("@lang:from_f64_bits", ["x"], [IrExprStmt(call, FloatType(), sp)], sig, true, sp)
+
+lang_wrapping_op_function(op_name: String) -> IrStmt
+  sp = lang_helper_span()
+  sig = FunctionType([NumberType(), NumberType()], NumberType())
+  call = IrCall(IrName(op_name, sig, sp), [IrName("a", NumberType(), sp), IrName("b", NumberType(), sp)], NumberType(), sp)
+  IrFunction("@lang:" + op_name, ["a", "b"], [IrExprStmt(call, NumberType(), sp)], sig, true, sp)
+
+lang_helper_functions() = [lang_scalar_count_function(), lang_scalars_function(), lang_u64_text_function(), lang_u64_bits_function(), lang_i64_bits_function(), lang_f32_bits_function(), lang_from_f32_bits_function(), lang_f64_bits_function(), lang_from_f64_bits_function(), lang_wrapping_op_function("wrapping_add"), lang_wrapping_op_function("wrapping_sub"), lang_wrapping_op_function("wrapping_mul")]
+
+lower_default_call(callee, args, value_type, value_span, state)
+  IrCall(lower_call_callee(callee, value_type, state), lower_expr_list(args, state, []), prune_type(value_type, state), value_span)
+
+lower_named_call(name, callee, args, value_type, value_span, state)
+  if name == "freeze" and len(args) == 1
+    lower_checked_expr(head(args), state)
+  else
+    if name == "buffer" and len(args) == 0
+      IrList([], prune_type(value_type, state), value_span)
+    else
+      if name == "buffer_len" and len(args) == 1
+        IrCall(IrName("len", FunctionType([prune_type(checked_expr_type(head(args)), state)], NumberType()), value_span), [lower_checked_expr(head(args), state)], NumberType(), value_span)
+      else
+        if name == "buffer_push" and len(args) == 2
+          item = lower_checked_expr(args[1], state)
+          item_type = prune_type(checked_expr_type(args[1]), state)
+          IrBinary(IR_CONCAT_LIST, lower_checked_expr(head(args), state), IrList([item], ListType(item_type), value_span), prune_type(value_type, state), value_span)
+        else
+          if name == "scalars"
+            IrCall(IrName("@lang:scalars", FunctionType([StringType()], ListType(NumberType())), value_span), lower_expr_list(args, state, []), prune_type(value_type, state), value_span)
+          else
+            if name == "scalar_count"
+              IrCall(IrName("@lang:scalar_count", FunctionType([StringType()], NumberType()), value_span), lower_expr_list(args, state, []), prune_type(value_type, state), value_span)
+            else
+              lower_default_call(callee, args, value_type, value_span, state)
+
+lower_checked_call(callee, args, value_type, value_span, state)
+  match callee
+    CheckedName(name, callee_type, callee_span)
+      lower_named_call(name, callee, args, value_type, value_span, state)
+    CheckedNumber(number, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedFloat(text, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedBool(flag, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedString(text, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedList(elements, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedConstructor(type_name, name, field_names, layout, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedUnary(op, right, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedBinary(op, left, right, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedCall(inner, inner_args, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedRecordBuild(base, type_name, name, field_names, values, layout, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedFieldAccess(target, index, name, layout, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedIndex(target, index, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedSlice(target, start, end, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedConditional(condition, consequent, alternative, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+    CheckedBlockExpr(body, callee_type, callee_span)
+      lower_default_call(callee, args, value_type, value_span, state)
+
+reverse_ir_arms(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+lower_expr_list(values, state, reversed)
+  if len(values) == 0
+    reverse_ir_exprs(reversed, [])
+  else
+    lower_expr_list(tail(values), state, [lower_checked_expr(head(values), state)] + reversed)
+
+lower_optional(value, state)
+  match value
+    NoCheckedExpr()
+      NoIrExpr()
+    SomeCheckedExpr(expression)
+      SomeIrExpr(lower_checked_expr(expression, state))
+
+lower_named_values(values, state, reversed)
+  if len(values) == 0
+    reverse_ir_named_values(reversed, [])
+  else
+    match head(values)
+      CheckedNamedValue(name, index, value, value_span)
+        lowered = IrNamedValue(name, index, lower_checked_expr(value, state), value_span)
+        lower_named_values(tail(values), state, [lowered] + reversed)
+
+resolved_sequence(value_type, state)
+  resolved = prune_type(value_type, state)
+  match resolved
+    VariableType(id)
+      abort("internal: unresolved sequence type")
+    NumberType()
+      abort("internal: number reached sequence lowering")
+    FixedIntType(kind)
+      abort("internal: exact-width integer reached sequence lowering")
+    FloatType()
+      abort("internal: float reached sequence lowering")
+    F32Type()
+      abort("internal: f32 reached sequence lowering")
+    SimdType(sk)
+      abort("internal: simd reached sequence lowering")
+    BoolType()
+      abort("internal: bool reached sequence lowering")
+    StringType()
+      IR_SEQUENCE_STRING
+    ListType(element)
+      IR_SEQUENCE_LIST
+    ArrayType(element)
+      IR_SEQUENCE_ARRAY
+    FixedArrayType(element, length)
+      IR_SEQUENCE_LIST
+    FunctionType(params, result)
+      abort("internal: function reached sequence lowering")
+    NominalType(name)
+      abort("internal: nominal reached sequence lowering")
+
+    AppliedNominalType(name, type_arguments)
+      abort("internal: nominal reached sequence lowering")
+
+resolved_binary(op, operand_type, state)
+  if op == TOKEN_PLUS
+    resolved = prune_type(operand_type, state)
+    match resolved
+      VariableType(id)
+        abort("internal: unresolved + type")
+      NumberType()
+        IR_ADD_NUMBER
+      FixedIntType(kind)
+        IR_ADD_FIXED
+      FloatType()
+        IR_ADD_FLOAT
+      F32Type()
+        IR_ADD_F32
+      SimdType(sk)
+        IR_ADD_SIMD
+      BoolType()
+        abort("internal: Bool +")
+      StringType()
+        IR_CONCAT_STRING
+      ListType(element)
+        IR_CONCAT_LIST
+      ArrayType(element)
+        abort("internal: Array +")
+      FixedArrayType(element, length)
+        abort("internal: FixedArray +")
+      FunctionType(params, result)
+        abort("internal: function +")
+      NominalType(name)
+        abort("internal: nominal +")
+      AppliedNominalType(name, type_arguments)
+        abort("internal: nominal +")
+  else
+    if op == TOKEN_MINUS
+      match prune_type(operand_type, state)
+        FloatType()
+          IR_SUB_FLOAT
+        F32Type()
+          IR_SUB_F32
+        SimdType(sk)
+          IR_SUB_SIMD
+        VariableType(id)
+          abort("internal: unresolved - type")
+        NumberType()
+          IR_SUB_NUMBER
+        FixedIntType(kind)
+          IR_SUB_FIXED
+        BoolType()
+          abort("internal: Bool -")
+        StringType()
+          abort("internal: String -")
+        ListType(element)
+          abort("internal: List -")
+        ArrayType(element)
+          abort("internal: Array -")
+        FixedArrayType(element, length)
+          abort("internal: FixedArray -")
+        FunctionType(params, result)
+          abort("internal: function -")
+        NominalType(name)
+          abort("internal: nominal -")
+        AppliedNominalType(name, type_arguments)
+          abort("internal: nominal -")
+    else
+      if op == TOKEN_STAR
+        match prune_type(operand_type, state)
+          FloatType()
+            IR_MUL_FLOAT
+          F32Type()
+            IR_MUL_F32
+          SimdType(sk)
+            IR_MUL_SIMD
+          VariableType(id)
+            abort("internal: unresolved * type")
+          NumberType()
+            IR_MUL_NUMBER
+          FixedIntType(kind)
+            IR_MUL_FIXED
+          BoolType()
+            abort("internal: Bool *")
+          StringType()
+            abort("internal: String *")
+          ListType(element)
+            abort("internal: List *")
+          ArrayType(element)
+            abort("internal: Array *")
+          FixedArrayType(element, length)
+            abort("internal: FixedArray *")
+          FunctionType(params, result)
+            abort("internal: function *")
+          NominalType(name)
+            abort("internal: nominal *")
+          AppliedNominalType(name, type_arguments)
+            abort("internal: nominal *")
+      else
+        if op == TOKEN_SLASH
+          match prune_type(operand_type, state)
+            FloatType()
+              IR_DIV_FLOAT
+            F32Type()
+              IR_DIV_F32
+            SimdType(sk)
+              IR_DIV_SIMD
+            VariableType(id)
+              abort("internal: unresolved / type")
+            NumberType()
+              IR_DIV_NUMBER
+            FixedIntType(kind)
+              IR_DIV_FIXED
+            BoolType()
+              abort("internal: Bool /")
+            StringType()
+              abort("internal: String /")
+            ListType(element)
+              abort("internal: List /")
+            ArrayType(element)
+              abort("internal: Array /")
+            FixedArrayType(element, length)
+              abort("internal: FixedArray /")
+            FunctionType(params, result)
+              abort("internal: function /")
+            NominalType(name)
+              abort("internal: nominal /")
+            AppliedNominalType(name, type_arguments)
+              abort("internal: nominal /")
+        else
+          if op == TOKEN_PERCENT
+            match prune_type(operand_type, state)
+              FixedIntType(kind)
+                IR_REMAINDER_FIXED
+              FloatType()
+                IR_REMAINDER_FLOAT
+              F32Type()
+                IR_REMAINDER_F32
+              SimdType(sk)
+                abort("internal: SIMD % is not supported")
+              VariableType(id)
+                IR_REMAINDER_NUMBER
+              NumberType()
+                IR_REMAINDER_NUMBER
+              BoolType()
+                IR_REMAINDER_NUMBER
+              StringType()
+                IR_REMAINDER_NUMBER
+              ListType(element)
+                IR_REMAINDER_NUMBER
+              ArrayType(element)
+                IR_REMAINDER_NUMBER
+              FixedArrayType(element, length)
+                IR_REMAINDER_NUMBER
+              FunctionType(params, result)
+                IR_REMAINDER_NUMBER
+              NominalType(name)
+                IR_REMAINDER_NUMBER
+              AppliedNominalType(name, type_arguments)
+                IR_REMAINDER_NUMBER
+          else
+            if op == TOKEN_POWER
+              if type_form(prune_type(operand_type, state)) == type_form(FloatType())
+                IR_POWER_FLOAT
+              elif type_form(prune_type(operand_type, state)) == type_form(F32Type())
+                IR_POWER_F32
+              else
+                IR_POWER_NUMBER
+            else
+              if op == TOKEN_AMPERSAND
+                IR_BIT_AND
+              else
+                if op == TOKEN_PIPE
+                  IR_BIT_OR
+                else
+                  if op == TOKEN_CARET
+                    IR_BIT_XOR
+                  else
+                    if op == TOKEN_LEFT_SHIFT
+                      match prune_type(operand_type, state)
+                        FixedIntType(kind)
+                          IR_SHIFT_LEFT_FIXED
+                        VariableType(id)
+                          IR_SHIFT_LEFT
+                        NumberType()
+                          IR_SHIFT_LEFT
+                        FloatType()
+                          IR_SHIFT_LEFT
+                        F32Type()
+                          IR_SHIFT_LEFT
+                        SimdType(sk)
+                          IR_SHIFT_LEFT
+                        BoolType()
+                          IR_SHIFT_LEFT
+                        StringType()
+                          IR_SHIFT_LEFT
+                        ListType(element)
+                          IR_SHIFT_LEFT
+                        ArrayType(element)
+                          IR_SHIFT_LEFT
+                        FixedArrayType(element, length)
+                          IR_SHIFT_LEFT
+                        FunctionType(params, result)
+                          IR_SHIFT_LEFT
+                        NominalType(name)
+                          IR_SHIFT_LEFT
+                        AppliedNominalType(name, type_arguments)
+                          IR_SHIFT_LEFT
+                    else
+                      if op == TOKEN_RIGHT_SHIFT
+                        match prune_type(operand_type, state)
+                          FixedIntType(kind)
+                            IR_SHIFT_RIGHT_FIXED
+                          VariableType(id)
+                            IR_SHIFT_RIGHT
+                          NumberType()
+                            IR_SHIFT_RIGHT
+                          FloatType()
+                            IR_SHIFT_RIGHT
+                          F32Type()
+                            IR_SHIFT_RIGHT
+                          SimdType(sk)
+                            IR_SHIFT_RIGHT
+                          BoolType()
+                            IR_SHIFT_RIGHT
+                          StringType()
+                            IR_SHIFT_RIGHT
+                          ListType(element)
+                            IR_SHIFT_RIGHT
+                          ArrayType(element)
+                            IR_SHIFT_RIGHT
+                          FixedArrayType(element, length)
+                            IR_SHIFT_RIGHT
+                          FunctionType(params, result)
+                            IR_SHIFT_RIGHT
+                          NominalType(name)
+                            IR_SHIFT_RIGHT
+                          AppliedNominalType(name, type_arguments)
+                            IR_SHIFT_RIGHT
+                      else
+                        resolved_standard_binary(op, operand_type, state)
+
+resolved_order_ir(operand_type, number_op, float_op, f32_op, string_op)
+  form = type_form(operand_type)
+  if form == type_form(FloatType())
+    float_op
+  elif form == type_form(F32Type())
+    f32_op
+  else
+    if form == type_form(StringType())
+      string_op
+    else
+      number_op
+
+resolved_standard_binary(op, operand_type, state)
+  resolved = prune_type(operand_type, state)
+  if op == TOKEN_EQUAL_EQUAL
+    IR_EQUAL
+  else
+    if op == TOKEN_NOT_EQUAL
+      IR_NOT_EQUAL
+    else
+      if op == TOKEN_LESS
+        resolved_order_ir(resolved, IR_LESS_NUMBER, IR_LESS_FLOAT, IR_LESS_F32, IR_LESS_STRING)
+      else
+        if op == TOKEN_GREATER
+          resolved_order_ir(resolved, IR_GREATER_NUMBER, IR_GREATER_FLOAT, IR_GREATER_F32, IR_GREATER_STRING)
+        else
+          if op == TOKEN_LESS_EQUAL
+            resolved_order_ir(resolved, IR_LESS_EQUAL_NUMBER, IR_LESS_EQUAL_FLOAT, IR_LESS_EQUAL_F32, IR_LESS_EQUAL_STRING)
+          else
+            if op == TOKEN_GREATER_EQUAL
+              resolved_order_ir(resolved, IR_GREATER_EQUAL_NUMBER, IR_GREATER_EQUAL_FLOAT, IR_GREATER_EQUAL_F32, IR_GREATER_EQUAL_STRING)
+            else
+              if op == TOKEN_AND
+                IR_AND
+              else
+                IR_OR
+
+// Fold literal Bool branches before native codegen scans the IR. Keep the
+// conditional when a selected Never arm differs from the expression type.
+lower_literal_conditional(condition, consequent, alternative, value_type, value_span)
+  fallback = IrConditional(condition, consequent, alternative, value_type, value_span)
+  match condition
+    IrBool(flag, condition_type, condition_span)
+      selected = if flag == 0 then alternative else consequent
+      if ir_expr_type(selected) == value_type
+        selected
+      else
+        fallback
+    IrNumber(number, condition_type, condition_span)
+      fallback
+    IrFloat(text, condition_type, condition_span)
+      fallback
+    IrString(text, condition_type, condition_span)
+      fallback
+    IrList(elements, condition_type, condition_span)
+      fallback
+    IrName(name, condition_type, condition_span)
+      fallback
+    IrConstructor(type_name, name, field_names, layout, condition_type, condition_span)
+      fallback
+    IrUnary(op, right, condition_type, condition_span)
+      fallback
+    IrBinary(op, left, right, condition_type, condition_span)
+      fallback
+    IrCall(callee, args, condition_type, condition_span)
+      fallback
+    IrRecordBuild(base, type_name, name, field_names, values, layout, condition_type, condition_span)
+      fallback
+    IrFieldAccess(target, index, name, layout, condition_type, condition_span)
+      fallback
+    IrIndex(sequence, target, index, condition_type, condition_span)
+      fallback
+    IrSlice(sequence, target, start, end, condition_type, condition_span)
+      fallback
+    IrConditional(inner_condition, inner_consequent, inner_alternative, condition_type, condition_span)
+      fallback
+    IrBlockExpr(body, condition_type, condition_span)
+      fallback
+
+lower_checked_expr(value, state)
+  match value
+    CheckedNumber(number, value_type, value_span)
+      IrNumber(number, prune_type(value_type, state), value_span)
+    CheckedFloat(text, value_type, value_span)
+      IrFloat(text, prune_type(value_type, state), value_span)
+    CheckedBool(flag, value_type, value_span)
+      IrBool(flag, prune_type(value_type, state), value_span)
+    CheckedString(text, value_type, value_span)
+      IrString(text, prune_type(value_type, state), value_span)
+    CheckedList(elements, value_type, value_span)
+      IrList(lower_expr_list(elements, state, []), prune_type(value_type, state), value_span)
+    CheckedName(name, value_type, value_span)
+      lower_checked_name(name, value_type, value_span, state)
+    CheckedConstructor(type_name, name, field_names, layout, value_type, value_span)
+      IrConstructor(type_name, name, field_names, layout, prune_type(value_type, state), value_span)
+    CheckedUnary(op, right, value_type, value_span)
+      IrUnary(op, lower_checked_expr(right, state), prune_type(value_type, state), value_span)
+    CheckedBinary(op, left, right, value_type, value_span)
+      resolved_type = prune_type(value_type, state)
+      operand_type = prune_type(checked_expr_type(left), state)
+      // A short-circuit RHS is a branch result, including in tail position.
+      // Normalize here so every backend sees the same control-flow contract.
+      operation = resolved_binary(op, operand_type, state)
+      lhs = lower_checked_expr(left, state)
+      rhs = lower_checked_expr(right, state)
+      if operation == IR_AND
+        lower_literal_conditional(lhs, rhs, IrBool(0, resolved_type, value_span), resolved_type, value_span)
+      else
+        if operation == IR_OR
+          lower_literal_conditional(lhs, IrBool(1, resolved_type, value_span), rhs, resolved_type, value_span)
+        else
+          IrBinary(operation, lhs, rhs, resolved_type, value_span)
+    CheckedCall(callee, args, value_type, value_span)
+      lower_checked_call(callee, args, value_type, value_span, state)
+    CheckedRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      resolved = prune_type(value_type, state)
+      callable_type = if type_name == "<bound method>" then closure_prepend_receiver(resolved, prune_type(checked_expr_type(head(values).value), state)) else resolved
+      target_name = if type_name == "<bound method>" then generic_specialized_name(name, callable_type, state) else name
+      IrRecordBuild(lower_optional(base, state), type_name, target_name, field_names, lower_named_values(values, state, []), layout, resolved, value_span)
+    CheckedFieldAccess(target, index, name, layout, value_type, value_span)
+      IrFieldAccess(lower_checked_expr(target, state), index, name, layout, prune_type(value_type, state), value_span)
+    CheckedIndex(target, index, value_type, value_span)
+      if prune_type(checked_expr_type(target), state) == static_bytes_type()
+        bcall = IrCall(IrName("byte_at", FunctionType([static_bytes_type(), NumberType()], NumberType()), value_span), [lower_checked_expr(target, state), lower_checked_expr(index, state)], NumberType(), value_span)
+        IrCall(IrName("U8", FunctionType([NumberType()], FixedIntType(EXACT_U8)), value_span), [bcall], FixedIntType(EXACT_U8), value_span)
+      else
+        IrIndex(resolved_sequence(checked_expr_type(target), state), lower_checked_expr(target, state), lower_checked_expr(index, state), prune_type(value_type, state), value_span)
+    CheckedSlice(target, start, end, value_type, value_span)
+      IrSlice(resolved_sequence(checked_expr_type(target), state), lower_checked_expr(target, state), lower_optional(start, state), lower_optional(end, state), prune_type(value_type, state), value_span)
+    CheckedConditional(condition, consequent, alternative, value_type, value_span)
+      lower_literal_conditional(lower_checked_expr(condition, state), lower_checked_expr(consequent, state), lower_checked_expr(alternative, state), prune_type(value_type, state), value_span)
+    CheckedBlockExpr(body, value_type, value_span)
+      IrBlockExpr(lower_statement_list(body, state, []), prune_type(value_type, state), value_span)
+
+lower_field_list(values, state, reversed)
+  if len(values) == 0
+    reverse_ir_fields(reversed, [])
+  else
+    match head(values)
+      CheckedField(name, value_type, value_span)
+        lower_field_list(tail(values), state, [IrField(name, prune_type(value_type, state), value_span)] + reversed)
+
+lower_variant_list(values, state, reversed)
+  if len(values) == 0
+    reverse_ir_variants(reversed, [])
+  else
+    match head(values)
+      CheckedVariant(type_name, name, fields, value_span)
+        lowered = IrVariant(type_name, name, lower_field_list(fields, state, []), value_span)
+        lower_variant_list(tail(values), state, [lowered] + reversed)
+
+lower_arm_list(values, state, reversed)
+  if len(values) == 0
+    reverse_ir_arms(reversed, [])
+  else
+    match head(values)
+      CheckedMatchArm(variant, bindings, body, value_span)
+        match variant
+          CheckedVariant(type_name, name, fields, variant_span)
+            lowered_variant = IrVariant(type_name, name, lower_field_list(fields, state, []), variant_span)
+            lowered = IrMatchArm(lowered_variant, bindings, lower_statement_list(body, state, []), value_span)
+            lower_arm_list(tail(values), state, [lowered] + reversed)
+
+for_temp_name(prefix, name, value_span)
+  match value_span
+    Span(path, start_line, start_col, end_line, end_col)
+      prefix + name + ":" + number_text(start_line) + ":" + number_text(start_col)
+
+for_element_type(value_type, state)
+  resolved = prune_type(value_type, state)
+  match resolved
+    ListType(element)
+      element
+    ArrayType(element)
+      element
+    StringType()
+      NumberType()
+    FixedArrayType(element, length)
+      element
+    VariableType(id)
+      abort("internal: unresolved for-loop sequence type")
+    NumberType()
+      abort("internal: number reached for-loop lowering")
+    FixedIntType(kind)
+      abort("internal: exact-width integer reached for-loop lowering")
+    FloatType()
+      abort("internal: float reached for-loop lowering")
+    F32Type()
+      abort("internal: f32 reached for-loop lowering")
+    SimdType(sk)
+      abort("internal: simd reached for-loop lowering")
+    BoolType()
+      abort("internal: bool reached for-loop lowering")
+    FunctionType(params, result)
+      abort("internal: function reached for-loop lowering")
+    NominalType(name)
+      abort("internal: nominal reached for-loop lowering")
+
+    AppliedNominalType(name, type_arguments)
+      abort("internal: nominal reached for-loop lowering")
+
+lower_checked_list_for(name, seq_name, sequence, seq_type, element_type, body, value_span, state)
+  cursor = IrName(seq_name, seq_type, value_span)
+  seq_bind = IrBind(seq_name, lower_checked_expr(sequence, state), seq_type, value_span)
+  condition = ir_less_int(ir_int(0, value_span), ir_len_call(cursor, seq_type, value_span), value_span)
+  head_type = FunctionType([seq_type], element_type)
+  tail_type = FunctionType([seq_type], seq_type)
+  item_value = IrCall(IrName("head", head_type, value_span), [cursor], element_type, value_span)
+  item = IrBind(name, item_value, element_type, value_span)
+  advance_value = IrCall(IrName("tail", tail_type, value_span), [cursor], seq_type, value_span)
+  advance = IrAssign(seq_name, advance_value, seq_type, value_span)
+  loop_body = [item, advance] + lower_statement_list(body, state, [])
+  loop = IrWhile(condition, loop_body, unit_type(), value_span)
+  // Consume a private cursor over the once-evaluated immutable snapshot. An
+  // indexed walk repeatedly descends a deep concat rope from its root.
+  IrIf(IrBool(1, BoolType(), value_span), [seq_bind, loop], [], unit_type(), value_span)
+
+lower_checked_indexed_for(name, sequence, body, value_type, value_span, state, seq_type, element_type, seq_name)
+  idx_name = for_temp_name("@for:idx:", name, value_span)
+  seq_bind = IrBind(seq_name, lower_checked_expr(sequence, state), seq_type, value_span)
+  idx_bind = IrBind(idx_name, IrNumber(0, NumberType(), value_span), NumberType(), value_span)
+  len_type = FunctionType([seq_type], NumberType())
+  len_call = IrCall(IrName("len", len_type, value_span), [IrName(seq_name, seq_type, value_span)], NumberType(), value_span)
+  condition = IrBinary(IR_LESS_NUMBER, IrName(idx_name, NumberType(), value_span), len_call, BoolType(), value_span)
+  sequence_kind = resolved_sequence(seq_type, state)
+  sequence_value = IrName(seq_name, seq_type, value_span)
+  index_value = IrName(idx_name, NumberType(), value_span)
+  // String indexing returns a one-byte String; iteration yields Int bytes.
+  item_value = if sequence_kind == IR_SEQUENCE_STRING then ir_byte_at_call(sequence_value, index_value, value_span) else IrIndex(sequence_kind, sequence_value, index_value, element_type, value_span)
+  item = IrBind(name, item_value, element_type, value_span)
+  increment = IrAssign(idx_name, IrBinary(IR_ADD_NUMBER, IrName(idx_name, NumberType(), value_span), IrNumber(1, NumberType(), value_span), NumberType(), value_span), NumberType(), value_span)
+  loop_body = [item, increment] + lower_statement_list(body, state, [])
+  loop = IrWhile(condition, loop_body, unit_type(), value_span)
+  IrIf(IrBool(1, BoolType(), value_span), [seq_bind, idx_bind, loop], [], unit_type(), value_span)
+
+is_list_type(value_type)
+  match value_type
+    ListType(element)
+      true
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(name, type_arguments)
+      false
+
+lower_checked_for(name, sequence, body, value_type, value_span, state)
+  seq_name = for_temp_name("@for:seq:", name, value_span)
+  seq_type = prune_type(checked_expr_type(sequence), state)
+  element_type = for_element_type(seq_type, state)
+  if is_list_type(seq_type)
+    lower_checked_list_for(name, seq_name, sequence, seq_type, element_type, body, value_span, state)
+  else
+    lower_checked_indexed_for(name, sequence, body, value_type, value_span, state, seq_type, element_type, seq_name)
+
+ir_checked_stmt_type(value)
+  match value
+    CheckedBind(name, expression, value_type, value_span)
+      value_type
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      value_type
+    CheckedExprStmt(expression, value_type, value_span)
+      value_type
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      value_type
+    CheckedType(name, variants, layout, value_type, value_span)
+      value_type
+    CheckedMatch(target, arms, value_type, value_span)
+      value_type
+    CheckedMutBind(name, expression, value_type, value_span)
+      value_type
+    CheckedAssign(name, expression, value_type, value_span)
+      value_type
+    CheckedWhile(condition, body, value_type, value_span)
+      value_type
+    CheckedFor(name, sequence, body, value_type, value_span)
+      value_type
+    CheckedTypeAlias(name, value_type, value_span)
+      value_type
+    CheckedReturn(expression, value_type, value_span)
+      value_type
+    CheckedBreak(value_type, value_span)
+      value_type
+    CheckedContinue(value_type, value_span)
+      value_type
+
+last_checked_statement(values)
+  if len(tail(values)) == 0
+    head(values)
+  else
+    last_checked_statement(tail(values))
+
+branch_already_unit(statements, state)
+  if len(statements) == 0
+    true
+  else
+    prune_type(ir_checked_stmt_type(last_checked_statement(statements)), state) == unit_type()
+
+append_unit_if_needed(statements, lowered, value_span, state)
+  if branch_already_unit(statements, state)
+    lowered
+  else
+    lowered + [IrExprStmt(IrNumber(0, unit_type(), value_span), unit_type(), value_span)]
+
+lower_checked_if(condition, body, alternative, value_type, value_span, state)
+  lowered_body = lower_statement_list(body, state, [])
+  lowered_alternative = lower_statement_list(alternative, state, [])
+  resolved_type = prune_type(value_type, state)
+  if resolved_type == unit_type()
+    normalized_body = append_unit_if_needed(body, lowered_body, value_span, state)
+    normalized_alternative = if len(alternative) == 0 then [] else append_unit_if_needed(alternative, lowered_alternative, value_span, state)
+    IrIf(lower_checked_expr(condition, state), normalized_body, normalized_alternative, unit_type(), value_span)
+  else
+    IrIf(lower_checked_expr(condition, state), lowered_body, lowered_alternative, resolved_type, value_span)
+
+lower_checked_statement(value, state)
+  match value
+    CheckedBind(name, expression, value_type, value_span)
+      IrBind(name, lower_checked_expr(expression, state), prune_type(value_type, state), value_span)
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      IrFunction(generic_specialized_name(name, value_type, state), params, lower_statement_list(body, state, []), prune_type(value_type, state), fn_no_alloc, value_span)
+    CheckedExprStmt(expression, value_type, value_span)
+      IrExprStmt(lower_checked_expr(expression, state), prune_type(value_type, state), value_span)
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      lower_checked_if(condition, body, alternative, value_type, value_span, state)
+    CheckedType(name, variants, layout, value_type, value_span)
+      IrType(name, lower_variant_list(variants, state, []), layout, prune_type(value_type, state), value_span)
+    CheckedMatch(target, arms, value_type, value_span)
+      IrMatch(lower_checked_expr(target, state), lower_arm_list(arms, state, []), prune_type(value_type, state), value_span)
+    CheckedMutBind(name, expression, value_type, value_span)
+      IrBind(name, lower_checked_expr(expression, state), prune_type(value_type, state), value_span)
+    CheckedAssign(name, expression, value_type, value_span)
+      IrAssign(name, lower_checked_expr(expression, state), prune_type(value_type, state), value_span)
+    CheckedWhile(condition, body, value_type, value_span)
+      IrWhile(lower_checked_expr(condition, state), lower_statement_list(body, state, []), unit_type(), value_span)
+    CheckedFor(name, sequence, body, value_type, value_span)
+      lower_checked_for(name, sequence, body, value_type, value_span, state)
+    CheckedTypeAlias(name, value_type, value_span)
+      IrType(name, [], false, prune_type(value_type, state), value_span)
+    CheckedReturn(expression, value_type, value_span)
+      IrReturn(lower_checked_expr(expression, state), prune_type(value_type, state), value_span)
+    CheckedBreak(value_type, value_span)
+      IrBreak(prune_type(value_type, state), value_span)
+    CheckedContinue(value_type, value_span)
+      IrContinue(prune_type(value_type, state), value_span)
+
+generic_checked_function_key(value, state)
+  match value
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      if generic_specialization_owner(name) == ""
+        ""
+      else
+        generic_specialized_name(name, value_type, state)
+    CheckedBind(name, expression, value_type, value_span)
+      ""
+    CheckedExprStmt(expression, value_type, value_span)
+      ""
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      ""
+    CheckedType(name, variants, layout, value_type, value_span)
+      ""
+    CheckedMatch(target, arms, value_type, value_span)
+      ""
+    CheckedMutBind(name, expression, value_type, value_span)
+      ""
+    CheckedAssign(name, expression, value_type, value_span)
+      ""
+    CheckedWhile(condition, body, value_type, value_span)
+      ""
+    CheckedFor(name, sequence, body, value_type, value_span)
+      ""
+    CheckedTypeAlias(name, value_type, value_span)
+      ""
+    CheckedReturn(expression, value_type, value_span)
+      ""
+    CheckedBreak(value_type, value_span)
+      ""
+    CheckedContinue(value_type, value_span)
+      ""
+
+is_dead_valrec_shell(stmt: CheckedStmt) -> Bool
+  match stmt
+    CheckedFunction(_, params, _, _, _, _)
+      len(params) > 0 and head(params) == "@valrec:return"
+    _
+      false
+
+lower_unique_statement_list(values, state, reversed, seen)
+  if len(values) == 0
+    reverse_ir_statements(reversed, [])
+  else
+    value = head(values)
+    if is_dead_valrec_shell(value)
+      lower_unique_statement_list(tail(values), state, reversed, seen)
+    else
+      key = generic_checked_function_key(value, state)
+      if key == ""
+        lower_unique_statement_list(tail(values), state, [lower_checked_statement(value, state)] + reversed, seen)
+      else
+        match symbol_map_lookup(0, key, seen)
+          SymbolFound(entry)
+            lower_unique_statement_list(tail(values), state, reversed, seen)
+          SymbolMissing()
+            next_seen = symbol_map_put(0, key, IndexSymbol(0), seen)
+            lower_unique_statement_list(tail(values), state, [lower_checked_statement(value, state)] + reversed, next_seen)
+
+lower_statement_list(values, state, reversed)
+  lower_unique_statement_list(values, state, reversed, EmptySymbolMap())
+
+// Target-specific calls must be present before nominal specialization
+// decides which imported functions can be removed.
+finish_lowering(statements: List[IrStmt], state: TypeState) -> IrProgram
+  convert_closures(specialize_nominal_ir(IrProgram(lang_helper_functions() + statements, state)))
+
+lower_checked_program(program)
+  match program
+    CheckedProgram(statements, state)
+      finish_lowering(lower_statement_list(statements, state, []), state)
+
+// Extract device kernels first so they retain FixedArray and layout types.
+// Host lowering expands structural print and equality before converting
+// non-byte fixed arrays to Array. Fixed byte arrays stay inline in layouts
+// and are boxed in lists and ordinary nominal types.
+
+class HostNominalInfo
+  name: String
+  variants: List[IrVariant]
+  layout: Bool
+  span: Span
+
+type HostNominalLookup
+  HostNominalMissing()
+  HostNominalFound(info: HostNominalInfo)
+
+class HostTypeTable
+  items: List[HostNominalInfo]
+  index: SymbolMap
+
+class HostLowerState
+  table: HostTypeTable
+  seen: SymbolMap
+  helpers_rev: List[IrStmt]
+  type_state: TypeState
+
+class HostExprResult
+  value: IrExpr
+  state: HostLowerState
+
+class HostExprListResult
+  values: List[IrExpr]
+  state: HostLowerState
+
+class HostOptResult
+  value: IrOptionalExpr
+  state: HostLowerState
+
+class HostNamedResult
+  values: List[IrNamedValue]
+  state: HostLowerState
+
+class HostStmtResult
+  value: IrStmt
+  state: HostLowerState
+
+class HostStmtListResult
+  values: List[IrStmt]
+  state: HostLowerState
+
+class HostArmListResult
+  values: List[IrMatchArm]
+  state: HostLowerState
+
+class HostMatchUnboxResult
+  fields: List[IrField]
+  bindings: List[String]
+  prefix: List[IrStmt]
+  state: HostLowerState
+
+host_reverse_nominals(input: List[HostNominalInfo], output: List[HostNominalInfo]) -> List[HostNominalInfo]
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+host_collect_nominals(statements: List[IrStmt], reversed: List[HostNominalInfo]) -> List[HostNominalInfo]
+  if len(statements) == 0
+    host_reverse_nominals(reversed, [])
+  else
+    match head(statements)
+      IrType(name, variants, layout, value_type, value_span)
+        if len(variants) > 0
+          host_collect_nominals(tail(statements), [HostNominalInfo(name, variants, layout, value_span)] + reversed)
+        else
+          host_collect_nominals(tail(statements), reversed)
+      IrBind(name, value, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrExprStmt(value, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrIf(condition, body, alternative, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrMatch(target, arms, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrAssign(name, value, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrWhile(condition, body, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrReturn(value, value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrBreak(value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+      IrContinue(value_type, value_span)
+        host_collect_nominals(tail(statements), reversed)
+
+host_index_nominals(items: List[HostNominalInfo], pos: Int, index: SymbolMap) -> SymbolMap
+  if len(items) == 0
+    index
+  else
+    next_index = symbol_map_put(0, head(items).name, IndexSymbol(pos), index)
+    host_index_nominals(tail(items), pos + 1, next_index)
+
+host_build_type_table(statements: List[IrStmt]) -> HostTypeTable
+  items = host_collect_nominals(statements, [])
+  HostTypeTable(items, host_index_nominals(items, 0, EmptySymbolMap()))
+
+host_symbol_index(entry: CompilerSymbol) -> Int
+  match entry
+    IndexSymbol(index)
+      index
+    GlobalSymbol(value_type)
+      -1
+    InitializedSymbol()
+      -1
+    NominalSymbol(value_type)
+      -1
+    VariantSymbol(value)
+      -1
+    TypeVariantsSymbol(variants)
+      -1
+
+host_lookup_nominal(name: String, table: HostTypeTable) -> HostNominalLookup
+  match symbol_map_lookup(0, name, table.index)
+    SymbolMissing()
+      HostNominalMissing()
+    SymbolFound(entry)
+      idx = host_symbol_index(entry)
+      if idx >= 0 and idx < len(table.items)
+        HostNominalFound(table.items[idx])
+      else
+        HostNominalMissing()
+
+host_is_tuple_name(name: String) -> Bool
+  len(name) >= 7 and name[:7] == "@tuple:"
+
+host_is_hashmap_name(name: String) -> Bool
+  base = nominal_base_name(name)
+  base == "@module:collections.maps:HashMap" or base == "HashMap"
+
+host_is_hashset_name(name: String) -> Bool
+  base = nominal_base_name(name)
+  base == "@module:collections.sets:HashSet" or base == "HashSet"
+
+host_is_map_nodes_name(name: String) -> Bool
+  base = nominal_base_name(name)
+  base == "@module:collections.maps:HashMapNodes" or base == "HashMapNodes"
+
+host_is_set_nodes_name(name: String) -> Bool
+  base = nominal_base_name(name)
+  base == "@module:collections.sets:HashSetNodes" or base == "HashSetNodes"
+
+// LLVM's scalar print primitives have no container type information.
+// Route the whole value through its typed formatter, even for scalar fields.
+host_type_needs_print(value_type: TypeNode) -> Bool
+  match value_type
+    ArrayType(_)
+      true
+    FixedArrayType(_, _)
+      true
+    FunctionType(_, _)
+      true
+    ListType(_)
+      true
+    NominalType(_)
+      true
+    _
+      false
+
+host_fields_need_eq(fields: List[IrField], table: HostTypeTable, visiting: List[String]) -> Bool
+  if len(fields) == 0
+    false
+  else
+    if host_type_needs_eq_inner(head(fields).value_type, table, visiting, true)
+      true
+    else
+      host_fields_need_eq(tail(fields), table, visiting)
+
+host_variants_need_eq(variants: List[IrVariant], table: HostTypeTable, visiting: List[String]) -> Bool
+  if len(variants) == 0
+    false
+  else
+    if host_fields_need_eq(head(variants).fields, table, visiting)
+      true
+    else
+      host_variants_need_eq(tail(variants), table, visiting)
+
+host_type_needs_eq_inner(value_type: TypeNode, table: HostTypeTable, visiting: List[String], in_container: Bool) -> Bool
+  match value_type
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    VariableType(id)
+      false
+    FunctionType(params, result)
+      false
+    ArrayType(element)
+      true
+    FixedArrayType(element, length)
+      if in_container
+        true
+      else
+        element != FixedIntType(EXACT_U8)
+    ListType(element)
+      host_type_needs_eq_inner(element, table, visiting, true)
+    NominalType(name)
+      if name == "Unit" or name == "StaticBytes" or host_is_map_nodes_name(name) or host_is_set_nodes_name(name)
+        true
+      elif string_member(name, visiting)
+        false
+      else
+        match host_lookup_nominal(name, table)
+          HostNominalMissing()
+            false
+          HostNominalFound(info)
+            if info.layout
+              true
+            else
+              host_variants_need_eq(info.variants, table, [name] + visiting)
+    AppliedNominalType(name, args)
+      false
+
+host_field_names(fields: List[IrField]) -> List[String]
+  if len(fields) == 0
+    []
+  else
+    [head(fields).name] + host_field_names(tail(fields))
+
+host_field_types(fields: List[IrField]) -> List[TypeNode]
+  if len(fields) == 0
+    []
+  else
+    [head(fields).value_type] + host_field_types(tail(fields))
+
+host_layout_info_for_nominal(info: HostNominalInfo) -> LayoutInfo
+  v = head(info.variants)
+  match nominal_layout_for_fields(true, host_field_names(v.fields), host_field_types(v.fields), info.span)
+    LayoutOk(layout)
+      layout
+    LayoutError(_)
+      ordinary_layout_info()
+
+host_str_concat(left: IrExpr, right: IrExpr, value_span: Span) -> IrExpr
+  IrBinary(IR_CONCAT_STRING, left, right, StringType(), value_span)
+
+host_ensure_u64_fmt(state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:fmt:u64"
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      u64_t = FixedIntType(EXACT_U64)
+      n = IrName("n", u64_t, value_span)
+      v = IrName("v", u64_t, value_span)
+      out = IrName("out", StringType(), value_span)
+      zero = lang_u64_const(0, value_span)
+      ten = lang_u64_const(10, value_span)
+      rem = IrBinary(IR_REMAINDER_FIXED, v, ten, u64_t, value_span)
+      digit = IrCall(IrName("Int", FunctionType([u64_t], NumberType()), value_span), [rem], NumberType(), value_span)
+      ch = IrCall(IrName("byte_text", FunctionType([NumberType()], StringType()), value_span), [ir_add_int(ir_int(48, value_span), digit, value_span)], StringType(), value_span)
+      next_out = host_str_concat(ch, out, value_span)
+      next_v = IrBinary(IR_DIV_FIXED, v, ten, u64_t, value_span)
+      loop_body = [IrAssign("out", next_out, StringType(), value_span), IrAssign("v", next_v, u64_t, value_span)]
+      loop = IrWhile(IrBinary(IR_NOT_EQUAL, v, zero, BoolType(), value_span), loop_body, unit_type(), value_span)
+      nonzero = [IrBind("v", n, u64_t, value_span), IrBind("out", IrString("", StringType(), value_span), StringType(), value_span), loop, IrExprStmt(out, StringType(), value_span)]
+      body = [IrIf(IrBinary(IR_EQUAL, n, zero, BoolType(), value_span), [IrExprStmt(IrString("0", StringType(), value_span), StringType(), value_span)], nonzero, StringType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["n"], body, FunctionType([u64_t], StringType()), false, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_fmt_expr(expr: IrExpr, value_type: TypeNode, state: HostLowerState, value_span: Span) -> HostExprResult
+  match value_type
+    NumberType()
+      HostExprResult(IrCall(IrName("number_text", FunctionType([NumberType()], StringType()), value_span), [expr], StringType(), value_span), state)
+    FloatType()
+      HostExprResult(IrCall(IrName("float_text", FunctionType([FloatType()], StringType()), value_span), [expr], StringType(), value_span), state)
+    F32Type()
+      HostExprResult(IrCall(IrName("float_text", FunctionType([F32Type()], StringType()), value_span), [expr], StringType(), value_span), state)
+    SimdType(sk)
+      HostExprResult(IrString("<simd>", StringType(), value_span), state)
+    BoolType()
+      HostExprResult(IrConditional(expr, IrString("true", StringType(), value_span), IrString("false", StringType(), value_span), StringType(), value_span), state)
+    StringType()
+      HostExprResult(expr, state)
+    FixedIntType(kind)
+      if kind == EXACT_U64
+        next_state = host_ensure_u64_fmt(state)
+        HostExprResult(IrCall(IrName("@thea:fmt:u64", FunctionType([value_type], StringType()), value_span), [expr], StringType(), value_span), next_state)
+      else
+        as_int = IrCall(IrName("Int", FunctionType([value_type], NumberType()), value_span), [expr], NumberType(), value_span)
+        HostExprResult(IrCall(IrName("number_text", FunctionType([NumberType()], StringType()), value_span), [as_int], StringType(), value_span), state)
+    FunctionType(params, result)
+      HostExprResult(IrString("<fn>", StringType(), value_span), state)
+    VariableType(id)
+      HostExprResult(IrString("?", StringType(), value_span), state)
+    AppliedNominalType(name, args)
+      HostExprResult(IrString("?", StringType(), value_span), state)
+    ArrayType(element)
+      next_state = host_ensure_fmt(value_type, state)
+      helper_name = "@thea:fmt:" + nominal_type_key(value_type, state.type_state)
+      HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type], StringType()), value_span), [expr], StringType(), value_span), next_state)
+    FixedArrayType(element, length)
+      next_state = host_ensure_fmt(value_type, state)
+      helper_name = "@thea:fmt:" + nominal_type_key(value_type, state.type_state)
+      HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type], StringType()), value_span), [expr], StringType(), value_span), next_state)
+    ListType(element)
+      next_state = host_ensure_fmt(value_type, state)
+      helper_name = "@thea:fmt:" + nominal_type_key(value_type, state.type_state)
+      HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type], StringType()), value_span), [expr], StringType(), value_span), next_state)
+    NominalType(name)
+      if name == "Unit"
+        HostExprResult(IrString("()", StringType(), value_span), state)
+      else
+        next_state = host_ensure_fmt(value_type, state)
+        helper_name = "@thea:fmt:" + nominal_type_key(value_type, state.type_state)
+        HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type], StringType()), value_span), [expr], StringType(), value_span), next_state)
+
+host_fmt_sequence_helper(helper_name: String, value_type: TypeNode, element: TypeNode, prefix: String, suffix: String, seq_kind: Int, fixed_len: Int, state: HostLowerState) -> HostLowerState
+  value_span = lang_helper_span()
+  v = IrName("v", value_type, value_span)
+  i = ir_int_name("i", value_span)
+  out = IrName("out", StringType(), value_span)
+  limit = if fixed_len >= 0 then ir_int(fixed_len, value_span) else ir_len_call(v, value_type, value_span)
+  elem_expr = IrIndex(seq_kind, v, i, element, value_span)
+  elem_fmt = host_fmt_expr(elem_expr, element, state, value_span)
+  sep = IrConditional(IrBinary(IR_GREATER_NUMBER, i, ir_int(0, value_span), BoolType(), value_span), IrString(", ", StringType(), value_span), IrString("", StringType(), value_span), StringType(), value_span)
+  next_out = host_str_concat(host_str_concat(out, sep, value_span), elem_fmt.value, value_span)
+  loop_body = [IrAssign("out", next_out, StringType(), value_span), IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+  loop = IrWhile(ir_less_int(i, limit, value_span), loop_body, unit_type(), value_span)
+  body = [IrBind("out", IrString(prefix, StringType(), value_span), StringType(), value_span), IrBind("i", ir_int(0, value_span), NumberType(), value_span), loop, IrExprStmt(host_str_concat(out, IrString(suffix, StringType(), value_span), value_span), StringType(), value_span)]
+  fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([value_type], StringType()), false, value_span)
+  HostLowerState(elem_fmt.state.table, elem_fmt.state.seen, [fn_stmt] + elem_fmt.state.helpers_rev, elem_fmt.state.type_state)
+
+host_fmt_list_helper(helper_name: String, value_type: TypeNode, element: TypeNode, state: HostLowerState) -> HostLowerState
+  value_span = lang_helper_span()
+  v = IrName("v", value_type, value_span)
+  cur = IrName("cur", value_type, value_span)
+  first = IrName("first", BoolType(), value_span)
+  out = IrName("out", StringType(), value_span)
+  elem_expr = IrCall(IrName("head", FunctionType([value_type], element), value_span), [cur], element, value_span)
+  elem_fmt = host_fmt_expr(elem_expr, element, state, value_span)
+  sep = IrConditional(first, IrString("", StringType(), value_span), IrString(", ", StringType(), value_span), StringType(), value_span)
+  next_out = host_str_concat(host_str_concat(out, sep, value_span), elem_fmt.value, value_span)
+  next_cur = IrCall(IrName("tail", FunctionType([value_type], value_type), value_span), [cur], value_type, value_span)
+  loop_body = [IrAssign("out", next_out, StringType(), value_span), IrAssign("first", IrBool(0, BoolType(), value_span), BoolType(), value_span), IrAssign("cur", next_cur, value_type, value_span)]
+  loop = IrWhile(IrBinary(IR_GREATER_NUMBER, ir_len_call(cur, value_type, value_span), ir_int(0, value_span), BoolType(), value_span), loop_body, unit_type(), value_span)
+  body = [IrBind("cur", v, value_type, value_span), IrBind("first", IrBool(1, BoolType(), value_span), BoolType(), value_span), IrBind("out", IrString("[", StringType(), value_span), StringType(), value_span), loop, IrExprStmt(host_str_concat(out, IrString("]", StringType(), value_span), value_span), StringType(), value_span)]
+  fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([value_type], StringType()), false, value_span)
+  HostLowerState(elem_fmt.state.table, elem_fmt.state.seen, [fn_stmt] + elem_fmt.state.helpers_rev, elem_fmt.state.type_state)
+
+host_fmt_layout_fields(v: IrExpr, fields: List[IrField], idx: Int, layout: LayoutInfo, acc: IrExpr, state: HostLowerState, value_span: Span) -> HostExprResult
+  if len(fields) == 0
+    HostExprResult(host_str_concat(acc, IrString(")", StringType(), value_span), value_span), state)
+  else
+    field = head(fields)
+    access = IrFieldAccess(v, idx, field.name, layout, field.value_type, value_span)
+    formatted = host_fmt_expr(access, field.value_type, state, value_span)
+    prefix = if idx == 0 then acc else host_str_concat(acc, IrString(", ", StringType(), value_span), value_span)
+    next_acc = host_str_concat(prefix, formatted.value, value_span)
+    host_fmt_layout_fields(v, tail(fields), idx + 1, layout, next_acc, formatted.state, value_span)
+
+host_fmt_variant_bindings(fields: List[IrField], idx: Int) -> List[String]
+  if len(fields) == 0
+    []
+  else
+    ["@fmt_f_" + number_text(idx)] + host_fmt_variant_bindings(tail(fields), idx + 1)
+
+host_fmt_variant_fields(fields: List[IrField], idx: Int, acc: IrExpr, state: HostLowerState, value_span: Span) -> HostExprResult
+  if len(fields) == 0
+    HostExprResult(host_str_concat(acc, IrString(")", StringType(), value_span), value_span), state)
+  else
+    field = head(fields)
+    bound = IrName("@fmt_f_" + number_text(idx), field.value_type, value_span)
+    formatted = host_fmt_expr(bound, field.value_type, state, value_span)
+    prefix = if idx == 0 then acc else host_str_concat(acc, IrString(", ", StringType(), value_span), value_span)
+    next_acc = host_str_concat(prefix, formatted.value, value_span)
+    host_fmt_variant_fields(tail(fields), idx + 1, next_acc, formatted.state, value_span)
+
+host_fmt_variant_arms(variants: List[IrVariant], state: HostLowerState, value_span: Span, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(variants) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    variant = head(variants)
+    bindings = host_fmt_variant_bindings(variant.fields, 0)
+    open = if host_is_tuple_name(variant.name) then "(" else trait_display_name(variant.name) + "("
+    formatted = host_fmt_variant_fields(variant.fields, 0, IrString(open, StringType(), value_span), state, value_span)
+    arm = IrMatchArm(variant, bindings, [IrExprStmt(formatted.value, StringType(), value_span)], value_span)
+    host_fmt_variant_arms(tail(variants), formatted.state, value_span, [arm] + reversed)
+
+host_list_element_type(value_type: TypeNode) -> TypeNode
+  match value_type
+    ListType(element)
+      element
+    VariableType(id)
+      NumberType()
+    NumberType()
+      NumberType()
+    FixedIntType(k)
+      NumberType()
+    FloatType()
+      NumberType()
+    F32Type()
+      NumberType()
+    SimdType(sk)
+      NumberType()
+    BoolType()
+      NumberType()
+    StringType()
+      NumberType()
+    ArrayType(e)
+      NumberType()
+    FixedArrayType(e, l)
+      NumberType()
+    FunctionType(ps, r)
+      NumberType()
+    NominalType(n)
+      NumberType()
+    AppliedNominalType(n, targs)
+      NumberType()
+
+host_fmt_collection_item(item_name: IrExpr, elem_type: TypeNode, is_map: Bool, state: HostLowerState, value_span: Span) -> HostExprResult
+  if is_map
+    match elem_type
+      NominalType(entry_name)
+        match host_lookup_nominal(entry_name, state.table)
+          HostNominalFound(entry_info)
+            efields = head(entry_info.variants).fields
+            kf = head(efields)
+            vf = head(tail(efields))
+            k_acc = IrFieldAccess(item_name, 0, kf.name, ordinary_layout_info(), kf.value_type, value_span)
+            v_acc = IrFieldAccess(item_name, 1, vf.name, ordinary_layout_info(), vf.value_type, value_span)
+            k_fmt = host_fmt_expr(k_acc, kf.value_type, state, value_span)
+            v_fmt = host_fmt_expr(v_acc, vf.value_type, k_fmt.state, value_span)
+            HostExprResult(host_str_concat(host_str_concat(k_fmt.value, IrString(": ", StringType(), value_span), value_span), v_fmt.value, value_span), v_fmt.state)
+          HostNominalMissing()
+            host_fmt_expr(item_name, elem_type, state, value_span)
+      VariableType(id)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      NumberType()
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      FixedIntType(k)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      FloatType()
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      F32Type()
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      SimdType(sk)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      BoolType()
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      StringType()
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      ListType(e)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      ArrayType(e)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      FixedArrayType(e, l)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      FunctionType(ps, r)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+      AppliedNominalType(n, targs)
+        host_fmt_expr(item_name, elem_type, state, value_span)
+  else
+    host_fmt_expr(item_name, elem_type, state, value_span)
+
+host_fmt_collection_bucket(list_type: TypeNode, is_map: Bool, state: HostLowerState, value_span: Span) -> HostStmtListResult
+  elem_type = host_list_element_type(list_type)
+  cur = IrName("@cf_cur", list_type, value_span)
+  out = IrName("@cf_out", StringType(), value_span)
+  acc = IrName("acc", StringType(), value_span)
+  bucket = IrName("@cf_bucket", list_type, value_span)
+  head_expr = IrCall(IrName("head", FunctionType([list_type], elem_type), value_span), [cur], elem_type, value_span)
+  item_name = IrName("@cf_item", elem_type, value_span)
+  piece_res = host_fmt_collection_item(item_name, elem_type, is_map, state, value_span)
+  sep = IrConditional(IrBinary(IR_GREATER_NUMBER, ir_len_call(out, StringType(), value_span), ir_int(0, value_span), BoolType(), value_span), IrString(", ", StringType(), value_span), IrString("", StringType(), value_span), StringType(), value_span)
+  next_out = host_str_concat(host_str_concat(out, sep, value_span), piece_res.value, value_span)
+  next_cur = IrCall(IrName("tail", FunctionType([list_type], list_type), value_span), [cur], list_type, value_span)
+  loop_body = [IrBind("@cf_item", head_expr, elem_type, value_span), IrAssign("@cf_out", next_out, StringType(), value_span), IrAssign("@cf_cur", next_cur, list_type, value_span)]
+  loop = IrWhile(IrBinary(IR_GREATER_NUMBER, ir_len_call(cur, list_type, value_span), ir_int(0, value_span), BoolType(), value_span), loop_body, unit_type(), value_span)
+  HostStmtListResult([IrBind("@cf_cur", bucket, list_type, value_span), IrBind("@cf_out", acc, StringType(), value_span), loop, IrExprStmt(out, StringType(), value_span)], piece_res.state)
+
+host_fmt_collection_node_arms(variants: List[IrVariant], helper_name: String, nodes_type: TypeNode, is_map: Bool, state: HostLowerState, value_span: Span, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(variants) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    v = head(variants)
+    acc = IrName("acc", StringType(), value_span)
+    if len(v.fields) == 0
+      arm = IrMatchArm(v, [], [IrExprStmt(acc, StringType(), value_span)], value_span)
+      host_fmt_collection_node_arms(tail(variants), helper_name, nodes_type, is_map, state, value_span, [arm] + reversed)
+    elif len(v.fields) == 2
+      fn_ref = IrName(helper_name, FunctionType([nodes_type, StringType()], StringType()), value_span)
+      z_call = IrCall(fn_ref, [IrName("@cf_z", nodes_type, value_span), acc], StringType(), value_span)
+      o_call = IrCall(fn_ref, [IrName("@cf_o", nodes_type, value_span), z_call], StringType(), value_span)
+      arm = IrMatchArm(v, ["@cf_z", "@cf_o"], [IrExprStmt(o_call, StringType(), value_span)], value_span)
+      host_fmt_collection_node_arms(tail(variants), helper_name, nodes_type, is_map, state, value_span, [arm] + reversed)
+    else
+      list_type = head(v.fields).value_type
+      bucket_res = host_fmt_collection_bucket(list_type, is_map, state, value_span)
+      arm = IrMatchArm(v, ["@cf_bucket"], bucket_res.values, value_span)
+      host_fmt_collection_node_arms(tail(variants), helper_name, nodes_type, is_map, bucket_res.state, value_span, [arm] + reversed)
+
+host_ensure_collection_nodes_fmt(nodes_type: TypeNode, is_map: Bool, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:fmt_nodes:" + nominal_type_key(nodes_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      marked = HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), state.helpers_rev, state.type_state)
+      value_span = lang_helper_span()
+      match nodes_type
+        NominalType(nodes_name)
+          match host_lookup_nominal(nodes_name, marked.table)
+            HostNominalMissing()
+              fn_stmt = IrFunction(helper_name, ["n", "acc"], [IrExprStmt(IrName("acc", StringType(), value_span), StringType(), value_span)], FunctionType([nodes_type, StringType()], StringType()), false, value_span)
+              HostLowerState(marked.table, marked.seen, [fn_stmt] + marked.helpers_rev, marked.type_state)
+            HostNominalFound(info)
+              arms = host_fmt_collection_node_arms(info.variants, helper_name, nodes_type, is_map, marked, value_span, [])
+              body = [IrMatch(IrName("n", nodes_type, value_span), arms.values, StringType(), value_span)]
+              fn_stmt = IrFunction(helper_name, ["n", "acc"], body, FunctionType([nodes_type, StringType()], StringType()), false, value_span)
+              HostLowerState(arms.state.table, arms.state.seen, [fn_stmt] + arms.state.helpers_rev, arms.state.type_state)
+        VariableType(id)
+          marked
+        NumberType()
+          marked
+        FixedIntType(k)
+          marked
+        FloatType()
+          marked
+        F32Type()
+          marked
+        SimdType(sk)
+          marked
+        BoolType()
+          marked
+        StringType()
+          marked
+        ListType(e)
+          marked
+        ArrayType(e)
+          marked
+        FixedArrayType(e, l)
+          marked
+        FunctionType(ps, r)
+          marked
+        AppliedNominalType(n, targs)
+          marked
+
+host_ensure_fmt(value_type: TypeNode, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:fmt:" + nominal_type_key(value_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      marked = HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), state.helpers_rev, state.type_state)
+      value_span = lang_helper_span()
+      match value_type
+        ArrayType(element)
+          host_fmt_sequence_helper(helper_name, value_type, element, "Array([", "])", IR_SEQUENCE_ARRAY, -1, marked)
+        FixedArrayType(element, length)
+          host_fmt_sequence_helper(helper_name, value_type, element, "[", "]", IR_SEQUENCE_LIST, length, marked)
+        ListType(element)
+          host_fmt_list_helper(helper_name, value_type, element, marked)
+        NominalType(name)
+          if name == "StaticBytes"
+            v = IrName("v", value_type, value_span)
+            n = IrName("n", NumberType(), value_span)
+            idx = IrName("i", NumberType(), value_span)
+            out = IrName("out", StringType(), value_span)
+            bval = IrCall(IrName("byte_at", FunctionType([value_type, NumberType()], NumberType()), value_span), [v, idx], NumberType(), value_span)
+            ch = IrCall(IrName("byte_text", FunctionType([NumberType()], StringType()), value_span), [bval], StringType(), value_span)
+            loop_b = [IrAssign("out", host_str_concat(out, ch, value_span), StringType(), value_span), IrAssign("i", ir_add_int(idx, ir_int(1, value_span), value_span), NumberType(), value_span)]
+            body = [IrBind("n", ir_len_call(v, value_type, value_span), NumberType(), value_span), IrBind("i", ir_int(0, value_span), NumberType(), value_span), IrBind("out", IrString("", StringType(), value_span), StringType(), value_span), IrWhile(ir_less_int(idx, n, value_span), loop_b, unit_type(), value_span), IrExprStmt(out, StringType(), value_span)]
+            fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([value_type], StringType()), false, value_span)
+            HostLowerState(marked.table, marked.seen, [fn_stmt] + marked.helpers_rev, marked.type_state)
+          else
+            match host_lookup_nominal(name, marked.table)
+              HostNominalMissing()
+                fn_stmt = IrFunction(helper_name, ["v"], [IrExprStmt(IrString(name, StringType(), value_span), StringType(), value_span)], FunctionType([value_type], StringType()), false, value_span)
+                HostLowerState(marked.table, marked.seen, [fn_stmt] + marked.helpers_rev, marked.type_state)
+              HostNominalFound(info)
+                if (host_is_hashmap_name(name) or host_is_hashset_name(name)) and len(info.variants) == 1 and len(head(info.variants).fields) >= 1
+                  nodes_field = head(head(info.variants).fields)
+                  nodes_type = nodes_field.value_type
+                  is_map = host_is_hashmap_name(name)
+                  with_nodes = host_ensure_collection_nodes_fmt(nodes_type, is_map, marked)
+                  nodes_helper = "@thea:fmt_nodes:" + nominal_type_key(nodes_type, with_nodes.type_state)
+                  v = IrName("v", value_type, value_span)
+                  nodes_acc = IrFieldAccess(v, 0, nodes_field.name, ordinary_layout_info(), nodes_type, value_span)
+                  inner = IrCall(IrName(nodes_helper, FunctionType([nodes_type, StringType()], StringType()), value_span), [nodes_acc, IrString("", StringType(), value_span)], StringType(), value_span)
+                  res_expr = host_str_concat(host_str_concat(IrString("{", StringType(), value_span), inner, value_span), IrString("}", StringType(), value_span), value_span)
+                  fn_stmt = IrFunction(helper_name, ["v"], [IrExprStmt(res_expr, StringType(), value_span)], FunctionType([value_type], StringType()), false, value_span)
+                  HostLowerState(with_nodes.table, with_nodes.seen, [fn_stmt] + with_nodes.helpers_rev, with_nodes.type_state)
+                elif info.layout
+                  layout = host_layout_info_for_nominal(info)
+                  variant = head(info.variants)
+                  v = IrName("v", value_type, value_span)
+                  formatted = host_fmt_layout_fields(v, variant.fields, 0, layout, IrString(trait_display_name(variant.name) + "(", StringType(), value_span), marked, value_span)
+                  fn_stmt = IrFunction(helper_name, ["v"], [IrExprStmt(formatted.value, StringType(), value_span)], FunctionType([value_type], StringType()), false, value_span)
+                  HostLowerState(formatted.state.table, formatted.state.seen, [fn_stmt] + formatted.state.helpers_rev, formatted.state.type_state)
+                else
+                  arms = host_fmt_variant_arms(info.variants, marked, value_span, [])
+                  body = [IrMatch(IrName("v", value_type, value_span), arms.values, StringType(), value_span)]
+                  fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([value_type], StringType()), false, value_span)
+                  HostLowerState(arms.state.table, arms.state.seen, [fn_stmt] + arms.state.helpers_rev, arms.state.type_state)
+        NumberType()
+          marked
+        FixedIntType(kind)
+          marked
+        FloatType()
+          marked
+        F32Type()
+          marked
+        SimdType(sk)
+          marked
+        BoolType()
+          marked
+        StringType()
+          marked
+        FunctionType(params, result)
+          marked
+        VariableType(id)
+          marked
+        AppliedNominalType(name, args)
+          marked
+
+host_ensure_print(value_type: TypeNode, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:print:" + nominal_type_key(value_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      marked = HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), state.helpers_rev, state.type_state)
+      value_span = lang_helper_span()
+      v = IrName("v", value_type, value_span)
+      formatted = host_fmt_expr(v, value_type, marked, value_span)
+      print_call = IrCall(IrName("print", FunctionType([StringType()], StringType()), value_span), [formatted.value], StringType(), value_span)
+      body = [IrExprStmt(print_call, StringType(), value_span), IrExprStmt(v, value_type, value_span)]
+      fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([value_type], value_type), false, value_span)
+      HostLowerState(formatted.state.table, formatted.state.seen, [fn_stmt] + formatted.state.helpers_rev, formatted.state.type_state)
+
+host_eq_expr(left: IrExpr, right: IrExpr, value_type: TypeNode, state: HostLowerState, value_span: Span) -> HostExprResult
+  if not host_type_needs_eq_inner(value_type, state.table, [], false)
+    HostExprResult(IrBinary(IR_EQUAL, left, right, BoolType(), value_span), state)
+  else
+    next_state = host_ensure_eq(value_type, state)
+    helper_name = "@thea:eq:" + nominal_type_key(value_type, state.type_state)
+    call = IrCall(IrName(helper_name, FunctionType([value_type, value_type], BoolType()), value_span), [left, right], BoolType(), value_span)
+    HostExprResult(call, next_state)
+
+host_eq_sequence_helper(helper_name: String, value_type: TypeNode, element: TypeNode, seq_kind: Int, fixed_len: Int, state: HostLowerState) -> HostLowerState
+  value_span = lang_helper_span()
+  a = IrName("a", value_type, value_span)
+  b = IrName("b", value_type, value_span)
+  i = ir_int_name("i", value_span)
+  limit = if fixed_len >= 0 then ir_int(fixed_len, value_span) else ir_len_call(a, value_type, value_span)
+  a_elem = IrIndex(seq_kind, a, i, element, value_span)
+  b_elem = IrIndex(seq_kind, b, i, element, value_span)
+  elem_eq = host_eq_expr(a_elem, b_elem, element, state, value_span)
+  check_elem = IrIf(IrUnary(TOKEN_NOT, elem_eq.value, BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+  loop_body = [check_elem, IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+  loop = IrWhile(ir_less_int(i, limit, value_span), loop_body, unit_type(), value_span)
+  len_check = if fixed_len >= 0 then [] else [IrIf(IrBinary(IR_NOT_EQUAL, ir_len_call(a, value_type, value_span), ir_len_call(b, value_type, value_span), BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)]
+  body = len_check + [IrBind("i", ir_int(0, value_span), NumberType(), value_span), loop, IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)]
+  fn_stmt = IrFunction(helper_name, ["a", "b"], body, FunctionType([value_type, value_type], BoolType()), false, value_span)
+  HostLowerState(elem_eq.state.table, elem_eq.state.seen, [fn_stmt] + elem_eq.state.helpers_rev, elem_eq.state.type_state)
+
+host_eq_list_helper(helper_name: String, value_type: TypeNode, element: TypeNode, state: HostLowerState) -> HostLowerState
+  value_span = lang_helper_span()
+  a = IrName("a", value_type, value_span)
+  b = IrName("b", value_type, value_span)
+  ca = IrName("ca", value_type, value_span)
+  cb = IrName("cb", value_type, value_span)
+  len_check = IrIf(IrBinary(IR_NOT_EQUAL, ir_len_call(a, value_type, value_span), ir_len_call(b, value_type, value_span), BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+  ha = IrCall(IrName("head", FunctionType([value_type], element), value_span), [ca], element, value_span)
+  hb = IrCall(IrName("head", FunctionType([value_type], element), value_span), [cb], element, value_span)
+  elem_eq = host_eq_expr(ha, hb, element, state, value_span)
+  check_elem = IrIf(IrUnary(TOKEN_NOT, elem_eq.value, BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+  next_ca = IrCall(IrName("tail", FunctionType([value_type], value_type), value_span), [ca], value_type, value_span)
+  next_cb = IrCall(IrName("tail", FunctionType([value_type], value_type), value_span), [cb], value_type, value_span)
+  loop_body = [check_elem, IrAssign("ca", next_ca, value_type, value_span), IrAssign("cb", next_cb, value_type, value_span)]
+  loop = IrWhile(IrBinary(IR_GREATER_NUMBER, ir_len_call(ca, value_type, value_span), ir_int(0, value_span), BoolType(), value_span), loop_body, unit_type(), value_span)
+  body = [len_check, IrBind("ca", a, value_type, value_span), IrBind("cb", b, value_type, value_span), loop, IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)]
+  fn_stmt = IrFunction(helper_name, ["a", "b"], body, FunctionType([value_type, value_type], BoolType()), false, value_span)
+  HostLowerState(elem_eq.state.table, elem_eq.state.seen, [fn_stmt] + elem_eq.state.helpers_rev, elem_eq.state.type_state)
+
+host_eq_layout_fields(a: IrExpr, b: IrExpr, fields: List[IrField], idx: Int, layout: LayoutInfo, state: HostLowerState, value_span: Span, reversed: List[IrStmt]) -> HostStmtListResult
+  if len(fields) == 0
+    HostStmtListResult(reverse_ir_statements([IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)] + reversed, []), state)
+  else
+    field = head(fields)
+    fa = IrFieldAccess(a, idx, field.name, layout, field.value_type, value_span)
+    fb = IrFieldAccess(b, idx, field.name, layout, field.value_type, value_span)
+    cmp = host_eq_expr(fa, fb, field.value_type, state, value_span)
+    check = IrIf(IrUnary(TOKEN_NOT, cmp.value, BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+    host_eq_layout_fields(a, b, tail(fields), idx + 1, layout, cmp.state, value_span, [check] + reversed)
+
+host_eq_bindings_with_prefix(prefix: String, fields: List[IrField], idx: Int) -> List[String]
+  if len(fields) == 0
+    []
+  else
+    [prefix + number_text(idx)] + host_eq_bindings_with_prefix(prefix, tail(fields), idx + 1)
+
+host_eq_variant_fields(fields: List[IrField], idx: Int, state: HostLowerState, value_span: Span, reversed: List[IrStmt]) -> HostStmtListResult
+  if len(fields) == 0
+    HostStmtListResult(reverse_ir_statements([IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)] + reversed, []), state)
+  else
+    field = head(fields)
+    fa = IrName("@eq_a_" + number_text(idx), field.value_type, value_span)
+    fb = IrName("@eq_b_" + number_text(idx), field.value_type, value_span)
+    cmp = host_eq_expr(fa, fb, field.value_type, state, value_span)
+    check = IrIf(IrUnary(TOKEN_NOT, cmp.value, BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+    host_eq_variant_fields(tail(fields), idx + 1, cmp.state, value_span, [check] + reversed)
+
+host_eq_inner_arms(target_variant: IrVariant, all_variants: List[IrVariant], state: HostLowerState, value_span: Span, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(all_variants) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    variant = head(all_variants)
+    if variant.name == target_variant.name
+      bindings = host_eq_bindings_with_prefix("@eq_b_", variant.fields, 0)
+      checks = host_eq_variant_fields(variant.fields, 0, state, value_span, [])
+      arm = IrMatchArm(variant, bindings, checks.values, value_span)
+      host_eq_inner_arms(target_variant, tail(all_variants), checks.state, value_span, [arm] + reversed)
+    else
+      bindings = host_eq_bindings_with_prefix("@eq_s_", variant.fields, 0)
+      arm = IrMatchArm(variant, bindings, [IrExprStmt(IrBool(0, BoolType(), value_span), BoolType(), value_span)], value_span)
+      host_eq_inner_arms(target_variant, tail(all_variants), state, value_span, [arm] + reversed)
+
+host_eq_outer_arms(variants: List[IrVariant], all_variants: List[IrVariant], b: IrExpr, state: HostLowerState, value_span: Span, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(variants) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    variant = head(variants)
+    bindings = host_eq_bindings_with_prefix("@eq_a_", variant.fields, 0)
+    inner = host_eq_inner_arms(variant, all_variants, state, value_span, [])
+    arm = IrMatchArm(variant, bindings, [IrMatch(b, inner.values, BoolType(), value_span)], value_span)
+    host_eq_outer_arms(tail(variants), all_variants, b, inner.state, value_span, [arm] + reversed)
+
+host_ensure_bag_eq(list_type: TypeNode, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:eq_bag:" + nominal_type_key(list_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      marked = HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), state.helpers_rev, state.type_state)
+      value_span = lang_helper_span()
+      elem_type = host_list_element_type(list_type)
+      a = IrName("a", list_type, value_span)
+      b = IrName("b", list_type, value_span)
+      ca = IrName("ca", list_type, value_span)
+      cb = IrName("cb", list_type, value_span)
+      ha = IrName("ha", elem_type, value_span)
+      found = IrName("found", BoolType(), value_span)
+      len_check = IrIf(IrBinary(IR_NOT_EQUAL, ir_len_call(a, list_type, value_span), ir_len_call(b, list_type, value_span), BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+      hb = IrCall(IrName("head", FunctionType([list_type], elem_type), value_span), [cb], elem_type, value_span)
+      elem_eq = host_eq_expr(ha, hb, elem_type, marked, value_span)
+      inner_if = IrIf(elem_eq.value, [IrAssign("found", IrBool(1, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+      next_cb = IrCall(IrName("tail", FunctionType([list_type], list_type), value_span), [cb], list_type, value_span)
+      inner_cond = IrBinary(IR_AND, IrBinary(IR_GREATER_NUMBER, ir_len_call(cb, list_type, value_span), ir_int(0, value_span), BoolType(), value_span), IrUnary(TOKEN_NOT, found, BoolType(), value_span), BoolType(), value_span)
+      inner_loop = IrWhile(inner_cond, [inner_if, IrAssign("cb", next_cb, list_type, value_span)], unit_type(), value_span)
+      not_found_ret = IrIf(IrUnary(TOKEN_NOT, found, BoolType(), value_span), [IrReturn(IrBool(0, BoolType(), value_span), BoolType(), value_span)], [], unit_type(), value_span)
+      next_ca = IrCall(IrName("tail", FunctionType([list_type], list_type), value_span), [ca], list_type, value_span)
+      head_a = IrCall(IrName("head", FunctionType([list_type], elem_type), value_span), [ca], elem_type, value_span)
+      outer_body = [IrBind("ha", head_a, elem_type, value_span), IrBind("cb", b, list_type, value_span), IrBind("found", IrBool(0, BoolType(), value_span), BoolType(), value_span), inner_loop, not_found_ret, IrAssign("ca", next_ca, list_type, value_span)]
+      outer_loop = IrWhile(IrBinary(IR_GREATER_NUMBER, ir_len_call(ca, list_type, value_span), ir_int(0, value_span), BoolType(), value_span), outer_body, unit_type(), value_span)
+      body = [len_check, IrBind("ca", a, list_type, value_span), outer_loop, IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["a", "b"], body, FunctionType([list_type, list_type], BoolType()), false, value_span)
+      HostLowerState(elem_eq.state.table, elem_eq.state.seen, [fn_stmt] + elem_eq.state.helpers_rev, elem_eq.state.type_state)
+
+host_eq_node_inner_arms(target_variant: IrVariant, all_variants: List[IrVariant], state: HostLowerState, value_span: Span, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(all_variants) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    variant = head(all_variants)
+    if variant.name == target_variant.name
+      if len(variant.fields) == 1
+        list_type = head(variant.fields).value_type
+        next_state = host_ensure_bag_eq(list_type, state)
+        bag_helper = "@thea:eq_bag:" + nominal_type_key(list_type, next_state.type_state)
+        call = IrCall(IrName(bag_helper, FunctionType([list_type, list_type], BoolType()), value_span), [IrName("@eq_a_0", list_type, value_span), IrName("@eq_b_0", list_type, value_span)], BoolType(), value_span)
+        arm = IrMatchArm(variant, ["@eq_b_0"], [IrExprStmt(call, BoolType(), value_span)], value_span)
+        host_eq_node_inner_arms(target_variant, tail(all_variants), next_state, value_span, [arm] + reversed)
+      else
+        bindings = host_eq_bindings_with_prefix("@eq_b_", variant.fields, 0)
+        checks = host_eq_variant_fields(variant.fields, 0, state, value_span, [])
+        arm = IrMatchArm(variant, bindings, checks.values, value_span)
+        host_eq_node_inner_arms(target_variant, tail(all_variants), checks.state, value_span, [arm] + reversed)
+    else
+      bindings = host_eq_bindings_with_prefix("@eq_s_", variant.fields, 0)
+      arm = IrMatchArm(variant, bindings, [IrExprStmt(IrBool(0, BoolType(), value_span), BoolType(), value_span)], value_span)
+      host_eq_node_inner_arms(target_variant, tail(all_variants), state, value_span, [arm] + reversed)
+
+host_eq_node_outer_arms(variants: List[IrVariant], all_variants: List[IrVariant], b: IrExpr, state: HostLowerState, value_span: Span, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(variants) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    variant = head(variants)
+    bindings = host_eq_bindings_with_prefix("@eq_a_", variant.fields, 0)
+    inner = host_eq_node_inner_arms(variant, all_variants, state, value_span, [])
+    arm = IrMatchArm(variant, bindings, [IrMatch(b, inner.values, BoolType(), value_span)], value_span)
+    host_eq_node_outer_arms(tail(variants), all_variants, b, inner.state, value_span, [arm] + reversed)
+
+host_ensure_eq(value_type: TypeNode, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:eq:" + nominal_type_key(value_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      marked = HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), state.helpers_rev, state.type_state)
+      value_span = lang_helper_span()
+      match value_type
+        ArrayType(element)
+          host_eq_sequence_helper(helper_name, value_type, element, IR_SEQUENCE_ARRAY, -1, marked)
+        FixedArrayType(element, length)
+          host_eq_sequence_helper(helper_name, value_type, element, IR_SEQUENCE_LIST, length, marked)
+        ListType(element)
+          host_eq_list_helper(helper_name, value_type, element, marked)
+        NominalType(name)
+          if name == "Unit"
+            fn_stmt = IrFunction(helper_name, ["a", "b"], [IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)], FunctionType([value_type, value_type], BoolType()), false, value_span)
+            HostLowerState(marked.table, marked.seen, [fn_stmt] + marked.helpers_rev, marked.type_state)
+          elif name == "StaticBytes"
+            a = IrName("a", value_type, value_span)
+            b = IrName("b", value_type, value_span)
+            n = IrName("n", NumberType(), value_span)
+            idx = IrName("i", NumberType(), value_span)
+            ba = IrCall(IrName("byte_at", FunctionType([value_type, NumberType()], NumberType()), value_span), [a, idx], NumberType(), value_span)
+            bb = IrCall(IrName("byte_at", FunctionType([value_type, NumberType()], NumberType()), value_span), [b, idx], NumberType(), value_span)
+            ret_true = [IrReturn(IrBool(1, BoolType(), value_span), never_type(), value_span)]
+            ret_false = [IrReturn(IrBool(0, BoolType(), value_span), never_type(), value_span)]
+            u_noop = [IrExprStmt(IrNumber(0, unit_type(), value_span), unit_type(), value_span)]
+            same_check = IrIf(IrBinary(IR_EQUAL, a, b, BoolType(), value_span), ret_true, u_noop, unit_type(), value_span)
+            step_i = IrCall(IrName("wrapping_add", FunctionType([NumberType(), NumberType()], NumberType()), value_span), [idx, ir_int(1, value_span)], NumberType(), value_span)
+            loop_b = [IrIf(IrBinary(IR_NOT_EQUAL, ba, bb, BoolType(), value_span), ret_false, u_noop, unit_type(), value_span), IrAssign("i", step_i, NumberType(), value_span)]
+            len_check = IrIf(IrBinary(IR_NOT_EQUAL, n, ir_len_call(b, value_type, value_span), BoolType(), value_span), ret_false, u_noop, unit_type(), value_span)
+            body = [same_check, IrBind("n", ir_len_call(a, value_type, value_span), NumberType(), value_span), len_check, IrBind("i", ir_int(0, value_span), NumberType(), value_span), IrWhile(ir_less_int(idx, n, value_span), loop_b, unit_type(), value_span), IrExprStmt(IrBool(1, BoolType(), value_span), BoolType(), value_span)]
+            fn_stmt = IrFunction(helper_name, ["a", "b"], body, FunctionType([value_type, value_type], BoolType()), true, value_span)
+            HostLowerState(marked.table, marked.seen, [fn_stmt] + marked.helpers_rev, marked.type_state)
+          else
+            match host_lookup_nominal(name, marked.table)
+              HostNominalMissing()
+                fn_stmt = IrFunction(helper_name, ["a", "b"], [IrExprStmt(IrBinary(IR_EQUAL, IrName("a", value_type, value_span), IrName("b", value_type, value_span), BoolType(), value_span), BoolType(), value_span)], FunctionType([value_type, value_type], BoolType()), false, value_span)
+                HostLowerState(marked.table, marked.seen, [fn_stmt] + marked.helpers_rev, marked.type_state)
+              HostNominalFound(info)
+                if host_is_map_nodes_name(name) or host_is_set_nodes_name(name)
+                  a = IrName("a", value_type, value_span)
+                  b = IrName("b", value_type, value_span)
+                  outer = host_eq_node_outer_arms(info.variants, info.variants, b, marked, value_span, [])
+                  body = [IrMatch(a, outer.values, BoolType(), value_span)]
+                  fn_stmt = IrFunction(helper_name, ["a", "b"], body, FunctionType([value_type, value_type], BoolType()), false, value_span)
+                  HostLowerState(outer.state.table, outer.state.seen, [fn_stmt] + outer.state.helpers_rev, outer.state.type_state)
+                elif info.layout
+                  layout = host_layout_info_for_nominal(info)
+                  variant = head(info.variants)
+                  a = IrName("a", value_type, value_span)
+                  b = IrName("b", value_type, value_span)
+                  checks = host_eq_layout_fields(a, b, variant.fields, 0, layout, marked, value_span, [])
+                  fn_stmt = IrFunction(helper_name, ["a", "b"], checks.values, FunctionType([value_type, value_type], BoolType()), false, value_span)
+                  HostLowerState(checks.state.table, checks.state.seen, [fn_stmt] + checks.state.helpers_rev, checks.state.type_state)
+                else
+                  a = IrName("a", value_type, value_span)
+                  b = IrName("b", value_type, value_span)
+                  outer = host_eq_outer_arms(info.variants, info.variants, b, marked, value_span, [])
+                  body = [IrMatch(a, outer.values, BoolType(), value_span)]
+                  fn_stmt = IrFunction(helper_name, ["a", "b"], body, FunctionType([value_type, value_type], BoolType()), false, value_span)
+                  HostLowerState(outer.state.table, outer.state.seen, [fn_stmt] + outer.state.helpers_rev, outer.state.type_state)
+        NumberType()
+          marked
+        FixedIntType(kind)
+          marked
+        FloatType()
+          marked
+        F32Type()
+          marked
+        SimdType(sk)
+          marked
+        BoolType()
+          marked
+        StringType()
+          marked
+        FunctionType(params, result)
+          marked
+        VariableType(id)
+          marked
+        AppliedNominalType(name, args)
+          marked
+
+host_a_exprs(values: List[IrExpr], state: HostLowerState, reversed: List[IrExpr]) -> HostExprListResult
+  if len(values) == 0
+    HostExprListResult(reverse_ir_exprs(reversed, []), state)
+  else
+    first = host_a_expr(head(values), state)
+    host_a_exprs(tail(values), first.state, [first.value] + reversed)
+
+host_a_optional(value: IrOptionalExpr, state: HostLowerState) -> HostOptResult
+  match value
+    NoIrExpr()
+      HostOptResult(NoIrExpr(), state)
+    SomeIrExpr(inner)
+      res = host_a_expr(inner, state)
+      HostOptResult(SomeIrExpr(res.value), res.state)
+
+host_a_named(values: List[IrNamedValue], state: HostLowerState, reversed: List[IrNamedValue]) -> HostNamedResult
+  if len(values) == 0
+    HostNamedResult(reverse_ir_named_values(reversed, []), state)
+  else
+    match head(values)
+      IrNamedValue(name, index, inner, value_span)
+        res = host_a_expr(inner, state)
+        host_a_named(tail(values), res.state, [IrNamedValue(name, index, res.value, value_span)] + reversed)
+
+host_callee_name(callee: IrExpr) -> String
+  match callee
+    IrName(name, value_type, value_span)
+      name
+    IrNumber(n, t, s)
+      ""
+    IrFloat(tx, t, s)
+      ""
+    IrBool(f, t, s)
+      ""
+    IrString(tx, t, s)
+      ""
+    IrList(els, t, s)
+      ""
+    IrConstructor(tn, n, fn, l, t, s)
+      ""
+    IrUnary(op, r, t, s)
+      ""
+    IrBinary(op, l, r, t, s)
+      ""
+    IrCall(c, a, t, s)
+      ""
+    IrRecordBuild(b, tn, n, fn, v, l, t, s)
+      ""
+    IrFieldAccess(tg, i, n, l, t, s)
+      ""
+    IrIndex(sq, tg, i, t, s)
+      ""
+    IrSlice(sq, tg, st, en, t, s)
+      ""
+    IrConditional(c, cs, al, t, s)
+      ""
+    IrBlockExpr(bd, t, s)
+      ""
+
+host_ir_wmul(left: IrExpr, right: IrExpr, value_span: Span) -> IrExpr
+  IrCall(IrName("wrapping_mul", FunctionType([NumberType(), NumberType()], NumberType()), value_span), [left, right], NumberType(), value_span)
+
+host_ir_wadd(left: IrExpr, right: IrExpr, value_span: Span) -> IrExpr
+  IrCall(IrName("wrapping_add", FunctionType([NumberType(), NumberType()], NumberType()), value_span), [left, right], NumberType(), value_span)
+
+host_ensure_hash_string(state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:hash:string"
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      s = IrName("s", StringType(), value_span)
+      h = ir_int_name("h", value_span)
+      i = ir_int_name("i", value_span)
+      n = ir_int_name("n", value_span)
+      next_h = host_ir_wadd(host_ir_wmul(h, ir_int(131, value_span), value_span), ir_byte_at_call(s, i, value_span), value_span)
+      loop_body = [IrAssign("h", next_h, NumberType(), value_span), IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+      loop = IrWhile(ir_less_int(i, n, value_span), loop_body, unit_type(), value_span)
+      body = [IrBind("h", ir_int(2166136261, value_span), NumberType(), value_span), IrBind("i", ir_int(0, value_span), NumberType(), value_span), IrBind("n", ir_len_call(s, StringType(), value_span), NumberType(), value_span), loop, IrExprStmt(h, NumberType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["s"], body, FunctionType([StringType()], NumberType()), false, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_ensure_hash_float(state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:hash:float"
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      with_str = host_ensure_hash_string(state)
+      value_span = lang_helper_span()
+      x = IrName("x", FloatType(), value_span)
+      ft = IrCall(IrName("float_text", FunctionType([FloatType()], StringType()), value_span), [x], StringType(), value_span)
+      hs = IrCall(IrName("@thea:hash:string", FunctionType([StringType()], NumberType()), value_span), [ft], NumberType(), value_span)
+      cond = IrBinary(IR_EQUAL, x, IrFloat("0.0", FloatType(), value_span), BoolType(), value_span)
+      body = [IrExprStmt(IrConditional(cond, ir_int(0, value_span), hs, NumberType(), value_span), NumberType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["x"], body, FunctionType([FloatType()], NumberType()), false, value_span)
+      HostLowerState(with_str.table, symbol_map_put(0, helper_name, IndexSymbol(0), with_str.seen), [fn_stmt] + with_str.helpers_rev, with_str.type_state)
+
+host_ensure_hash_u64(state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:hash:u64"
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      u64_t = FixedIntType(EXACT_U64)
+      x = IrName("x", u64_t, value_span)
+      mask = IrName("mask", u64_t, value_span)
+      to_int = IrName("Int", FunctionType([u64_t], NumberType()), value_span)
+      lo = IrCall(to_int, [IrBinary(IR_BIT_AND, x, mask, u64_t, value_span)], NumberType(), value_span)
+      mid_raw = IrBinary(IR_BIT_AND, IrBinary(IR_SHIFT_RIGHT_FIXED, x, ir_int(31, value_span), u64_t, value_span), mask, u64_t, value_span)
+      mid = IrCall(to_int, [mid_raw], NumberType(), value_span)
+      hi = IrCall(to_int, [IrBinary(IR_SHIFT_RIGHT_FIXED, x, ir_int(62, value_span), u64_t, value_span)], NumberType(), value_span)
+      h0 = host_ir_wmul(IrBinary(IR_BIT_XOR, lo, ir_int(2654435761, value_span), NumberType(), value_span), ir_int(1000003, value_span), value_span)
+      h1 = host_ir_wadd(host_ir_wmul(h0, ir_int(131, value_span), value_span), mid, value_span)
+      h2 = host_ir_wadd(host_ir_wmul(h1, ir_int(131, value_span), value_span), hi, value_span)
+      body = [IrBind("mask", lang_u64_const(2147483647, value_span), u64_t, value_span), IrExprStmt(h2, NumberType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["x"], body, FunctionType([u64_t], NumberType()), false, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_ensure_hash_seq(value_type: TypeNode, element: TypeNode, seq_kind: Int, fixed_len: Int, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:hash:" + nominal_type_key(value_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      marked = HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), state.helpers_rev, state.type_state)
+      value_span = lang_helper_span()
+      v = IrName("v", value_type, value_span)
+      h = ir_int_name("h", value_span)
+      i = ir_int_name("i", value_span)
+      limit = if fixed_len >= 0 then ir_int(fixed_len, value_span) else ir_len_call(v, value_type, value_span)
+      elem_expr = IrIndex(seq_kind, v, i, element, value_span)
+      elem_hash = host_hash_expr(elem_expr, element, marked, value_span)
+      next_h = host_ir_wadd(host_ir_wmul(h, ir_int(131, value_span), value_span), elem_hash.value, value_span)
+      loop_body = [IrAssign("h", next_h, NumberType(), value_span), IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+      loop = IrWhile(ir_less_int(i, limit, value_span), loop_body, unit_type(), value_span)
+      body = [IrBind("h", ir_int(2166136261, value_span), NumberType(), value_span), IrBind("i", ir_int(0, value_span), NumberType(), value_span), loop, IrExprStmt(h, NumberType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([value_type], NumberType()), false, value_span)
+      HostLowerState(elem_hash.state.table, elem_hash.state.seen, [fn_stmt] + elem_hash.state.helpers_rev, elem_hash.state.type_state)
+
+host_ensure_hash_static_bytes(state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:hash:static_bytes"
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      sb_t = static_bytes_type()
+      s = IrName("s", sb_t, value_span)
+      h = ir_int_name("h", value_span)
+      i = ir_int_name("i", value_span)
+      n = ir_int_name("n", value_span)
+      bcall = IrCall(IrName("byte_at", FunctionType([sb_t, NumberType()], NumberType()), value_span), [s, i], NumberType(), value_span)
+      next_h = host_ir_wadd(host_ir_wmul(h, ir_int(131, value_span), value_span), bcall, value_span)
+      loop_body = [IrAssign("h", next_h, NumberType(), value_span), IrAssign("i", host_ir_wadd(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+      loop = IrWhile(ir_less_int(i, n, value_span), loop_body, unit_type(), value_span)
+      body = [IrBind("h", ir_int(2166136261, value_span), NumberType(), value_span), IrBind("i", ir_int(0, value_span), NumberType(), value_span), IrBind("n", ir_len_call(s, sb_t, value_span), NumberType(), value_span), loop, IrExprStmt(h, NumberType(), value_span)]
+      fn_stmt = IrFunction(helper_name, ["s"], body, FunctionType([sb_t], NumberType()), true, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_hash_expr(expr: IrExpr, value_type: TypeNode, state: HostLowerState, value_span: Span) -> HostExprResult
+  match value_type
+    NumberType()
+      mixed = host_ir_wmul(IrBinary(IR_BIT_XOR, expr, ir_int(2654435761, value_span), NumberType(), value_span), ir_int(1000003, value_span), value_span)
+      HostExprResult(mixed, state)
+    BoolType()
+      HostExprResult(IrConditional(expr, ir_int(1231, value_span), ir_int(1237, value_span), NumberType(), value_span), state)
+    StringType()
+      next_state = host_ensure_hash_string(state)
+      HostExprResult(IrCall(IrName("@thea:hash:string", FunctionType([StringType()], NumberType()), value_span), [expr], NumberType(), value_span), next_state)
+    FloatType()
+      next_state = host_ensure_hash_float(state)
+      HostExprResult(IrCall(IrName("@thea:hash:float", FunctionType([FloatType()], NumberType()), value_span), [expr], NumberType(), value_span), next_state)
+    F32Type()
+      next_state = host_ensure_hash_float(state)
+      as_f64 = IrCall(IrName("Float", FunctionType([F32Type()], FloatType()), value_span), [expr], FloatType(), value_span)
+      HostExprResult(IrCall(IrName("@thea:hash:float", FunctionType([FloatType()], NumberType()), value_span), [as_f64], NumberType(), value_span), next_state)
+    SimdType(sk)
+      HostExprResult(ir_int(0, value_span), state)
+    FixedIntType(kind)
+      if kind == EXACT_U64
+        next_state = host_ensure_hash_u64(state)
+        HostExprResult(IrCall(IrName("@thea:hash:u64", FunctionType([value_type], NumberType()), value_span), [expr], NumberType(), value_span), next_state)
+      else
+        as_int = IrCall(IrName("Int", FunctionType([value_type], NumberType()), value_span), [expr], NumberType(), value_span)
+        mixed = host_ir_wmul(IrBinary(IR_BIT_XOR, as_int, ir_int(2654435761, value_span), NumberType(), value_span), ir_int(1000003, value_span), value_span)
+        HostExprResult(mixed, state)
+    ArrayType(element)
+      next_state = host_ensure_hash_seq(value_type, element, IR_SEQUENCE_ARRAY, -1, state)
+      helper_name = "@thea:hash:" + nominal_type_key(value_type, next_state.type_state)
+      HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type], NumberType()), value_span), [expr], NumberType(), value_span), next_state)
+    FixedArrayType(element, length)
+      next_state = host_ensure_hash_seq(value_type, element, IR_SEQUENCE_LIST, length, state)
+      helper_name = "@thea:hash:" + nominal_type_key(value_type, next_state.type_state)
+      HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type], NumberType()), value_span), [expr], NumberType(), value_span), next_state)
+    NominalType(name)
+      if name == "StaticBytes"
+        next_state = host_ensure_hash_static_bytes(state)
+        HostExprResult(IrCall(IrName("@thea:hash:static_bytes", FunctionType([value_type], NumberType()), value_span), [expr], NumberType(), value_span), next_state)
+      else
+        HostExprResult(IrBlockExpr([IrExprStmt(expr, value_type, value_span), IrExprStmt(ir_int(0, value_span), NumberType(), value_span)], NumberType(), value_span), state)
+    ListType(e)
+      HostExprResult(ir_int(0, value_span), state)
+    FunctionType(ps, r)
+      HostExprResult(ir_int(0, value_span), state)
+    VariableType(id)
+      HostExprResult(ir_int(0, value_span), state)
+    AppliedNominalType(n, targs)
+      HostExprResult(ir_int(0, value_span), state)
+
+host_cmp_body_expr(value_type: TypeNode, a: IrExpr, b: IrExpr, value_span: Span) -> IrExpr
+  match value_type
+    BoolType()
+      IrConditional(IrBinary(IR_EQUAL, a, b, BoolType(), value_span), ir_int(0, value_span), IrConditional(a, ir_int(1, value_span), ir_int(-1, value_span), NumberType(), value_span), NumberType(), value_span)
+    FloatType()
+      IrConditional(IrBinary(IR_LESS_FLOAT, a, b, BoolType(), value_span), ir_int(-1, value_span), IrConditional(IrBinary(IR_GREATER_FLOAT, a, b, BoolType(), value_span), ir_int(1, value_span), ir_int(0, value_span), NumberType(), value_span), NumberType(), value_span)
+    F32Type()
+      IrConditional(IrBinary(IR_LESS_F32, a, b, BoolType(), value_span), ir_int(-1, value_span), IrConditional(IrBinary(IR_GREATER_F32, a, b, BoolType(), value_span), ir_int(1, value_span), ir_int(0, value_span), NumberType(), value_span), NumberType(), value_span)
+    SimdType(sk)
+      ir_int(0, value_span)
+    StringType()
+      IrConditional(IrBinary(IR_LESS_STRING, a, b, BoolType(), value_span), ir_int(-1, value_span), IrConditional(IrBinary(IR_GREATER_STRING, a, b, BoolType(), value_span), ir_int(1, value_span), ir_int(0, value_span), NumberType(), value_span), NumberType(), value_span)
+    NumberType()
+      IrConditional(IrBinary(IR_LESS_NUMBER, a, b, BoolType(), value_span), ir_int(-1, value_span), IrConditional(IrBinary(IR_GREATER_NUMBER, a, b, BoolType(), value_span), ir_int(1, value_span), ir_int(0, value_span), NumberType(), value_span), NumberType(), value_span)
+    FixedIntType(k)
+      IrConditional(IrBinary(IR_LESS_NUMBER, a, b, BoolType(), value_span), ir_int(-1, value_span), IrConditional(IrBinary(IR_GREATER_NUMBER, a, b, BoolType(), value_span), ir_int(1, value_span), ir_int(0, value_span), NumberType(), value_span), NumberType(), value_span)
+    NominalType(n)
+      ir_int(0, value_span)
+    ListType(e)
+      ir_int(0, value_span)
+    ArrayType(e)
+      ir_int(0, value_span)
+    FixedArrayType(e, l)
+      ir_int(0, value_span)
+    FunctionType(ps, r)
+      ir_int(0, value_span)
+    VariableType(id)
+      ir_int(0, value_span)
+    AppliedNominalType(n, targs)
+      ir_int(0, value_span)
+
+host_ensure_cmp_helper(value_type: TypeNode, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:cmp:" + nominal_type_key(value_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      a = IrName("a", value_type, value_span)
+      b = IrName("b", value_type, value_span)
+      expr = host_cmp_body_expr(value_type, a, b, value_span)
+      fn_stmt = IrFunction(helper_name, ["a", "b"], [IrExprStmt(expr, NumberType(), value_span)], FunctionType([value_type, value_type], NumberType()), false, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_cmp_expr(left: IrExpr, right: IrExpr, value_type: TypeNode, state: HostLowerState, value_span: Span) -> HostExprResult
+  if value_type == unit_type()
+    HostExprResult(IrBlockExpr([IrExprStmt(left, unit_type(), value_span), IrExprStmt(right, unit_type(), value_span), IrExprStmt(ir_int(0, value_span), NumberType(), value_span)], NumberType(), value_span), state)
+  else
+    next_state = host_ensure_cmp_helper(value_type, state)
+    helper_name = "@thea:cmp:" + nominal_type_key(value_type, next_state.type_state)
+    HostExprResult(IrCall(IrName(helper_name, FunctionType([value_type, value_type], NumberType()), value_span), [left, right], NumberType(), value_span), next_state)
+
+host_is_print_ir_name(callee: IrExpr) -> Bool
+  host_callee_name(callee) == "print"
+
+host_a_expr(value: IrExpr, state: HostLowerState) -> HostExprResult
+  match value
+    IrNumber(number, value_type, value_span)
+      HostExprResult(value, state)
+    IrFloat(text, value_type, value_span)
+      HostExprResult(value, state)
+    IrBool(flag, value_type, value_span)
+      HostExprResult(value, state)
+    IrString(text, value_type, value_span)
+      HostExprResult(value, state)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      HostExprResult(value, state)
+    IrName(name, value_type, value_span)
+      if name == "print"
+        match value_type
+          FunctionType(params, result)
+            if len(params) == 1 and host_type_needs_print(head(params))
+              arg_type = head(params)
+              next_state = host_ensure_print(arg_type, state)
+              helper_name = "@thea:print:" + nominal_type_key(arg_type, state.type_state)
+              HostExprResult(IrName(helper_name, value_type, value_span), next_state)
+            else
+              HostExprResult(value, state)
+          VariableType(id)
+            HostExprResult(value, state)
+          NumberType()
+            HostExprResult(value, state)
+          FixedIntType(kind)
+            HostExprResult(value, state)
+          FloatType()
+            HostExprResult(value, state)
+          F32Type()
+            HostExprResult(value, state)
+          SimdType(sk)
+            HostExprResult(value, state)
+          BoolType()
+            HostExprResult(value, state)
+          StringType()
+            HostExprResult(value, state)
+          ListType(element)
+            HostExprResult(value, state)
+          ArrayType(element)
+            HostExprResult(value, state)
+          FixedArrayType(element, length)
+            HostExprResult(value, state)
+          NominalType(type_name)
+            HostExprResult(value, state)
+          AppliedNominalType(type_name, args)
+            HostExprResult(value, state)
+      else
+        HostExprResult(value, state)
+    IrList(elements, value_type, value_span)
+      res = host_a_exprs(elements, state, [])
+      HostExprResult(IrList(res.values, value_type, value_span), res.state)
+    IrUnary(op, right, value_type, value_span)
+      res = host_a_expr(right, state)
+      HostExprResult(IrUnary(op, res.value, value_type, value_span), res.state)
+    IrBinary(op, left, right, value_type, value_span)
+      l = host_a_expr(left, state)
+      r = host_a_expr(right, l.state)
+      if op == IR_EQUAL or op == IR_NOT_EQUAL
+        operand_type = ir_expr_type(l.value)
+        if host_type_needs_eq_inner(operand_type, r.state.table, [], false)
+          next_state = host_ensure_eq(operand_type, r.state)
+          helper_name = "@thea:eq:" + nominal_type_key(operand_type, r.state.type_state)
+          eq_call = IrCall(IrName(helper_name, FunctionType([operand_type, operand_type], BoolType()), value_span), [l.value, r.value], BoolType(), value_span)
+          if op == IR_EQUAL
+            HostExprResult(eq_call, next_state)
+          else
+            HostExprResult(IrUnary(TOKEN_NOT, eq_call, BoolType(), value_span), next_state)
+        else
+          HostExprResult(IrBinary(op, l.value, r.value, value_type, value_span), r.state)
+      else
+        HostExprResult(IrBinary(op, l.value, r.value, value_type, value_span), r.state)
+    IrCall(callee, args, value_type, value_span)
+      a = host_a_exprs(args, state, [])
+      cname = host_callee_name(callee)
+      if cname == "<trait:display>" and len(a.values) == 1
+        arg = head(a.values)
+        arg_type = ir_expr_type(arg)
+        if arg_type == unit_type()
+          HostExprResult(IrBlockExpr([IrExprStmt(arg, unit_type(), value_span), IrExprStmt(IrString("()", StringType(), value_span), StringType(), value_span)], StringType(), value_span), a.state)
+        else
+          host_fmt_expr(arg, arg_type, a.state, value_span)
+      elif cname == "<trait:hash>" and len(a.values) == 1
+        arg = head(a.values)
+        host_hash_expr(arg, ir_expr_type(arg), a.state, value_span)
+      elif cname == "<trait:cmp>" and len(a.values) == 2
+        left_arg = head(a.values)
+        right_arg = head(tail(a.values))
+        host_cmp_expr(left_arg, right_arg, ir_expr_type(left_arg), a.state, value_span)
+      elif cname == "print" and len(a.values) == 1
+        arg_type = ir_expr_type(head(a.values))
+        if host_type_needs_print(arg_type)
+          next_state = host_ensure_print(arg_type, a.state)
+          helper_name = "@thea:print:" + nominal_type_key(arg_type, a.state.type_state)
+          HostExprResult(IrCall(IrName(helper_name, FunctionType([arg_type], arg_type), value_span), a.values, value_type, value_span), next_state)
+        else
+          HostExprResult(IrCall(callee, a.values, value_type, value_span), a.state)
+      else
+        c = host_a_expr(callee, a.state)
+        HostExprResult(IrCall(c.value, a.values, value_type, value_span), c.state)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      b = host_a_optional(base, state)
+      v = host_a_named(values, b.state, [])
+      HostExprResult(IrRecordBuild(b.value, type_name, name, field_names, v.values, layout, value_type, value_span), v.state)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      t = host_a_expr(target, state)
+      HostExprResult(IrFieldAccess(t.value, index, name, layout, value_type, value_span), t.state)
+    IrIndex(sequence, target, index, value_type, value_span)
+      t = host_a_expr(target, state)
+      i = host_a_expr(index, t.state)
+      HostExprResult(IrIndex(sequence, t.value, i.value, value_type, value_span), i.state)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      t = host_a_expr(target, state)
+      st = host_a_optional(start, t.state)
+      en = host_a_optional(end, st.state)
+      HostExprResult(IrSlice(sequence, t.value, st.value, en.value, value_type, value_span), en.state)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      c = host_a_expr(condition, state)
+      cs = host_a_expr(consequent, c.state)
+      al = host_a_expr(alternative, cs.state)
+      HostExprResult(IrConditional(c.value, cs.value, al.value, value_type, value_span), al.state)
+    IrBlockExpr(body, value_type, value_span)
+      b = host_a_stmts(body, state, [])
+      HostExprResult(IrBlockExpr(b.values, value_type, value_span), b.state)
+
+host_a_arms(arms: List[IrMatchArm], state: HostLowerState, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(arms) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    match head(arms)
+      IrMatchArm(variant, bindings, body, arm_span)
+        b = host_a_stmts(body, state, [])
+        host_a_arms(tail(arms), b.state, [IrMatchArm(variant, bindings, b.values, arm_span)] + reversed)
+
+host_a_stmt(value: IrStmt, state: HostLowerState) -> HostStmtResult
+  match value
+    IrBind(name, expression, value_type, value_span)
+      e = host_a_expr(expression, state)
+      HostStmtResult(IrBind(name, e.value, value_type, value_span), e.state)
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      b = host_a_stmts(body, state, [])
+      HostStmtResult(IrFunction(name, params, b.values, value_type, fn_no_alloc, value_span), b.state)
+    IrExprStmt(expression, value_type, value_span)
+      e = host_a_expr(expression, state)
+      HostStmtResult(IrExprStmt(e.value, value_type, value_span), e.state)
+    IrIf(condition, body, alternative, value_type, value_span)
+      c = host_a_expr(condition, state)
+      b = host_a_stmts(body, c.state, [])
+      al = host_a_stmts(alternative, b.state, [])
+      HostStmtResult(IrIf(c.value, b.values, al.values, value_type, value_span), al.state)
+    IrType(name, variants, layout, value_type, value_span)
+      HostStmtResult(value, state)
+    IrMatch(target, arms, value_type, value_span)
+      t = host_a_expr(target, state)
+      a = host_a_arms(arms, t.state, [])
+      HostStmtResult(IrMatch(t.value, a.values, value_type, value_span), a.state)
+    IrAssign(name, expression, value_type, value_span)
+      e = host_a_expr(expression, state)
+      HostStmtResult(IrAssign(name, e.value, value_type, value_span), e.state)
+    IrWhile(condition, body, value_type, value_span)
+      c = host_a_expr(condition, state)
+      b = host_a_stmts(body, c.state, [])
+      HostStmtResult(IrWhile(c.value, b.values, value_type, value_span), b.state)
+    IrReturn(expression, value_type, value_span)
+      e = host_a_expr(expression, state)
+      HostStmtResult(IrReturn(e.value, value_type, value_span), e.state)
+    IrBreak(value_type, value_span)
+      HostStmtResult(value, state)
+    IrContinue(value_type, value_span)
+      HostStmtResult(value, state)
+
+host_a_stmts(values: List[IrStmt], state: HostLowerState, reversed: List[IrStmt]) -> HostStmtListResult
+  if len(values) == 0
+    HostStmtListResult(reverse_ir_statements(reversed, []), state)
+  else
+    first = host_a_stmt(head(values), state)
+    host_a_stmts(tail(values), first.state, [first.value] + reversed)
+
+// ============================================================================
+// Phase B: Non-U8 FixedArray[T; N] -> Array[T] & Nested FixedArray[U8; N] Box
+// ============================================================================
+
+host_u8_fixed_len(value_type: TypeNode) -> Int
+  match value_type
+    FixedArrayType(element, length)
+      if element == FixedIntType(EXACT_U8)
+        length
+      else
+        -1
+    VariableType(id)
+      -1
+    NumberType()
+      -1
+    FixedIntType(kind)
+      -1
+    FloatType()
+      -1
+    F32Type()
+      -1
+    SimdType(sk)
+      -1
+    BoolType()
+      -1
+    StringType()
+      -1
+    ListType(element)
+      -1
+    ArrayType(element)
+      -1
+    FunctionType(params, result)
+      -1
+    NominalType(name)
+      -1
+    AppliedNominalType(name, args)
+      -1
+
+host_is_non_u8_fixed(value_type: TypeNode) -> Bool
+  match value_type
+    FixedArrayType(element, length)
+      element != FixedIntType(EXACT_U8)
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    ArrayType(element)
+      false
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(name, args)
+      false
+
+host_type_needs_b_list(values: List[TypeNode]) -> Bool
+  if len(values) == 0
+    false
+  else
+    host_type_needs_b(head(values)) or host_type_needs_b_list(tail(values))
+
+host_type_needs_b(value_type: TypeNode) -> Bool
+  match value_type
+    FixedArrayType(element, length)
+      element != FixedIntType(EXACT_U8)
+    ListType(element)
+      host_u8_fixed_len(element) >= 0 or host_type_needs_b(element)
+    ArrayType(element)
+      host_type_needs_b(element)
+    FunctionType(params, result)
+      host_type_needs_b_list(params) or host_type_needs_b(result)
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(name, args)
+      false
+
+host_fields_need_b(fields: List[IrField]) -> Bool
+  if len(fields) == 0
+    false
+  else
+    ft = head(fields).value_type
+    host_u8_fixed_len(ft) >= 0 or host_type_needs_b(ft) or host_fields_need_b(tail(fields))
+
+host_variants_need_b(variants: List[IrVariant]) -> Bool
+  if len(variants) == 0
+    false
+  else
+    host_fields_need_b(head(variants).fields) or host_variants_need_b(tail(variants))
+
+host_exprs_need_b(values: List[IrExpr]) -> Bool
+  if len(values) == 0
+    false
+  else
+    host_expr_needs_b(head(values)) or host_exprs_need_b(tail(values))
+
+host_opt_needs_b(value: IrOptionalExpr) -> Bool
+  match value
+    NoIrExpr()
+      false
+    SomeIrExpr(inner)
+      host_expr_needs_b(inner)
+
+host_named_need_b(values: List[IrNamedValue]) -> Bool
+  if len(values) == 0
+    false
+  else
+    host_expr_needs_b(head(values).value) or host_named_need_b(tail(values))
+
+host_expr_needs_b(value: IrExpr) -> Bool
+  if host_type_needs_b(ir_expr_type(value))
+    true
+  else
+    match value
+      IrNumber(n, t, s)
+        false
+      IrFloat(tx, t, s)
+        false
+      IrBool(f, t, s)
+        false
+      IrString(tx, t, s)
+        false
+      IrName(n, t, s)
+        false
+      IrConstructor(tn, n, fn, l, t, s)
+        false
+      IrList(elements, t, s)
+        host_exprs_need_b(elements)
+      IrUnary(op, right, t, s)
+        host_expr_needs_b(right)
+      IrBinary(op, left, right, t, s)
+        host_expr_needs_b(left) or host_expr_needs_b(right)
+      IrCall(callee, args, t, s)
+        host_expr_needs_b(callee) or host_exprs_need_b(args)
+      IrRecordBuild(base, tn, n, fn, values, l, t, s)
+        host_opt_needs_b(base) or host_named_need_b(values)
+      IrFieldAccess(target, idx, n, l, t, s)
+        (not l.enabled and host_u8_fixed_len(t) >= 0) or host_expr_needs_b(target)
+      IrIndex(seq, target, index, t, s)
+        (seq == IR_SEQUENCE_LIST and host_u8_fixed_len(t) >= 0) or host_expr_needs_b(target) or host_expr_needs_b(index)
+      IrSlice(seq, target, start, end, t, s)
+        host_expr_needs_b(target) or host_opt_needs_b(start) or host_opt_needs_b(end)
+      IrConditional(cond, cons, alt, t, s)
+        host_expr_needs_b(cond) or host_expr_needs_b(cons) or host_expr_needs_b(alt)
+      IrBlockExpr(body, t, s)
+        host_stmts_need_b(body)
+
+host_arms_need_b(arms: List[IrMatchArm]) -> Bool
+  if len(arms) == 0
+    false
+  else
+    arm = head(arms)
+    host_fields_need_b(arm.variant.fields) or host_stmts_need_b(arm.body) or host_arms_need_b(tail(arms))
+
+host_stmt_needs_b(value: IrStmt) -> Bool
+  match value
+    IrType(name, variants, layout, value_type, value_span)
+      not layout and host_variants_need_b(variants)
+    IrBind(name, expression, value_type, value_span)
+      host_type_needs_b(value_type) or host_expr_needs_b(expression)
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      host_type_needs_b(value_type) or host_stmts_need_b(body)
+    IrExprStmt(expression, value_type, value_span)
+      host_type_needs_b(value_type) or host_expr_needs_b(expression)
+    IrIf(condition, body, alternative, value_type, value_span)
+      host_type_needs_b(value_type) or host_expr_needs_b(condition) or host_stmts_need_b(body) or host_stmts_need_b(alternative)
+    IrMatch(target, arms, value_type, value_span)
+      host_type_needs_b(value_type) or host_expr_needs_b(target) or host_arms_need_b(arms)
+    IrAssign(name, expression, value_type, value_span)
+      host_type_needs_b(value_type) or host_expr_needs_b(expression)
+    IrWhile(condition, body, value_type, value_span)
+      host_expr_needs_b(condition) or host_stmts_need_b(body)
+    IrReturn(expression, value_type, value_span)
+      host_type_needs_b(value_type) or host_expr_needs_b(expression)
+    IrBreak(value_type, value_span)
+      false
+    IrContinue(value_type, value_span)
+      false
+
+host_stmts_need_b(values: List[IrStmt]) -> Bool
+  if len(values) == 0
+    false
+  elif host_stmt_needs_b(head(values))
+    true
+  else
+    host_stmts_need_b(tail(values))
+
+host_rewrite_type_list(values: List[TypeNode]) -> List[TypeNode]
+  if len(values) == 0
+    []
+  else
+    [host_rewrite_type(head(values))] + host_rewrite_type_list(tail(values))
+
+host_rewrite_type(value_type: TypeNode) -> TypeNode
+  match value_type
+    FixedArrayType(element, length)
+      if element == FixedIntType(EXACT_U8)
+        value_type
+      else
+        ArrayType(element)
+    ListType(element)
+      if host_u8_fixed_len(element) >= 0
+        ListType(ArrayType(FixedIntType(EXACT_U8)))
+      else
+        ListType(host_rewrite_type(element))
+    ArrayType(element)
+      ArrayType(host_rewrite_type(element))
+    FunctionType(params, result)
+      FunctionType(host_rewrite_type_list(params), host_rewrite_type(result))
+    VariableType(id)
+      value_type
+    NumberType()
+      value_type
+    FixedIntType(kind)
+      value_type
+    FloatType()
+      value_type
+    F32Type()
+      value_type
+    SimdType(sk)
+      value_type
+    BoolType()
+      value_type
+    StringType()
+      value_type
+    NominalType(name)
+      value_type
+    AppliedNominalType(name, args)
+      value_type
+
+host_rewrite_field_type(value_type: TypeNode) -> TypeNode
+  if host_u8_fixed_len(value_type) >= 0
+    ArrayType(FixedIntType(EXACT_U8))
+  else
+    host_rewrite_type(value_type)
+
+host_rewrite_field_type_list(values: List[TypeNode]) -> List[TypeNode]
+  if len(values) == 0
+    []
+  else
+    [host_rewrite_field_type(head(values))] + host_rewrite_field_type_list(tail(values))
+
+host_ensure_box_u8_fixed(length: Int, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:box_fa_u8:" + number_text(length)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      u8_t = FixedIntType(EXACT_U8)
+      fa_t = FixedArrayType(u8_t, length)
+      list_t = ListType(u8_t)
+      arr_t = ArrayType(u8_t)
+      v = IrName("v", fa_t, value_span)
+      out = IrName("out", list_t, value_span)
+      i = ir_int_name("i", value_span)
+      elem = IrIndex(IR_SEQUENCE_LIST, v, i, u8_t, value_span)
+      next_out = IrBinary(IR_CONCAT_LIST, out, IrList([elem], list_t, value_span), list_t, value_span)
+      loop_body = [IrAssign("out", next_out, list_t, value_span), IrAssign("i", ir_add_int(i, ir_int(1, value_span), value_span), NumberType(), value_span)]
+      loop = IrWhile(ir_less_int(i, ir_int(length, value_span), value_span), loop_body, unit_type(), value_span)
+      build = IrCall(IrName(THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME, FunctionType([list_t], arr_t), value_span), [out], arr_t, value_span)
+      body = [IrBind("out", IrList([], list_t, value_span), list_t, value_span), IrBind("i", ir_int(0, value_span), NumberType(), value_span), loop, IrExprStmt(build, arr_t, value_span)]
+      fn_stmt = IrFunction(helper_name, ["v"], body, FunctionType([fa_t], arr_t), false, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_box_u8_fixed(expr: IrExpr, length: Int, state: HostLowerState, value_span: Span) -> HostExprResult
+  next_state = host_ensure_box_u8_fixed(length, state)
+  u8_t = FixedIntType(EXACT_U8)
+  helper_name = "@thea:box_fa_u8:" + number_text(length)
+  call = IrCall(IrName(helper_name, FunctionType([FixedArrayType(u8_t, length)], ArrayType(u8_t)), value_span), [expr], ArrayType(u8_t), value_span)
+  HostExprResult(call, next_state)
+
+host_unbox_u8_elements(arr: IrExpr, idx: Int, length: Int, value_span: Span, reversed: List[IrExpr]) -> List[IrExpr]
+  if idx == length
+    reverse_ir_exprs(reversed, [])
+  else
+    u8_t = FixedIntType(EXACT_U8)
+    item = IrIndex(IR_SEQUENCE_ARRAY, arr, ir_int(idx, value_span), u8_t, value_span)
+    host_unbox_u8_elements(arr, idx + 1, length, value_span, [item] + reversed)
+
+host_ensure_unbox_u8_fixed(length: Int, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:unbox_fa_u8:" + number_text(length)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      u8_t = FixedIntType(EXACT_U8)
+      fa_t = FixedArrayType(u8_t, length)
+      arr_t = ArrayType(u8_t)
+      a = IrName("a", arr_t, value_span)
+      elems = host_unbox_u8_elements(a, 0, length, value_span, [])
+      body = [IrExprStmt(IrList(elems, fa_t, value_span), fa_t, value_span)]
+      fn_stmt = IrFunction(helper_name, ["a"], body, FunctionType([arr_t], fa_t), false, value_span)
+      HostLowerState(state.table, symbol_map_put(0, helper_name, IndexSymbol(0), state.seen), [fn_stmt] + state.helpers_rev, state.type_state)
+
+host_unbox_u8_fixed(expr: IrExpr, length: Int, state: HostLowerState, value_span: Span) -> HostExprResult
+  next_state = host_ensure_unbox_u8_fixed(length, state)
+  u8_t = FixedIntType(EXACT_U8)
+  helper_name = "@thea:unbox_fa_u8:" + number_text(length)
+  call = IrCall(IrName(helper_name, FunctionType([ArrayType(u8_t)], FixedArrayType(u8_t, length)), value_span), [expr], FixedArrayType(u8_t, length), value_span)
+  HostExprResult(call, next_state)
+
+host_ensure_head_u8_fixed(length: Int, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:head_fa_u8:" + number_text(length)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      u8_t = FixedIntType(EXACT_U8)
+      arr_t = ArrayType(u8_t)
+      list_t = ListType(arr_t)
+      fa_t = FixedArrayType(u8_t, length)
+      raw_head = IrCall(IrName("head", FunctionType([list_t], arr_t), value_span), [IrName("xs", list_t, value_span)], arr_t, value_span)
+      unboxed = host_unbox_u8_fixed(raw_head, length, state, value_span)
+      fn_stmt = IrFunction(helper_name, ["xs"], [IrExprStmt(unboxed.value, fa_t, value_span)], FunctionType([list_t], fa_t), false, value_span)
+      HostLowerState(unboxed.state.table, symbol_map_put(0, helper_name, IndexSymbol(0), unboxed.state.seen), [fn_stmt] + unboxed.state.helpers_rev, unboxed.state.type_state)
+
+host_params_have_u8_fixed(params: List[TypeNode]) -> Bool
+  if len(params) == 0
+    false
+  else
+    host_u8_fixed_len(head(params)) >= 0 or host_params_have_u8_fixed(tail(params))
+
+host_ctor_wrapper_names(params: List[TypeNode], idx: Int) -> List[String]
+  if len(params) == 0
+    []
+  else
+    ["p" + number_text(idx)] + host_ctor_wrapper_names(tail(params), idx + 1)
+
+host_ctor_wrapper_args(params: List[TypeNode], idx: Int, state: HostLowerState, value_span: Span, reversed: List[IrExpr]) -> HostExprListResult
+  if len(params) == 0
+    HostExprListResult(reverse_ir_exprs(reversed, []), state)
+  else
+    pt = head(params)
+    p = IrName("p" + number_text(idx), host_rewrite_type(pt), value_span)
+    n = host_u8_fixed_len(pt)
+    if n >= 0
+      boxed = host_box_u8_fixed(p, n, state, value_span)
+      host_ctor_wrapper_args(tail(params), idx + 1, boxed.state, value_span, [boxed.value] + reversed)
+    else
+      host_ctor_wrapper_args(tail(params), idx + 1, state, value_span, [p] + reversed)
+
+host_ensure_ctor_box(type_name: String, name: String, field_names: List[String], layout: LayoutInfo, ctor_type: TypeNode, state: HostLowerState) -> HostLowerState
+  helper_name = "@thea:ctor_box:" + type_name + ":" + name + ":" + nominal_type_key(ctor_type, state.type_state)
+  match symbol_map_lookup(0, helper_name, state.seen)
+    SymbolFound(entry)
+      state
+    SymbolMissing()
+      value_span = lang_helper_span()
+      match ctor_type
+        FunctionType(params, result)
+          pnames = host_ctor_wrapper_names(params, 0)
+          wrapped = host_ctor_wrapper_args(params, 0, state, value_span, [])
+          inner_type = FunctionType(host_rewrite_field_type_list(params), host_rewrite_type(result))
+          call = IrCall(IrConstructor(type_name, name, field_names, layout, inner_type, value_span), wrapped.values, host_rewrite_type(result), value_span)
+          outer_type = FunctionType(host_rewrite_type_list(params), host_rewrite_type(result))
+          fn_stmt = IrFunction(helper_name, pnames, [IrExprStmt(call, host_rewrite_type(result), value_span)], outer_type, false, value_span)
+          HostLowerState(wrapped.state.table, symbol_map_put(0, helper_name, IndexSymbol(0), wrapped.state.seen), [fn_stmt] + wrapped.state.helpers_rev, wrapped.state.type_state)
+        VariableType(id)
+          state
+        NumberType()
+          state
+        FixedIntType(kind)
+          state
+        FloatType()
+          state
+        F32Type()
+          state
+        SimdType(sk)
+          state
+        BoolType()
+          state
+        StringType()
+          state
+        ListType(element)
+          state
+        ArrayType(element)
+          state
+        FixedArrayType(element, length)
+          state
+        NominalType(n)
+          state
+        AppliedNominalType(n, args)
+          state
+
+host_b_box_list_elements(elements: List[IrExpr], length: Int, state: HostLowerState, reversed: List[IrExpr]) -> HostExprListResult
+  if len(elements) == 0
+    HostExprListResult(reverse_ir_exprs(reversed, []), state)
+  else
+    el = host_b_expr(head(elements), state)
+    boxed = host_box_u8_fixed(el.value, length, el.state, lang_helper_span())
+    host_b_box_list_elements(tail(elements), length, boxed.state, [boxed.value] + reversed)
+
+host_b_box_ctor_args(args: List[IrExpr], params: List[TypeNode], state: HostLowerState, reversed: List[IrExpr]) -> HostExprListResult
+  if len(args) == 0
+    HostExprListResult(reverse_ir_exprs(reversed, []), state)
+  else
+    arg = head(args)
+    if len(params) > 0 and host_u8_fixed_len(head(params)) >= 0
+      n = host_u8_fixed_len(head(params))
+      boxed = host_box_u8_fixed(arg, n, state, lang_helper_span())
+      host_b_box_ctor_args(tail(args), tail(params), boxed.state, [boxed.value] + reversed)
+    else
+      rest_params = if len(params) > 0 then tail(params) else []
+      host_b_box_ctor_args(tail(args), rest_params, state, [arg] + reversed)
+
+host_b_box_named(values: List[IrNamedValue], box_fields: Bool, state: HostLowerState, reversed: List[IrNamedValue]) -> HostNamedResult
+  if len(values) == 0
+    HostNamedResult(reverse_ir_named_values(reversed, []), state)
+  else
+    match head(values)
+      IrNamedValue(name, index, inner, value_span)
+        res = host_b_expr(inner, state)
+        n = if box_fields then host_u8_fixed_len(ir_expr_type(res.value)) else -1
+        if n >= 0
+          boxed = host_box_u8_fixed(res.value, n, res.state, value_span)
+          host_b_box_named(tail(values), box_fields, boxed.state, [IrNamedValue(name, index, boxed.value, value_span)] + reversed)
+        else
+          host_b_box_named(tail(values), box_fields, res.state, [IrNamedValue(name, index, res.value, value_span)] + reversed)
+
+host_b_exprs(values: List[IrExpr], state: HostLowerState, reversed: List[IrExpr]) -> HostExprListResult
+  if len(values) == 0
+    HostExprListResult(reverse_ir_exprs(reversed, []), state)
+  else
+    first = host_b_expr(head(values), state)
+    host_b_exprs(tail(values), first.state, [first.value] + reversed)
+
+host_b_optional(value: IrOptionalExpr, state: HostLowerState) -> HostOptResult
+  match value
+    NoIrExpr()
+      HostOptResult(NoIrExpr(), state)
+    SomeIrExpr(inner)
+      res = host_b_expr(inner, state)
+      HostOptResult(SomeIrExpr(res.value), res.state)
+
+host_is_head_ir_name(callee: IrExpr) -> Bool
+  match callee
+    IrName(name, value_type, value_span)
+      name == "head"
+    IrNumber(n, t, s)
+      false
+    IrFloat(tx, t, s)
+      false
+    IrBool(f, t, s)
+      false
+    IrString(tx, t, s)
+      false
+    IrList(els, t, s)
+      false
+    IrConstructor(tn, n, fn, l, t, s)
+      false
+    IrUnary(op, r, t, s)
+      false
+    IrBinary(op, l, r, t, s)
+      false
+    IrCall(c, a, t, s)
+      false
+    IrRecordBuild(b, tn, n, fn, v, l, t, s)
+      false
+    IrFieldAccess(tg, i, n, l, t, s)
+      false
+    IrIndex(sq, tg, i, t, s)
+      false
+    IrSlice(sq, tg, st, en, t, s)
+      false
+    IrConditional(c, cs, al, t, s)
+      false
+    IrBlockExpr(bd, t, s)
+      false
+
+host_b_expr(value: IrExpr, state: HostLowerState) -> HostExprResult
+  match value
+    IrNumber(number, value_type, value_span)
+      HostExprResult(IrNumber(number, host_rewrite_type(value_type), value_span), state)
+    IrFloat(text, value_type, value_span)
+      HostExprResult(IrFloat(text, host_rewrite_type(value_type), value_span), state)
+    IrBool(flag, value_type, value_span)
+      HostExprResult(IrBool(flag, host_rewrite_type(value_type), value_span), state)
+    IrString(text, value_type, value_span)
+      HostExprResult(IrString(text, host_rewrite_type(value_type), value_span), state)
+    IrName(name, value_type, value_span)
+      if name == "head"
+        match value_type
+          FunctionType(params, result)
+            n = host_u8_fixed_len(result)
+            if n >= 0
+              next_state = host_ensure_head_u8_fixed(n, state)
+              HostExprResult(IrName("@thea:head_fa_u8:" + number_text(n), host_rewrite_type(value_type), value_span), next_state)
+            else
+              HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          VariableType(id)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          NumberType()
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          FixedIntType(kind)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          FloatType()
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          F32Type()
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          SimdType(sk)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          BoolType()
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          StringType()
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          ListType(el)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          ArrayType(el)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          FixedArrayType(el, l)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          NominalType(tn)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+          AppliedNominalType(tn, args)
+            HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+      else
+        HostExprResult(IrName(name, host_rewrite_type(value_type), value_span), state)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      if not layout.enabled
+        match value_type
+          FunctionType(params, result)
+            if host_params_have_u8_fixed(params)
+              next_state = host_ensure_ctor_box(type_name, name, field_names, layout, value_type, state)
+              helper_name = "@thea:ctor_box:" + type_name + ":" + name + ":" + nominal_type_key(value_type, state.type_state)
+              HostExprResult(IrName(helper_name, host_rewrite_type(value_type), value_span), next_state)
+            else
+              HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          VariableType(id)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          NumberType()
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          FixedIntType(kind)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          FloatType()
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          F32Type()
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          SimdType(sk)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          BoolType()
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          StringType()
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          ListType(el)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          ArrayType(el)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          FixedArrayType(el, l)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          NominalType(tn)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+          AppliedNominalType(tn, args)
+            HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+      else
+        HostExprResult(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(value_type), value_span), state)
+    IrList(elements, value_type, value_span)
+      match value_type
+        FixedArrayType(element, length)
+          if element != FixedIntType(EXACT_U8)
+            els = host_b_exprs(elements, state, [])
+            raw_ctor = packed_array_ctor_for_element(element)
+            ctor_name = if raw_ctor != "" then raw_ctor else THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME
+            list_node = IrList(els.values, ListType(element), value_span)
+            call = IrCall(IrName(ctor_name, FunctionType([ListType(element)], ArrayType(element)), value_span), [list_node], ArrayType(element), value_span)
+            HostExprResult(call, els.state)
+          else
+            els = host_b_exprs(elements, state, [])
+            HostExprResult(IrList(els.values, value_type, value_span), els.state)
+        ListType(element)
+          n = host_u8_fixed_len(element)
+          if n >= 0
+            boxed = host_b_box_list_elements(elements, n, state, [])
+            HostExprResult(IrList(boxed.values, ListType(ArrayType(FixedIntType(EXACT_U8))), value_span), boxed.state)
+          else
+            els = host_b_exprs(elements, state, [])
+            HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        VariableType(id)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        NumberType()
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        FixedIntType(kind)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        FloatType()
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        F32Type()
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        SimdType(sk)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        BoolType()
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        StringType()
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        ArrayType(el)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        FunctionType(p, r)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        NominalType(tn)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+        AppliedNominalType(tn, args)
+          els = host_b_exprs(elements, state, [])
+          HostExprResult(IrList(els.values, host_rewrite_type(value_type), value_span), els.state)
+    IrUnary(op, right, value_type, value_span)
+      r = host_b_expr(right, state)
+      HostExprResult(IrUnary(op, r.value, host_rewrite_type(value_type), value_span), r.state)
+    IrBinary(op, left, right, value_type, value_span)
+      l = host_b_expr(left, state)
+      r = host_b_expr(right, l.state)
+      HostExprResult(IrBinary(op, l.value, r.value, host_rewrite_type(value_type), value_span), r.state)
+    IrCall(callee, args, value_type, value_span)
+      a = host_b_exprs(args, state, [])
+      if host_is_head_ir_name(callee) and host_u8_fixed_len(value_type) >= 0
+        n = host_u8_fixed_len(value_type)
+        arr_t = ArrayType(FixedIntType(EXACT_U8))
+        raw = IrCall(IrName("head", FunctionType([ListType(arr_t)], arr_t), value_span), a.values, arr_t, value_span)
+        host_unbox_u8_fixed(raw, n, a.state, value_span)
+      else
+        match callee
+          IrConstructor(type_name, name, field_names, layout, ctor_type, cspan)
+            if not layout.enabled
+              match ctor_type
+                FunctionType(params, result)
+                  boxed = host_b_box_ctor_args(a.values, params, a.state, [])
+                  new_ctor_type = FunctionType(host_rewrite_field_type_list(params), host_rewrite_type(result))
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, new_ctor_type, cspan), boxed.values, host_rewrite_type(value_type), value_span), boxed.state)
+                VariableType(id)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                NumberType()
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                FixedIntType(kind)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                FloatType()
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                F32Type()
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                SimdType(sk)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                BoolType()
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                StringType()
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                ListType(el)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                ArrayType(el)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                FixedArrayType(el, l)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                NominalType(tn)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+                AppliedNominalType(tn, targs)
+                  HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+            else
+              HostExprResult(IrCall(IrConstructor(type_name, name, field_names, layout, host_rewrite_type(ctor_type), cspan), a.values, host_rewrite_type(value_type), value_span), a.state)
+          IrNumber(n, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrFloat(tx, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrBool(f, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrString(tx, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrList(els, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrName(n, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrUnary(op, r, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrBinary(op, l, r, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrCall(ic, ia, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrRecordBuild(b, tn, n, fn, v, l, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrFieldAccess(tg, i, n, l, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrIndex(sq, tg, i, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrSlice(sq, tg, st, en, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrConditional(cd, cs, al, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+          IrBlockExpr(bd, t, s)
+            c = host_b_expr(callee, a.state)
+            HostExprResult(IrCall(c.value, a.values, host_rewrite_type(value_type), value_span), c.state)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      b = host_b_optional(base, state)
+      box_fields = not layout.enabled and type_name != "<closure>" and type_name != "<bound method>"
+      v = host_b_box_named(values, box_fields, b.state, [])
+      HostExprResult(IrRecordBuild(b.value, type_name, name, field_names, v.values, layout, host_rewrite_type(value_type), value_span), v.state)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      t = host_b_expr(target, state)
+      if not layout.enabled and host_u8_fixed_len(value_type) >= 0
+        n = host_u8_fixed_len(value_type)
+        raw = IrFieldAccess(t.value, index, name, layout, ArrayType(FixedIntType(EXACT_U8)), value_span)
+        host_unbox_u8_fixed(raw, n, t.state, value_span)
+      else
+        HostExprResult(IrFieldAccess(t.value, index, name, layout, host_rewrite_type(value_type), value_span), t.state)
+    IrIndex(sequence, target, index, value_type, value_span)
+      orig_target_type = ir_expr_type(target)
+      t = host_b_expr(target, state)
+      i = host_b_expr(index, t.state)
+      new_seq = if host_is_non_u8_fixed(orig_target_type) then IR_SEQUENCE_ARRAY else sequence
+      if sequence == IR_SEQUENCE_LIST and host_u8_fixed_len(value_type) >= 0
+        n = host_u8_fixed_len(value_type)
+        raw = IrIndex(IR_SEQUENCE_LIST, t.value, i.value, ArrayType(FixedIntType(EXACT_U8)), value_span)
+        host_unbox_u8_fixed(raw, n, i.state, value_span)
+      else
+        HostExprResult(IrIndex(new_seq, t.value, i.value, host_rewrite_type(value_type), value_span), i.state)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      t = host_b_expr(target, state)
+      st = host_b_optional(start, t.state)
+      en = host_b_optional(end, st.state)
+      HostExprResult(IrSlice(sequence, t.value, st.value, en.value, host_rewrite_type(value_type), value_span), en.state)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      c = host_b_expr(condition, state)
+      cs = host_b_expr(consequent, c.state)
+      al = host_b_expr(alternative, cs.state)
+      HostExprResult(IrConditional(c.value, cs.value, al.value, host_rewrite_type(value_type), value_span), al.state)
+    IrBlockExpr(body, value_type, value_span)
+      b = host_b_stmts(body, state, [])
+      HostExprResult(IrBlockExpr(b.values, host_rewrite_type(value_type), value_span), b.state)
+
+host_b_rewrite_fields(fields: List[IrField], reversed: List[IrField]) -> List[IrField]
+  if len(fields) == 0
+    reverse_ir_fields(reversed, [])
+  else
+    f = head(fields)
+    host_b_rewrite_fields(tail(fields), [IrField(f.name, host_rewrite_field_type(f.value_type), f.span)] + reversed)
+
+host_b_rewrite_variants(variants: List[IrVariant], reversed: List[IrVariant]) -> List[IrVariant]
+  if len(variants) == 0
+    reverse_ir_variants(reversed, [])
+  else
+    v = head(variants)
+    host_b_rewrite_variants(tail(variants), [IrVariant(v.type_name, v.name, host_b_rewrite_fields(v.fields, []), v.span)] + reversed)
+
+host_b_unbox_match_fields(fields: List[IrField], bindings: List[String], idx: Int, arm_span: Span, state: HostLowerState, rev_fields: List[IrField], rev_bindings: List[String], rev_prefix: List[IrStmt]) -> HostMatchUnboxResult
+  if len(fields) == 0
+    HostMatchUnboxResult(reverse_ir_fields(rev_fields, []), list_reverse(rev_bindings), reverse_ir_statements(rev_prefix, []), state)
+  else
+    f = head(fields)
+    b = if len(bindings) > 0 then head(bindings) else ""
+    rest_b = if len(bindings) > 0 then tail(bindings) else []
+    n = host_u8_fixed_len(f.value_type)
+    if n >= 0
+      u8_t = FixedIntType(EXACT_U8)
+      arr_t = ArrayType(u8_t)
+      raw_name = "@fa_unbox:" + b + ":" + number_text(idx)
+      unboxed = host_unbox_u8_fixed(IrName(raw_name, arr_t, arm_span), n, state, arm_span)
+      bind_stmt = IrBind(b, unboxed.value, FixedArrayType(u8_t, n), arm_span)
+      next_fields = [IrField(f.name, arr_t, f.span)] + rev_fields
+      next_bindings = [raw_name] + rev_bindings
+      next_prefix = if b != "" and b != "_" then [bind_stmt] + rev_prefix else rev_prefix
+      host_b_unbox_match_fields(tail(fields), rest_b, idx + 1, arm_span, unboxed.state, next_fields, next_bindings, next_prefix)
+    else
+      next_fields = [IrField(f.name, host_rewrite_field_type(f.value_type), f.span)] + rev_fields
+      next_bindings = [b] + rev_bindings
+      host_b_unbox_match_fields(tail(fields), rest_b, idx + 1, arm_span, state, next_fields, next_bindings, rev_prefix)
+
+host_b_arms(arms: List[IrMatchArm], state: HostLowerState, reversed: List[IrMatchArm]) -> HostArmListResult
+  if len(arms) == 0
+    HostArmListResult(reverse_ir_arms(reversed, []), state)
+  else
+    match head(arms)
+      IrMatchArm(variant, bindings, body, arm_span)
+        b = host_b_stmts(body, state, [])
+        unbox = host_b_unbox_match_fields(variant.fields, bindings, 0, arm_span, b.state, [], [], [])
+        new_variant = IrVariant(variant.type_name, variant.name, unbox.fields, variant.span)
+        arm = IrMatchArm(new_variant, unbox.bindings, unbox.prefix + b.values, arm_span)
+        host_b_arms(tail(arms), unbox.state, [arm] + reversed)
+
+host_b_stmt(value: IrStmt, state: HostLowerState) -> HostStmtResult
+  match value
+    IrBind(name, expression, value_type, value_span)
+      e = host_b_expr(expression, state)
+      HostStmtResult(IrBind(name, e.value, host_rewrite_type(value_type), value_span), e.state)
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      b = host_b_stmts(body, state, [])
+      HostStmtResult(IrFunction(name, params, b.values, host_rewrite_type(value_type), fn_no_alloc, value_span), b.state)
+    IrExprStmt(expression, value_type, value_span)
+      e = host_b_expr(expression, state)
+      HostStmtResult(IrExprStmt(e.value, host_rewrite_type(value_type), value_span), e.state)
+    IrIf(condition, body, alternative, value_type, value_span)
+      c = host_b_expr(condition, state)
+      b = host_b_stmts(body, c.state, [])
+      al = host_b_stmts(alternative, b.state, [])
+      HostStmtResult(IrIf(c.value, b.values, al.values, host_rewrite_type(value_type), value_span), al.state)
+    IrType(name, variants, layout, value_type, value_span)
+      if layout
+        HostStmtResult(value, state)
+      else
+        HostStmtResult(IrType(name, host_b_rewrite_variants(variants, []), false, host_rewrite_type(value_type), value_span), state)
+    IrMatch(target, arms, value_type, value_span)
+      t = host_b_expr(target, state)
+      a = host_b_arms(arms, t.state, [])
+      HostStmtResult(IrMatch(t.value, a.values, host_rewrite_type(value_type), value_span), a.state)
+    IrAssign(name, expression, value_type, value_span)
+      e = host_b_expr(expression, state)
+      HostStmtResult(IrAssign(name, e.value, host_rewrite_type(value_type), value_span), e.state)
+    IrWhile(condition, body, value_type, value_span)
+      c = host_b_expr(condition, state)
+      b = host_b_stmts(body, c.state, [])
+      HostStmtResult(IrWhile(c.value, b.values, host_rewrite_type(value_type), value_span), b.state)
+    IrReturn(expression, value_type, value_span)
+      e = host_b_expr(expression, state)
+      HostStmtResult(IrReturn(e.value, host_rewrite_type(value_type), value_span), e.state)
+    IrBreak(value_type, value_span)
+      HostStmtResult(IrBreak(host_rewrite_type(value_type), value_span), state)
+    IrContinue(value_type, value_span)
+      HostStmtResult(IrContinue(host_rewrite_type(value_type), value_span), state)
+
+host_b_stmts(values: List[IrStmt], state: HostLowerState, reversed: List[IrStmt]) -> HostStmtListResult
+  if len(values) == 0
+    HostStmtListResult(reverse_ir_statements(reversed, []), state)
+  else
+    first = host_b_stmt(head(values), state)
+    host_b_stmts(tail(values), first.state, [first.value] + reversed)
+
+lower_host_structural_ops(program: IrProgram) -> IrProgram
+  match program
+    IrProgram(statements, type_state)
+      table = host_build_type_table(statements)
+      init_a = HostLowerState(table, EmptySymbolMap(), [], type_state)
+      phase_a = host_a_stmts(statements, init_a, [])
+      after_a = reverse_ir_statements(phase_a.state.helpers_rev, []) + phase_a.values
+      if not host_stmts_need_b(after_a)
+        IrProgram(after_a, type_state)
+      else
+        init_b = HostLowerState(table, EmptySymbolMap(), [], type_state)
+        phase_b = host_b_stmts(after_a, init_b, [])
+        after_b = reverse_ir_statements(phase_b.state.helpers_rev, []) + phase_b.values
+        IrProgram(after_b, type_state)

@@ -1,0 +1,411 @@
+// Run directly with: thea run tests/stdlib/core_stdlib_test.th
+import option
+import io
+import format
+import bits
+import bigint
+import json
+from collections.sets import HashSet, hash_set
+import tasks
+import numerics.autodiff as ad
+from numerics.tensor import tensor
+import strings
+import os
+import time
+import random
+import encoding
+import crypto
+import uuid
+import url
+import http
+import http_router as wire
+import path
+import windows_path as win
+import numthea as np
+from memory import scalar_buffer as scratch
+from collections import deque
+from testing import assert_eq, assert_contains, assert_near, bench_ns, check_cases
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(v)
+      v
+    Err(e)
+      abort(e)
+
+reject[T](result: Result[T, String]) -> Unit
+  if option.result_is_ok(result)
+    abort("expected an error")
+  unit
+
+some[T](value: Optional[T]) -> T = option.optional_expect(value, "expected Some")
+
+clock_checks() -> Unit
+  lo = -9223372036854775807 - 1
+  hi = 9223372036854775807
+  assert_eq(time.format_iso8601_utc(lo), "1677-09-21T00:12:43.145224192Z")
+  assert_eq(time.format_iso8601_utc(hi), "2262-04-11T23:47:16.854775807Z")
+  assert_eq(time.format_iso8601_utc(-1), "1969-12-31T23:59:59.999999999Z")
+  assert_eq(time.format_iso8601_utc(123000000), "1970-01-01T00:00:00.123Z")
+  assert_eq(some(time.parse_rfc3339("1970-01-01t05:30:00+05:30")), 0)
+  assert_eq(some(time.parse_rfc3339("1969-12-31T16:00:00-08:00")), 0)
+  assert_eq(some(time.parse_rfc3339("1970-01-01T00:00:00.1z")), 100000000)
+  assert_eq(some(time.parse_iso8601_utc("1970-01-01 00:00:00Z")), 0)
+  assert_eq(some(time.parse_rfc3339("1677-09-20T00:13:43.145224192-23:59")), lo)
+  assert_eq(option.optional_is_some(time.parse_rfc3339("1677-09-20T00:13:43.145224191-23:59")), false)
+  assert_eq(some(time.parse_rfc3339("2262-04-12T23:46:16.854775807+23:59")), hi)
+  assert_eq(option.optional_is_some(time.parse_rfc3339("2262-04-12T23:46:16.854775808+23:59")), false)
+  assert_eq(option.optional_is_some(time.parse_rfc3339("2100-02-29T00:00:00Z")), false)
+  assert_eq(option.optional_is_some(time.parse_rfc3339("2000-02-29T00:00:00Z")), true)
+  time.Duration(lo).sleep()
+  assert_eq(time.Duration(lo).as_ms(), lo / 1000000)
+  for t in [lo, lo + 1, -1000000001, -999999999, -1, 0, 1, 1000000001, hi - 1, hi]
+    assert_eq(some(time.parse_iso8601_utc(time.format_iso8601_utc(t))), t)
+  for bad in ["", "1677-09-21T00:12:43.145224191Z", "2262-04-11T23:47:16.854775808Z", "9999-01-01T00:00:00Z", "1900-02-29T00:00:00Z", "2000-02-30T00:00:00Z", "2024-02-29T23:59:60Z", "2000-02-29T00:00:00.Z", "2000-02-29T00:00:00.0000000001Z", "2024-05-01T00:00:00+24:00", "2024-05-01T00:00:00+01:60", "2024-05-01T00:00:00+0000", "2024-05-01T00:00:00.0", "2024-05-01 00:00:00Z", "2024-05-01T00:00:00Zx"]
+    assert_eq(option.optional_is_some(time.parse_rfc3339(bad)), false, bad)
+  assert_eq(some(time.seconds(-2)).as_ms(), -2000)
+  assert_eq(some(time.milliseconds(17)).as_us(), 17000)
+  assert_near(some(time.microseconds(250000)).as_seconds(), 0.25, 0.0)
+  assert_eq(option.optional_is_some(time.seconds(9223372037)), false)
+  assert_eq(option.optional_is_some(time.milliseconds(lo)), false)
+  assert_eq(option.optional_is_some(time.microseconds(hi)), false)
+  assert_eq(time.now_unix_ns() > 0 and time.now_unix_ms() > 0 and time.now_unix_s() > 0, true)
+  start = time.monotonic_ms()
+  mut sw = time.stopwatch()
+  time.Duration(1).sleep()
+  time.sleep_ms(1)
+  elapsed = sw.restart()
+  assert_eq(elapsed.ns >= 1000000, true)
+  assert_eq(sw.elapsed().ns >= 0, true)
+  assert_eq(time.monotonic_us() / 1000 >= start, true)
+
+codec_checks() -> Unit
+  assert_eq(encoding.base64_encode("foobar"), "Zm9vYmFy")
+  assert_eq(encoding.base64url_encode(byte_text(251) + byte_text(255), true), "-_8=")
+  assert_eq(must(encoding.hex_decode("00Af")), byte_text(0) + byte_text(175))
+  for bad in ["1", "GG", "1 ", "٠١"]
+    reject(encoding.hex_decode(bad))
+  for bad in ["Zh==", "Zm9=", "Zg==Zg==", "AA=A", "AA==\n", "AA", "++-_", "=AAA", "===="]
+    reject(encoding.base64_decode(bad))
+    reject(os.base64_decode(bad))
+  for bad in ["Zh", "Zh==", "Zm9", "Zm9=", "A===", "Zg=", "AA=A", "AA==AA", "AA+/", "A", "AA\n"]
+    reject(encoding.base64url_decode(bad))
+  assert_eq(must(encoding.percent_decode("a+b%2Bc")), "a+b+c")
+  assert_eq(must(encoding.percent_decode_query("a+b%2Bc")), "a b+c")
+  assert_eq(encoding.percent_encode("/?# ~=+"), "%2F%3F%23%20~%3D%2B")
+  for bad in ["%", "x%0", "%0g", "%%20"]
+    reject(encoding.percent_decode(bad))
+  assert_eq(os.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  assert_eq(os.hmac_sha256(key = "key", message = "The quick brown fox jumps over the lazy dog"), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+  assert_eq(len(os.sha256_bytes("abc")), 32)
+  assert_eq(os.constant_time_eq("abc", "abc"), true)
+  assert_eq(crypto.ct_eq("abc", "abd"), false)
+  assert_eq(os.constant_time_eq("a", "a" + byte_text(0)), false)
+
+rng_checks() -> Unit
+  assert_eq(i64_bits(random.seed(0).next_u64().value), -7355399402456485196)
+  rng = random.seed(-17)
+  assert_eq(rng.next_int(-7, -6).value, -7)
+  assert_eq(random.random_int(-3, -2), -3)
+  assert_eq(len(random.random_bytes(0)), 0)
+  assert_eq(len(random.random_bytes(37)), 37)
+  assert_eq(random.from_entropy().next_float().value < 1.0, true)
+  assert_near(random.normal(rng, -5.0, 0.0).value, -5.0, 0.0)
+  // Force u1 == 0.0 (s1 == 0 => next_u64() == 0): Box-Muller must stay finite.
+  z_draw = random.normal(os.Rng(U64(1), U64(0), U64(0), U64(0)), 0.0, 1.0)
+  assert_eq(z_draw.value - z_draw.value == 0.0, true)
+  assert_eq(random.normal(rng).rng == rng.next_float().rng.next_float().rng, true)
+  source = ["a", "b", "c", "d", "e"]
+  shuffled = random.shuffle(rng, source)
+  assert_eq(random.shuffle(rng, source).value == shuffled.value, true)
+  assert_eq(must(random.sample(rng, source, 3)).value == shuffled.value[:3], true)
+  assert_eq(must(random.sample(rng, source, 0)).rng == rng, true)
+  assert_eq(random.shuffle(rng, source[:0]).rng == rng, true)
+  assert_eq(random.shuffle(rng, [1]).rng == rng, true)
+  reject(random.sample(rng, source, -1))
+  reject(random.sample(rng, source, 6))
+  assert_eq(source == ["a", "b", "c", "d", "e"], true)
+  for x in source
+    assert_eq(strings.count(strings.join(shuffled.value, ""), x), 1)
+  mut state = rng
+  mut sum = 0.0
+  mut squares = 0.0
+  for i in 0..4096
+    step = random.normal(state)
+    state = step.rng
+    sum += step.value
+    squares += step.value * step.value
+  assert_near(sum / 4096.0, 0.0, 0.07)
+  assert_near(squares / 4096.0, 1.0, 0.1)
+  mut last = ""
+  for i in 0..128
+    a = uuid.uuid_v4_obj()
+    b = uuid.uuid_v7_obj()
+    assert_eq(a.version(), 4)
+    assert_eq(b.version(), 7)
+    assert_eq(a.variant(), 1)
+    assert_eq(b.variant(), 1)
+    assert_eq(must(uuid.uuid_parse(a.to_string())).to_string(), a.to_string())
+    assert_eq(b.to_string() > last, true)
+    last = b.to_string()
+  reject(uuid.uuid_parse("00000000-0000-0000-0000-00000000000z"))
+  unit
+
+path_checks() -> Unit
+  assert_eq(path.normalize("//a/../b//./c"), "//b/c")
+  assert_eq(path.normalize("../../a/.."), "../..")
+  assert_eq(option.optional_is_some(path.relative_to("/a/bad", "/a/b")), false)
+  assert_eq(must(win.normalize("C:/a/../../b")), "C:\\b")
+  assert_eq(must(win.normalize("C:../d")), "C:..\\d")
+  assert_eq(must(win.join("C:/a", "D:b")), "D:b")
+  assert_eq(must(win.join("C:/a", "c:b")), "c:\\a\\b")
+  assert_eq(must(win.join("C:/a", "/b")), "C:\\b")
+  assert_eq(must(win.join("//host/share/a", "/b")), "\\\\host\\share\\b")
+  assert_eq(must(win.join("//" + byte_text(255) + "/share/a", "c:b")), "c:b")
+  assert_eq(must(win.normalize("//host/share/f/../../../q")), "\\\\host\\share\\q")
+  assert_eq(must(win.parent("//host/share/code")), "\\\\host\\share\\")
+  assert_eq(must(win.name("Q:src/a.th")), "a.th")
+  assert_eq(win.is_absolute("D:src"), false)
+  assert_eq(win.is_absolute("/src"), false)
+  assert_eq(win.is_absolute("D:/src"), true)
+  for bad in ["//?/C:/xyz", "//./dev", "//host", "//host/", "2:/bad", "a" + byte_text(0)]
+    reject(win.normalize(bad))
+  unit
+
+http_checks() -> Unit
+  u = must(url.parse("HtTpS://[2001:DB8::1]:8443?q=1#fragment"))
+  assert_eq(u.origin(), "https://[2001:db8::1]:8443")
+  assert_eq(u.target, "/?q=1")
+  assert_eq(u.fragment, "fragment")
+  assert_eq(must(url.parse("http://[::ffff:192.0.2.1]")).authority(), "[::ffff:192.0.2.1]")
+  assert_eq(must(url.parse("http://A.Example:80#x")).target, "/")
+  assert_eq(must(url.parse("http://a:65535/a%2Fb?x=1+2")).target, "/a%2Fb?x=1+2")
+  for bad in ["http://", "file://x", "http:///x", "http://a:", "http://a:0", "http://a:-1", "http://a:65536", "http://a:999999999999999999999999", "http://user@host", "http://[::1", "http://[::1]junk", "http://[::1::2]", "http://[a:b]", "http://[1:2:3:4:5:6:7:8::]", "http://[::ffff:300.1.1.1]", "http://x%20y", "http://a/invalid%", "http://x/ a", "http://x/a\r\nX:1", "http://a/" + byte_text(0)]
+    reject(url.parse(bad))
+  reject(url.parse("htt" + byte_text(255) + "://x"))
+  assert_eq(must(http.url_decode("a+%2B")), "a +")
+  assert_eq(must(http.url_decode("a+%2B", false)), "a++")
+  assert_eq(http.url_encode("a +"), "a%20%2B")
+  reject(http.encode_request("GET", "http://x", [http.HttpHeader(byte_text(255), "v")]))
+  reject(http.request_plain("GET", "https://localhost"))
+  reject(http.request_plain("GET", "http://localhost", timeout_ms = 0))
+  reject(http.request_plain("GET", "http://localhost", max_bytes = -1))
+  reject(http.encode_request("BAD METHOD", "http://x/"))
+  for h in [http.HttpHeader("A", "x\r\ny"), http.HttpHeader("Bad Name", "v"), http.HttpHeader("Content-Length", "42"), http.HttpHeader("Transfer-Encoding", "chunked")]
+    reject(http.encode_request("POST", "http://x/", [h], "body"))
+  raw = must(http.encode_request("POST", "http://[::1]:8080?q=ok#local", [], "a" + byte_text(0)))
+  parsed = must(wire.parse_request(raw))
+  assert_eq(parsed.target, "/?q=ok")
+  assert_eq(some(parsed.header("host")), "[::1]:8080")
+  assert_eq(some(parsed.header("content-length")), "2")
+  assert_eq(parsed.consumed_bytes, len(raw))
+  prefix = "HTTP/1.1 200 OK\r\n"
+  framed = prefix + "Content-Length: 4\r\n\r\n"
+  reject(http.decode_reply(framed + "bad"))
+  assert_eq(must(http.decode_reply(framed, "HEAD")).body, "")
+  assert_eq(must(http.decode_reply("HTTP/1.1 304 Not Modified\r\nContent-Length: 100000000\r\n\r\n")).body, "")
+  reject(http.decode_reply("HTTP/1.1 101 Switching Protocols\r\n\r\n"))
+  assert_eq(must(http.decode_reply(framed + "good")).body, "good")
+  chunks = prefix + "Transfer-Encoding: chunked\r\n\r\n"
+  assert_eq(must(http.decode_reply(chunks + "2\r\nhi\r\n0\r\n\r\n")).body, "hi")
+  reject(http.decode_reply(chunks + "2\r\nhi\r\n0\r\n"))
+  reject(http.decode_reply(prefix + "Content-Length: 1\r\nContent-Length: 1\r\n\r\nx"))
+  limits = wire.HttpLimits(8192, 8, 9223372036854775807, 3, 3)
+  reject(wire.parse_response(prefix + "\r\nlong", limits))
+  reject(wire.parse_response(prefix + "\r\n", limits.with(max_header_bytes = -1)))
+  reject(wire.parse_response(chunks + "7fffffffffffffff\r\n", limits.with(max_body_bytes = 9223372036854775807)))
+  assert_eq(must(wire.parse_response(prefix + "\r\n123", limits)).body, "123")
+  cursor = array_filled(1, 0)
+  packet = framed + "good"
+  read(n: Int) -> Result[String, String]
+    at = cursor[0]
+    if at == len(packet)
+      return Ok("")
+    array_write(cursor, 0, at + 1)
+    Ok(packet[at:at + 1])
+  assert_eq(must(http.read_reply(read, "GET", len(packet))).body, "good")
+  array_write(cursor, 0, 0)
+  reject(http.read_reply(read, "GET", len(packet) - 1))
+  reject(http.read_reply(|n| Err("transport closed"), "GET", 10))
+  // Framed replies must complete without waiting for EOF (no keep-alive hang).
+  assert_no_eof(wire_text: String, method: String, want_status: Int, want_body: String) -> Unit
+    pos = array_filled(1, 0)
+    step(n: Int) -> Result[String, String]
+      at = pos[0]
+      if at >= len(wire_text)
+        return Err("read past framed reply")
+      array_write(pos, 0, at + 1)
+      Ok(wire_text[at:at + 1])
+    rep = must(http.read_reply(step, method, len(wire_text)))
+    assert_eq(rep.status, want_status)
+    assert_eq(rep.body, want_body)
+  assert_no_eof(framed + "good", "GET", 200, "good")
+  assert_no_eof(prefix + "Content-Length: 99999\r\n\r\n", "HEAD", 200, "")
+  assert_no_eof("HTTP/1.1 204 No Content\r\n\r\n", "GET", 204, "")
+  assert_no_eof("HTTP/1.1 304 Not Modified\r\nContent-Length: 88888\r\n\r\n", "GET", 304, "")
+  assert_no_eof(chunks + "5;ext=1\r\nhello\r\n0\r\nX-Tr: ok\r\n\r\n", "GET", 200, "hello")
+  // Non-UTF-8 header names must not collide via Unicode replacement folding.
+  assert_eq(option.optional_is_some(http.header_get([http.HttpHeader(byte_text(255), "v")], byte_text(254))), false)
+
+deque_checks() -> Unit
+  empty = deque.deque([1][:0])
+  assert_eq(option.optional_is_some(empty.pop_back()), false)
+  assert_eq(option.optional_is_some(empty.peek_front()), false)
+  mut q = empty
+  for i in 0..512
+    q = q.push_back(i)
+  saved = q
+  for i in 0..256
+    assert_eq(some(q.peek_front()), i)
+    assert_eq(some(q.peek_back()), 511 - i)
+    a = some(q.pop_front())
+    b = some(a.rest.pop_back())
+    assert_eq(a.value, i)
+    assert_eq(b.value, 511 - i)
+    q = b.rest
+  assert_eq(q.is_empty(), true)
+  assert_eq(saved.length(), 512)
+  assert_eq(saved.values() == (0..512), true)
+  assert_eq(saved.reverse().reverse().values() == saved.values(), true)
+  for i in 0..513
+    q = q.push_front(i)
+  for i in 0..513
+    popped = some(q.pop_back())
+    assert_eq(popped.value, i)
+    q = popped.rest
+  assert_eq(q.is_empty(), true)
+  assert_eq(deque.deque(["a"]).push_front("b").values() == ["b", "a"], true)
+  // Persistent branching from the same deque version twice.
+  root_q = deque.deque([1, 2, 3])
+  branch_a = root_q.push_front(0).push_back(4)
+  branch_b = root_q.push_front(9).push_back(8)
+  assert_eq(root_q.values() == [1, 2, 3], true)
+  assert_eq(branch_a.values() == [0, 1, 2, 3, 4], true)
+  assert_eq(branch_b.values() == [9, 1, 2, 3, 8], true)
+
+recover(message: String) -> Result[Int, Int] = Ok(len(message))
+fail_recover(message: String) -> Result[Int, Int] = abort(message)
+case_ok(i: Int) -> Bool = some(time.parse_iso8601_utc(time.format_iso8601_utc(i - 100))) == i - 100
+
+helper_checks() -> Unit
+  empty: Optional[Int] = None()
+  missing = option.optional_ok_or(empty, "bad")
+  found = option.optional_ok_or(Some(17), "bad")
+  assert_eq(option.result_is_ok(missing), false)
+  assert_eq(option.result_or(option.result_or_else(missing, recover), -1), 3)
+  assert_eq(option.result_or(option.result_or_else(found, fail_recover), -1), 17)
+  assert_contains("héllo", "é")
+  assert_near(1.5, 1.0, 0.5)
+  check_cases(201, case_ok)
+  calls = array_filled(1, 0)
+  work(i: Int) -> Int
+    array_write(calls, 0, calls[0] + 1)
+    i * i
+  stats = bench_ns(10, work, 3)
+  assert_eq(calls[0], 13)
+  assert_eq(stats.iterations, 10)
+  assert_eq(stats.checksum, 290)
+  assert_eq(stats.total_ns >= 0 and stats.ns_per_iteration() >= 0.0, true)
+
+numeric_checks() -> Unit
+  snapshot(buf: scratch.Buffer[Int]) -> List[Int]
+    buf.set(1, 7)
+    old = buf.snapshot()
+    buf.fill(3)
+    assert_eq(buf.at(1), 3)
+    old
+  assert_eq(scratch.with_ints(3, -1, snapshot) == [-1, 7, -1], true)
+  m = np.from_2d([[3.0, 1.0], [1.0, 2.0]])
+  b = np.from_1d([9.0, 8.0])
+  x = must(np.solve(m, b))
+  assert_near(x.at1(0), 2.0, 1e-10)
+  assert_near(x.at1(1), 3.0, 1e-10)
+  reject(np.solve(np.from_2d([[1.0, 1.0], [1.0, 1.0]]), b))
+  signal = np.from_1d([1.0, -2.0, 4.0, 8.0, -1.0])
+  assert_eq(np.all_close(np.irfft(np.rfft(signal), 5), signal, 1e-10, 1e-10), true)
+  assert_eq(np.all_close(must(np.decode_npy_bytes(np.encode_npy_bytes(m))), m, 0.0, 0.0), true)
+  reject(np.decode_npy_bytes("not-npy"))
+  assert_near(np.polyval(np.from_1d([2.0, -1.0]), signal).at1(1), -5.0, 0.0)
+  assert_eq(np.histogram(np.from_1d([0.0, 0.2, 0.7, 1.0]), 2).counts[1], 2)
+  df = must(np.from_csv("id,name,score\n1,one,3.5\n2,two,4.5\n"))
+  assert_eq(df.nrows(), 2)
+  assert_eq(df.ncols(), 3)
+  lo = -9223372036854775807 - 1
+  batch = np.randint(np.seed(-1), lo, 1, 32)
+  mut state = random.seed(-1)
+  for i in 0..32
+    draw = state.next_int(lo, 1)
+    assert_eq(batch.value[i], draw.value)
+    state = draw.rng
+  assert_eq(batch.rng.next_u64().value == state.next_u64().value, true)
+  assert_eq(np.seed(-1).next_int(lo, 1).value, batch.value[0])
+  assert_eq(len(np.permutation(np.seed(4), 7).value), 7)
+
+execution_checks() -> Unit
+  factor = 7
+  squares = tasks.parallel_map([1, 3, 2], 4, |n: Int| n * n + factor)
+  assert_eq(squares == [8, 16, 11], true)
+  assert_eq(len(tasks.parallel_map([], 0, |n: Int| n + 1)), 0)
+  assert_eq(tasks.parallel_map(["a", "b"], 2, |s: String| s + "!") == ["a!", "b!"], true)
+  // A transposed upstream, a repeated edge and an unrelated variable.
+  input = tensor([1.0, 2.0, 3.0, 4.0], [2, 2])
+  x = ad.tape().variable(input)
+  unused = x.tape.variable(input)
+  c = unused.tape.constant(input)
+  xx = c.tape.mul(x.id, x.id)
+  y = xx.tape.add(xx.id, c.id)
+  g = y.tape.backward_from(y.id, input.transpose(0, 1))
+  assert_near(g.get(x.id).at([0, 1]), 12.0, 0.0)
+  assert_near(g.get(x.id).at([1, 1]), 32.0, 0.0)
+  assert_near(g.get(c.id).at([0, 0]), 0.0, 0.0)
+  assert_near(g.get(unused.id).at([0, 1]), 0.0, 0.0)
+  loss = y.tape.mean(y.id)
+  assert_near(loss.tape.backward(loss.id).get(x.id).at([1, 0]), 1.5, 0.0)
+
+system_checks() -> Unit
+  bad = byte_text(0) + "test"
+  assert_eq(io.exists(bad), false)
+  reject(io.stat(bad))
+  reject(io.list_dir(bad))
+  reject(io.open_read(bad))
+  reject(io.mkdir(bad))
+  reject(io.mkdir_all(bad))
+  reject(io.remove(bad))
+  reject(io.remove_all(bad))
+  reject(io.rename(bad, bad))
+  assert_eq(len(io.temp_dir()) > 0 and len(must(io.cwd())) > 0, true)
+  assert_eq(option.optional_is_some(os.getenv(bad)), false)
+  reject(os.setenv(bad, "test"))
+  reject(os.setenv("THEA_TEST_BAD", bad))
+  reject(os.unsetenv(bad))
+  reject(os.dlopen(bad))
+  reject(os.dlsym(os.DynamicLibrary(U64(0)), bad))
+  lo = -9223372036854775807 - 1
+  assert_eq(bits.popcount(-1), 64)
+  assert_eq(bits.set_bit(0, 63), lo)
+  assert_eq(bits.replace_bits(lo, 0, 64, 0), 0)
+  assert_eq(format.decimal(lo, 4), "-922337203685477.5808")
+  big = bigint.bigint_from_int(lo)
+  assert_eq((big * big).to_string(), "85070591730234615865843651857942052864")
+  reject(bigint.bigint_parse("1.0"))
+  assert_eq(strings.is_valid_utf8(byte_text(192) + byte_text(128)), false)
+  assert_eq(strings.is_valid_utf8("θé"), true)
+  assert_eq(option.result_is_ok(json.parse("[1,]")), false)
+  assert_eq(option.result_is_ok(json.parse("[1,false,{}]")), true)
+  e: HashSet[String] = hash_set()
+  ab = e.add("a").add("b").add("a")
+  assert_eq(ab.remove("a").contains("a"), false)
+  assert_eq(ab.len(), 2)
+  assert_eq(e.len(), 0)
+
+clock_checks()
+codec_checks()
+rng_checks()
+path_checks()
+http_checks()
+deque_checks()
+helper_checks()
+numeric_checks()
+execution_checks()
+system_checks()
+print("CORE_STDLIB_OK suites=10")

@@ -1,0 +1,126 @@
+import stdlib
+from queue import queue
+from heap import heap
+from option import map as legacy_map
+from option import Optional, Some, None, Ok, Err, Result, optional_or, optional_map, optional_is_some, optional_and_then, optional_expect, result_map, result_map_error, result_and_then, result_or, result_expect
+from lists import stable_sort_by, map_values, filter, fold_left, find, any_match, all_match, take, drop
+from strings import split, trim
+less(left: Int, right: Int) -> Bool = left < right
+reverse_less(left: Int, right: Int) -> Bool = left > right
+class Pair
+  key: Int
+  serial: Int
+
+pair_less(a: Pair, b: Pair) -> Bool = a.key < b.key
+pair_serial(value: Pair) -> Int = value.serial
+positive(value: Int) -> Bool = value > 0
+sum_values(left: Int, right: Int) -> Int = left + right
+as_text(value: Int) -> String = number_text(value)
+join_text(prefix: String, value: String) -> String = prefix + value + ":"
+safe_positive(value: Int) -> Bool
+  if value == 7 then abort("predicate evaluated past decisive element") else value > 0
+increment(value: Int) -> Int = value + 1
+success() -> Result[Int, String] = Ok(9)
+no_value() -> Optional[Int] = None()
+failure() -> Result[Int, String] = Err("bad")
+explode(value: Int) -> Int = abort("unexpected callback evaluation")
+text_size(value: String) -> Int = len(value)
+as_error(value: Int) -> Result[Int, String] = Err("blocked")
+positive_optional(value: Int) -> Optional[Int]
+  if value > 0 then Some(value * 2) else None()
+
+helpers() -> Int
+  pairs = [Pair(2, 0), Pair(1, 1), Pair(2, 2), Pair(0, 3), Pair(1, 4), Pair(2, 5)]
+  print(map_values(stable_sort_by(pairs, pair_less), pair_serial))
+  print(filter([-3, 1, -1, 2, 0, 3], positive))
+  print(fold_left([1, 2, 3, 4], 0, sum_values))
+  print(optional_or(find([0, 1, 7], safe_positive), -1))
+  print(any_match([1, 7], safe_positive))
+  print(all_match([0, 7], safe_positive))
+  print(take([1, 2, 3], 10))
+  print(drop([1, 2, 3], 2))
+  print(optional_or(optional_map(Some(6), increment), -1))
+  print(result_or(result_map(success(), increment), -1))
+  print(fold_left(map_values([1, 2, 3], as_text), "", join_text))
+  print(optional_or(optional_map(no_value(), explode), 88))
+  print(result_or(result_map(failure(), explode), 99))
+  match result_map_error(failure(), text_size)
+    Err(error)
+      print(error)
+    Ok(value)
+      abort("error mapping changed Result branch")
+  print(optional_or(optional_and_then(Some(-1), positive_optional), -10))
+  print(optional_expect(Some(12), "missing Optional"))
+  print(result_expect(success(), "missing Result"))
+  print(result_or(result_and_then(success(), as_error), -22))
+  print(legacy_map([1, 2], increment))
+  print(fold_left(legacy_map([1, 2, 3], as_text), "", join_text))
+  print(optional_is_some(heap([], less).pop()))
+  match queue([1]).pop()
+    Some(item)
+      print(optional_is_some(item.rest.pop()))
+    None()
+      abort("Queue singleton pop failed")
+  0
+
+sequences(path: String) -> Int
+  mut values = []
+  for word in split(trim(read_file(path)), " ")
+    values = [parse_number(word)] + values
+  ordered = list_reverse(values)
+  mut fifo = queue(ordered[:0])
+  for value in ordered
+    fifo = fifo.push(value)
+  mut priority = heap(ordered, less)
+  old_queue = fifo
+  old_heap = priority
+  mut queue_values = []
+  mut heap_values = []
+  while not fifo.is_empty()
+    match fifo.pop()
+      Some(item)
+        queue_values = [item.value] + queue_values
+        fifo = item.rest
+        ()
+      None()
+        abort("nonempty Queue returned None")
+  while not priority.is_empty()
+    if not priority.valid()
+      abort("invalid leftist Heap")
+    match priority.pop()
+      Some(item)
+        heap_values = [item.value] + heap_values
+        priority = item.rest
+        ()
+      None()
+        abort("nonempty Heap returned None")
+  print(list_reverse(queue_values))
+  print(list_reverse(heap_values))
+  print(old_queue.length())
+  print(old_heap.length())
+  print(old_heap.valid())
+  print(old_queue.push(999).values())
+  merged = old_heap.merge(heap([-999, 999], less))
+  print(merged.length())
+  print(optional_or(merged.peek(), 0))
+  print(merged.valid())
+  0
+
+
+main(args: List[String]) -> Int
+  if len(args) == 1 and args[0] == "helpers"
+    helpers()
+  elif len(args) == 2 and args[0] == "sequences"
+    sequences(args[1])
+  elif len(args) == 1 and args[0] == "incompatible-heap"
+    print(heap([1], less).merge(heap([2], reverse_less)).length())
+    0
+  elif len(args) == 1 and args[0] == "negative-take"
+    print(take([1], -1))
+    0
+  elif len(args) == 1 and args[0] == "negative-drop"
+    print(drop([1], -1))
+    0
+  else
+    abort("sequence fixture arguments")
+main(arguments())

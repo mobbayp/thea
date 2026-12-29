@@ -1,0 +1,814 @@
+from thea.compiler.ir.optimizer import *
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME, THEA_U8_ARRAY_FILLED_RUNTIME, THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME, THEA_SCALAR_ARRAY_FILLED_RUNTIME, thea_packed_array_runtime_name
+from thea.language.source_location import Span
+
+FLOW_NUMBER = 0
+FLOW_STRING = 1
+FLOW_LIST = 2
+FLOW_NAME = 3
+FLOW_CONSTRUCTOR = 4
+FLOW_UNARY = 5
+FLOW_BINARY = 6
+FLOW_CALL = 7
+FLOW_INDEX = 8
+FLOW_SLICE = 9
+FLOW_PHI = 10
+FLOW_TYPE = 11
+FLOW_FUNCTION = 12
+FLOW_FIELD = 13
+FLOW_RECORD = 14
+FLOW_FLOAT = 15
+FLOW_BOOL = 16
+FLOW_PARAMETER = 17
+
+FLOW_OWN_INLINE = 0
+FLOW_OWN_UNIQUE = 1
+FLOW_OWN_SHARED = 2
+FLOW_OWN_BORROWED = 3
+FLOW_OWN_IMMORTAL = 4
+FLOW_OWN_OWNED = 5
+
+FLOW_EFFECT_PURE = 0
+FLOW_EFFECT_READ = 1
+FLOW_EFFECT_WRITE = 2
+FLOW_EFFECT_ABORT = 3
+FLOW_EFFECT_UNKNOWN = 4
+
+FLOW_SHAPE_SCALAR = 0
+FLOW_SHAPE_STRING = 1
+FLOW_SHAPE_LIST = 2
+FLOW_SHAPE_FUNCTION = 3
+FLOW_SHAPE_NOMINAL = 4
+FLOW_SHAPE_UNKNOWN = 5
+FLOW_SHAPE_ARRAY = 6
+FLOW_SHAPE_FIXED_ARRAY = 7
+
+FLOW_SERIAL = 0
+FLOW_PARALLEL = 1
+
+class FlowValue
+  id: Int
+  op: Int
+  inputs: List[Int]
+  value_type: TypeNode
+  ownership: Int
+  effect: Int
+  shape: Int
+  parallel: Int
+  span: Span
+
+class FlowState
+  next_id: Int
+  values: List[FlowValue]
+  bindings: List[FlowBinding]
+
+class FlowBinding
+  name: String
+  id: Int
+
+class FlowLifetime
+  id: Int
+  ownership: Int
+  uses: Int
+  last_use: Int
+
+// One heap-shaped SSA result crossing one user-function return boundary.
+// These are analysis facts only: native reclamation does not consume them yet.
+class FlowEscape
+  function_id: Int
+  result_id: Int
+  ownership: Int
+  shape: Int
+  leaf: Bool
+
+class FlowUsage
+  uses: Int
+  last_use: Int
+
+type FlowExprResult
+  FlowExpr(id: Int, state: FlowState)
+
+type FlowExprListResult
+  FlowExprList(ids: List[Int], state: FlowState)
+
+type FlowStmtResult
+  FlowStmt(id: Int, state: FlowState)
+
+class FlowProgram
+  source: IrProgram
+  values: List[FlowValue]
+  lifetimes: List[FlowLifetime]
+  escapes: List[FlowEscape]
+  pure_values: Int
+  effectful_values: Int
+  parallel_values: Int
+  unique_values: Int
+
+empty_flow_state() = FlowState(0, [], [])
+
+flow_next_id(state)
+  match state
+    FlowState(next_id, values, bindings)
+      next_id
+
+flow_values(state)
+  match state
+    FlowState(next_id, values, bindings)
+      values
+
+flow_bindings(state)
+  match state
+    FlowState(next_id, values, bindings)
+      bindings
+
+flow_state_with_bindings(state, bindings)
+  match state
+    FlowState(next_id, values, old_bindings)
+      FlowState(next_id, values, bindings)
+
+flow_bind(state, name, id)
+  match state
+    FlowState(next_id, values, bindings)
+      FlowState(next_id, values, [FlowBinding(name, id)] + bindings)
+
+flow_binding_id(bindings, name)
+  if len(bindings) == 0
+    -1
+  else
+    match head(bindings)
+      FlowBinding(bound_name, id)
+        if bound_name == name
+          id
+        else
+          flow_binding_id(tail(bindings), name)
+
+flow_shape(value_type)
+  match value_type
+    VariableType(id)
+      FLOW_SHAPE_UNKNOWN
+    NumberType()
+      FLOW_SHAPE_SCALAR
+    FixedIntType(kind)
+      FLOW_SHAPE_SCALAR
+    FloatType()
+      FLOW_SHAPE_SCALAR
+    F32Type()
+      FLOW_SHAPE_SCALAR
+    SimdType(sk)
+      FLOW_SHAPE_SCALAR
+    BoolType()
+      FLOW_SHAPE_SCALAR
+    StringType()
+      FLOW_SHAPE_STRING
+    ListType(element)
+      FLOW_SHAPE_LIST
+    ArrayType(element)
+      FLOW_SHAPE_ARRAY
+    FixedArrayType(element, length)
+      FLOW_SHAPE_FIXED_ARRAY
+    FunctionType(params, result)
+      FLOW_SHAPE_FUNCTION
+    NominalType(name)
+      FLOW_SHAPE_NOMINAL
+
+    AppliedNominalType(unlowered_nominal_owner_1, unlowered_nominal_arguments_1)
+      abort("internal: generic nominal was not specialized before backend analysis")
+flow_ownership(op, value_type)
+  shape = flow_shape(value_type)
+  if shape == FLOW_SHAPE_FIXED_ARRAY
+    FLOW_OWN_INLINE
+  else
+    if op == FLOW_NAME or op == FLOW_PARAMETER or op == FLOW_FIELD or op == FLOW_INDEX
+      FLOW_OWN_BORROWED
+    else
+      if op == FLOW_STRING or op == FLOW_FUNCTION or op == FLOW_TYPE or op == FLOW_CONSTRUCTOR
+        FLOW_OWN_IMMORTAL
+      else
+        if op == FLOW_RECORD or op == FLOW_LIST
+          FLOW_OWN_UNIQUE
+        else
+          if shape == FLOW_SHAPE_SCALAR
+            FLOW_OWN_INLINE
+          else
+            if op == FLOW_SLICE
+              FLOW_OWN_SHARED
+            else
+              FLOW_OWN_OWNED
+
+emit_flow_value_with_ownership(state, op, inputs, value_type, ownership, effect, parallel, value_span)
+  id = flow_next_id(state)
+  value = FlowValue(id, op, inputs, value_type, ownership, effect, flow_shape(value_type), parallel, value_span)
+  match state
+    FlowState(next_id, values, bindings)
+      FlowExpr(id, FlowState(next_id + 1, [value] + values, bindings))
+
+emit_flow_value(state, op, inputs, value_type, effect, parallel, value_span)
+  ownership = flow_ownership(op, value_type)
+  emit_flow_value_with_ownership(state, op, inputs, value_type, ownership, effect, parallel, value_span)
+
+flow_call_ownership(callee, value_type)
+  match callee
+    IrName(name, callee_type, callee_span)
+      if name == "Array" or name == "array_matmul" or name == "array_filled" or name == THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME or name == THEA_U8_ARRAY_FILLED_RUNTIME or name == THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME or name == THEA_SCALAR_ARRAY_FILLED_RUNTIME or thea_packed_array_runtime_name(name)
+        FLOW_OWN_UNIQUE
+      else
+        flow_ownership(FLOW_CALL, value_type)
+    IrNumber(number, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrFloat(text, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrBool(flag, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrString(text, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrList(elements, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrConstructor(type_name, name, field_names, layout, callee_type, callee_span)
+      FLOW_OWN_UNIQUE
+    IrUnary(op, right, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrBinary(op, left, right, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrCall(inner, args, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrFieldAccess(target, index, name, layout, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrIndex(sequence, target, index, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrSlice(sequence, target, start, end, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrConditional(condition, consequent, alternative, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+    IrBlockExpr(body, callee_type, callee_span)
+      flow_ownership(FLOW_CALL, value_type)
+
+flow_effect_for_id(id, values)
+  match head(values)
+    FlowValue(value_id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+      if value_id == id
+        effect
+      else
+        flow_effect_for_id(id, tail(values))
+
+all_flow_inputs_pure(ids, state)
+  if len(ids) == 0
+    true
+  else
+    if flow_effect_for_id(head(ids), flow_values(state)) == FLOW_EFFECT_PURE
+      all_flow_inputs_pure(tail(ids), state)
+    else
+      false
+
+combined_effect(ids, state)
+  if all_flow_inputs_pure(ids, state)
+    FLOW_EFFECT_PURE
+  else
+    FLOW_EFFECT_UNKNOWN
+
+parallel_for_inputs(ids, state)
+  if len(ids) > 1
+    if all_flow_inputs_pure(ids, state)
+      FLOW_PARALLEL
+    else
+      FLOW_SERIAL
+  else
+    FLOW_SERIAL
+
+reverse_flow_ids(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_flow_ids(tail(input), [head(input)] + output)
+
+reverse_flow_values(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_flow_values(tail(input), [head(input)] + output)
+
+analyze_expr_list(values, state, reversed)
+  if len(values) == 0
+    FlowExprList(reverse_flow_ids(reversed, []), state)
+  else
+    match analyze_flow_expr(head(values), state)
+      FlowExpr(id, next_state)
+        analyze_expr_list(tail(values), next_state, [id] + reversed)
+
+analyze_named_values(values, state, ids)
+  if len(values) == 0
+    FlowExprList(ids, state)
+  else
+    match head(values)
+      IrNamedValue(name, index, value, value_span)
+        match analyze_flow_expr(value, state)
+          FlowExpr(id, next_state)
+            analyze_named_values(tail(values), next_state, ids + [id])
+
+known_call_effect(name, input_effect)
+  if name == "print"
+    FLOW_EFFECT_WRITE
+  else
+    if name == "write_file"
+      FLOW_EFFECT_WRITE
+    else
+      if name == "host_process_wait" or name == "host_process_start" or name == "host_process_status" or name == "host_memory_control" or name == "host_read_file" or name == "host_read_file_bounded" or name == "host_read_file_range" or name == "host_write_file"
+        FLOW_EFFECT_UNKNOWN
+      else
+        if name == "read_file"
+          FLOW_EFFECT_READ
+        else
+          if name == "arguments"
+            FLOW_EFFECT_READ
+          else
+            if name == "abort" or name == "exit"
+              FLOW_EFFECT_ABORT
+            else
+              if name == "len"
+                input_effect
+              else
+                if name == "head"
+                  input_effect
+                else
+                  if name == "tail"
+                    input_effect
+                  else
+                    if name == "parse_number"
+                      input_effect
+                    else
+                      if name == "parse_float"
+                        input_effect
+                      else
+                        if name == "number_text"
+                          input_effect
+                        else
+                          if name == "float_text"
+                            input_effect
+                          else
+                            if name == "byte_code"
+                              input_effect
+                            else
+                              if name == "byte_at"
+                                input_effect
+                              else
+                                if name == "byte_text"
+                                  input_effect
+                                else
+                                  FLOW_EFFECT_UNKNOWN
+
+call_effect(callee, ids, state)
+  input_effect = combined_effect(ids, state)
+  match callee
+    IrNumber(number, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrFloat(text, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrBool(flag, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrString(text, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrList(elements, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrName(name, value_type, value_span)
+      known_call_effect(name, input_effect)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      input_effect
+    IrUnary(op, right, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrBinary(op, left, right, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrCall(inner, args, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrIndex(sequence, target, index, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+    IrBlockExpr(body, value_type, value_span)
+      FLOW_EFFECT_UNKNOWN
+
+analyze_optional(value, state, ids)
+  match value
+    NoIrExpr()
+      FlowExprList(ids, state)
+    SomeIrExpr(expression)
+      match analyze_flow_expr(expression, state)
+        FlowExpr(id, next_state)
+          FlowExprList(ids + [id], next_state)
+
+analyze_flow_expr(value, state)
+  match value
+    IrNumber(number, value_type, value_span)
+      emit_flow_value(state, FLOW_NUMBER, [], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+    IrFloat(text, value_type, value_span)
+      emit_flow_value(state, FLOW_FLOAT, [], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+    IrBool(flag, value_type, value_span)
+      emit_flow_value(state, FLOW_BOOL, [], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+    IrString(text, value_type, value_span)
+      emit_flow_value(state, FLOW_STRING, [], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+    IrList(elements, value_type, value_span)
+      match analyze_expr_list(elements, state, [])
+        FlowExprList(ids, next_state)
+          emit_flow_value(next_state, FLOW_LIST, ids, value_type, combined_effect(ids, next_state), parallel_for_inputs(ids, next_state), value_span)
+    IrName(name, value_type, value_span)
+      bound = flow_binding_id(flow_bindings(state), name)
+      if bound < 0
+        emit_flow_value(state, FLOW_NAME, [], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+      else
+        emit_flow_value(state, FLOW_NAME, [bound], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      emit_flow_value(state, FLOW_CONSTRUCTOR, [], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+    IrUnary(op, right, value_type, value_span)
+      match analyze_flow_expr(right, state)
+        FlowExpr(id, next_state)
+          effect = flow_effect_for_id(id, flow_values(next_state))
+          emit_flow_value(next_state, FLOW_UNARY, [id], value_type, effect, FLOW_SERIAL, value_span)
+    IrBinary(op, left, right, value_type, value_span)
+      match analyze_flow_expr(left, state)
+        FlowExpr(left_id, left_state)
+          match analyze_flow_expr(right, left_state)
+            FlowExpr(right_id, right_state)
+              ids = [left_id, right_id]
+              effect = combined_effect(ids, right_state)
+              emit_flow_value(right_state, FLOW_BINARY, ids, value_type, effect, parallel_for_inputs(ids, right_state), value_span)
+    IrCall(callee, args, value_type, value_span)
+      match analyze_flow_expr(callee, state)
+        FlowExpr(callee_id, callee_state)
+          match analyze_expr_list(args, callee_state, [])
+            FlowExprList(arg_ids, args_state)
+              ids = [callee_id] + arg_ids
+              ownership = flow_call_ownership(callee, value_type)
+              emit_flow_value_with_ownership(args_state, FLOW_CALL, ids, value_type, ownership, call_effect(callee, arg_ids, args_state), FLOW_SERIAL, value_span)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      match base
+        NoIrExpr()
+          match analyze_named_values(values, state, [])
+            FlowExprList(ids, next_state)
+              emit_flow_value(next_state, FLOW_RECORD, ids, value_type, combined_effect(ids, next_state), FLOW_SERIAL, value_span)
+        SomeIrExpr(target)
+          match analyze_flow_expr(target, state)
+            FlowExpr(target_id, target_state)
+              match analyze_named_values(values, target_state, [target_id])
+                FlowExprList(ids, next_state)
+                  emit_flow_value(next_state, FLOW_RECORD, ids, value_type, combined_effect(ids, next_state), FLOW_SERIAL, value_span)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      match analyze_flow_expr(target, state)
+        FlowExpr(target_id, target_state)
+          effect = flow_effect_for_id(target_id, flow_values(target_state))
+          emit_flow_value(target_state, FLOW_FIELD, [target_id], value_type, effect, FLOW_SERIAL, value_span)
+    IrIndex(sequence, target, index, value_type, value_span)
+      match analyze_flow_expr(target, state)
+        FlowExpr(target_id, target_state)
+          match analyze_flow_expr(index, target_state)
+            FlowExpr(index_id, index_state)
+              ids = [target_id, index_id]
+              emit_flow_value(index_state, FLOW_INDEX, ids, value_type, combined_effect(ids, index_state), FLOW_SERIAL, value_span)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      match analyze_flow_expr(target, state)
+        FlowExpr(target_id, target_state)
+          match analyze_optional(start, target_state, [target_id])
+            FlowExprList(start_ids, start_state)
+              match analyze_optional(end, start_state, start_ids)
+                FlowExprList(ids, end_state)
+                  emit_flow_value(end_state, FLOW_SLICE, ids, value_type, combined_effect(ids, end_state), FLOW_SERIAL, value_span)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      match analyze_flow_statement(ir_conditional_statement(condition, consequent, alternative, value_type, value_span), state)
+        FlowStmt(id, next_state)
+          FlowExpr(id, next_state)
+    IrBlockExpr(body, value_type, value_span)
+      outer_bindings = flow_bindings(state)
+      match analyze_statement_list(body, state, -1)
+        FlowStmt(id, next_state)
+          restored = flow_state_with_bindings(next_state, outer_bindings)
+          if id < 0
+            emit_flow_value(restored, FLOW_PHI, [], value_type, FLOW_EFFECT_UNKNOWN, FLOW_SERIAL, value_span)
+          else
+            FlowExpr(id, restored)
+
+flow_function_parameter_types(value_type)
+  match value_type
+    VariableType(id)
+      []
+    NumberType()
+      []
+    FixedIntType(kind)
+      []
+    FloatType()
+      []
+    F32Type()
+      []
+    SimdType(sk)
+      []
+    BoolType()
+      []
+    StringType()
+      []
+    ListType(element)
+      []
+    ArrayType(element)
+      []
+    FixedArrayType(element, length)
+      []
+    FunctionType(params, result)
+      params
+    NominalType(name)
+      []
+
+    AppliedNominalType(unlowered_nominal_owner_2, unlowered_nominal_arguments_2)
+      abort("internal: generic nominal was not specialized before backend analysis")
+flow_bind_parameters(names, types, state, reversed)
+  if len(names) == 0
+    FlowExprList(reverse_flow_ids(reversed, []), state)
+  else
+    match emit_flow_value(state, FLOW_PARAMETER, [], head(types), FLOW_EFFECT_PURE, FLOW_SERIAL, Span("<parameter>", 0, 0, 0, 0))
+      FlowExpr(id, next_state)
+        bound_state = flow_bind(next_state, head(names), id)
+        flow_bind_parameters(tail(names), tail(types), bound_state, [id] + reversed)
+
+flow_bind_match_fields(names, fields, target_id, state)
+  if len(names) == 0
+    state
+  else
+    match head(fields)
+      IrField(field_name, value_type, field_span)
+        match emit_flow_value(state, FLOW_FIELD, [target_id], value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, field_span)
+          FlowExpr(id, next_state)
+            flow_bind_match_fields(tail(names), tail(fields), target_id, flow_bind(next_state, head(names), id))
+
+analyze_arm_bodies(arms, target_id, state, outer_bindings, reversed)
+  if len(arms) == 0
+    FlowExprList(reverse_flow_ids(reversed, []), state)
+  else
+    match head(arms)
+      IrMatchArm(variant, bindings, body, value_span)
+        match variant
+          IrVariant(type_name, name, fields, variant_span)
+            arm_start = flow_state_with_bindings(state, outer_bindings)
+            arm_state = flow_bind_match_fields(bindings, fields, target_id, arm_start)
+            match analyze_statement_list(body, arm_state, -1)
+              FlowStmt(id, next_state)
+                restored = flow_state_with_bindings(next_state, outer_bindings)
+                analyze_arm_bodies(tail(arms), target_id, restored, outer_bindings, [id] + reversed)
+
+analyze_flow_function(name, params, body, value_type, value_span, state)
+  outer_bindings = flow_bindings(state)
+  parameter_types = flow_function_parameter_types(value_type)
+  match flow_bind_parameters(params, parameter_types, state, [])
+    FlowExprList(parameter_ids, parameter_state)
+      match analyze_statement_list(body, parameter_state, -1)
+        FlowStmt(body_id, body_state)
+          restored = flow_state_with_bindings(body_state, outer_bindings)
+          match emit_flow_value(restored, FLOW_FUNCTION, [body_id] + parameter_ids, value_type, FLOW_EFFECT_PURE, FLOW_SERIAL, value_span)
+            FlowExpr(id, next_state)
+              FlowStmt(id, flow_bind(next_state, name, id))
+
+analyze_flow_statement(value, state)
+  match value
+    IrBind(name, expression, value_type, value_span)
+      match analyze_flow_expr(expression, state)
+        FlowExpr(id, next_state)
+          FlowStmt(id, flow_bind(next_state, name, id))
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      analyze_flow_function(name, params, body, value_type, value_span, state)
+    IrExprStmt(expression, value_type, value_span)
+      match analyze_flow_expr(expression, state)
+        FlowExpr(id, next_state)
+          FlowStmt(id, next_state)
+    IrIf(condition, body, alternative, value_type, value_span)
+      match analyze_flow_expr(condition, state)
+        FlowExpr(condition_id, condition_state)
+          outer_bindings = flow_bindings(condition_state)
+          match analyze_statement_list(body, condition_state, condition_id)
+            FlowStmt(body_id, body_state)
+              alternative_start = flow_state_with_bindings(body_state, outer_bindings)
+              match analyze_statement_list(alternative, alternative_start, condition_id)
+                FlowStmt(alternative_id, alternative_state)
+                  ids = [condition_id, body_id, alternative_id]
+                  restored = flow_state_with_bindings(alternative_state, outer_bindings)
+                  emit_flow_value_as_stmt(restored, FLOW_PHI, ids, value_type, combined_effect(ids, restored), value_span)
+    IrType(name, variants, layout, value_type, value_span)
+      emit_flow_value_as_stmt(state, FLOW_TYPE, [], value_type, FLOW_EFFECT_PURE, value_span)
+    IrMatch(target, arms, value_type, value_span)
+      match analyze_flow_expr(target, state)
+        FlowExpr(target_id, target_state)
+          outer_bindings = flow_bindings(target_state)
+          match analyze_arm_bodies(arms, target_id, target_state, outer_bindings, [])
+            FlowExprList(arm_ids, arms_state)
+              ids = [target_id] + arm_ids
+              restored = flow_state_with_bindings(arms_state, outer_bindings)
+              emit_flow_value_as_stmt(restored, FLOW_PHI, ids, value_type, combined_effect(ids, restored), value_span)
+    IrAssign(name, expression, value_type, value_span)
+      match analyze_flow_expr(expression, state)
+        FlowExpr(id, next_state)
+          FlowStmt(id, flow_bind(next_state, name, id))
+    IrWhile(condition, body, value_type, value_span)
+      match analyze_flow_expr(condition, state)
+        FlowExpr(condition_id, condition_state)
+          outer_bindings = flow_bindings(condition_state)
+          match analyze_statement_list(body, condition_state, condition_id)
+            FlowStmt(body_id, body_state)
+              ids = [condition_id, body_id]
+              restored = flow_state_with_bindings(body_state, outer_bindings)
+              emit_flow_value_as_stmt(restored, FLOW_PHI, ids, value_type, combined_effect(ids, restored), value_span)
+    IrReturn(expression, value_type, value_span)
+      match analyze_flow_expr(expression, state)
+        FlowExpr(id, next_state)
+          FlowStmt(id, next_state)
+    IrBreak(value_type, value_span)
+      emit_flow_value_as_stmt(state, FLOW_PHI, [], value_type, FLOW_EFFECT_UNKNOWN, value_span)
+    IrContinue(value_type, value_span)
+      emit_flow_value_as_stmt(state, FLOW_PHI, [], value_type, FLOW_EFFECT_UNKNOWN, value_span)
+
+emit_flow_value_as_stmt(state, op, inputs, value_type, effect, value_span)
+  match emit_flow_value(state, op, inputs, value_type, effect, FLOW_SERIAL, value_span)
+    FlowExpr(id, next_state)
+      FlowStmt(id, next_state)
+
+analyze_statement_list(values, state, last_id)
+  if len(values) == 0
+    FlowStmt(last_id, state)
+  else
+    match analyze_flow_statement(head(values), state)
+      FlowStmt(id, next_state)
+        analyze_statement_list(tail(values), next_state, id)
+
+validate_inputs(ids, id)
+  if len(ids) == 0
+    true
+  else
+    if head(ids) < id
+      validate_inputs(tail(ids), id)
+    else
+      false
+
+validate_flow_values(values)
+  if len(values) == 0
+    true
+  else
+    match head(values)
+      FlowValue(id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if validate_inputs(inputs, id)
+          validate_flow_values(tail(values))
+        else
+          false
+
+count_pure(values, count)
+  if len(values) == 0
+    count
+  else
+    match head(values)
+      FlowValue(id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if effect == FLOW_EFFECT_PURE
+          count_pure(tail(values), count + 1)
+        else
+          count_pure(tail(values), count)
+
+count_parallel(values, count)
+  if len(values) == 0
+    count
+  else
+    match head(values)
+      FlowValue(id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if parallel == FLOW_PARALLEL
+          count_parallel(tail(values), count + 1)
+        else
+          count_parallel(tail(values), count)
+
+flow_input_contains(inputs, wanted)
+  if len(inputs) == 0
+    false
+  else
+    if head(inputs) == wanted
+      true
+    else
+      flow_input_contains(tail(inputs), wanted)
+
+flow_usage_for(id, values, uses, last_use)
+  if len(values) == 0
+    FlowUsage(uses, last_use)
+  else
+    match head(values)
+      FlowValue(value_id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if flow_input_contains(inputs, id)
+          flow_usage_for(id, tail(values), uses + 1, value_id)
+        else
+          flow_usage_for(id, tail(values), uses, last_use)
+
+flow_lifetime_for(value, values)
+  match value
+    FlowValue(id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+      match flow_usage_for(id, values, 0, id)
+        FlowUsage(uses, last_use)
+          FlowLifetime(id, ownership, uses, last_use)
+
+reverse_flow_lifetimes(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_flow_lifetimes(tail(input), [head(input)] + output)
+
+flow_lifetimes(values, remaining, reversed)
+  if len(remaining) == 0
+    reverse_flow_lifetimes(reversed, [])
+  else
+    lifetime = flow_lifetime_for(head(remaining), values)
+    flow_lifetimes(values, tail(remaining), [lifetime] + reversed)
+
+count_unique(values, count)
+  if len(values) == 0
+    count
+  else
+    match head(values)
+      FlowValue(id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if ownership == FLOW_OWN_UNIQUE
+          count_unique(tail(values), count + 1)
+        else
+          count_unique(tail(values), count)
+
+flow_value_by_id(id, values)
+  if len(values) == 0
+    abort("internal: escape root is missing from SSA flow")
+  else
+    match head(values)
+      FlowValue(value_id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if value_id == id
+          head(values)
+        else
+          flow_value_by_id(id, tail(values))
+
+flow_heap_shape(shape)
+  if shape == FLOW_SHAPE_STRING
+    true
+  else
+    if shape == FLOW_SHAPE_LIST
+      true
+    else
+      if shape == FLOW_SHAPE_ARRAY
+        true
+      else
+        if shape == FLOW_SHAPE_NOMINAL
+          true
+        else
+          shape == FLOW_SHAPE_UNKNOWN
+
+reverse_flow_escapes(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_flow_escapes(tail(input), [head(input)] + output)
+
+flow_escapes(values, remaining, reversed)
+  if len(remaining) == 0
+    reverse_flow_escapes(reversed, [])
+  else
+    match head(remaining)
+      FlowValue(function_id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if op == FLOW_FUNCTION and len(inputs) > 0 and head(inputs) >= 0
+          result_id = head(inputs)
+          match flow_value_by_id(result_id, values)
+            FlowValue(found_id, result_op, result_inputs, result_type, result_ownership, result_effect, result_shape, result_parallel, result_span)
+              if flow_heap_shape(result_shape)
+                is_leaf = result_shape == FLOW_SHAPE_STRING or result_shape == FLOW_SHAPE_ARRAY
+                escape = FlowEscape(function_id, found_id, result_ownership, result_shape, is_leaf)
+                flow_escapes(values, tail(remaining), [escape] + reversed)
+              else
+                flow_escapes(values, tail(remaining), reversed)
+        else
+          flow_escapes(values, tail(remaining), reversed)
+
+analyze_flow(program)
+  match program
+    IrProgram(statements, type_state)
+      match analyze_statement_list(statements, empty_flow_state(), -1)
+        FlowStmt(last_id, state)
+          values = reverse_flow_values(flow_values(state), [])
+          if validate_flow_values(values)
+            pure = count_pure(values, 0)
+            parallel = count_parallel(values, 0)
+            lifetimes = flow_lifetimes(values, values, [])
+            escapes = flow_escapes(values, values, [])
+            FlowProgram(program, values, lifetimes, escapes, pure, len(values) - pure, parallel, count_unique(values, 0))
+          else
+            abort("internal: invalid SSA dataflow")
+
+flow_source_program(flow)
+  match flow
+    FlowProgram(source, values, lifetimes, escapes, pure_values, effectful_values, parallel_values, unique_values)
+      source
+
+flow_reclaimable_leaf_type(value_type: TypeNode) -> Bool
+  match value_type
+    StringType()
+      true
+    ArrayType(element)
+      true
+    _
+      false

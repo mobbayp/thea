@@ -1,0 +1,3110 @@
+from thea.language.source_location import *
+from thea.language.program.tokens import TOKEN_EQUAL_EQUAL, TOKEN_AND, TOKEN_OR, TOKEN_QUESTION_QUESTION
+
+type OptionalExpr
+  NoExpr()
+  SomeExpr(value: Expr)
+
+type CallArg
+  PositionalArg(value: Expr, span: Span)
+  NamedArg(name: String, value: Expr, span: Span)
+
+class MapEntryNode
+  key: Expr
+  value: Expr
+  span: Span
+
+type Expr
+  NumberExpr(value: Int, span: Span)
+  FloatExpr(text: String, span: Span)
+  BoolExpr(value: Int, span: Span)
+  StringExpr(value: String, span: Span)
+  ListExpr(elements: List[Expr], span: Span)
+  NameExpr(name: String, span: Span)
+  UnaryExpr(op: Int, right: Expr, span: Span)
+  BinaryExpr(op: Int, left: Expr, right: Expr, span: Span)
+  CallExpr(callee: Expr, args: List[CallArg], span: Span)
+  MemberExpr(target: Expr, name: String, span: Span)
+  IndexExpr(target: Expr, index: Expr, span: Span)
+  SliceExpr(target: Expr, start: OptionalExpr, end: OptionalExpr, span: Span)
+  ConditionalExpr(condition: Expr, consequent: Expr, alternative: Expr, span: Span)
+  TypeAssertExpr(value: Expr, type_ref: TypeRefNode, span: Span)
+  FStringExpr(parts: List[Expr], span: Span)
+  LambdaExpr(params: List[ParameterNode], result: OptionalTypeRef, body: List[Stmt], span: Span)
+  TryExpr(value: Expr, span: Span)
+  MapLiteralExpr(entries: List[MapEntryNode], span: Span)
+  SetLiteralExpr(elements: List[Expr], span: Span)
+
+type TypeRefNode
+  NamedTypeRefNode(name: String, args: List[TypeRefNode], const_args: List[Int], span: Span)
+  FunctionTypeRefNode(params: List[TypeRefNode], result: TypeRefNode, span: Span)
+
+type OptionalTypeRef
+  NoTypeRef()
+  SomeTypeRef(value: TypeRefNode)
+
+class ParameterNode
+  name: String
+  type_ref: OptionalTypeRef
+  default_value: OptionalExpr
+  span: Span
+
+class FieldNode
+  name: String
+  type_ref: TypeRefNode
+  is_private: Bool
+  default_value: OptionalExpr
+  span: Span
+
+class VariantNode
+  name: String
+  fields: List[FieldNode]
+  span: Span
+
+type PatternNode
+  WildcardPattern(span: Span)
+  BindPattern(name: String, span: Span)
+  LiteralPattern(value: Expr, span: Span)
+  TuplePattern(elements: List[PatternNode], span: Span)
+  VariantPattern(name: String, args: List[PatternNode], span: Span)
+  OrPattern(alternatives: List[PatternNode], span: Span)
+  RangePattern(low: Expr, high: Expr, inclusive: Bool, span: Span)
+
+class MatchArmNode
+  pattern: PatternNode
+  guard: OptionalExpr
+  body: List[Stmt]
+  span: Span
+
+class ClassMethodNode
+  name: String
+  params: List[ParameterNode]
+  result: OptionalTypeRef
+  body: List[Stmt]
+  is_private: Bool
+  span: Span
+
+class TypeBoundNode
+  param: String
+  traits: List[String]
+  span: Span
+
+class TraitMethodNode
+  name: String
+  params: List[ParameterNode]
+  result: OptionalTypeRef
+  body: List[Stmt]
+  has_default: Bool
+  span: Span
+
+type Stmt
+  BindStmt(name: String, value: Expr, span: Span)
+  FunctionStmt(name: String, params: List[ParameterNode], result: OptionalTypeRef, body: List[Stmt], span: Span)
+  ExprStmt(value: Expr, span: Span)
+  // Keep the parser origin of a contextual `elif`. Its nested IfStmt shape is
+  // otherwise indistinguishable from an explicit `else` containing an `if`.
+  IfStmt(condition: Expr, body: List[Stmt], alternative: List[Stmt], elif_branch: Bool, span: Span)
+  TypeStmt(name: String, variants: List[VariantNode], layout: Bool, span: Span)
+  ClassStmt(name: String, fields: List[FieldNode], methods: List[ClassMethodNode], layout: Bool, span: Span)
+  MethodStmt(owner: String, name: String, params: List[ParameterNode], result: OptionalTypeRef, body: List[Stmt], is_private: Bool, span: Span)
+  MatchStmt(target: Expr, arms: List[MatchArmNode], span: Span)
+  MutBindStmt(name: String, value: Expr, span: Span)
+  AssignStmt(name: String, value: Expr, span: Span)
+  ForStmt(name: String, sequence: Expr, body: List[Stmt], span: Span)
+  WhileStmt(condition: Expr, body: List[Stmt], span: Span)
+  TypeAliasStmt(name: String, type_params: List[String], type_ref: TypeRefNode, span: Span)
+  GenericTypeStmt(name: String, type_params: List[String], bounds: List[TypeBoundNode], variants: List[VariantNode], layout: Bool, span: Span)
+  GenericFunctionStmt(name: String, type_params: List[String], bounds: List[TypeBoundNode], params: List[ParameterNode], result: OptionalTypeRef, body: List[Stmt], span: Span)
+  GenericClassStmt(name: String, type_params: List[String], bounds: List[TypeBoundNode], fields: List[FieldNode], methods: List[ClassMethodNode], layout: Bool, span: Span)
+  TupleBindStmt(names: List[String], value: Expr, span: Span)
+  ReturnStmt(value: OptionalExpr, span: Span)
+  BreakStmt(span: Span)
+  ContinueStmt(span: Span)
+  TraitStmt(name: String, methods: List[TraitMethodNode], span: Span)
+  ImplStmt(type_params: List[String], bounds: List[TypeBoundNode], trait_name: String, target: TypeRefNode, methods: List[ClassMethodNode], span: Span)
+
+// Imports name modules, never filenames.
+class ImportName
+  source: String
+  local: String
+  span: Span
+
+type ImportMode
+  ImportNamespace(alias: String)
+  ImportNames(names: List[ImportName])
+
+class ImportNode
+  module: String
+  mode: ImportMode
+  span: Span
+  // A forwarding import selects local names and publishes those same bindings.
+  reexport: Bool
+
+class ExportNode
+  name: String
+  opaque: Bool
+  extern_c: String
+  span: Span
+
+// Keep even empty sections. The absence of public declarations must not
+// restore implicit visibility for a file that explicitly chose privacy.
+class VisibilitySection
+  is_public: Bool
+  span: Span
+  first_statement: Int
+
+class ProgramNode
+  imports: List[ImportNode]
+  exports: List[ExportNode]
+  statements: List[Stmt]
+  sections: List[VisibilitySection]
+
+// Class v1 is static sugar over one immutable nominal record plus functions.
+// The mangled symbol cannot collide with a source-level identifier.
+class_method_symbol(owner, name) = "@class:" + owner + "." + name
+
+impl_method_symbol(impl_id: Int, trait_name: String, method_name: String) -> String = "@impl:" + number_text(impl_id) + ":" + trait_name + "." + method_name
+
+tuple_type_name(arity: Int) -> String = "@tuple:" + number_text(arity)
+
+is_tuple_type_name(name: String) -> Bool
+  len(name) > 7 and name[:7] == "@tuple:"
+
+tuple_field_name(index: Int) -> String = "_" + number_text(index)
+
+tuple_param_name(arity: Int, index: Int) -> String
+  "@type-param:" + tuple_type_name(arity) + ":T" + number_text(index)
+
+tuple_type_params(arity: Int, index: Int, output: List[String]) -> List[String]
+  if index == arity
+    output
+  else
+    tuple_type_params(arity, index + 1, output + [tuple_param_name(arity, index)])
+
+tuple_fields(arity: Int, index: Int, value_span: Span, output: List[FieldNode]) -> List[FieldNode]
+  if index == arity
+    output
+  else
+    type_ref = NamedTypeRefNode(tuple_param_name(arity, index), [], [], value_span)
+    field = FieldNode(tuple_field_name(index), type_ref, false, NoExpr(), value_span)
+    tuple_fields(arity, index + 1, value_span, output + [field])
+
+tuple_declaration(arity: Int) -> Stmt
+  value_span = Span("", 1, 1, 1, 1)
+  name = tuple_type_name(arity)
+  params = tuple_type_params(arity, 0, [])
+  fields = tuple_fields(arity, 0, value_span, [])
+  GenericTypeStmt(name, params, [], [VariantNode(name, fields, value_span)], false, value_span)
+
+pattern_bound_names_list(values: List[PatternNode], output: List[String]) -> List[String]
+  if len(values) == 0
+    output
+  else
+    pattern_bound_names_list(tail(values), pattern_bound_names(head(values), output))
+
+pattern_bound_names(pattern: PatternNode, output: List[String]) -> List[String]
+  match pattern
+    WildcardPattern(pattern_span)
+      output
+    BindPattern(name, pattern_span)
+      [name] + output
+    LiteralPattern(value, pattern_span)
+      output
+    TuplePattern(elements, pattern_span)
+      pattern_bound_names_list(elements, output)
+    VariantPattern(name, args, pattern_span)
+      pattern_bound_names_list(args, output)
+    OrPattern(alternatives, pattern_span)
+      pattern_bound_names_list(alternatives, output)
+    RangePattern(low, high, inclusive, pattern_span)
+      output
+
+class_methods_as_statements(owner, methods, reversed)
+  if len(methods) == 0
+    reverse_class_statements(reversed, [])
+  else
+    match head(methods)
+      ClassMethodNode(name, params, result, body, is_private, method_span)
+        method = MethodStmt(owner, name, params, result, body, is_private, method_span)
+        class_methods_as_statements(owner, tail(methods), [method] + reversed)
+
+reverse_class_statements(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_class_statements(tail(input), [head(input)] + output)
+
+expand_class_statements(statements, output)
+  if len(statements) == 0
+    output
+  else
+    statement = head(statements)
+    match statement
+      BindStmt(name, value, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      FunctionStmt(name, params, result, body, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      ExprStmt(value, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      TypeStmt(name, variants, layout, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      ClassStmt(name, fields, methods, layout, statement_span)
+        record = TypeStmt(name, [VariantNode(name, fields, statement_span)], layout, statement_span)
+        expanded = [record] + class_methods_as_statements(name, methods, [])
+        expand_class_statements(tail(statements), output + expanded)
+      MethodStmt(owner, name, params, result, body, is_private, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      MatchStmt(target, arms, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      MutBindStmt(name, value, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      AssignStmt(name, value, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      ForStmt(name, sequence, body, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      WhileStmt(condition, body, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      TypeAliasStmt(name, type_params, type_ref, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+        record = GenericTypeStmt(name, type_params, bounds, [VariantNode(name, fields, statement_span)], layout, statement_span)
+        expanded = [record] + class_methods_as_statements(name, methods, [])
+        expand_class_statements(tail(statements), output + expanded)
+      TupleBindStmt(names, value, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      ReturnStmt(value, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      BreakStmt(statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      ContinueStmt(statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      TraitStmt(name, methods, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        expand_class_statements(tail(statements), output + [statement])
+
+syntax_int_member(value: Int, values: List[Int]) -> Bool
+  if len(values) == 0
+    false
+  elif head(values) == value
+    true
+  else
+    syntax_int_member(value, tail(values))
+
+syntax_add_tuple_arity(arity: Int, arities: List[Int]) -> List[Int]
+  if arity < 2 or syntax_int_member(arity, arities)
+    arities
+  else
+    [arity] + arities
+
+syntax_tuple_arity_from_name(name: String) -> Int
+  if is_tuple_type_name(name)
+    parse_number(name[7:])
+  else
+    0
+
+collect_tuples_type_refs(values: List[TypeRefNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    collect_tuples_type_refs(tail(values), collect_tuples_type_ref(head(values), arities))
+
+collect_tuples_type_ref(value: TypeRefNode, arities: List[Int]) -> List[Int]
+  match value
+    NamedTypeRefNode(name, args, const_args, value_span)
+      next = syntax_add_tuple_arity(syntax_tuple_arity_from_name(name), arities)
+      collect_tuples_type_refs(args, next)
+    FunctionTypeRefNode(params, result, value_span)
+      collect_tuples_type_ref(result, collect_tuples_type_refs(params, arities))
+
+collect_tuples_optional_type(value: OptionalTypeRef, arities: List[Int]) -> List[Int]
+  match value
+    NoTypeRef()
+      arities
+    SomeTypeRef(type_ref)
+      collect_tuples_type_ref(type_ref, arities)
+
+collect_tuples_optional_expr(value: OptionalExpr, arities: List[Int]) -> List[Int]
+  match value
+    NoExpr()
+      arities
+    SomeExpr(expr)
+      collect_tuples_expr(expr, arities)
+
+collect_tuples_params(values: List[ParameterNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    param = head(values)
+    next = collect_tuples_optional_expr(param.default_value, collect_tuples_optional_type(param.type_ref, arities))
+    collect_tuples_params(tail(values), next)
+
+collect_tuples_fields(values: List[FieldNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    f = head(values)
+    next = collect_tuples_optional_expr(f.default_value, collect_tuples_type_ref(f.type_ref, arities))
+    collect_tuples_fields(tail(values), next)
+
+collect_tuples_variants(values: List[VariantNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    collect_tuples_variants(tail(values), collect_tuples_fields(head(values).fields, arities))
+
+collect_tuples_exprs(values: List[Expr], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    collect_tuples_exprs(tail(values), collect_tuples_expr(head(values), arities))
+
+collect_tuples_call_args(values: List[CallArg], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    match head(values)
+      PositionalArg(expr, arg_span)
+        collect_tuples_call_args(tail(values), collect_tuples_expr(expr, arities))
+      NamedArg(name, expr, arg_span)
+        collect_tuples_call_args(tail(values), collect_tuples_expr(expr, arities))
+
+collect_tuples_map_entries(values: List[MapEntryNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    entry = head(values)
+    next = collect_tuples_expr(entry.value, collect_tuples_expr(entry.key, arities))
+    collect_tuples_map_entries(tail(values), next)
+
+collect_tuples_trait_methods(values: List[TraitMethodNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    m = head(values)
+    base = if stmts_have_mut_self(m.body) then syntax_add_tuple_arity(2, arities) else arities
+    after_sig = collect_tuples_optional_type(m.result, collect_tuples_params(m.params, base))
+    after_body = if m.has_default then collect_tuples_stmts(m.body, after_sig) else after_sig
+    collect_tuples_trait_methods(tail(values), after_body)
+
+collect_tuples_class_methods(values: List[ClassMethodNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    m = head(values)
+    base = if stmts_have_mut_self(m.body) then syntax_add_tuple_arity(2, arities) else arities
+    after_sig = collect_tuples_optional_type(m.result, collect_tuples_params(m.params, base))
+    collect_tuples_class_methods(tail(values), collect_tuples_stmts(m.body, after_sig))
+
+collect_tuples_expr(value: Expr, arities: List[Int]) -> List[Int]
+  match value
+    NumberExpr(number, value_span)
+      arities
+    FloatExpr(text, value_span)
+      arities
+    BoolExpr(flag, value_span)
+      arities
+    StringExpr(text, value_span)
+      arities
+    ListExpr(elements, value_span)
+      collect_tuples_exprs(elements, arities)
+    NameExpr(name, value_span)
+      syntax_add_tuple_arity(syntax_tuple_arity_from_name(name), arities)
+    UnaryExpr(op, right, value_span)
+      collect_tuples_expr(right, arities)
+    BinaryExpr(op, left, right, value_span)
+      collect_tuples_expr(right, collect_tuples_expr(left, arities))
+    CallExpr(callee, args, value_span)
+      base_arities = collect_tuples_call_args(args, collect_tuples_expr(callee, arities))
+      collect_tuples_list_comp_arity(callee, args, base_arities)
+    MemberExpr(target, name, value_span)
+      collect_tuples_expr(target, arities)
+    IndexExpr(target, index, value_span)
+      collect_tuples_expr(index, collect_tuples_expr(target, arities))
+    SliceExpr(target, start, end, value_span)
+      collect_tuples_optional_expr(end, collect_tuples_optional_expr(start, collect_tuples_expr(target, arities)))
+    ConditionalExpr(condition, consequent, alternative, value_span)
+      collect_tuples_expr(alternative, collect_tuples_expr(consequent, collect_tuples_expr(condition, arities)))
+    TypeAssertExpr(inner, type_ref, value_span)
+      collect_tuples_type_ref(type_ref, collect_tuples_expr(inner, arities))
+    FStringExpr(parts, value_span)
+      collect_tuples_exprs(parts, arities)
+    LambdaExpr(params, result, body, value_span)
+      after_sig = collect_tuples_optional_type(result, collect_tuples_params(params, arities))
+      collect_tuples_stmts(body, after_sig)
+    TryExpr(inner, value_span)
+      collect_tuples_expr(inner, arities)
+    MapLiteralExpr(entries, value_span)
+      collect_tuples_map_entries(entries, arities)
+    SetLiteralExpr(elements, value_span)
+      collect_tuples_exprs(elements, arities)
+
+collect_tuples_list_comp_arity(callee: Expr, args: List[CallArg], arities: List[Int]) -> List[Int]
+  match callee
+    NameExpr(cname, cspan)
+      if cname == "__list_comp" and len(args) >= 2
+        match args[1]
+          PositionalArg(elem_lam, aspan)
+            match elem_lam
+              LambdaExpr(lparams, lres, lbody, lspan)
+                if len(lparams) >= 2 then syntax_add_tuple_arity(len(lparams), arities) else arities
+              _
+                arities
+          _
+            arities
+      else
+        arities
+    _
+      arities
+
+collect_tuples_patterns(values: List[PatternNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    collect_tuples_patterns(tail(values), collect_tuples_pattern(head(values), arities))
+
+collect_tuples_pattern(value: PatternNode, arities: List[Int]) -> List[Int]
+  match value
+    WildcardPattern(pattern_span)
+      arities
+    BindPattern(name, pattern_span)
+      arities
+    LiteralPattern(expr, pattern_span)
+      collect_tuples_expr(expr, arities)
+    TuplePattern(elements, pattern_span)
+      collect_tuples_patterns(elements, syntax_add_tuple_arity(len(elements), arities))
+    VariantPattern(name, args, pattern_span)
+      collect_tuples_patterns(args, arities)
+    OrPattern(alternatives, pattern_span)
+      collect_tuples_patterns(alternatives, arities)
+    RangePattern(low, high, inclusive, pattern_span)
+      collect_tuples_expr(high, collect_tuples_expr(low, arities))
+
+collect_tuples_arms(values: List[MatchArmNode], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    arm = head(values)
+    after_pat = collect_tuples_pattern(arm.pattern, arities)
+    after_guard = collect_tuples_optional_expr(arm.guard, after_pat)
+    collect_tuples_arms(tail(values), collect_tuples_stmts(arm.body, after_guard))
+
+collect_tuples_stmt(statement: Stmt, arities: List[Int]) -> List[Int]
+  match statement
+    BindStmt(name, value, value_span)
+      collect_tuples_expr(value, arities)
+    FunctionStmt(name, params, result, body, value_span)
+      collect_tuples_stmts(body, collect_tuples_optional_type(result, collect_tuples_params(params, arities)))
+    ExprStmt(value, value_span)
+      collect_tuples_expr(value, arities)
+    IfStmt(condition, body, alternative, elif_branch, value_span)
+      collect_tuples_stmts(alternative, collect_tuples_stmts(body, collect_tuples_expr(condition, arities)))
+    TypeStmt(name, variants, layout, value_span)
+      collect_tuples_variants(variants, arities)
+    ClassStmt(name, fields, methods, layout, value_span)
+      collect_tuples_class_methods(methods, collect_tuples_fields(fields, arities))
+    MethodStmt(owner, name, params, result, body, is_private, value_span)
+      base = if stmts_have_mut_self(body) then syntax_add_tuple_arity(2, arities) else arities
+      collect_tuples_stmts(body, collect_tuples_optional_type(result, collect_tuples_params(params, base)))
+    MatchStmt(target, arms, value_span)
+      collect_tuples_arms(arms, collect_tuples_expr(target, arities))
+    MutBindStmt(name, value, value_span)
+      collect_tuples_expr(value, arities)
+    AssignStmt(name, value, value_span)
+      collect_tuples_expr(value, arities)
+    ForStmt(name, sequence, body, value_span)
+      collect_tuples_stmts(body, collect_tuples_expr(sequence, arities))
+    WhileStmt(condition, body, value_span)
+      collect_tuples_stmts(body, collect_tuples_expr(condition, arities))
+    TypeAliasStmt(name, type_params, type_ref, value_span)
+      collect_tuples_type_ref(type_ref, arities)
+    GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+      collect_tuples_variants(variants, arities)
+    GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+      collect_tuples_stmts(body, collect_tuples_optional_type(result, collect_tuples_params(params, arities)))
+    GenericClassStmt(name, type_params, bounds, fields, methods, layout, value_span)
+      collect_tuples_class_methods(methods, collect_tuples_fields(fields, arities))
+    TupleBindStmt(names, value, value_span)
+      collect_tuples_expr(value, syntax_add_tuple_arity(len(names), arities))
+    ReturnStmt(value, value_span)
+      collect_tuples_optional_expr(value, arities)
+    BreakStmt(value_span)
+      arities
+    ContinueStmt(value_span)
+      arities
+    TraitStmt(name, methods, value_span)
+      collect_tuples_trait_methods(methods, arities)
+    ImplStmt(type_params, bounds, trait_name, target, methods, value_span)
+      collect_tuples_class_methods(methods, collect_tuples_type_ref(target, arities))
+
+collect_tuples_stmts(values: List[Stmt], arities: List[Int]) -> List[Int]
+  if len(values) == 0
+    arities
+  else
+    collect_tuples_stmts(tail(values), collect_tuples_stmt(head(values), arities))
+
+build_tuple_declarations(arities: List[Int], output: List[Stmt]) -> List[Stmt]
+  if len(arities) == 0
+    output
+  else
+    build_tuple_declarations(tail(arities), [tuple_declaration(head(arities))] + output)
+
+prepend_used_tuple_declarations(statements: List[Stmt]) -> List[Stmt]
+  arities = collect_tuples_stmts(statements, [])
+  if len(arities) == 0
+    statements
+  else
+    build_tuple_declarations(arities, []) + statements
+
+class LambdaLiftExpr
+  value: Expr
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftExprs
+  values: List[Expr]
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftOptional
+  value: OptionalExpr
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftArgs
+  values: List[CallArg]
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftParams
+  values: List[ParameterNode]
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftFields
+  values: List[FieldNode]
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftVariants
+  values: List[VariantNode]
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftStmts
+  values: List[Stmt]
+  next_id: Int
+
+class LambdaLiftArms
+  values: List[MatchArmNode]
+  decls: List[Stmt]
+  next_id: Int
+
+class TopSplitStmts
+  hoisted: List[Stmt]
+  body: List[Stmt]
+
+is_compiler_hoisted_name(name: String) -> Bool
+  (len(name) >= 8 and name[:8] == "@lambda:") or (len(name) >= 11 and name[:11] == "@match_top:") or (len(name) >= 9 and name[:9] == "@default:")
+
+split_top_hoisted_stmts(values: List[Stmt], hoisted: List[Stmt], body: List[Stmt]) -> TopSplitStmts
+  if len(values) == 0
+    TopSplitStmts(list_reverse(hoisted), list_reverse(body))
+  else
+    statement = head(values)
+    match statement
+      FunctionStmt(name, params, result, fn_body, value_span)
+        if is_compiler_hoisted_name(name)
+          split_top_hoisted_stmts(tail(values), [statement] + hoisted, body)
+        else
+          split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      BindStmt(n, v, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      ExprStmt(v, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      IfStmt(c, b, a, e, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      TypeStmt(n, v, l, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      ClassStmt(n, f, m, l, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      MethodStmt(o, n, p, r, b, ip, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      MatchStmt(t, a, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      MutBindStmt(n, v, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      AssignStmt(n, v, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      ForStmt(n, sq, b, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      WhileStmt(c, b, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      TypeAliasStmt(n, tp, tr, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      GenericClassStmt(n, tp, bd, f, m, l, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      TupleBindStmt(ns, v, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      ReturnStmt(v, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      BreakStmt(s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      ContinueStmt(s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      TraitStmt(n, m, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+      ImplStmt(tp, bd, tn, tg, m, s)
+        split_top_hoisted_stmts(tail(values), hoisted, [statement] + body)
+
+pattern_is_flat_binding(value: PatternNode) -> Bool
+  match value
+    WildcardPattern(s)
+      true
+    BindPattern(name, s)
+      true
+    LiteralPattern(expr, s)
+      false
+    TuplePattern(elems, s)
+      false
+    VariantPattern(name, args, s)
+      false
+    OrPattern(alts, s)
+      false
+    RangePattern(lo, hi, inc, s)
+      false
+
+patterns_are_flat_bindings(values: List[PatternNode]) -> Bool
+  if len(values) == 0
+    true
+  else
+    pattern_is_flat_binding(head(values)) and patterns_are_flat_bindings(tail(values))
+
+expr_has_lambda(value: Expr) -> Bool
+  match value
+    NumberExpr(n, s)
+      false
+    FloatExpr(t, s)
+      false
+    BoolExpr(f, s)
+      false
+    StringExpr(t, s)
+      false
+    NameExpr(n, s)
+      false
+    ListExpr(elems, s)
+      exprs_have_lambda(elems)
+    UnaryExpr(op, right, s)
+      expr_has_lambda(right)
+    BinaryExpr(op, left, right, s)
+      expr_has_lambda(left) or expr_has_lambda(right)
+    CallExpr(callee, args, s)
+      if is_list_comp_call(callee, args)
+        false
+      else
+        expr_has_lambda(callee) or args_have_lambda(args)
+    MemberExpr(target, n, s)
+      expr_has_lambda(target)
+    IndexExpr(target, index, s)
+      expr_has_lambda(target) or expr_has_lambda(index)
+    SliceExpr(target, start, end, s)
+      expr_has_lambda(target) or optional_has_lambda(start) or optional_has_lambda(end)
+    ConditionalExpr(c, y, n, s)
+      expr_has_lambda(c) or expr_has_lambda(y) or expr_has_lambda(n)
+    TypeAssertExpr(inner, tr, s)
+      expr_has_lambda(inner)
+    FStringExpr(parts, s)
+      exprs_have_lambda(parts)
+    LambdaExpr(p, r, b, s)
+      true
+    TryExpr(inner, s)
+      expr_has_lambda(inner)
+    MapLiteralExpr(entries, s)
+      map_entries_have_lambda(entries)
+    SetLiteralExpr(elems, s)
+      exprs_have_lambda(elems)
+
+map_entries_have_lambda(values: List[MapEntryNode]) -> Bool
+  if len(values) == 0 then false else expr_has_lambda(head(values).key) or expr_has_lambda(head(values).value) or map_entries_have_lambda(tail(values))
+
+exprs_have_lambda(values: List[Expr]) -> Bool
+  if len(values) == 0 then false else expr_has_lambda(head(values)) or exprs_have_lambda(tail(values))
+
+optional_has_lambda(value: OptionalExpr) -> Bool
+  match value
+    NoExpr()
+      false
+    SomeExpr(e)
+      expr_has_lambda(e)
+
+args_have_lambda(values: List[CallArg]) -> Bool
+  if len(values) == 0
+    false
+  else
+    match head(values)
+      PositionalArg(e, s)
+        expr_has_lambda(e) or args_have_lambda(tail(values))
+      NamedArg(n, e, s)
+        expr_has_lambda(e) or args_have_lambda(tail(values))
+
+stmts_need_match_wrapper(values: List[Stmt]) -> Bool
+  if len(values) == 0
+    false
+  else
+    stmt_needs_match_wrapper(head(values)) or stmts_need_match_wrapper(tail(values))
+
+stmt_needs_match_wrapper(statement: Stmt) -> Bool
+  match statement
+    BindStmt(n, v, s)
+      expr_has_lambda(v)
+    MutBindStmt(n, v, s)
+      expr_has_lambda(v)
+    AssignStmt(n, v, s)
+      expr_has_lambda(v)
+    ExprStmt(v, s)
+      expr_has_lambda(v)
+    TupleBindStmt(ns, v, s)
+      true
+    IfStmt(c, b, a, e, s)
+      expr_has_lambda(c) or stmts_need_match_wrapper(b) or stmts_need_match_wrapper(a)
+    MatchStmt(t, a, s)
+      expr_has_lambda(t) or match_arms_need_wrapper(a)
+    FunctionStmt(n, p, r, b, s)
+      false
+    TypeStmt(n, v, l, s)
+      false
+    ClassStmt(n, f, m, l, s)
+      false
+    MethodStmt(o, n, p, r, b, ip, s)
+      false
+    ForStmt(n, sq, b, s)
+      false
+    WhileStmt(c, b, s)
+      false
+    TypeAliasStmt(n, tp, tr, s)
+      false
+    GenericTypeStmt(n, tp, bd, v, l, s)
+      false
+    GenericFunctionStmt(n, tp, bd, p, r, b, s)
+      false
+    GenericClassStmt(n, tp, bd, f, m, l, s)
+      false
+    ReturnStmt(v, s)
+      optional_has_lambda(v)
+    BreakStmt(s)
+      false
+    ContinueStmt(s)
+      false
+    TraitStmt(n, m, s)
+      false
+    ImplStmt(tp, bd, tn, tg, m, s)
+      false
+
+match_arm_is_flat_variant(arm: MatchArmNode) -> Bool
+  match arm.guard
+    SomeExpr(g)
+      false
+    NoExpr()
+      match arm.pattern
+        VariantPattern(name, args, s)
+          patterns_are_flat_bindings(args)
+        WildcardPattern(s)
+          false
+        BindPattern(n, s)
+          false
+        LiteralPattern(e, s)
+          false
+        TuplePattern(elems, s)
+          false
+        OrPattern(alts, s)
+          false
+        RangePattern(lo, hi, inc, s)
+          false
+
+match_arms_need_wrapper(arms: List[MatchArmNode]) -> Bool
+  if len(arms) == 0
+    false
+  else
+    arm = head(arms)
+    if not match_arm_is_flat_variant(arm) or stmts_need_match_wrapper(arm.body)
+      true
+    else
+      match_arms_need_wrapper(tail(arms))
+
+lift_lambdas_exprs(values: List[Expr], decls: List[Stmt], next_id: Int, output: List[Expr]) -> LambdaLiftExprs
+  if len(values) == 0
+    LambdaLiftExprs(output, decls, next_id)
+  else
+    item = lift_lambdas_expr(head(values), decls, next_id)
+    lift_lambdas_exprs(tail(values), item.decls, item.next_id, output + [item.value])
+
+lift_lambdas_optional(value: OptionalExpr, decls: List[Stmt], next_id: Int) -> LambdaLiftOptional
+  match value
+    NoExpr()
+      LambdaLiftOptional(NoExpr(), decls, next_id)
+    SomeExpr(expr)
+      item = lift_lambdas_expr(expr, decls, next_id)
+      LambdaLiftOptional(SomeExpr(item.value), item.decls, item.next_id)
+
+lift_lambdas_args(values: List[CallArg], decls: List[Stmt], next_id: Int, output: List[CallArg]) -> LambdaLiftArgs
+  if len(values) == 0
+    LambdaLiftArgs(output, decls, next_id)
+  else
+    match head(values)
+      PositionalArg(expr, arg_span)
+        item = lift_lambdas_expr(expr, decls, next_id)
+        lift_lambdas_args(tail(values), item.decls, item.next_id, output + [PositionalArg(item.value, arg_span)])
+      NamedArg(name, expr, arg_span)
+        item = lift_lambdas_expr(expr, decls, next_id)
+        lift_lambdas_args(tail(values), item.decls, item.next_id, output + [NamedArg(name, item.value, arg_span)])
+
+expr_has_name(value: Expr) -> Bool
+  match value
+    NumberExpr(n, s)
+      false
+    FloatExpr(t, s)
+      false
+    BoolExpr(f, s)
+      false
+    StringExpr(t, s)
+      false
+    NameExpr(n, s)
+      true
+    ListExpr(elems, s)
+      exprs_have_name(elems)
+    UnaryExpr(op, right, s)
+      expr_has_name(right)
+    BinaryExpr(op, left, right, s)
+      expr_has_name(left) or expr_has_name(right)
+    CallExpr(callee, args, s)
+      expr_has_name(callee) or args_have_name(args)
+    MemberExpr(target, n, s)
+      expr_has_name(target)
+    IndexExpr(target, index, s)
+      expr_has_name(target) or expr_has_name(index)
+    SliceExpr(target, start, end, s)
+      expr_has_name(target) or optional_has_name(start) or optional_has_name(end)
+    ConditionalExpr(c, y, n, s)
+      expr_has_name(c) or expr_has_name(y) or expr_has_name(n)
+    TypeAssertExpr(inner, tr, s)
+      expr_has_name(inner)
+    FStringExpr(parts, s)
+      exprs_have_name(parts)
+    LambdaExpr(p, r, b, s)
+      true
+    TryExpr(inner, s)
+      expr_has_name(inner)
+    MapLiteralExpr(entries, s)
+      true
+    SetLiteralExpr(elems, s)
+      true
+
+exprs_have_name(values: List[Expr]) -> Bool
+  if len(values) == 0 then false else expr_has_name(head(values)) or exprs_have_name(tail(values))
+
+optional_has_name(value: OptionalExpr) -> Bool
+  match value
+    NoExpr()
+      false
+    SomeExpr(e)
+      expr_has_name(e)
+
+args_have_name(values: List[CallArg]) -> Bool
+  if len(values) == 0
+    false
+  else
+    match head(values)
+      PositionalArg(e, s)
+        expr_has_name(e) or args_have_name(tail(values))
+      NamedArg(n, e, s)
+        expr_has_name(e) or args_have_name(tail(values))
+
+class LambdaLiftMapEntries
+  values: List[MapEntryNode]
+  decls: List[Stmt]
+  next_id: Int
+
+class LambdaLiftTraitMethods
+  values: List[TraitMethodNode]
+  next_id: Int
+
+class LambdaLiftClassMethods
+  values: List[ClassMethodNode]
+  next_id: Int
+
+lift_lambdas_map_entries(values: List[MapEntryNode], decls: List[Stmt], next_id: Int, output: List[MapEntryNode]) -> LambdaLiftMapEntries
+  if len(values) == 0
+    LambdaLiftMapEntries(output, decls, next_id)
+  else
+    entry = head(values)
+    k = lift_lambdas_expr(entry.key, decls, next_id)
+    v = lift_lambdas_expr(entry.value, k.decls, k.next_id)
+    lift_lambdas_map_entries(tail(values), v.decls, v.next_id, output + [MapEntryNode(k.value, v.value, entry.span)])
+
+lift_lambdas_trait_methods(values: List[TraitMethodNode], next_id: Int, output: List[TraitMethodNode]) -> LambdaLiftTraitMethods
+  if len(values) == 0
+    LambdaLiftTraitMethods(output, next_id)
+  else
+    m = head(values)
+    if m.has_default
+      lifted_params = lift_lambdas_params(m.params, false, [], [], [], next_id, [])
+      lifted_body = lift_lambdas_stmts(m.body, false, lifted_params.next_id, [])
+      updated = m.with(params = lifted_params.values, body = lifted_params.decls + lifted_body.values)
+      lift_lambdas_trait_methods(tail(values), lifted_body.next_id, output + [updated])
+    else
+      lift_lambdas_trait_methods(tail(values), next_id, output + [m])
+
+lift_lambdas_class_methods(values: List[ClassMethodNode], next_id: Int, output: List[ClassMethodNode]) -> LambdaLiftClassMethods
+  if len(values) == 0
+    LambdaLiftClassMethods(output, next_id)
+  else
+    m = head(values)
+    lifted_params = lift_lambdas_params(m.params, false, [], [], [], next_id, [])
+    lifted_body = lift_lambdas_stmts(m.body, false, lifted_params.next_id, [])
+    updated = m.with(params = lifted_params.values, body = lifted_params.decls + lifted_body.values)
+    lift_lambdas_class_methods(tail(values), lifted_body.next_id, output + [updated])
+
+lift_lambdas_params(values: List[ParameterNode], lift_defaults: Bool, type_params: List[String], bounds: List[TypeBoundNode], decls: List[Stmt], next_id: Int, output: List[ParameterNode]) -> LambdaLiftParams
+  if len(values) == 0
+    LambdaLiftParams(output, decls, next_id)
+  else
+    param = head(values)
+    opt = lift_lambdas_optional(param.default_value, decls, next_id)
+    if lift_defaults
+      match opt.value
+        NoExpr()
+          lift_lambdas_params(tail(values), lift_defaults, type_params, bounds, opt.decls, opt.next_id, output + [param.with(default_value = NoExpr())])
+        SomeExpr(expr)
+          if expr_has_name(expr)
+            def_name = "@default:" + number_text(opt.next_id)
+            fn_stmt = if len(type_params) > 0 then GenericFunctionStmt(def_name, type_params, bounds, [], NoTypeRef(), [ExprStmt(expr, param.span)], param.span) else FunctionStmt(def_name, [], NoTypeRef(), [ExprStmt(expr, param.span)], param.span)
+            call_expr = CallExpr(NameExpr(def_name, param.span), [], param.span)
+            lift_lambdas_params(tail(values), lift_defaults, type_params, bounds, opt.decls + [fn_stmt], opt.next_id + 1, output + [param.with(default_value = SomeExpr(call_expr))])
+          else
+            lift_lambdas_params(tail(values), lift_defaults, type_params, bounds, opt.decls, opt.next_id, output + [param.with(default_value = opt.value)])
+    else
+      lift_lambdas_params(tail(values), lift_defaults, type_params, bounds, opt.decls, opt.next_id, output + [param.with(default_value = opt.value)])
+
+lift_lambdas_fields(values: List[FieldNode], lift_defaults: Bool, decls: List[Stmt], next_id: Int, output: List[FieldNode]) -> LambdaLiftFields
+  if len(values) == 0
+    LambdaLiftFields(output, decls, next_id)
+  else
+    field = head(values)
+    opt = lift_lambdas_optional(field.default_value, decls, next_id)
+    if lift_defaults
+      match opt.value
+        NoExpr()
+          lift_lambdas_fields(tail(values), lift_defaults, opt.decls, opt.next_id, output + [field.with(default_value = NoExpr())])
+        SomeExpr(expr)
+          if expr_has_name(expr)
+            def_name = "@default:" + number_text(opt.next_id)
+            fn_stmt = FunctionStmt(def_name, [], NoTypeRef(), [ExprStmt(expr, field.span)], field.span)
+            call_expr = CallExpr(NameExpr(def_name, field.span), [], field.span)
+            lift_lambdas_fields(tail(values), lift_defaults, opt.decls + [fn_stmt], opt.next_id + 1, output + [field.with(default_value = SomeExpr(call_expr))])
+          else
+            lift_lambdas_fields(tail(values), lift_defaults, opt.decls, opt.next_id, output + [field.with(default_value = opt.value)])
+    else
+      lift_lambdas_fields(tail(values), lift_defaults, opt.decls, opt.next_id, output + [field.with(default_value = opt.value)])
+
+lift_lambdas_variants(values: List[VariantNode], lift_defaults: Bool, decls: List[Stmt], next_id: Int, output: List[VariantNode]) -> LambdaLiftVariants
+  if len(values) == 0
+    LambdaLiftVariants(output, decls, next_id)
+  else
+    v = head(values)
+    lf = lift_lambdas_fields(v.fields, lift_defaults, decls, next_id, [])
+    lift_lambdas_variants(tail(values), lift_defaults, lf.decls, lf.next_id, output + [VariantNode(v.name, lf.values, v.span)])
+
+is_list_comp_call(callee: Expr, args: List[CallArg]) -> Bool
+  match callee
+    NameExpr(cname, cspan)
+      cname == "__list_comp" and (len(args) == 2 or len(args) == 3)
+    _
+      false
+
+list_comp_lambda_body_expr(lam: Expr) -> OptionalExpr
+  match lam
+    LambdaExpr(ps, r, body, sp)
+      if len(body) == 1
+        match head(body)
+          ExprStmt(e, esp)
+            SomeExpr(e)
+          _
+            NoExpr()
+      else
+        NoExpr()
+    _
+      NoExpr()
+
+list_comp_param_names(params: List[ParameterNode], rev: List[String]) -> List[String]
+  if len(params) == 0
+    list_reverse(rev)
+  else
+    list_comp_param_names(tail(params), [head(params).name] + rev)
+
+lift_lambdas_expr(value: Expr, decls: List[Stmt], next_id: Int) -> LambdaLiftExpr
+  match value
+    NumberExpr(number, value_span)
+      LambdaLiftExpr(value, decls, next_id)
+    FloatExpr(text, value_span)
+      LambdaLiftExpr(value, decls, next_id)
+    BoolExpr(flag, value_span)
+      LambdaLiftExpr(value, decls, next_id)
+    StringExpr(text, value_span)
+      LambdaLiftExpr(value, decls, next_id)
+    NameExpr(name, value_span)
+      LambdaLiftExpr(value, decls, next_id)
+    ListExpr(elements, value_span)
+      items = lift_lambdas_exprs(elements, decls, next_id, [])
+      LambdaLiftExpr(ListExpr(items.values, value_span), items.decls, items.next_id)
+    UnaryExpr(op, right, value_span)
+      item = lift_lambdas_expr(right, decls, next_id)
+      LambdaLiftExpr(UnaryExpr(op, item.value, value_span), item.decls, item.next_id)
+    BinaryExpr(op, left, right, value_span)
+      l = lift_lambdas_expr(left, decls, next_id)
+      r = lift_lambdas_expr(right, l.decls, l.next_id)
+      LambdaLiftExpr(BinaryExpr(op, l.value, r.value, value_span), r.decls, r.next_id)
+    CallExpr(callee, args, value_span)
+      block = unwrap_block_eval_body(value)
+      if len(block) > 0
+        lifted = lift_lambdas_stmts(block, false, next_id, [])
+        LambdaLiftExpr(make_block_eval_expr(lifted.values, value_span), decls, lifted.next_id)
+      elif is_list_comp_call(callee, args)
+        LambdaLiftExpr(value, decls, next_id)
+      else
+        c = lift_lambdas_expr(callee, decls, next_id)
+        a = lift_lambdas_args(args, c.decls, c.next_id, [])
+        LambdaLiftExpr(CallExpr(c.value, a.values, value_span), a.decls, a.next_id)
+    MemberExpr(target, name, value_span)
+      t = lift_lambdas_expr(target, decls, next_id)
+      LambdaLiftExpr(MemberExpr(t.value, name, value_span), t.decls, t.next_id)
+    IndexExpr(target, index, value_span)
+      t = lift_lambdas_expr(target, decls, next_id)
+      i = lift_lambdas_expr(index, t.decls, t.next_id)
+      LambdaLiftExpr(IndexExpr(t.value, i.value, value_span), i.decls, i.next_id)
+    SliceExpr(target, start, end, value_span)
+      t = lift_lambdas_expr(target, decls, next_id)
+      s = lift_lambdas_optional(start, t.decls, t.next_id)
+      e = lift_lambdas_optional(end, s.decls, s.next_id)
+      LambdaLiftExpr(SliceExpr(t.value, s.value, e.value, value_span), e.decls, e.next_id)
+    ConditionalExpr(condition, consequent, alternative, value_span)
+      c = lift_lambdas_expr(condition, decls, next_id)
+      yes = lift_lambdas_expr(consequent, c.decls, c.next_id)
+      no = lift_lambdas_expr(alternative, yes.decls, yes.next_id)
+      LambdaLiftExpr(ConditionalExpr(c.value, yes.value, no.value, value_span), no.decls, no.next_id)
+    TypeAssertExpr(inner, type_ref, value_span)
+      i = lift_lambdas_expr(inner, decls, next_id)
+      LambdaLiftExpr(TypeAssertExpr(i.value, type_ref, value_span), i.decls, i.next_id)
+    FStringExpr(parts, value_span)
+      items = lift_lambdas_exprs(parts, decls, next_id, [])
+      LambdaLiftExpr(FStringExpr(items.values, value_span), items.decls, items.next_id)
+    LambdaExpr(params, result, body, value_span)
+      lambda_name = "@lambda:" + number_text(next_id)
+      lifted_params = lift_lambdas_params(params, false, [], [], decls, next_id + 1, [])
+      // Lambda bodies have their own defer stack, like named functions.
+      expanded = expand_defers_block(body, empty_defer_scope(), true, lifted_params.next_id)
+      lifted_body = lift_lambdas_stmts(expanded.values, false, expanded.next_id, [])
+      fn_stmt = FunctionStmt(lambda_name, lifted_params.values, result, lifted_body.values, value_span)
+      LambdaLiftExpr(NameExpr(lambda_name, value_span), lifted_params.decls + [fn_stmt], lifted_body.next_id)
+    TryExpr(inner, value_span)
+      item = lift_lambdas_expr(inner, decls, next_id)
+      LambdaLiftExpr(TryExpr(item.value, value_span), item.decls, item.next_id)
+    MapLiteralExpr(entries, value_span)
+      items = lift_lambdas_map_entries(entries, decls, next_id, [])
+      LambdaLiftExpr(MapLiteralExpr(items.values, value_span), items.decls, items.next_id)
+    SetLiteralExpr(elements, value_span)
+      items = lift_lambdas_exprs(elements, decls, next_id, [])
+      LambdaLiftExpr(SetLiteralExpr(items.values, value_span), items.decls, items.next_id)
+
+lift_lambdas_arms(arms: List[MatchArmNode], decls: List[Stmt], next_id: Int, output: List[MatchArmNode]) -> LambdaLiftArms
+  if len(arms) == 0
+    LambdaLiftArms(output, decls, next_id)
+  else
+    arm = head(arms)
+    guard_lifted = lift_lambdas_optional(arm.guard, decls, next_id)
+    body_lifted = lift_lambdas_stmts(arm.body, false, guard_lifted.next_id, [])
+    lift_lambdas_arms(tail(arms), guard_lifted.decls, body_lifted.next_id, output + [arm.with(guard = guard_lifted.value, body = body_lifted.values)])
+
+lift_lambdas_if_else(cond_value: Expr, yes_values: List[Stmt], alternative: List[Stmt], elif_branch: Bool, value_span: Span, hoisted: List[Stmt], top_level: Bool, next_id: Int) -> LambdaLiftStmts
+  no = lift_lambdas_stmts(alternative, top_level, next_id, [])
+  if top_level
+    split_no = split_top_hoisted_stmts(no.values, [], [])
+    LambdaLiftStmts(hoisted + split_no.hoisted + [IfStmt(cond_value, yes_values, split_no.body, elif_branch, value_span)], no.next_id)
+  else
+    LambdaLiftStmts(hoisted + [IfStmt(cond_value, yes_values, no.values, elif_branch, value_span)], no.next_id)
+
+lift_lambdas_if(condition: Expr, body: List[Stmt], alternative: List[Stmt], elif_branch: Bool, value_span: Span, outer_decls: List[Stmt], top_level: Bool, next_id: Int) -> LambdaLiftStmts
+  cond = lift_lambdas_expr(condition, outer_decls, next_id)
+  yes_raw = lift_lambdas_stmts(body, top_level, cond.next_id, [])
+  split_yes = if top_level then split_top_hoisted_stmts(yes_raw.values, [], []) else TopSplitStmts([], yes_raw.values)
+  hoisted_so_far = cond.decls + split_yes.hoisted
+  yes_values = split_yes.body
+  if len(alternative) == 1
+    match head(alternative)
+      IfStmt(inner_cond, inner_body, inner_alt, inner_elif, inner_span)
+        if inner_elif
+          chained = lift_lambdas_if(inner_cond, inner_body, inner_alt, true, inner_span, hoisted_so_far, top_level, yes_raw.next_id)
+          hoisted = chained.values[:len(chained.values) - 1]
+          inner_if = chained.values[len(chained.values) - 1]
+          LambdaLiftStmts(hoisted + [IfStmt(cond.value, yes_values, [inner_if], elif_branch, value_span)], chained.next_id)
+        else
+          lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      BindStmt(n, v, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      FunctionStmt(n, p, r, b, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      ExprStmt(v, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      TypeStmt(n, v, l, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      ClassStmt(n, f, m, l, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      MethodStmt(o, n, p, r, b, ip, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      MatchStmt(t, a, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      MutBindStmt(n, v, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      AssignStmt(n, v, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      ForStmt(n, sq, b, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      WhileStmt(c, b, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      TypeAliasStmt(n, tp, tr, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      GenericClassStmt(n, tp, bd, f, m, l, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      TupleBindStmt(ns, v, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      ReturnStmt(v, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      BreakStmt(s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      ContinueStmt(s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      TraitStmt(n, m, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+      ImplStmt(tp, bd, tn, tg, m, s)
+        lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+  else
+    lift_lambdas_if_else(cond.value, yes_values, alternative, elif_branch, value_span, hoisted_so_far, top_level, yes_raw.next_id)
+
+arms_have_wrapped_match(arms: List[MatchArmNode]) -> Bool
+  if len(arms) == 0
+    false
+  else
+    stmts_have_wrapped_match(head(arms).body) or arms_have_wrapped_match(tail(arms))
+
+stmt_has_wrapped_match(statement: Stmt) -> Bool
+  match statement
+    MatchStmt(target, arms, _)
+      expr_has_lambda(target) or match_arms_need_wrapper(arms) or arms_have_wrapped_match(arms)
+    IfStmt(_, body, alternative, _, _)
+      stmts_have_wrapped_match(body) or stmts_have_wrapped_match(alternative)
+    ForStmt(_, _, body, _)
+      stmts_have_wrapped_match(body)
+    WhileStmt(_, body, _)
+      stmts_have_wrapped_match(body)
+    _
+      false
+
+stmts_have_wrapped_match(values: List[Stmt]) -> Bool
+  if len(values) == 0
+    false
+  else
+    stmt_has_wrapped_match(head(values)) or stmts_have_wrapped_match(tail(values))
+
+lift_lambdas_stmt(statement: Stmt, top_level: Bool, next_id: Int) -> LambdaLiftStmts
+  match statement
+    BindStmt(name, value, value_span)
+      item = lift_lambdas_expr(value, [], next_id)
+      LambdaLiftStmts(item.decls + [BindStmt(name, item.value, value_span)], item.next_id)
+    MutBindStmt(name, value, value_span)
+      item = lift_lambdas_expr(value, [], next_id)
+      LambdaLiftStmts(item.decls + [MutBindStmt(name, item.value, value_span)], item.next_id)
+    AssignStmt(name, value, value_span)
+      item = lift_lambdas_expr(value, [], next_id)
+      LambdaLiftStmts(item.decls + [AssignStmt(name, item.value, value_span)], item.next_id)
+    ExprStmt(value, value_span)
+      item = lift_lambdas_expr(value, [], next_id)
+      LambdaLiftStmts(item.decls + [ExprStmt(item.value, value_span)], item.next_id)
+    TupleBindStmt(names, value, value_span)
+      item = lift_lambdas_expr(value, [], next_id)
+      LambdaLiftStmts(item.decls + [TupleBindStmt(names, item.value, value_span)], item.next_id)
+    ReturnStmt(value, value_span)
+      match value
+        NoExpr()
+          LambdaLiftStmts([statement], next_id)
+        SomeExpr(inner)
+          item = lift_lambdas_expr(inner, [], next_id)
+          LambdaLiftStmts(item.decls + [ReturnStmt(SomeExpr(item.value), value_span)], item.next_id)
+    BreakStmt(value_span)
+      LambdaLiftStmts([statement], next_id)
+    ContinueStmt(value_span)
+      LambdaLiftStmts([statement], next_id)
+    FunctionStmt(name, params, result, body, value_span)
+      lifted_params = lift_lambdas_params(params, top_level, [], [], [], next_id, [])
+      lifted_body = lift_lambdas_stmts(body, false, lifted_params.next_id, [])
+      LambdaLiftStmts(lifted_params.decls + [FunctionStmt(name, lifted_params.values, result, lifted_body.values, value_span)], lifted_body.next_id)
+    MethodStmt(owner, name, params, result, body, is_private, value_span)
+      lifted_params = lift_lambdas_params(params, top_level, [], [], [], next_id, [])
+      lifted_body = lift_lambdas_stmts(body, false, lifted_params.next_id, [])
+      LambdaLiftStmts(lifted_params.decls + [MethodStmt(owner, name, lifted_params.values, result, lifted_body.values, is_private, value_span)], lifted_body.next_id)
+    GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+      lifted_params = lift_lambdas_params(params, top_level, type_params, bounds, [], next_id, [])
+      lifted_body = lift_lambdas_stmts(body, false, lifted_params.next_id, [])
+      LambdaLiftStmts(lifted_params.decls + [GenericFunctionStmt(name, type_params, bounds, lifted_params.values, result, lifted_body.values, value_span)], lifted_body.next_id)
+    IfStmt(condition, body, alternative, elif_branch, value_span)
+      if top_level and (stmts_have_wrapped_match(body) or stmts_have_wrapped_match(alternative))
+        wrapper_name = "@match_top:" + number_text(next_id)
+        inner = lift_lambdas_stmt(statement, false, next_id + 1)
+        fn_stmt = FunctionStmt(wrapper_name, [], NoTypeRef(), inner.values, value_span)
+        call_stmt = ExprStmt(CallExpr(NameExpr(wrapper_name, value_span), [], value_span), value_span)
+        LambdaLiftStmts([fn_stmt, call_stmt], inner.next_id)
+      else
+        lift_lambdas_if(condition, body, alternative, elif_branch, value_span, [], top_level, next_id)
+    MatchStmt(target, arms, value_span)
+      if top_level and (expr_has_lambda(target) or match_arms_need_wrapper(arms))
+        wrapper_name = "@match_top:" + number_text(next_id)
+        inner = lift_lambdas_stmt(statement, false, next_id + 1)
+        fn_stmt = FunctionStmt(wrapper_name, [], NoTypeRef(), inner.values, value_span)
+        call_stmt = ExprStmt(CallExpr(NameExpr(wrapper_name, value_span), [], value_span), value_span)
+        LambdaLiftStmts([fn_stmt, call_stmt], inner.next_id)
+      else
+        t = lift_lambdas_expr(target, [], next_id)
+        a = lift_lambdas_arms(arms, t.decls, t.next_id, [])
+        LambdaLiftStmts(a.decls + [MatchStmt(t.value, a.values, value_span)], a.next_id)
+    ForStmt(name, sequence, body, value_span)
+      s = lift_lambdas_expr(sequence, [], next_id)
+      b = lift_lambdas_stmts(body, false, s.next_id, [])
+      LambdaLiftStmts(s.decls + [ForStmt(name, s.value, b.values, value_span)], b.next_id)
+    WhileStmt(condition, body, value_span)
+      c1 = lift_lambdas_expr(condition, [], next_id)
+      b = lift_lambdas_stmts(body, false, c1.next_id, [])
+      if len(c1.decls) == 0
+        LambdaLiftStmts([WhileStmt(c1.value, b.values, value_span)], b.next_id)
+      else
+        c2 = lift_lambdas_expr(condition, [], b.next_id)
+        cond_name = "@wcond:" + number_text(c2.next_id)
+        init_bind = MutBindStmt(cond_name, c1.value, value_span)
+        step = c2.decls + [AssignStmt(cond_name, c2.value, value_span)]
+        LambdaLiftStmts(c1.decls + [init_bind, WhileStmt(NameExpr(cond_name, value_span), b.values + step, value_span)], c2.next_id + 1)
+    TypeStmt(name, variants, layout, value_span)
+      lv = lift_lambdas_variants(variants, top_level, [], next_id, [])
+      LambdaLiftStmts(lv.decls + [TypeStmt(name, lv.values, layout, value_span)], lv.next_id)
+    ClassStmt(name, fields, methods, layout, value_span)
+      lf = lift_lambdas_fields(fields, top_level, [], next_id, [])
+      lm = lift_lambdas_class_methods(methods, lf.next_id, [])
+      LambdaLiftStmts(lf.decls + [ClassStmt(name, lf.values, lm.values, layout, value_span)], lm.next_id)
+    TypeAliasStmt(name, type_params, type_ref, value_span)
+      LambdaLiftStmts([statement], next_id)
+    GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+      lv = lift_lambdas_variants(variants, false, [], next_id, [])
+      LambdaLiftStmts(lv.decls + [GenericTypeStmt(name, type_params, bounds, lv.values, layout, value_span)], lv.next_id)
+    GenericClassStmt(name, type_params, bounds, fields, methods, layout, value_span)
+      lf = lift_lambdas_fields(fields, false, [], next_id, [])
+      lm = lift_lambdas_class_methods(methods, lf.next_id, [])
+      LambdaLiftStmts(lf.decls + [GenericClassStmt(name, type_params, bounds, lf.values, lm.values, layout, value_span)], lm.next_id)
+    TraitStmt(name, methods, value_span)
+      lifted = lift_lambdas_trait_methods(methods, next_id, [])
+      LambdaLiftStmts([TraitStmt(name, lifted.values, value_span)], lifted.next_id)
+    ImplStmt(type_params, bounds, trait_name, target, methods, value_span)
+      lifted = lift_lambdas_class_methods(methods, next_id, [])
+      LambdaLiftStmts([ImplStmt(type_params, bounds, trait_name, target, lifted.values, value_span)], lifted.next_id)
+
+prepend_reversed_stmts(values: List[Stmt], reversed: List[Stmt]) -> List[Stmt]
+  if len(values) == 0
+    reversed
+  else
+    prepend_reversed_stmts(tail(values), [head(values)] + reversed)
+
+lift_lambdas_stmts_rev(statements: List[Stmt], top_level: Bool, next_id: Int, reversed: List[Stmt]) -> LambdaLiftStmts
+  if len(statements) == 0
+    LambdaLiftStmts(list_reverse(reversed), next_id)
+  else
+    lifted = lift_lambdas_stmt(head(statements), top_level, next_id)
+    lift_lambdas_stmts_rev(tail(statements), top_level, lifted.next_id, prepend_reversed_stmts(lifted.values, reversed))
+
+lift_lambdas_stmts(statements: List[Stmt], top_level: Bool, next_id: Int, output: List[Stmt]) -> LambdaLiftStmts
+  lift_lambdas_stmts_rev(statements, top_level, next_id, list_reverse(output))
+
+class DeferExpandResult
+  values: List[Stmt]
+  next_id: Int
+
+extract_defer_body(statement: Stmt) -> List[Stmt]
+  match statement
+    ExprStmt(val, sp)
+      match val
+        CallExpr(callee, args, csp)
+          match callee
+            NameExpr(cname, nsp)
+              if cname == "__defer" and len(args) == 1
+                match head(args)
+                  PositionalArg(aexpr, asp)
+                    match aexpr
+                      LambdaExpr(ps, res, body, lsp)
+                        body
+                      _
+                        []
+                  _
+                    []
+              else
+                []
+            _
+              []
+        _
+          []
+    _
+      []
+
+// Block expressions share their enclosing control flow. Keep each block
+// at its original evaluation site, including lazy and left-to-right operands.
+// Its temporaries are local to the block. Real lambdas start a fresh scope
+// when lifted, so this walk stops at them.
+class DeferScope
+  fn_defers: List[Stmt]
+  loop_defers: List[Stmt]
+  in_loop: Bool
+  in_async: Bool
+
+empty_defer_scope() = DeferScope([], [], false, false)
+
+class DeferExprResult
+  value: Expr
+  next_id: Int
+
+class DeferOptResult
+  value: OptionalExpr
+  next_id: Int
+
+class DeferExprsResult
+  values: List[Expr]
+  next_id: Int
+
+defer_expand_expr(value: Expr, scope: DeferScope, is_value: Bool, next_id: Int) -> DeferExprResult
+  // Scan once per expression. Only block and lambda syntax needs a visit.
+  if (scan_sugar_expr(value, 0) & 1) == 0 then DeferExprResult(value, next_id) else defer_expand_nested(value, scope, is_value, next_id)
+
+defer_expand_optional(value: OptionalExpr, scope: DeferScope, next_id: Int) -> DeferOptResult
+  match value
+    NoExpr()
+      DeferOptResult(value, next_id)
+    SomeExpr(inner)
+      res = defer_expand_nested(inner, scope, true, next_id)
+      DeferOptResult(SomeExpr(res.value), res.next_id)
+
+defer_expand_exprs(values: List[Expr], scope: DeferScope, next_id: Int) -> DeferExprsResult
+  mut rev: List[Expr] = []
+  mut cur_id = next_id
+  for value in values
+    res = defer_expand_nested(value, scope, true, cur_id)
+    cur_id = res.next_id
+    rev = [res.value] + rev
+  DeferExprsResult(list_reverse(rev), cur_id)
+
+defer_expand_nested(value: Expr, scope: DeferScope, is_value: Bool, next_id: Int) -> DeferExprResult
+  match value
+    CallExpr(callee, args, sp)
+      body = unwrap_block_eval_body(value)
+      if len(body) > 0
+        expanded = expand_defers_block(body, scope, is_value, next_id)
+        return DeferExprResult(make_block_eval_expr(expanded.values, sp), expanded.next_id)
+      rc = defer_expand_nested(callee, scope, true, next_id)
+      mut cur_id = rc.next_id
+      mut rev: List[CallArg] = []
+      for arg in args
+        match arg
+          PositionalArg(v, at)
+            rv = defer_expand_nested(v, scope, true, cur_id)
+            cur_id = rv.next_id
+            rev = [PositionalArg(rv.value, at)] + rev
+          NamedArg(name, v, at)
+            rv = defer_expand_nested(v, scope, true, cur_id)
+            cur_id = rv.next_id
+            rev = [NamedArg(name, rv.value, at)] + rev
+      DeferExprResult(CallExpr(rc.value, list_reverse(rev), sp), cur_id)
+    TypeAssertExpr(inner, tr, sp)
+      r = defer_expand_nested(inner, scope, true, next_id)
+      DeferExprResult(TypeAssertExpr(r.value, tr, sp), r.next_id)
+    TryExpr(inner, sp)
+      r = defer_expand_nested(inner, scope, true, next_id)
+      DeferExprResult(TryExpr(r.value, sp), r.next_id)
+    UnaryExpr(op, right, sp)
+      r = defer_expand_nested(right, scope, true, next_id)
+      DeferExprResult(UnaryExpr(op, r.value, sp), r.next_id)
+    BinaryExpr(op, left, right, sp)
+      rl = defer_expand_nested(left, scope, true, next_id)
+      rr = defer_expand_nested(right, scope, true, rl.next_id)
+      DeferExprResult(BinaryExpr(op, rl.value, rr.value, sp), rr.next_id)
+    MemberExpr(target, name, sp)
+      rt = defer_expand_nested(target, scope, true, next_id)
+      DeferExprResult(MemberExpr(rt.value, name, sp), rt.next_id)
+    IndexExpr(target, index, sp)
+      rt = defer_expand_nested(target, scope, true, next_id)
+      ri = defer_expand_nested(index, scope, true, rt.next_id)
+      DeferExprResult(IndexExpr(rt.value, ri.value, sp), ri.next_id)
+    SliceExpr(target, start, end, sp)
+      rt = defer_expand_nested(target, scope, true, next_id)
+      rs = defer_expand_optional(start, scope, rt.next_id)
+      re = defer_expand_optional(end, scope, rs.next_id)
+      DeferExprResult(SliceExpr(rt.value, rs.value, re.value, sp), re.next_id)
+    ConditionalExpr(cond, yes, no, sp)
+      rc = defer_expand_nested(cond, scope, true, next_id)
+      ry = defer_expand_nested(yes, scope, true, rc.next_id)
+      rn = defer_expand_nested(no, scope, true, ry.next_id)
+      DeferExprResult(ConditionalExpr(rc.value, ry.value, rn.value, sp), rn.next_id)
+    ListExpr(items, sp)
+      ri = defer_expand_exprs(items, scope, next_id)
+      DeferExprResult(ListExpr(ri.values, sp), ri.next_id)
+    FStringExpr(parts, sp)
+      rp = defer_expand_exprs(parts, scope, next_id)
+      DeferExprResult(FStringExpr(rp.values, sp), rp.next_id)
+    SetLiteralExpr(items, sp)
+      ri = defer_expand_exprs(items, scope, next_id)
+      DeferExprResult(SetLiteralExpr(ri.values, sp), ri.next_id)
+    MapLiteralExpr(entries, sp)
+      mut rev: List[MapEntryNode] = []
+      mut cur_id = next_id
+      for entry in entries
+        rk = defer_expand_nested(entry.key, scope, true, cur_id)
+        rv = defer_expand_nested(entry.value, scope, true, rk.next_id)
+        cur_id = rv.next_id
+        rev = [MapEntryNode(rk.value, rv.value, entry.span)] + rev
+      DeferExprResult(MapLiteralExpr(list_reverse(rev), sp), cur_id)
+    _
+      DeferExprResult(value, next_id)
+
+class DeferArmsResult
+  arms: List[MatchArmNode]
+  next_id: Int
+
+defer_expand_arms(arms: List[MatchArmNode], scope: DeferScope, is_value: Bool, next_id: Int) -> DeferArmsResult
+  mut out: List[MatchArmNode] = []
+  mut cur_id = next_id
+  for arm in arms
+    rg = defer_expand_optional(arm.guard, scope, cur_id)
+    res = expand_defers_block(arm.body, scope, is_value, rg.next_id)
+    cur_id = res.next_id
+    out = out + [arm.with(guard = rg.value, body = res.values)]
+  DeferArmsResult(out, cur_id)
+
+defer_expand_class_methods(methods: List[ClassMethodNode], next_id: Int) -> List[ClassMethodNode]
+  mut out: List[ClassMethodNode] = []
+  mut cur_id = next_id
+  for m in methods
+    res = expand_defers_block(m.body, empty_defer_scope(), true, cur_id)
+    cur_id = res.next_id
+    out = out + [m.with(body = res.values)]
+  out
+
+defer_expand_trait_methods(methods: List[TraitMethodNode], next_id: Int) -> List[TraitMethodNode]
+  mut out: List[TraitMethodNode] = []
+  mut cur_id = next_id
+  for m in methods
+    if m.has_default
+      res = expand_defers_block(m.body, empty_defer_scope(), true, cur_id)
+      cur_id = res.next_id
+      out = out + [m.with(body = res.values)]
+    else
+      out = out + [m]
+  out
+
+defer_attach_at_block_end(stmts: List[Stmt], local_defers: List[Stmt], is_value: Bool, next_id: Int) -> DeferExpandResult
+  if len(local_defers) == 0
+    DeferExpandResult(stmts, next_id)
+  else
+    if len(stmts) == 0
+      DeferExpandResult(local_defers, next_id)
+    else
+      n = len(stmts)
+      prefix = stmts[:n - 1]
+      last = stmts[n - 1]
+      match last
+        ReturnStmt(v, sp)
+          // ReturnStmt already ran all fn_defers (including local_defers).
+          DeferExpandResult(stmts, next_id)
+        BreakStmt(sp)
+          DeferExpandResult(stmts, next_id)
+        ContinueStmt(sp)
+          DeferExpandResult(stmts, next_id)
+        ExprStmt(val, sp)
+          if is_value
+            tmp = "@defer_val:" + number_text(next_id)
+            DeferExpandResult(prefix + [BindStmt(tmp, val, sp)] + local_defers + [ExprStmt(NameExpr(tmp, sp), sp)], next_id + 1)
+          else
+            DeferExpandResult(stmts + local_defers, next_id)
+        IfStmt(cond, body, alt, el, sp)
+          if is_value and len(alt) > 0
+            r_yes = defer_attach_at_block_end(body, local_defers, true, next_id)
+            r_no = defer_attach_at_block_end(alt, local_defers, true, r_yes.next_id)
+            DeferExpandResult(prefix + [IfStmt(cond, r_yes.values, r_no.values, el, sp)], r_no.next_id)
+          else
+            DeferExpandResult(stmts + local_defers, next_id)
+        MatchStmt(target, arms, sp)
+          if is_value and len(arms) > 0
+            mut new_arms: List[MatchArmNode] = []
+            mut cid = next_id
+            for arm in arms
+              ra = defer_attach_at_block_end(arm.body, local_defers, true, cid)
+              cid = ra.next_id
+              new_arms = new_arms + [arm.with(body = ra.values)]
+            DeferExpandResult(prefix + [MatchStmt(target, new_arms, sp)], cid)
+          else
+            DeferExpandResult(stmts + local_defers, next_id)
+        _
+          DeferExpandResult(stmts + local_defers, next_id)
+
+expand_defers_block(statements: List[Stmt], outer: DeferScope, is_value: Bool, next_id: Int, top_level: Bool = false) -> DeferExpandResult
+  mut out: List[Stmt] = []
+  mut local_defers: List[Stmt] = []
+  mut scope = outer
+  mut cid = next_id
+  mut idx = 0
+  total = len(statements)
+  while idx < total
+    st = statements[idx]
+    is_last = idx + 1 == total
+    dbody = extract_defer_body(st)
+    if len(dbody) > 0
+      match st
+        ExprStmt(_, sp)
+          expanded = expand_defers_block(dbody, scope, false, cid)
+          cid = expanded.next_id
+          cleanup = make_block_eval_expr(expanded.values + [ExprStmt(NameExpr("unit", sp), sp)], sp)
+          // Async continuations and top-level statements can run outside
+          // the block that registered them. Carry the body to those exits.
+          mut run = ExprStmt(cleanup, sp)
+          if not top_level and not scope.in_async
+            did = cid
+            cid = cid + 1
+            out = out + [BindStmt("@defer_push:" + number_text(did), cleanup, sp)]
+            run = ExprStmt(NameExpr("@defer_run:" + number_text(did), sp), sp)
+          local_defers = [run] + local_defers
+          loop = if scope.in_loop then [run] + scope.loop_defers else scope.loop_defers
+          scope = scope.with(fn_defers = [run] + scope.fn_defers, loop_defers = loop)
+        _
+          unit
+    else
+      match st
+        ReturnStmt(opt_val, sp)
+          match opt_val
+            NoExpr()
+              out = out + scope.fn_defers + [st]
+            SomeExpr(rv)
+              rev = defer_expand_expr(rv, scope, true, cid)
+              cid = rev.next_id
+              if len(scope.fn_defers) == 0
+                out = out + [ReturnStmt(SomeExpr(rev.value), sp)]
+              else
+                tmp = "@defer_ret:" + number_text(cid)
+                cid = cid + 1
+                out = out + [BindStmt(tmp, rev.value, sp)] + scope.fn_defers + [ReturnStmt(SomeExpr(NameExpr(tmp, sp)), sp)]
+        BreakStmt(sp)
+          out = out + scope.loop_defers + [st]
+        ContinueStmt(sp)
+          out = out + scope.loop_defers + [st]
+        FunctionStmt(name, params, res, body, sp)
+          rb = expand_defers_block(body, empty_defer_scope(), true, cid)
+          cid = rb.next_id
+          out = out + [FunctionStmt(name, params, res, rb.values, sp)]
+        MethodStmt(owner, name, params, res, body, ip, sp)
+          rb = expand_defers_block(body, empty_defer_scope(), true, cid)
+          cid = rb.next_id
+          out = out + [MethodStmt(owner, name, params, res, rb.values, ip, sp)]
+        GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+          rb = expand_defers_block(body, empty_defer_scope(), true, cid)
+          cid = rb.next_id
+          out = out + [GenericFunctionStmt(name, tp, bd, params, res, rb.values, sp)]
+        ClassStmt(name, fields, methods, lay, sp)
+          out = out + [ClassStmt(name, fields, defer_expand_class_methods(methods, cid), lay, sp)]
+        GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+          out = out + [GenericClassStmt(name, tp, bd, fields, defer_expand_class_methods(methods, cid), lay, sp)]
+        TraitStmt(name, methods, sp)
+          out = out + [TraitStmt(name, defer_expand_trait_methods(methods, cid), sp)]
+        ImplStmt(tp, bd, tn, tgt, methods, sp)
+          out = out + [ImplStmt(tp, bd, tn, tgt, defer_expand_class_methods(methods, cid), sp)]
+        IfStmt(cond, body, alt, el, sp)
+          branch_val = is_value and is_last
+          rc = defer_expand_expr(cond, scope, true, cid)
+          ry = expand_defers_block(body, scope, branch_val, rc.next_id)
+          rn = expand_defers_block(alt, scope, branch_val, ry.next_id)
+          cid = rn.next_id
+          out = out + [IfStmt(rc.value, ry.values, rn.values, el, sp)]
+        MatchStmt(target, arms, sp)
+          branch_val = is_value and is_last
+          rt = defer_expand_expr(target, scope, true, cid)
+          arm_res = defer_expand_arms(arms, scope, branch_val, rt.next_id)
+          cid = arm_res.next_id
+          out = out + [MatchStmt(rt.value, arm_res.arms, sp)]
+        WhileStmt(cond, body, sp)
+          rc = defer_expand_expr(cond, scope, true, cid)
+          rb = expand_defers_block(body, scope.with(in_loop = true, loop_defers = []), false, rc.next_id)
+          cid = rb.next_id
+          out = out + [WhileStmt(rc.value, rb.values, sp)]
+        ForStmt(name, seq, body, sp)
+          rs = defer_expand_expr(seq, scope, true, cid)
+          rb = expand_defers_block(body, scope.with(in_loop = true, loop_defers = []), false, rs.next_id)
+          cid = rb.next_id
+          out = out + [ForStmt(name, rs.value, rb.values, sp)]
+        BindStmt(name, value, sp)
+          rv = defer_expand_expr(value, scope, true, cid)
+          cid = rv.next_id
+          out = out + [BindStmt(name, rv.value, sp)]
+        MutBindStmt(name, value, sp)
+          rv = defer_expand_expr(value, scope, true, cid)
+          cid = rv.next_id
+          out = out + [MutBindStmt(name, rv.value, sp)]
+        AssignStmt(name, value, sp)
+          rv = defer_expand_expr(value, scope, true, cid)
+          cid = rv.next_id
+          out = out + [AssignStmt(name, rv.value, sp)]
+        TupleBindStmt(names, value, sp)
+          rv = defer_expand_expr(value, scope, true, cid)
+          cid = rv.next_id
+          out = out + [TupleBindStmt(names, rv.value, sp)]
+        ExprStmt(value, sp)
+          rv = defer_expand_expr(value, scope, is_value and is_last, cid)
+          cid = rv.next_id
+          out = out + [ExprStmt(rv.value, sp)]
+        _
+          out = out + [st]
+    idx = idx + 1
+  defer_attach_at_block_end(out, local_defers, is_value, cid)
+
+unwrap_block_eval_body(value: Expr) -> List[Stmt]
+  match value
+    CallExpr(callee, args, _)
+      match callee
+        NameExpr(cname, _)
+          if cname == "__block_eval" and len(args) == 1
+            match head(args)
+              PositionalArg(aexpr, _)
+                match aexpr
+                  LambdaExpr(lparams, _, lbody, _)
+                    if len(lparams) == 0 then lbody else []
+                  _
+                    []
+              _
+                []
+          else
+            []
+        _
+          []
+    _
+      []
+
+make_block_eval_expr(body: List[Stmt], sp: Span) -> Expr
+  CallExpr(NameExpr("__block_eval", sp), [PositionalArg(LambdaExpr([], NoTypeRef(), body, sp), sp)], sp)
+
+// ============================================================================
+// Async / Await CPS Desugaring & Typed Thread Trampoline Hoisting
+// ============================================================================
+
+class AsyncHoistExprResult
+  value: Expr
+  hoisted: List[Stmt]
+  next_id: Int
+
+class AsyncHoistExprListResult
+  values: List[Expr]
+  hoisted: List[Stmt]
+  next_id: Int
+
+class AsyncHoistArgListResult
+  values: List[CallArg]
+  hoisted: List[Stmt]
+  next_id: Int
+
+class AsyncHoistMapResult
+  values: List[MapEntryNode]
+  hoisted: List[Stmt]
+  next_id: Int
+
+class AsyncCpsResult
+  values: List[Stmt]
+  next_id: Int
+
+async_tasks_call(fn_name: String, args: List[Expr], sp: Span) -> Expr
+  mut cargs: List[CallArg] = []
+  for a in args
+    cargs = [PositionalArg(a, sp)] + cargs
+  CallExpr(NameExpr("@module:tasks:" + fn_name, sp), list_reverse(cargs), sp)
+
+async_await_checked(expr: Expr, sp: Span) -> Expr
+  CallExpr(NameExpr("__await_task", sp), [PositionalArg(expr, sp)], sp)
+
+async_terminal(cont: OptionalExpr, sp: Span) -> List[Stmt]
+  match cont
+    NoExpr()
+      [ExprStmt(async_tasks_call("ready", [NameExpr("unit", sp)], sp), sp)]
+    SomeExpr(k_call)
+      [ExprStmt(k_call, sp)]
+
+unwrap_await_expr(value: Expr) -> OptionalExpr
+  match value
+    CallExpr(callee, args, sp)
+      match callee
+        NameExpr(cname, nsp)
+          if cname == "__await" and len(args) == 1
+            match head(args)
+              PositionalArg(inner, asp)
+                SomeExpr(inner)
+              _
+                NoExpr()
+          else
+            NoExpr()
+        _
+          NoExpr()
+    _
+      NoExpr()
+
+expr_has_await(value: Expr) -> Bool
+  match value
+    CallExpr(callee, args, sp)
+      match callee
+        NameExpr(cname, nsp)
+          if cname == "__await"
+            true
+          elif cname == "__async_body"
+            false
+          elif cname == "__block_eval" and len(args) == 1
+            match head(args)
+              PositionalArg(arg_e, asp)
+                match arg_e
+                  LambdaExpr(lp, lr, lbody, lsp)
+                    stmts_have_await(lbody)
+                  _
+                    call_args_have_await(args)
+              _
+                call_args_have_await(args)
+          else
+            call_args_have_await(args)
+        _
+          expr_has_await(callee) or call_args_have_await(args)
+    ListExpr(elems, sp)
+      exprs_have_await(elems)
+    UnaryExpr(op, r, sp)
+      expr_has_await(r)
+    BinaryExpr(op, l, r, sp)
+      expr_has_await(l) or expr_has_await(r)
+    MemberExpr(t, n, sp)
+      expr_has_await(t)
+    IndexExpr(t, i, sp)
+      expr_has_await(t) or expr_has_await(i)
+    SliceExpr(t, s, e, sp)
+      expr_has_await(t) or opt_expr_has_await(s) or opt_expr_has_await(e)
+    ConditionalExpr(c, y, n, sp)
+      expr_has_await(c) or expr_has_await(y) or expr_has_await(n)
+    TypeAssertExpr(inner, tr, sp)
+      expr_has_await(inner)
+    FStringExpr(parts, sp)
+      exprs_have_await(parts)
+    TryExpr(inner, sp)
+      expr_has_await(inner)
+    MapLiteralExpr(entries, sp)
+      map_entries_have_await(entries)
+    SetLiteralExpr(elems, sp)
+      exprs_have_await(elems)
+    _
+      false
+
+opt_expr_has_await(v: OptionalExpr) -> Bool
+  match v
+    NoExpr()
+      false
+    SomeExpr(e)
+      expr_has_await(e)
+
+exprs_have_await(xs: List[Expr]) -> Bool
+  for x in xs
+    if expr_has_await(x)
+      return true
+  false
+
+call_args_have_await(xs: List[CallArg]) -> Bool
+  for a in xs
+    match a
+      PositionalArg(v, sp)
+        if expr_has_await(v)
+          return true
+      NamedArg(n, v, sp)
+        if expr_has_await(v)
+          return true
+  false
+
+map_entries_have_await(xs: List[MapEntryNode]) -> Bool
+  for e in xs
+    if expr_has_await(e.key) or expr_has_await(e.value)
+      return true
+  false
+
+stmts_have_await(xs: List[Stmt]) -> Bool
+  for st in xs
+    match st
+      BindStmt(n, v, sp)
+        if expr_has_await(v)
+          return true
+      MutBindStmt(n, v, sp)
+        if expr_has_await(v)
+          return true
+      AssignStmt(n, v, sp)
+        if expr_has_await(v)
+          return true
+      TupleBindStmt(ns, v, sp)
+        if expr_has_await(v)
+          return true
+      ExprStmt(v, sp)
+        if expr_has_await(v)
+          return true
+      ReturnStmt(ov, sp)
+        if opt_expr_has_await(ov)
+          return true
+      IfStmt(c, b, a, el, sp)
+        if expr_has_await(c) or stmts_have_await(b) or stmts_have_await(a)
+          return true
+      MatchStmt(t, arms, sp)
+        if expr_has_await(t)
+          return true
+        for arm in arms
+          if opt_expr_has_await(arm.guard) or stmts_have_await(arm.body)
+            return true
+      WhileStmt(c, b, sp)
+        if expr_has_await(c) or stmts_have_await(b)
+          return true
+      ForStmt(n, s, b, sp)
+        if expr_has_await(s) or stmts_have_await(b)
+          return true
+      _
+        unit
+  false
+
+await_call_span(value: Expr) -> Span
+  match value
+    CallExpr(c, a, csp)
+      csp
+    _
+      Span("", 1, 1, 1, 1)
+
+hoist_await_in_expr(value: Expr, next_id: Int) -> AsyncHoistExprResult
+  match unwrap_await_expr(value)
+    SomeExpr(inner)
+      sub = hoist_await_in_expr(inner, next_id)
+      tmp = "@aw:" + number_text(sub.next_id)
+      sp = await_call_span(value)
+      bind = BindStmt(tmp, CallExpr(NameExpr("__await", sp), [PositionalArg(sub.value, sp)], sp), sp)
+      AsyncHoistExprResult(NameExpr(tmp, sp), sub.hoisted + [bind], sub.next_id + 1)
+    NoExpr()
+      match value
+        ListExpr(elems, sp)
+          r = hoist_await_in_exprs(elems, next_id)
+          AsyncHoistExprResult(ListExpr(r.values, sp), r.hoisted, r.next_id)
+        UnaryExpr(op, right, sp)
+          r = hoist_await_in_expr(right, next_id)
+          AsyncHoistExprResult(UnaryExpr(op, r.value, sp), r.hoisted, r.next_id)
+        BinaryExpr(op, left, right, sp)
+          if op == TOKEN_AND and expr_has_await(right)
+            hoist_await_in_expr(ConditionalExpr(left, right, BoolExpr(0, sp), sp), next_id)
+          elif op == TOKEN_OR and expr_has_await(right)
+            hoist_await_in_expr(ConditionalExpr(left, BoolExpr(1, sp), right, sp), next_id)
+          elif op == TOKEN_QUESTION_QUESTION and expr_has_await(right)
+            rl = hoist_await_in_expr(left, next_id)
+            rr_cps = async_cps_block([ExprStmt(right, sp)], sp, rl.next_id, NoExpr())
+            rhs_task = async_tasks_call("lazy", [LambdaExpr([], NoTypeRef(), rr_cps.values, sp)], sp)
+            coal_task = CallExpr(NameExpr("__await_coalesce", sp), [PositionalArg(rl.value, sp), PositionalArg(rhs_task, sp), PositionalArg(NameExpr("@module:tasks:ready", sp), sp)], sp)
+            tmp = "@aw:" + number_text(rr_cps.next_id)
+            bind = BindStmt(tmp, CallExpr(NameExpr("__await", sp), [PositionalArg(coal_task, sp)], sp), sp)
+            AsyncHoistExprResult(NameExpr(tmp, sp), rl.hoisted + [bind], rr_cps.next_id + 1)
+          else
+            rl = hoist_await_in_expr(left, next_id)
+            rr = hoist_await_in_expr(right, rl.next_id)
+            AsyncHoistExprResult(BinaryExpr(op, rl.value, rr.value, sp), rl.hoisted + rr.hoisted, rr.next_id)
+        CallExpr(callee, args, sp)
+          match callee
+            NameExpr(cname, nsp)
+              if cname == "__block_eval" and len(args) == 1
+                match head(args)
+                  PositionalArg(arg_e, asp)
+                    match arg_e
+                      LambdaExpr(lp, lr, lbody, lsp)
+                        if len(lbody) == 1
+                          match head(lbody)
+                            MatchStmt(mt, marms, msp)
+                              rmt = hoist_await_in_expr(mt, next_id)
+                              new_body = [MatchStmt(rmt.value, marms, msp)]
+                              AsyncHoistExprResult(CallExpr(callee, [PositionalArg(LambdaExpr(lp, lr, new_body, lsp), asp)], sp), rmt.hoisted, rmt.next_id)
+                            IfStmt(ic, ib, ia, iel, isp)
+                              ric = hoist_await_in_expr(ic, next_id)
+                              new_body = [IfStmt(ric.value, ib, ia, iel, isp)]
+                              AsyncHoistExprResult(CallExpr(callee, [PositionalArg(LambdaExpr(lp, lr, new_body, lsp), asp)], sp), ric.hoisted, ric.next_id)
+                            _
+                              AsyncHoistExprResult(value, [], next_id)
+                        else
+                          AsyncHoistExprResult(value, [], next_id)
+                      _
+                        AsyncHoistExprResult(value, [], next_id)
+                  _
+                    AsyncHoistExprResult(value, [], next_id)
+              else
+                ra = hoist_await_in_args(args, next_id)
+                AsyncHoistExprResult(CallExpr(callee, ra.values, sp), ra.hoisted, ra.next_id)
+            _
+              rc = hoist_await_in_expr(callee, next_id)
+              ra = hoist_await_in_args(args, rc.next_id)
+              AsyncHoistExprResult(CallExpr(rc.value, ra.values, sp), rc.hoisted + ra.hoisted, ra.next_id)
+        MemberExpr(target, name, sp)
+          rt = hoist_await_in_expr(target, next_id)
+          AsyncHoistExprResult(MemberExpr(rt.value, name, sp), rt.hoisted, rt.next_id)
+        IndexExpr(target, idx, sp)
+          rt = hoist_await_in_expr(target, next_id)
+          ri = hoist_await_in_expr(idx, rt.next_id)
+          AsyncHoistExprResult(IndexExpr(rt.value, ri.value, sp), rt.hoisted + ri.hoisted, ri.next_id)
+        SliceExpr(target, s, e, sp)
+          rt = hoist_await_in_expr(target, next_id)
+          rs = hoist_await_in_opt(s, rt.next_id)
+          re = hoist_await_in_opt(e, rs.next_id)
+          AsyncHoistExprResult(SliceExpr(rt.value, rs.value, re.value, sp), rt.hoisted + rs.hoisted + re.hoisted, re.next_id)
+        ConditionalExpr(c, y, n, sp)
+          if expr_has_await(y) or expr_has_await(n)
+            rc = hoist_await_in_expr(c, next_id)
+            rif = async_cps_block([IfStmt(rc.value, [ExprStmt(y, sp)], [ExprStmt(n, sp)], false, sp)], sp, rc.next_id, NoExpr())
+            branch_task = async_tasks_call("lazy", [LambdaExpr([], NoTypeRef(), rif.values, sp)], sp)
+            tmp = "@aw:" + number_text(rif.next_id)
+            bind = BindStmt(tmp, CallExpr(NameExpr("__await", sp), [PositionalArg(branch_task, sp)], sp), sp)
+            AsyncHoistExprResult(NameExpr(tmp, sp), rc.hoisted + [bind], rif.next_id + 1)
+          else
+            rc = hoist_await_in_expr(c, next_id)
+            AsyncHoistExprResult(ConditionalExpr(rc.value, y, n, sp), rc.hoisted, rc.next_id)
+        TypeAssertExpr(inner, tr, sp)
+          ri = hoist_await_in_expr(inner, next_id)
+          AsyncHoistExprResult(TypeAssertExpr(ri.value, tr, sp), ri.hoisted, ri.next_id)
+        FStringExpr(parts, sp)
+          rp = hoist_await_in_exprs(parts, next_id)
+          AsyncHoistExprResult(FStringExpr(rp.values, sp), rp.hoisted, rp.next_id)
+        TryExpr(inner, sp)
+          ri = hoist_await_in_expr(inner, next_id)
+          AsyncHoistExprResult(TryExpr(ri.value, sp), ri.hoisted, ri.next_id)
+        MapLiteralExpr(entries, sp)
+          rm = hoist_await_in_map(entries, next_id)
+          AsyncHoistExprResult(MapLiteralExpr(rm.values, sp), rm.hoisted, rm.next_id)
+        SetLiteralExpr(elems, sp)
+          re = hoist_await_in_exprs(elems, next_id)
+          AsyncHoistExprResult(SetLiteralExpr(re.values, sp), re.hoisted, re.next_id)
+        _
+          AsyncHoistExprResult(value, [], next_id)
+
+class AsyncHoistOptResult
+  value: OptionalExpr
+  hoisted: List[Stmt]
+  next_id: Int
+
+hoist_await_in_opt(v: OptionalExpr, next_id: Int) -> AsyncHoistOptResult
+  match v
+    NoExpr()
+      AsyncHoistOptResult(NoExpr(), [], next_id)
+    SomeExpr(e)
+      r = hoist_await_in_expr(e, next_id)
+      AsyncHoistOptResult(SomeExpr(r.value), r.hoisted, r.next_id)
+
+hoist_await_in_exprs(xs: List[Expr], next_id: Int) -> AsyncHoistExprListResult
+  mut vals: List[Expr] = []
+  mut h: List[Stmt] = []
+  mut cid = next_id
+  for x in xs
+    r = hoist_await_in_expr(x, cid)
+    vals = [r.value] + vals
+    h = h + r.hoisted
+    cid = r.next_id
+  AsyncHoistExprListResult(list_reverse(vals), h, cid)
+
+hoist_await_in_args(xs: List[CallArg], next_id: Int) -> AsyncHoistArgListResult
+  mut vals: List[CallArg] = []
+  mut h: List[Stmt] = []
+  mut cid = next_id
+  for a in xs
+    match a
+      PositionalArg(v, sp)
+        r = hoist_await_in_expr(v, cid)
+        vals = [PositionalArg(r.value, sp)] + vals
+        h = h + r.hoisted
+        cid = r.next_id
+      NamedArg(n, v, sp)
+        r = hoist_await_in_expr(v, cid)
+        vals = [NamedArg(n, r.value, sp)] + vals
+        h = h + r.hoisted
+        cid = r.next_id
+  AsyncHoistArgListResult(list_reverse(vals), h, cid)
+
+hoist_await_in_map(xs: List[MapEntryNode], next_id: Int) -> AsyncHoistMapResult
+  mut vals: List[MapEntryNode] = []
+  mut h: List[Stmt] = []
+  mut cid = next_id
+  for e in xs
+    rk = hoist_await_in_expr(e.key, cid)
+    rv = hoist_await_in_expr(e.value, rk.next_id)
+    vals = [MapEntryNode(rk.value, rv.value, e.span)] + vals
+    h = h + rk.hoisted + rv.hoisted
+    cid = rv.next_id
+  AsyncHoistMapResult(list_reverse(vals), h, cid)
+
+wrap_returns_as_ready(stmts: List[Stmt]) -> List[Stmt]
+  mut out: List[Stmt] = []
+  for st in stmts
+    match st
+      ReturnStmt(ov, sp)
+        match ov
+          NoExpr()
+            out = out + [ReturnStmt(SomeExpr(async_tasks_call("ready", [NameExpr("unit", sp)], sp)), sp)]
+          SomeExpr(e)
+            out = out + [ReturnStmt(SomeExpr(async_tasks_call("ready", [e], sp)), sp)]
+      IfStmt(c, b, a, el, sp)
+        out = out + [IfStmt(c, wrap_returns_as_ready(b), wrap_returns_as_ready(a), el, sp)]
+      MatchStmt(t, arms, sp)
+        mut narms: List[MatchArmNode] = []
+        for arm in arms
+          narms = [arm.with(body = wrap_returns_as_ready(arm.body))] + narms
+        out = out + [MatchStmt(t, list_reverse(narms), sp)]
+      WhileStmt(c, b, sp)
+        out = out + [WhileStmt(c, wrap_returns_as_ready(b), sp)]
+      ForStmt(n, s, b, sp)
+        out = out + [ForStmt(n, s, wrap_returns_as_ready(b), sp)]
+      BindStmt(n, v, sp)
+        out = out + [BindStmt(n, wrap_returns_in_block_eval(v), sp)]
+      MutBindStmt(n, v, sp)
+        out = out + [MutBindStmt(n, wrap_returns_in_block_eval(v), sp)]
+      AssignStmt(n, v, sp)
+        out = out + [AssignStmt(n, wrap_returns_in_block_eval(v), sp)]
+      TupleBindStmt(ns, v, sp)
+        out = out + [TupleBindStmt(ns, wrap_returns_in_block_eval(v), sp)]
+      _
+        out = out + [st]
+  out
+
+wrap_returns_in_block_eval(value: Expr) -> Expr
+  match value
+    CallExpr(callee, args, sp)
+      match callee
+        NameExpr(cname, nsp)
+          if cname == "__block_eval" and len(args) == 1
+            match head(args)
+              PositionalArg(arg_e, asp)
+                match arg_e
+                  LambdaExpr(lp, lr, lbody, lsp)
+                    CallExpr(callee, [PositionalArg(LambdaExpr(lp, lr, wrap_returns_as_ready(lbody), lsp), asp)], sp)
+                  _
+                    value
+              _
+                value
+          else
+            value
+        _
+          value
+    TypeAssertExpr(inner, tr, sp)
+      TypeAssertExpr(wrap_returns_in_block_eval(inner), tr, sp)
+    _
+      value
+
+async_cps_arms(arms: List[MatchArmNode], next_id: Int, cont: OptionalExpr) -> (List[MatchArmNode], Int)
+  mut out: List[MatchArmNode] = []
+  mut cid = next_id
+  for arm in arms
+    r = async_cps_block(arm.body, arm.span, cid, cont)
+    out = [arm.with(body = r.values)] + out
+    cid = r.next_id
+  (list_reverse(out), cid)
+
+async_cps_hoisted_then(hoisted: List[Stmt], final_stmts: List[Stmt], sp: Span, next_id: Int) -> AsyncCpsResult
+  if len(hoisted) == 0
+    AsyncCpsResult(final_stmts, next_id)
+  else
+    first = head(hoisted)
+    rest = tail(hoisted)
+    match first
+      BindStmt(name, val, bsp)
+        match unwrap_await_expr(val)
+          SomeExpr(arg)
+            inner = async_cps_hoisted_then(rest, final_stmts, sp, next_id)
+            lam = LambdaExpr([ParameterNode(name, NoTypeRef(), NoExpr(), bsp)], NoTypeRef(), inner.values, bsp)
+            AsyncCpsResult([ExprStmt(async_tasks_call("then", [async_await_checked(arg, bsp), lam], bsp), bsp)], inner.next_id)
+          NoExpr()
+            inner = async_cps_hoisted_then(rest, final_stmts, sp, next_id)
+            AsyncCpsResult([first] + inner.values, inner.next_id)
+      _
+        inner = async_cps_hoisted_then(rest, final_stmts, sp, next_id)
+        AsyncCpsResult([first] + inner.values, inner.next_id)
+
+async_cps_block(stmts: List[Stmt], fallback_span: Span, next_id: Int, cont: OptionalExpr) -> AsyncCpsResult
+  if len(stmts) == 0
+    AsyncCpsResult(async_terminal(cont, fallback_span), next_id)
+  else
+    first = head(stmts)
+    rest = tail(stmts)
+    match first
+      BindStmt(name, val, sp)
+        match unwrap_await_expr(val)
+          SomeExpr(arg)
+            ra = hoist_await_in_expr(arg, next_id)
+            if len(ra.hoisted) > 0
+              async_cps_block(ra.hoisted + [BindStmt(name, CallExpr(NameExpr("__await", sp), [PositionalArg(ra.value, sp)], sp), sp)] + rest, fallback_span, ra.next_id, cont)
+            else
+              rc = async_cps_block(rest, sp, ra.next_id, cont)
+              lam = LambdaExpr([ParameterNode(name, NoTypeRef(), NoExpr(), sp)], NoTypeRef(), rc.values, sp)
+              AsyncCpsResult([ExprStmt(async_tasks_call("then", [async_await_checked(ra.value, sp), lam], sp), sp)], rc.next_id)
+          NoExpr()
+            match val
+              TypeAssertExpr(inner, tr, tsp)
+                match unwrap_await_expr(inner)
+                  SomeExpr(arg)
+                    ra = hoist_await_in_expr(arg, next_id)
+                    if len(ra.hoisted) > 0
+                      async_cps_block(ra.hoisted + [BindStmt(name, TypeAssertExpr(CallExpr(NameExpr("__await", sp), [PositionalArg(ra.value, sp)], sp), tr, tsp), sp)] + rest, fallback_span, ra.next_id, cont)
+                    else
+                      rc = async_cps_block(rest, sp, ra.next_id, cont)
+                      lam = LambdaExpr([ParameterNode(name, SomeTypeRef(tr), NoExpr(), sp)], NoTypeRef(), rc.values, sp)
+                      AsyncCpsResult([ExprStmt(async_tasks_call("then", [async_await_checked(ra.value, sp), lam], sp), sp)], rc.next_id)
+                  NoExpr()
+                    rv = hoist_await_in_expr(val, next_id)
+                    if len(rv.hoisted) > 0
+                      async_cps_block(rv.hoisted + [BindStmt(name, rv.value, sp)] + rest, fallback_span, rv.next_id, cont)
+                    else
+                      rc = async_cps_block(rest, fallback_span, rv.next_id, cont)
+                      AsyncCpsResult([BindStmt(name, wrap_returns_in_block_eval(rv.value), sp)] + rc.values, rc.next_id)
+              _
+                rv = hoist_await_in_expr(val, next_id)
+                if len(rv.hoisted) > 0
+                  async_cps_block(rv.hoisted + [BindStmt(name, rv.value, sp)] + rest, fallback_span, rv.next_id, cont)
+                else
+                  rc = async_cps_block(rest, fallback_span, rv.next_id, cont)
+                  AsyncCpsResult([BindStmt(name, wrap_returns_in_block_eval(rv.value), sp)] + rc.values, rc.next_id)
+      TupleBindStmt(names, val, sp)
+        match unwrap_await_expr(val)
+          SomeExpr(arg)
+            ra = hoist_await_in_expr(arg, next_id)
+            if len(ra.hoisted) > 0
+              async_cps_block(ra.hoisted + [TupleBindStmt(names, CallExpr(NameExpr("__await", sp), [PositionalArg(ra.value, sp)], sp), sp)] + rest, fallback_span, ra.next_id, cont)
+            else
+              tmp = "@aw_t:" + number_text(ra.next_id)
+              rc = async_cps_block([TupleBindStmt(names, NameExpr(tmp, sp), sp)] + rest, sp, ra.next_id + 1, cont)
+              lam = LambdaExpr([ParameterNode(tmp, NoTypeRef(), NoExpr(), sp)], NoTypeRef(), rc.values, sp)
+              AsyncCpsResult([ExprStmt(async_tasks_call("then", [async_await_checked(ra.value, sp), lam], sp), sp)], rc.next_id)
+          NoExpr()
+            rv = hoist_await_in_expr(val, next_id)
+            if len(rv.hoisted) > 0
+              async_cps_block(rv.hoisted + [TupleBindStmt(names, rv.value, sp)] + rest, fallback_span, rv.next_id, cont)
+            else
+              rc = async_cps_block(rest, fallback_span, rv.next_id, cont)
+              AsyncCpsResult([TupleBindStmt(names, wrap_returns_in_block_eval(rv.value), sp)] + rc.values, rc.next_id)
+      ExprStmt(val, sp)
+        match unwrap_await_expr(val)
+          SomeExpr(arg)
+            ra = hoist_await_in_expr(arg, next_id)
+            if len(ra.hoisted) > 0
+              async_cps_block(ra.hoisted + [ExprStmt(CallExpr(NameExpr("__await", sp), [PositionalArg(ra.value, sp)], sp), sp)] + rest, fallback_span, ra.next_id, cont)
+            elif len(rest) == 0
+              match cont
+                NoExpr()
+                  AsyncCpsResult([ExprStmt(async_await_checked(ra.value, sp), sp)], ra.next_id)
+                SomeExpr(k_call)
+                  tmp = "@aw_d:" + number_text(ra.next_id)
+                  lam = LambdaExpr([ParameterNode(tmp, NoTypeRef(), NoExpr(), sp)], NoTypeRef(), [ExprStmt(k_call, sp)], sp)
+                  AsyncCpsResult([ExprStmt(async_tasks_call("then", [async_await_checked(ra.value, sp), lam], sp), sp)], ra.next_id + 1)
+            else
+              tmp = "@aw_d:" + number_text(ra.next_id)
+              rc = async_cps_block(rest, sp, ra.next_id + 1, cont)
+              lam = LambdaExpr([ParameterNode(tmp, NoTypeRef(), NoExpr(), sp)], NoTypeRef(), rc.values, sp)
+              AsyncCpsResult([ExprStmt(async_tasks_call("then", [async_await_checked(ra.value, sp), lam], sp), sp)], rc.next_id)
+          NoExpr()
+            rv = hoist_await_in_expr(val, next_id)
+            if len(rv.hoisted) > 0
+              async_cps_block(rv.hoisted + [ExprStmt(rv.value, sp)] + rest, fallback_span, rv.next_id, cont)
+            elif len(rest) == 0
+              match cont
+                NoExpr()
+                  AsyncCpsResult([ExprStmt(async_tasks_call("ready", [rv.value], sp), sp)], rv.next_id)
+                SomeExpr(k_call)
+                  AsyncCpsResult([ExprStmt(rv.value, sp), ExprStmt(k_call, sp)], rv.next_id)
+            else
+              rc = async_cps_block(rest, fallback_span, rv.next_id, cont)
+              AsyncCpsResult([ExprStmt(rv.value, sp)] + rc.values, rc.next_id)
+      ReturnStmt(ov, sp)
+        match ov
+          NoExpr()
+            AsyncCpsResult([ReturnStmt(SomeExpr(async_tasks_call("ready", [NameExpr("unit", sp)], sp)), sp)], next_id)
+          SomeExpr(val)
+            match unwrap_await_expr(val)
+              SomeExpr(arg)
+                ra = hoist_await_in_expr(arg, next_id)
+                if len(ra.hoisted) > 0
+                  async_cps_block(ra.hoisted + [ReturnStmt(SomeExpr(CallExpr(NameExpr("__await", sp), [PositionalArg(ra.value, sp)], sp)), sp)], fallback_span, ra.next_id, cont)
+                else
+                  AsyncCpsResult([ReturnStmt(SomeExpr(async_await_checked(ra.value, sp)), sp)], ra.next_id)
+              NoExpr()
+                rv = hoist_await_in_expr(val, next_id)
+                if len(rv.hoisted) > 0
+                  async_cps_block(rv.hoisted + [ReturnStmt(SomeExpr(rv.value), sp)], fallback_span, rv.next_id, cont)
+                else
+                  AsyncCpsResult([ReturnStmt(SomeExpr(async_tasks_call("ready", [rv.value], sp)), sp)], rv.next_id)
+      IfStmt(cond, body, alt, el, sp)
+        rc = hoist_await_in_expr(cond, next_id)
+        if len(rc.hoisted) > 0
+          async_cps_block(rc.hoisted + [IfStmt(rc.value, body, alt, el, sp)] + rest, fallback_span, rc.next_id, cont)
+        elif len(rest) == 0
+          ry = async_cps_block(body, sp, rc.next_id, cont)
+          rn = async_cps_block(alt, sp, ry.next_id, cont)
+          AsyncCpsResult([IfStmt(rc.value, ry.values, rn.values, el, sp)], rn.next_id)
+        elif stmts_have_await(body) or stmts_have_await(alt)
+          k_name = "@aw_k:" + number_text(rc.next_id)
+          rk = async_cps_block(rest, sp, rc.next_id + 1, cont)
+          k_fn = FunctionStmt(k_name, [], NoTypeRef(), rk.values, sp)
+          k_cont = SomeExpr(CallExpr(NameExpr(k_name, sp), [], sp))
+          ry = async_cps_block(body, sp, rk.next_id, k_cont)
+          rn = async_cps_block(alt, sp, ry.next_id, k_cont)
+          AsyncCpsResult([k_fn, IfStmt(rc.value, ry.values, rn.values, el, sp)], rn.next_id)
+        else
+          rk = async_cps_block(rest, fallback_span, rc.next_id, cont)
+          AsyncCpsResult([IfStmt(rc.value, wrap_returns_as_ready(body), wrap_returns_as_ready(alt), el, sp)] + rk.values, rk.next_id)
+      MatchStmt(target, arms, sp)
+        rt = hoist_await_in_expr(target, next_id)
+        if len(rt.hoisted) > 0
+          async_cps_block(rt.hoisted + [MatchStmt(rt.value, arms, sp)] + rest, fallback_span, rt.next_id, cont)
+        else
+          mut any_aw = false
+          for arm in arms
+            if stmts_have_await(arm.body)
+              any_aw = true
+          if len(rest) == 0
+            narms, cid1 = async_cps_arms(arms, rt.next_id, cont)
+            AsyncCpsResult([MatchStmt(rt.value, narms, sp)], cid1)
+          elif any_aw
+            k_name = "@aw_k:" + number_text(rt.next_id)
+            rk = async_cps_block(rest, sp, rt.next_id + 1, cont)
+            k_fn = FunctionStmt(k_name, [], NoTypeRef(), rk.values, sp)
+            k_cont = SomeExpr(CallExpr(NameExpr(k_name, sp), [], sp))
+            narms, cid1 = async_cps_arms(arms, rk.next_id, k_cont)
+            AsyncCpsResult([k_fn, MatchStmt(rt.value, narms, sp)], cid1)
+          else
+            mut narms: List[MatchArmNode] = []
+            for arm in arms
+              narms = [arm.with(body = wrap_returns_as_ready(arm.body))] + narms
+            rk = async_cps_block(rest, fallback_span, rt.next_id, cont)
+            AsyncCpsResult([MatchStmt(rt.value, list_reverse(narms), sp)] + rk.values, rk.next_id)
+      ForStmt(loop_var, seq, loop_body, sp)
+        rs = hoist_await_in_expr(seq, next_id)
+        if len(rs.hoisted) > 0
+          async_cps_block(rs.hoisted + [ForStmt(loop_var, rs.value, loop_body, sp)] + rest, fallback_span, rs.next_id, cont)
+        elif not stmts_have_await(loop_body)
+          rk = async_cps_block(rest, fallback_span, rs.next_id, cont)
+          AsyncCpsResult([ForStmt(loop_var, rs.value, wrap_returns_as_ready(loop_body), sp)] + rk.values, rk.next_id)
+        else
+          k_name = "@aw_k:" + number_text(rs.next_id)
+          fl_name = "@aw_fl:" + number_text(rs.next_id + 1)
+          xs_name = "@aw_xs:" + number_text(rs.next_id + 1)
+          tl_name = "@aw_tl:" + number_text(rs.next_id + 1)
+          rk = async_cps_block(rest, sp, rs.next_id + 2, cont)
+          k_fn = FunctionStmt(k_name, [], NoTypeRef(), rk.values, sp)
+          k_call = CallExpr(NameExpr(k_name, sp), [], sp)
+          next_call = CallExpr(NameExpr(fl_name, sp), [PositionalArg(NameExpr(tl_name, sp), sp)], sp)
+          rb = async_cps_block(loop_body, sp, rk.next_id, SomeExpr(next_call))
+          cond_empty = BinaryExpr(TOKEN_EQUAL_EQUAL, CallExpr(NameExpr("len", sp), [PositionalArg(NameExpr(xs_name, sp), sp)], sp), NumberExpr(0, sp), sp)
+          bind_item = BindStmt(loop_var, CallExpr(NameExpr("head", sp), [PositionalArg(NameExpr(xs_name, sp), sp)], sp), sp)
+          bind_tl = BindStmt(tl_name, CallExpr(NameExpr("tail", sp), [PositionalArg(NameExpr(xs_name, sp), sp)], sp), sp)
+          fl_body = [IfStmt(cond_empty, [ExprStmt(k_call, sp)], [bind_item, bind_tl] + rb.values, false, sp)]
+          fl_fn = FunctionStmt(fl_name, [ParameterNode(xs_name, NoTypeRef(), NoExpr(), sp)], NoTypeRef(), fl_body, sp)
+          start_call = ExprStmt(CallExpr(NameExpr(fl_name, sp), [PositionalArg(rs.value, sp)], sp), sp)
+          AsyncCpsResult([k_fn, fl_fn, start_call], rb.next_id)
+      WhileStmt(cond, loop_body, sp)
+        if not expr_has_await(cond) and not stmts_have_await(loop_body)
+          rk = async_cps_block(rest, fallback_span, next_id, cont)
+          AsyncCpsResult([WhileStmt(cond, wrap_returns_as_ready(loop_body), sp)] + rk.values, rk.next_id)
+        else
+          k_name = "@aw_k:" + number_text(next_id)
+          wl_name = "@aw_wl:" + number_text(next_id + 1)
+          rk = async_cps_block(rest, sp, next_id + 2, cont)
+          k_fn = FunctionStmt(k_name, [], NoTypeRef(), rk.values, sp)
+          k_call = CallExpr(NameExpr(k_name, sp), [], sp)
+          wl_call = CallExpr(NameExpr(wl_name, sp), [], sp)
+          rc = hoist_await_in_expr(cond, rk.next_id)
+          rb = async_cps_block(loop_body, sp, rc.next_id, SomeExpr(wl_call))
+          step_if = IfStmt(rc.value, rb.values, [ExprStmt(k_call, sp)], false, sp)
+          wl_res = if len(rc.hoisted) > 0 then async_cps_hoisted_then(rc.hoisted, [step_if], sp, rb.next_id) else AsyncCpsResult([step_if], rb.next_id)
+          wl_fn = FunctionStmt(wl_name, [], NoTypeRef(), wl_res.values, sp)
+          AsyncCpsResult([k_fn, wl_fn, ExprStmt(wl_call, sp)], wl_res.next_id)
+      MutBindStmt(name, val, sp)
+        rv = hoist_await_in_expr(val, next_id)
+        if len(rv.hoisted) > 0
+          async_cps_block(rv.hoisted + [MutBindStmt(name, rv.value, sp)] + rest, fallback_span, rv.next_id, cont)
+        else
+          rc = async_cps_block(rest, fallback_span, rv.next_id, cont)
+          AsyncCpsResult([MutBindStmt(name, wrap_returns_in_block_eval(rv.value), sp)] + rc.values, rc.next_id)
+      AssignStmt(name, val, sp)
+        rv = hoist_await_in_expr(val, next_id)
+        if len(rv.hoisted) > 0
+          async_cps_block(rv.hoisted + [AssignStmt(name, rv.value, sp)] + rest, fallback_span, rv.next_id, cont)
+        else
+          rc = async_cps_block(rest, fallback_span, rv.next_id, cont)
+          AsyncCpsResult([AssignStmt(name, wrap_returns_in_block_eval(rv.value), sp)] + rc.values, rc.next_id)
+      _
+        rc = async_cps_block(rest, fallback_span, next_id, cont)
+        AsyncCpsResult([first] + rc.values, rc.next_id)
+
+extract_async_body_stmts(body: List[Stmt]) -> (Bool, List[Stmt], Span)
+  if len(body) == 1
+    match head(body)
+      ExprStmt(val, sp)
+        match val
+          CallExpr(callee, args, csp)
+            match callee
+              NameExpr(cname, nsp)
+                if cname == "__async_body" and len(args) == 1
+                  match head(args)
+                    PositionalArg(arg_e, asp)
+                      match arg_e
+                        LambdaExpr(lp, lr, lbody, lsp)
+                          (true, lbody, csp)
+                        _
+                          (false, body, sp)
+                    _
+                      (false, body, sp)
+                else
+                  (false, body, sp)
+              _
+                (false, body, sp)
+          _
+            (false, body, sp)
+      _
+        (false, body, Span("", 1, 1, 1, 1))
+  else
+    (false, body, Span("", 1, 1, 1, 1))
+
+desugar_async_fn_body(body: List[Stmt], next_id: Int) -> AsyncCpsResult
+  is_async, inner, sp = extract_async_body_stmts(body)
+  if not is_async
+    AsyncCpsResult(body, next_id)
+  else
+    def_res = expand_defers_block(inner, DeferScope([], [], false, true), true, next_id)
+    cps = async_cps_block(def_res.values, sp, def_res.next_id, NoExpr())
+    lam = LambdaExpr([], NoTypeRef(), cps.values, sp)
+    AsyncCpsResult([ExprStmt(async_tasks_call("lazy", [lam], sp), sp)], cps.next_id)
+
+desugar_async_class_methods(methods: List[ClassMethodNode], next_id: Int) -> (List[ClassMethodNode], Int)
+  mut out: List[ClassMethodNode] = []
+  mut cid = next_id
+  for m in methods
+    r = desugar_async_fn_body(m.body, cid)
+    cid = r.next_id
+    out = [m.with(body = r.values)] + out
+  (list_reverse(out), cid)
+
+desugar_async_stmts(statements: List[Stmt], next_id: Int) -> AsyncCpsResult
+  mut out: List[Stmt] = []
+  mut cid = next_id
+  for st in statements
+    match st
+      FunctionStmt(name, params, res, body, sp)
+        r = desugar_async_fn_body(body, cid)
+        cid = r.next_id
+        out = [FunctionStmt(name, params, res, r.values, sp)] + out
+      MethodStmt(owner, name, params, res, body, is_private, sp)
+        r = desugar_async_fn_body(body, cid)
+        cid = r.next_id
+        out = [MethodStmt(owner, name, params, res, r.values, is_private, sp)] + out
+      GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+        r = desugar_async_fn_body(body, cid)
+        cid = r.next_id
+        out = [GenericFunctionStmt(name, tp, bd, params, res, r.values, sp)] + out
+      ClassStmt(name, fields, methods, layout, sp)
+        nmethods, ncid = desugar_async_class_methods(methods, cid)
+        cid = ncid
+        out = [ClassStmt(name, fields, nmethods, layout, sp)] + out
+      GenericClassStmt(name, tp, bd, fields, methods, layout, sp)
+        nmethods, ncid = desugar_async_class_methods(methods, cid)
+        cid = ncid
+        out = [GenericClassStmt(name, tp, bd, fields, nmethods, layout, sp)] + out
+      ImplStmt(tp, bd, tn, tg, methods, sp)
+        nmethods, ncid = desugar_async_class_methods(methods, cid)
+        cid = ncid
+        out = [ImplStmt(tp, bd, tn, tg, nmethods, sp)] + out
+      _
+        out = [st] + out
+  AsyncCpsResult(list_reverse(out), cid)
+
+class SpawnHoistExprRes
+  value: Expr
+  tramps: List[Stmt]
+  next_id: Int
+
+class SpawnHoistStmtsRes
+  values: List[Stmt]
+  tramps: List[Stmt]
+  next_id: Int
+
+is_spawn_typed_callee(callee: Expr) -> Bool
+  match callee
+    NameExpr(cname, sp)
+      cname == "@module:threads:spawn_typed"
+    _
+      false
+
+hoist_spawn_expr(value: Expr, tramps: List[Stmt], next_id: Int) -> SpawnHoistExprRes
+  match value
+    CallExpr(callee, args, sp)
+      if is_spawn_typed_callee(callee) and (len(args) == 1 or len(args) == 2)
+        match head(args)
+          PositionalArg(worker_expr, wsp)
+            tname = "@thread_trampoline:" + number_text(next_id)
+            u64_ref = NamedTypeRefNode("U64", [], [], sp)
+            tok_param = ParameterNode("tok", SomeTypeRef(u64_ref), NoExpr(), sp)
+            if len(args) == 2
+              match head(tail(args))
+                PositionalArg(val_expr, vsp)
+                  rv = hoist_spawn_expr(val_expr, tramps, next_id + 1)
+                  tbody = [ExprStmt(CallExpr(NameExpr("__thread_trampoline_run", sp), [PositionalArg(NameExpr("tok", sp), sp), PositionalArg(worker_expr, wsp)], sp), sp)]
+                  tstmt = FunctionStmt(tname, [tok_param], SomeTypeRef(u64_ref), tbody, sp)
+                  entry = CallExpr(NameExpr("c_thread_entry", sp), [PositionalArg(NameExpr(tname, sp), sp)], sp)
+                  launch = CallExpr(NameExpr("__spawn_typed_launch", sp), [PositionalArg(entry, sp), PositionalArg(worker_expr, wsp), PositionalArg(rv.value, vsp)], sp)
+                  SpawnHoistExprRes(launch, rv.tramps + [tstmt], rv.next_id)
+                _
+                  SpawnHoistExprRes(value, tramps, next_id)
+            else
+              tbody = [ExprStmt(CallExpr(NameExpr("__thread_trampoline_run_0", sp), [PositionalArg(NameExpr("tok", sp), sp), PositionalArg(worker_expr, wsp)], sp), sp)]
+              tstmt = FunctionStmt(tname, [tok_param], SomeTypeRef(u64_ref), tbody, sp)
+              entry = CallExpr(NameExpr("c_thread_entry", sp), [PositionalArg(NameExpr(tname, sp), sp)], sp)
+              launch = CallExpr(NameExpr("__spawn_typed_launch_0", sp), [PositionalArg(entry, sp), PositionalArg(worker_expr, wsp)], sp)
+              SpawnHoistExprRes(launch, tramps + [tstmt], next_id + 1)
+          _
+            SpawnHoistExprRes(value, tramps, next_id)
+      else
+        rc = hoist_spawn_expr(callee, tramps, next_id)
+        mut nargs: List[CallArg] = []
+        mut ct = rc.tramps
+        mut cid = rc.next_id
+        for a in args
+          match a
+            PositionalArg(v, asp)
+              ra = hoist_spawn_expr(v, ct, cid)
+              nargs = [PositionalArg(ra.value, asp)] + nargs
+              ct = ra.tramps
+              cid = ra.next_id
+            NamedArg(n, v, asp)
+              ra = hoist_spawn_expr(v, ct, cid)
+              nargs = [NamedArg(n, ra.value, asp)] + nargs
+              ct = ra.tramps
+              cid = ra.next_id
+        SpawnHoistExprRes(CallExpr(rc.value, list_reverse(nargs), sp), ct, cid)
+    ListExpr(elems, sp)
+      mut ne: List[Expr] = []
+      mut ct = tramps
+      mut cid = next_id
+      for e in elems
+        r = hoist_spawn_expr(e, ct, cid)
+        ne = [r.value] + ne
+        ct = r.tramps
+        cid = r.next_id
+      SpawnHoistExprRes(ListExpr(list_reverse(ne), sp), ct, cid)
+    UnaryExpr(op, right, sp)
+      r = hoist_spawn_expr(right, tramps, next_id)
+      SpawnHoistExprRes(UnaryExpr(op, r.value, sp), r.tramps, r.next_id)
+    BinaryExpr(op, left, right, sp)
+      rl = hoist_spawn_expr(left, tramps, next_id)
+      rr = hoist_spawn_expr(right, rl.tramps, rl.next_id)
+      SpawnHoistExprRes(BinaryExpr(op, rl.value, rr.value, sp), rr.tramps, rr.next_id)
+    MemberExpr(t, n, sp)
+      rt = hoist_spawn_expr(t, tramps, next_id)
+      SpawnHoistExprRes(MemberExpr(rt.value, n, sp), rt.tramps, rt.next_id)
+    IndexExpr(t, i, sp)
+      rt = hoist_spawn_expr(t, tramps, next_id)
+      ri = hoist_spawn_expr(i, rt.tramps, rt.next_id)
+      SpawnHoistExprRes(IndexExpr(rt.value, ri.value, sp), ri.tramps, ri.next_id)
+    SliceExpr(t, s, e, sp)
+      rt = hoist_spawn_expr(t, tramps, next_id)
+      rs = hoist_spawn_opt(s, rt.tramps, rt.next_id)
+      re = hoist_spawn_opt(e, rs.tramps, rs.next_id)
+      SpawnHoistExprRes(SliceExpr(rt.value, rs.value, re.value, sp), re.tramps, re.next_id)
+    ConditionalExpr(c, y, n, sp)
+      rc = hoist_spawn_expr(c, tramps, next_id)
+      ry = hoist_spawn_expr(y, rc.tramps, rc.next_id)
+      rn = hoist_spawn_expr(n, ry.tramps, ry.next_id)
+      SpawnHoistExprRes(ConditionalExpr(rc.value, ry.value, rn.value, sp), rn.tramps, rn.next_id)
+    TypeAssertExpr(inner, tr, sp)
+      ri = hoist_spawn_expr(inner, tramps, next_id)
+      SpawnHoistExprRes(TypeAssertExpr(ri.value, tr, sp), ri.tramps, ri.next_id)
+    FStringExpr(parts, sp)
+      mut np: List[Expr] = []
+      mut ct = tramps
+      mut cid = next_id
+      for p in parts
+        r = hoist_spawn_expr(p, ct, cid)
+        np = [r.value] + np
+        ct = r.tramps
+        cid = r.next_id
+      SpawnHoistExprRes(FStringExpr(list_reverse(np), sp), ct, cid)
+    LambdaExpr(params, res, body, sp)
+      rb = hoist_spawn_stmts(body, tramps, next_id)
+      SpawnHoistExprRes(LambdaExpr(params, res, rb.values, sp), rb.tramps, rb.next_id)
+    TryExpr(inner, sp)
+      ri = hoist_spawn_expr(inner, tramps, next_id)
+      SpawnHoistExprRes(TryExpr(ri.value, sp), ri.tramps, ri.next_id)
+    MapLiteralExpr(entries, sp)
+      mut nm: List[MapEntryNode] = []
+      mut ct = tramps
+      mut cid = next_id
+      for e in entries
+        rk = hoist_spawn_expr(e.key, ct, cid)
+        rv = hoist_spawn_expr(e.value, rk.tramps, rk.next_id)
+        nm = [MapEntryNode(rk.value, rv.value, e.span)] + nm
+        ct = rv.tramps
+        cid = rv.next_id
+      SpawnHoistExprRes(MapLiteralExpr(list_reverse(nm), sp), ct, cid)
+    SetLiteralExpr(elems, sp)
+      mut ne: List[Expr] = []
+      mut ct = tramps
+      mut cid = next_id
+      for e in elems
+        r = hoist_spawn_expr(e, ct, cid)
+        ne = [r.value] + ne
+        ct = r.tramps
+        cid = r.next_id
+      SpawnHoistExprRes(SetLiteralExpr(list_reverse(ne), sp), ct, cid)
+    _
+      SpawnHoistExprRes(value, tramps, next_id)
+
+class SpawnHoistOptRes
+  value: OptionalExpr
+  tramps: List[Stmt]
+  next_id: Int
+
+hoist_spawn_opt(v: OptionalExpr, tramps: List[Stmt], next_id: Int) -> SpawnHoistOptRes
+  match v
+    NoExpr()
+      SpawnHoistOptRes(NoExpr(), tramps, next_id)
+    SomeExpr(e)
+      r = hoist_spawn_expr(e, tramps, next_id)
+      SpawnHoistOptRes(SomeExpr(r.value), r.tramps, r.next_id)
+
+hoist_spawn_stmts(stmts: List[Stmt], tramps: List[Stmt], next_id: Int) -> SpawnHoistStmtsRes
+  mut out: List[Stmt] = []
+  mut ct = tramps
+  mut cid = next_id
+  for st in stmts
+    match st
+      BindStmt(n, v, sp)
+        r = hoist_spawn_expr(v, ct, cid)
+        out = [BindStmt(n, r.value, sp)] + out
+        ct = r.tramps
+        cid = r.next_id
+      MutBindStmt(n, v, sp)
+        r = hoist_spawn_expr(v, ct, cid)
+        out = [MutBindStmt(n, r.value, sp)] + out
+        ct = r.tramps
+        cid = r.next_id
+      AssignStmt(n, v, sp)
+        r = hoist_spawn_expr(v, ct, cid)
+        out = [AssignStmt(n, r.value, sp)] + out
+        ct = r.tramps
+        cid = r.next_id
+      TupleBindStmt(ns, v, sp)
+        r = hoist_spawn_expr(v, ct, cid)
+        out = [TupleBindStmt(ns, r.value, sp)] + out
+        ct = r.tramps
+        cid = r.next_id
+      ExprStmt(v, sp)
+        r = hoist_spawn_expr(v, ct, cid)
+        out = [ExprStmt(r.value, sp)] + out
+        ct = r.tramps
+        cid = r.next_id
+      ReturnStmt(ov, sp)
+        r = hoist_spawn_opt(ov, ct, cid)
+        out = [ReturnStmt(r.value, sp)] + out
+        ct = r.tramps
+        cid = r.next_id
+      FunctionStmt(n, p, res, b, sp)
+        rb = hoist_spawn_stmts(b, ct, cid)
+        out = [FunctionStmt(n, p, res, rb.values, sp)] + out
+        ct = rb.tramps
+        cid = rb.next_id
+      MethodStmt(o, n, p, res, b, ip, sp)
+        rb = hoist_spawn_stmts(b, ct, cid)
+        out = [MethodStmt(o, n, p, res, rb.values, ip, sp)] + out
+        ct = rb.tramps
+        cid = rb.next_id
+      GenericFunctionStmt(n, tp, bd, p, res, b, sp)
+        rb = hoist_spawn_stmts(b, ct, cid)
+        out = [GenericFunctionStmt(n, tp, bd, p, res, rb.values, sp)] + out
+        ct = rb.tramps
+        cid = rb.next_id
+      IfStmt(c, b, a, el, sp)
+        rc = hoist_spawn_expr(c, ct, cid)
+        rb = hoist_spawn_stmts(b, rc.tramps, rc.next_id)
+        ra = hoist_spawn_stmts(a, rb.tramps, rb.next_id)
+        out = [IfStmt(rc.value, rb.values, ra.values, el, sp)] + out
+        ct = ra.tramps
+        cid = ra.next_id
+      MatchStmt(t, arms, sp)
+        rt = hoist_spawn_expr(t, ct, cid)
+        mut narms: List[MatchArmNode] = []
+        ct = rt.tramps
+        cid = rt.next_id
+        for arm in arms
+          rg = hoist_spawn_opt(arm.guard, ct, cid)
+          rb = hoist_spawn_stmts(arm.body, rg.tramps, rg.next_id)
+          narms = [arm.with(guard = rg.value, body = rb.values)] + narms
+          ct = rb.tramps
+          cid = rb.next_id
+        out = [MatchStmt(rt.value, list_reverse(narms), sp)] + out
+      WhileStmt(c, b, sp)
+        rc = hoist_spawn_expr(c, ct, cid)
+        rb = hoist_spawn_stmts(b, rc.tramps, rc.next_id)
+        out = [WhileStmt(rc.value, rb.values, sp)] + out
+        ct = rb.tramps
+        cid = rb.next_id
+      ForStmt(n, s, b, sp)
+        rs = hoist_spawn_expr(s, ct, cid)
+        rb = hoist_spawn_stmts(b, rs.tramps, rs.next_id)
+        out = [ForStmt(n, rs.value, rb.values, sp)] + out
+        ct = rb.tramps
+        cid = rb.next_id
+      _
+        out = [st] + out
+  SpawnHoistStmtsRes(list_reverse(out), ct, cid)
+
+// Bit 0 (1): LambdaExpr (covers async, defer, and lambdas)
+// Bit 1 (2): @module:threads:spawn_typed
+// Bit 2 (4): default parameter expression
+scan_sugar_opt(v: OptionalExpr, acc: Int) -> Int
+  if acc == 7
+    return acc
+  match v
+    NoExpr()
+      acc
+    SomeExpr(e)
+      scan_sugar_expr(e, acc)
+
+scan_sugar_params(params: List[ParameterNode], acc: Int) -> Int
+  if acc == 7
+    return acc
+  flat = list_compact(params)
+  n = len(flat)
+  mut cur = acc
+  mut i = 0
+  while i < n and cur != 7
+    match flat[i].default_value
+      NoExpr()
+        unit
+      SomeExpr(e)
+        cur = scan_sugar_expr(e, cur | 4)
+        unit
+    i = i + 1
+  cur
+
+scan_sugar_fields(fields: List[FieldNode], acc: Int) -> Int
+  if acc == 7
+    return acc
+  flat = list_compact(fields)
+  n = len(flat)
+  mut cur = acc
+  mut i = 0
+  while i < n and cur != 7
+    match flat[i].default_value
+      NoExpr()
+        unit
+      SomeExpr(e)
+        cur = scan_sugar_expr(e, cur | 4)
+        unit
+    i = i + 1
+  cur
+
+scan_sugar_variants(variants: List[VariantNode], acc: Int) -> Int
+  if acc == 7
+    return acc
+  flat = list_compact(variants)
+  n = len(flat)
+  mut cur = acc
+  mut i = 0
+  while i < n and cur != 7
+    cur = scan_sugar_fields(flat[i].fields, cur)
+    i = i + 1
+  cur
+
+scan_sugar_exprs(values: List[Expr], acc: Int) -> Int
+  if acc == 7
+    return acc
+  flat = list_compact(values)
+  n = len(flat)
+  mut cur = acc
+  mut i = 0
+  while i < n and cur != 7
+    cur = scan_sugar_expr(flat[i], cur)
+    i = i + 1
+  cur
+
+scan_sugar_expr(value: Expr, acc: Int) -> Int
+  if acc == 7
+    return acc
+  match value
+    NumberExpr(v, sp)
+      acc
+    FloatExpr(t, sp)
+      acc
+    BoolExpr(v, sp)
+      acc
+    StringExpr(s, sp)
+      acc
+    NameExpr(name, sp)
+      if name == "@module:threads:spawn_typed" then acc | 2 else acc
+    LambdaExpr(ps, r, b, sp)
+      scan_sugar_stmts(b, scan_sugar_params(ps, acc | 1))
+    ListExpr(elems, sp)
+      scan_sugar_exprs(elems, acc)
+    UnaryExpr(op, right, sp)
+      scan_sugar_expr(right, acc)
+    BinaryExpr(op, left, right, sp)
+      scan_sugar_expr(right, scan_sugar_expr(left, acc))
+    CallExpr(callee, args, sp)
+      mut cur = scan_sugar_expr(callee, acc)
+      if cur == 7
+        return cur
+      flat_args = list_compact(args)
+      n = len(flat_args)
+      mut i = 0
+      while i < n and cur != 7
+        match flat_args[i]
+          PositionalArg(v, asp)
+            cur = scan_sugar_expr(v, cur)
+            unit
+          NamedArg(nm, v, asp)
+            cur = scan_sugar_expr(v, cur)
+            unit
+        i = i + 1
+      cur
+    MemberExpr(t, nm, sp)
+      scan_sugar_expr(t, acc)
+    IndexExpr(t, idx, sp)
+      scan_sugar_expr(idx, scan_sugar_expr(t, acc))
+    SliceExpr(t, s, e, sp)
+      scan_sugar_opt(e, scan_sugar_opt(s, scan_sugar_expr(t, acc)))
+    ConditionalExpr(c, y, n, sp)
+      scan_sugar_expr(n, scan_sugar_expr(y, scan_sugar_expr(c, acc)))
+    TypeAssertExpr(v, tr, sp)
+      scan_sugar_expr(v, acc)
+    FStringExpr(parts, sp)
+      scan_sugar_exprs(parts, acc)
+    TryExpr(v, sp)
+      scan_sugar_expr(v, acc)
+    MapLiteralExpr(entries, sp)
+      flat_e = list_compact(entries)
+      n = len(flat_e)
+      mut cur = acc
+      mut i = 0
+      while i < n and cur != 7
+        cur = scan_sugar_expr(flat_e[i].value, scan_sugar_expr(flat_e[i].key, cur))
+        i = i + 1
+      cur
+    SetLiteralExpr(elems, sp)
+      scan_sugar_exprs(elems, acc)
+
+scan_sugar_stmt(st: Stmt, acc: Int) -> Int
+  if acc == 7
+    return acc
+  match st
+    BindStmt(n, v, sp)
+      scan_sugar_expr(v, acc)
+    MutBindStmt(n, v, sp)
+      scan_sugar_expr(v, acc)
+    AssignStmt(n, v, sp)
+      scan_sugar_expr(v, acc)
+    TupleBindStmt(ns, v, sp)
+      scan_sugar_expr(v, acc)
+    ExprStmt(v, sp)
+      scan_sugar_expr(v, acc)
+    ReturnStmt(ov, sp)
+      scan_sugar_opt(ov, acc)
+    FunctionStmt(n, ps, r, b, sp)
+      scan_sugar_stmts(b, scan_sugar_params(ps, acc))
+    MethodStmt(o, n, ps, r, b, ip, sp)
+      scan_sugar_stmts(b, scan_sugar_params(ps, acc))
+    GenericFunctionStmt(n, tp, bd, ps, r, b, sp)
+      scan_sugar_stmts(b, scan_sugar_params(ps, acc))
+    IfStmt(c, b, a, el, sp)
+      scan_sugar_stmts(a, scan_sugar_stmts(b, scan_sugar_expr(c, acc)))
+    MatchStmt(t, arms, sp)
+      mut cur = scan_sugar_expr(t, acc)
+      if match_arms_need_wrapper(arms)
+        cur = cur | 1
+      flat_a = list_compact(arms)
+      n = len(flat_a)
+      mut i = 0
+      while i < n and cur != 7
+        arm = flat_a[i]
+        cur = scan_sugar_stmts(arm.body, scan_sugar_opt(arm.guard, cur))
+        i = i + 1
+      cur
+    WhileStmt(c, b, sp)
+      scan_sugar_stmts(b, scan_sugar_expr(c, acc))
+    ForStmt(n, s, b, sp)
+      scan_sugar_stmts(b, scan_sugar_expr(s, acc))
+    TypeStmt(n, vs, lay, sp)
+      scan_sugar_variants(vs, acc)
+    GenericTypeStmt(n, tp, bd, vs, lay, sp)
+      scan_sugar_variants(vs, acc)
+    ClassStmt(n, f, ms, lay, sp)
+      flat_m = list_compact(ms)
+      mn = len(flat_m)
+      mut cur = scan_sugar_fields(f, acc)
+      mut i = 0
+      while i < mn and cur != 7
+        m = flat_m[i]
+        cur = scan_sugar_stmts(m.body, scan_sugar_params(m.params, cur))
+        i = i + 1
+      cur
+    GenericClassStmt(n, tp, bd, f, ms, lay, sp)
+      flat_m = list_compact(ms)
+      mn = len(flat_m)
+      mut cur = scan_sugar_fields(f, acc)
+      mut i = 0
+      while i < mn and cur != 7
+        m = flat_m[i]
+        cur = scan_sugar_stmts(m.body, scan_sugar_params(m.params, cur))
+        i = i + 1
+      cur
+    TraitStmt(n, ms, sp)
+      flat_m = list_compact(ms)
+      mn = len(flat_m)
+      mut cur = acc
+      mut i = 0
+      while i < mn and cur != 7
+        m = flat_m[i]
+        if m.has_default
+          cur = scan_sugar_stmts(m.body, scan_sugar_params(m.params, cur))
+        i = i + 1
+      cur
+    ImplStmt(tp, bd, tn, tg, ms, sp)
+      flat_m = list_compact(ms)
+      mn = len(flat_m)
+      mut cur = acc
+      mut i = 0
+      while i < mn and cur != 7
+        m = flat_m[i]
+        cur = scan_sugar_stmts(m.body, scan_sugar_params(m.params, cur))
+        i = i + 1
+      cur
+    _
+      acc
+
+scan_sugar_stmts(stmts: List[Stmt], acc: Int) -> Int
+  if acc == 7
+    return acc
+  flat = list_compact(stmts)
+  n = len(flat)
+  mut cur = acc
+  mut i = 0
+  while i < n and cur != 7
+    cur = scan_sugar_stmt(flat[i], cur)
+    i = i + 1
+  cur
+
+lift_program_lambdas(statements: List[Stmt]) -> List[Stmt]
+  flat = list_compact(statements)
+  flags = scan_sugar_stmts(flat, 0)
+  if flags == 0
+    return flat
+  mut cur = flat
+  if (flags & 1) != 0
+    cur = list_compact(desugar_async_stmts(cur, 0).values)
+    cur = list_compact(expand_defers_block(cur, empty_defer_scope(), false, 0, true).values)
+  if (flags & 2) != 0
+    spawn_res = hoist_spawn_stmts(cur, [], 0)
+    cur = list_compact(spawn_res.tramps + spawn_res.values)
+  if (flags & 5) != 0
+    mut rev: List[Stmt] = []
+    mut next_id = 0
+    n = len(cur)
+    mut i = 0
+    while i < n
+      st = cur[i]
+      if (scan_sugar_stmt(st, 0) & 5) == 0
+        rev = [st] + rev
+      else
+        lifted = lift_lambdas_stmt(st, true, next_id)
+        next_id = lifted.next_id
+        rev = prepend_reversed_stmts(lifted.values, rev)
+      i = i + 1
+    cur = list_reverse(rev)
+  cur
+
+// Contextual function modifiers are stored as leading marker statements
+// on FunctionStmt/GenericFunctionStmt bodies so AST consumers outside the
+// compiler keep their established 5-field FunctionStmt shape unchanged.
+no_alloc_marker() -> String
+  "@no_alloc"
+
+no_block_marker() -> String
+  "@no_block"
+
+must_use_marker() -> String
+  "@must_use"
+
+must_use_type_marker() -> String
+  "@must_use_type"
+
+mut_self_marker() -> String
+  "@mut_self"
+
+inline_marker() -> String
+  "@inline"
+
+noinline_marker() -> String
+  "@noinline"
+
+cold_marker() -> String
+  "@cold"
+
+is_function_marker(stmt: Stmt, marker: String) -> Bool
+  match stmt
+    ExprStmt(value, sp)
+      match value
+        NameExpr(name, nsp)
+          name == marker
+        _
+          false
+    _
+      false
+
+is_any_function_marker(stmt: Stmt) -> Bool
+  is_function_marker(stmt, no_alloc_marker()) or is_function_marker(stmt, no_block_marker()) or is_function_marker(stmt, must_use_marker()) or is_function_marker(stmt, mut_self_marker()) or is_function_marker(stmt, inline_marker()) or is_function_marker(stmt, noinline_marker()) or is_function_marker(stmt, cold_marker())
+
+stmts_have_marker(body: List[Stmt], marker: String) -> Bool
+  mut cur = body
+  while len(cur) > 0 and is_any_function_marker(head(cur))
+    if is_function_marker(head(cur), marker)
+      return true
+    cur = tail(cur)
+  false
+
+stmts_have_no_alloc(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, no_alloc_marker())
+
+stmts_have_no_block(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, no_block_marker())
+
+stmts_have_must_use(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, must_use_marker())
+
+stmts_have_mut_self(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, mut_self_marker())
+
+stmts_have_inline(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, inline_marker())
+
+stmts_have_noinline(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, noinline_marker())
+
+stmts_have_cold(body: List[Stmt]) -> Bool
+  stmts_have_marker(body, cold_marker())
+
+fn_attr_mask_of_body(body: List[Stmt]) -> Int
+  mut mask = 0
+  if stmts_have_inline(body)
+    mask = mask | 1
+  if stmts_have_noinline(body)
+    mask = mask | 2
+  if stmts_have_cold(body)
+    mask = mask | 4
+  mask
+
+strip_no_alloc_marker(body: List[Stmt]) -> List[Stmt]
+  if len(body) > 0 and is_function_marker(head(body), no_alloc_marker()) then tail(body) else body
+
+wrap_no_alloc_body(body: List[Stmt], sp: Span) -> List[Stmt]
+  if stmts_have_no_alloc(body) then body else [ExprStmt(NameExpr(no_alloc_marker(), sp), sp)] + body
+
+wrap_must_use_body(body: List[Stmt], sp: Span) -> List[Stmt]
+  if stmts_have_must_use(body) then body else [ExprStmt(NameExpr(must_use_marker(), sp), sp)] + body
+
+wrap_mut_self_body(body: List[Stmt], sp: Span) -> List[Stmt]
+  if stmts_have_mut_self(body) then body else [ExprStmt(NameExpr(mut_self_marker(), sp), sp)] + body
+
+wrap_inline_body(body: List[Stmt], sp: Span) -> List[Stmt]
+  if stmts_have_inline(body) then body else [ExprStmt(NameExpr(inline_marker(), sp), sp)] + body
+
+wrap_noinline_body(body: List[Stmt], sp: Span) -> List[Stmt]
+  if stmts_have_noinline(body) then body else [ExprStmt(NameExpr(noinline_marker(), sp), sp)] + body
+
+wrap_cold_body(body: List[Stmt], sp: Span) -> List[Stmt]
+  if stmts_have_cold(body) then body else [ExprStmt(NameExpr(cold_marker(), sp), sp)] + body
+
+wrap_fn_attr_body(body: List[Stmt], has_inline: Bool, has_noinline: Bool, has_cold: Bool, sp: Span) -> List[Stmt]
+  b1 = if has_inline then wrap_inline_body(body, sp) else body
+  b2 = if has_noinline then wrap_noinline_body(b1, sp) else b1
+  if has_cold then wrap_cold_body(b2, sp) else b2
+
+strip_function_markers(body: List[Stmt]) -> List[Stmt]
+  mut cur = body
+  while len(cur) > 0 and is_any_function_marker(head(cur))
+    cur = tail(cur)
+  cur
+
+keep_function_markers(body: List[Stmt]) -> List[Stmt]
+  mut cur = body
+  mut rev: List[Stmt] = []
+  while len(cur) > 0 and is_any_function_marker(head(cur))
+    rev = [head(cur)] + rev
+    cur = tail(cur)
+  list_reverse(rev)
+
+wrap_effect_body(body: List[Stmt], no_heap: Bool, no_wait: Bool, sp: Span) -> List[Stmt]
+  marked = if no_wait then [ExprStmt(NameExpr(no_block_marker(), sp), sp)] + body else body
+  if no_heap then wrap_no_alloc_body(marked, sp) else marked
+
+make_must_use_type_marker(name: String, sp: Span) -> Stmt
+  ExprStmt(CallExpr(NameExpr(must_use_type_marker(), sp), [PositionalArg(NameExpr(name, sp), sp)], sp), sp)
+
+is_must_use_type_marker(stmt: Stmt) -> Bool
+  match stmt
+    ExprStmt(value, _)
+      match value
+        CallExpr(callee, args, _)
+          match callee
+            NameExpr(fn_name, _)
+              fn_name == must_use_type_marker() and len(args) == 1
+            _
+              false
+        _
+          false
+    _
+      false
+
+must_use_type_marker_name(stmt: Stmt) -> String
+  match stmt
+    ExprStmt(value, _)
+      match value
+        CallExpr(callee, args, _)
+          if len(args) == 1
+            match head(args)
+              PositionalArg(arg_expr, _)
+                match arg_expr
+                  NameExpr(target_name, _)
+                    target_name
+                  _
+                    ""
+              _
+                ""
+          else
+            ""
+        _
+          ""
+    _
+      ""

@@ -1,0 +1,647 @@
+// Pure-Thea Apple Silicon Metal 2D Tensor & Autograd Micro-Library (`import metal.metal_tensor`).
+// Built explicitly on top of `import metal` (Apple Silicon simdgroup_float8x8 MMA + zero-copy MSL).
+// Mirrors `library/cuda/cuda_tensor.th` with an identical PyTorch-like ergonomic API.
+import metal
+from option import Result, Ok, Err
+
+private
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else (a + b - 1) / b
+
+valid_shape(rows: Int, cols: Int) -> Bool
+  rows > 0 and cols > 0 and rows <= (9223372036854775807 / 4) / cols
+
+is_finite_f(x: Float) -> Bool
+  x == x and (x - x) == 0.0
+
+end_batch_if(cond: Bool, dev: metal.Device) -> Unit
+  if cond
+    match metal.end_batch(dev)
+      Ok(_)
+        unit
+      Err(_)
+        unit
+  unit
+
+finish_alloc(t: Tensor, res: Result[Unit, String]) -> Result[Tensor, String]
+  match res
+    Ok(_)
+      Ok(t)
+    Err(e)
+      t.free()
+      Err(e)
+
+MSL_HDR = "#include <metal_stdlib>\nusing namespace metal;\nstruct TheaMetalParams { long ints[32]; float floats[32]; ulong int_count; ulong float_count; ulong buf_lens[16]; };\n"
+
+MSL_RANDN = MSL_HDR + "kernel void thea_mt_randn(device float *out [[buffer(0)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n = p.ints[0];\n  if ((long)gid >= n) return;\n  ulong s1 = (ulong)gid * 6364136223846793005UL + (ulong)p.ints[1] * 1442695040888963407UL + 1UL;\n  s1 ^= s1 >> 30; s1 *= 0xbf58476d1ce4e5b9UL; s1 ^= s1 >> 27; s1 *= 0x94d049bb133111ebUL; s1 ^= s1 >> 31;\n  ulong s2 = s1 * 6364136223846793005UL + 1442695040888963407UL;\n  s2 ^= s2 >> 30; s2 *= 0xbf58476d1ce4e5b9UL; s2 ^= s2 >> 27; s2 *= 0x94d049bb133111ebUL; s2 ^= s2 >> 31;\n  float u1 = (float((s1 >> 40) & 0xFFFFFFu) + 1.0f) * (1.0f / 16777217.0f);\n  float u2 = (float((s2 >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);\n  float r = sqrt(-2.0f * log(u1));\n  out[gid] = r * cos(6.283185307179586f * u2) * p.floats[0];\n}\n"
+
+MSL_FILL = MSL_HDR + "kernel void thea_mt_fill(device float *out [[buffer(0)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) out[gid] = p.floats[0];\n}\n"
+
+// Apple Silicon hardware simdgroup_float8x8 MMA: C[M, N] = A[K, M]^T @ B[K, N] (8 KiB TG SRAM via As output reuse!)
+MSL_MATMUL_AT_B = MSL_HDR + "kernel void thea_mt_mm_at_b(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]], device float *C [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  long M = p.ints[0]; long N = p.ints[1]; long K = p.ints[2];\n  threadgroup float As[32 * 32];\n  threadgroup float Bs[32 * 32];\n  long row0 = (long)tgid.y * 32L;\n  long col0 = (long)tgid.x * 32L;\n  uint sg_r = (sg >> 1) * 16u;\n  uint sg_c = (sg & 1u) * 16u;\n  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  for (long kt = 0; kt < K; kt += 32L) {\n    for (uint e = tid; e < 1024u; e += 128u) {\n      uint r = e >> 5; uint c = e & 31u;\n      long gr = row0 + (long)r; long gk = kt + (long)c;\n      As[e] = (gr < M && gk < K) ? A[gk * M + gr] : 0.0f;\n      long bgr = kt + (long)r; long bgc = col0 + (long)c;\n      Bs[e] = (bgr < K && bgc < N) ? B[bgr * N + bgc] : 0.0f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint kk = 0u; kk < 32u; kk += 8u) {\n      simdgroup_float8x8 a0, a1, b0, b1;\n      simdgroup_load(a0, As + (sg_r + 0u) * 32u + kk, 32);\n      simdgroup_load(a1, As + (sg_r + 8u) * 32u + kk, 32);\n      simdgroup_load(b0, Bs + kk * 32u + (sg_c + 0u), 32);\n      simdgroup_load(b1, Bs + kk * 32u + (sg_c + 8u), 32);\n      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);\n      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);\n      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);\n      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  simdgroup_store(acc00, As + (sg_r + 0u) * 32u + (sg_c + 0u), 32);\n  simdgroup_store(acc01, As + (sg_r + 0u) * 32u + (sg_c + 8u), 32);\n  simdgroup_store(acc10, As + (sg_r + 8u) * 32u + (sg_c + 0u), 32);\n  simdgroup_store(acc11, As + (sg_r + 8u) * 32u + (sg_c + 8u), 32);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint e = tid; e < 1024u; e += 128u) {\n    uint r = e >> 5; uint c = e & 31u;\n    long gr = row0 + (long)r; long gc = col0 + (long)c;\n    if (gr < M && gc < N) C[gr * N + gc] = As[e];\n  }\n}\n"
+
+// Apple Silicon hardware simdgroup_float8x8 MMA: C[M, N] = A[M, K] @ B[N, K]^T (8 KiB TG SRAM via As output reuse!)
+MSL_MATMUL_A_BT = MSL_HDR + "kernel void thea_mt_mm_a_bt(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]], device float *C [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  long M = p.ints[0]; long N = p.ints[1]; long K = p.ints[2];\n  threadgroup float As[32 * 32];\n  threadgroup float Bs[32 * 32];\n  long row0 = (long)tgid.y * 32L;\n  long col0 = (long)tgid.x * 32L;\n  uint sg_r = (sg >> 1) * 16u;\n  uint sg_c = (sg & 1u) * 16u;\n  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n  for (long kt = 0; kt < K; kt += 32L) {\n    for (uint e = tid; e < 1024u; e += 128u) {\n      uint r = e >> 5; uint c = e & 31u;\n      long gr = row0 + (long)r; long gk = kt + (long)c;\n      As[e] = (gr < M && gk < K) ? A[gr * K + gk] : 0.0f;\n      long bgr = kt + (long)r; long bgc = col0 + (long)c;\n      Bs[e] = (bgr < K && bgc < N) ? B[bgc * K + bgr] : 0.0f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint kk = 0u; kk < 32u; kk += 8u) {\n      simdgroup_float8x8 a0, a1, b0, b1;\n      simdgroup_load(a0, As + (sg_r + 0u) * 32u + kk, 32);\n      simdgroup_load(a1, As + (sg_r + 8u) * 32u + kk, 32);\n      simdgroup_load(b0, Bs + kk * 32u + (sg_c + 0u), 32);\n      simdgroup_load(b1, Bs + kk * 32u + (sg_c + 8u), 32);\n      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);\n      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);\n      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);\n      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  simdgroup_store(acc00, As + (sg_r + 0u) * 32u + (sg_c + 0u), 32);\n  simdgroup_store(acc01, As + (sg_r + 0u) * 32u + (sg_c + 8u), 32);\n  simdgroup_store(acc10, As + (sg_r + 8u) * 32u + (sg_c + 0u), 32);\n  simdgroup_store(acc11, As + (sg_r + 8u) * 32u + (sg_c + 8u), 32);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint e = tid; e < 1024u; e += 128u) {\n    uint r = e >> 5; uint c = e & 31u;\n    long gr = row0 + (long)r; long gc = col0 + (long)c;\n    if (gr < M && gc < N) C[gr * N + gc] = As[e];\n  }\n}\n"
+
+MSL_TRANSPOSE = MSL_HDR + "kernel void thea_mt_transpose(device const float *X [[buffer(0)]], device float *Y [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long R = p.ints[0]; long C = p.ints[1];\n  long idx = (long)gid;\n  if (idx < R * C) {\n    long r = idx / C; long c = idx % C;\n    Y[c * R + r] = X[idx];\n  }\n}\n"
+
+MSL_ADD_BIAS = MSL_HDR + "kernel void thea_mt_add_bias(device const float *x [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long idx = (long)gid;\n  if (idx < rows * cols) out[idx] = x[idx] + b[idx % cols];\n}\n"
+
+MSL_BIAS_GRAD = MSL_HDR + "kernel void thea_mt_bias_grad(device const float *dy [[buffer(0)]], device float *db [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint lid [[thread_position_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]], uint tg_sz [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long col = (long)tgid;\n  if (col >= cols) return;\n  threadgroup float scratch[32];\n  float acc = 0.0f;\n  for (long r = (long)lid; r < rows; r += (long)tg_sz) acc += dy[r * cols + col];\n  float s = simd_sum(acc);\n  if (lane == 0) scratch[sg] = s;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0) {\n    float v = (lane < n_sg) ? scratch[lane] : 0.0f;\n    float tot = simd_sum(v);\n    if (lane == 0) db[col] = tot;\n  }\n}\n"
+
+MSL_RELU = MSL_HDR + "kernel void thea_mt_relu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) { float v = x[gid]; out[gid] = v > 0.0f ? v : 0.0f; }\n}\n"
+
+MSL_RELU_BWD = MSL_HDR + "kernel void thea_mt_relu_bwd(device const float *x [[buffer(0)]], device const float *dy [[buffer(1)]], device float *dx [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) dx[gid] = x[gid] > 0.0f ? dy[gid] : 0.0f;\n}\n"
+
+MSL_GELU = MSL_HDR + "kernel void thea_mt_gelu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) {\n    float v = x[gid];\n    float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);\n    out[gid] = 0.5f * v * (1.0f + tanh(clamp(u, -12.0f, 12.0f)));\n  }\n}\n"
+
+MSL_GELU_BWD = MSL_HDR + "kernel void thea_mt_gelu_bwd(device const float *x [[buffer(0)]], device const float *dy [[buffer(1)]], device float *dx [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) {\n    float v = x[gid];\n    float v2 = v * v;\n    float u = 0.7978845608028654f * (v + 0.044715f * v2 * v);\n    float t = tanh(clamp(u, -12.0f, 12.0f));\n    float sech2 = 1.0f - t * t;\n    float du = 0.7978845608028654f * (1.0f + 0.134145f * v2);\n    float dgelu = 0.5f * (1.0f + t) + 0.5f * v * sech2 * du;\n    dx[gid] = dy[gid] * dgelu;\n  }\n}\n"
+
+MSL_MSE_FWD = MSL_HDR + "kernel void thea_mt_mse_fwd(device const float *pred [[buffer(0)]], device const float *target [[buffer(1)]], device float *sq [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) { float d = pred[gid] - target[gid]; sq[gid] = d * d; }\n}\n"
+
+MSL_MSE_BWD = MSL_HDR + "kernel void thea_mt_mse_bwd(device const float *pred [[buffer(0)]], device const float *target [[buffer(1)]], device float *dpred [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n = p.ints[0];\n  if ((long)gid < n) dpred[gid] = (2.0f / float(n)) * (pred[gid] - target[gid]);\n}\n"
+
+MSL_SCE_FWD_BWD = MSL_HDR + "kernel void thea_mt_sce_fb(device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]], device float *dlogits [[buffer(2)]], device float *losses [[buffer(3)]], constant TheaMetalParams &p [[buffer(16)]], uint lid [[thread_position_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]], uint tg_sz [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  long B = p.ints[0]; long C = p.ints[1]; long write_grad = p.ints[2];\n  long row = (long)tgid;\n  if (row >= B) return;\n  threadgroup float scratch[32];\n  device const float *xr = logits + row * C;\n  device float *dr = dlogits + row * C;\n  float lmax = -3.402823466e+38f;\n  for (long j = (long)lid; j < C; j += (long)tg_sz) lmax = max(lmax, xr[j]);\n  float smax = simd_max(lmax);\n  if (lane == 0) scratch[sg] = smax;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0) {\n    float v = (lane < n_sg) ? scratch[lane] : -3.402823466e+38f;\n    float rmax_v = simd_max(v);\n    if (lane == 0) scratch[0] = rmax_v;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float rmax = scratch[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float lsum = 0.0f;\n  for (long j = (long)lid; j < C; j += (long)tg_sz) lsum += exp(xr[j] - rmax);\n  float ssum = simd_sum(lsum);\n  if (lane == 0) scratch[sg] = ssum;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (sg == 0) {\n    float v = (lane < n_sg) ? scratch[lane] : 0.0f;\n    float rsum_v = simd_sum(v);\n    if (lane == 0) scratch[0] = rsum_v;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float sum_exp = scratch[0];\n  float log_sum = log(sum_exp);\n  uint y = targets[row];\n  if (lid == 0) losses[row] = (y < (uint)C) ? -(xr[y] - rmax - log_sum) : 0.0f;\n  if (write_grad != 0) {\n    float inv_sum = 1.0f / sum_exp;\n    float inv_B = 1.0f / float(B);\n    for (long j = (long)lid; j < C; j += (long)tg_sz) {\n      float pr = exp(xr[j] - rmax) * inv_sum;\n      float g = pr - ((uint)j == y ? 1.0f : 0.0f);\n      dr[j] = g * inv_B;\n    }\n  }\n}\n"
+
+MSL_ACCURACY = MSL_HDR + "kernel void thea_mt_acc(device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]], device float *correct [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long B = p.ints[0]; long C = p.ints[1];\n  long row = (long)gid;\n  if (row >= B) return;\n  device const float *xr = logits + row * C;\n  long best = 0; float best_v = xr[0];\n  for (long j = 1; j < C; ++j) {\n    float v = xr[j];\n    if (v > best_v) { best_v = v; best = j; }\n  }\n  correct[row] = ((uint)best == targets[row]) ? 1.0f : 0.0f;\n}\n"
+
+MSL_SGD = MSL_HDR + "kernel void thea_mt_sgd(device float *param [[buffer(0)]], device const float *grad [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) {\n    float g = grad[gid] + p.floats[1] * param[gid];\n    param[gid] -= p.floats[0] * g;\n  }\n}\n"
+
+MSL_ADAM = MSL_HDR + "kernel void thea_mt_adam(device float *param [[buffer(0)]], device const float *grad [[buffer(1)]], device float *m [[buffer(2)]], device float *v [[buffer(3)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) {\n    float lr = p.floats[0]; float b1 = p.floats[1]; float b2 = p.floats[2];\n    float eps = p.floats[3]; float wd = p.floats[4]; float bc1 = p.floats[5]; float bc2 = p.floats[6];\n    float pv = param[gid];\n    float g = grad[gid] + wd * pv;\n    float mi = b1 * m[gid] + (1.0f - b1) * g;\n    float vi = b2 * v[gid] + (1.0f - b2) * g * g;\n    m[gid] = mi; v[gid] = vi;\n    float mhat = mi / bc1; float vhat = vi / bc2;\n    param[gid] = pv - lr * mhat / (sqrt(vhat) + eps);\n  }\n}\n"
+
+public
+
+opaque class Tensor
+  dev: metal.Device
+  buf: metal.MetalF32
+  n_rows: Int
+  n_cols: Int
+
+  rows(self) -> Int = self.n_rows
+  cols(self) -> Int = self.n_cols
+  numel(self) -> Int = self.n_rows * self.n_cols
+  gpu_buf(self) -> metal.MetalF32 = self.buf
+
+  to_list(self) -> Result[List[Float], String]
+    Ok(self.buf.to_list())
+
+  to_array(self) -> Result[Array[Float], String]
+    Ok(self.buf.to_array())
+
+  clone(self) -> Result[Tensor, String]
+    dst = zeros(self.dev, self.n_rows, self.n_cols)?
+    finish_alloc(dst, self.buf.copy_to(dst.buf))
+
+  zero_(self) -> Result[Unit, String]
+    k = metal.compile_kernel(self.dev, "thea_mt_fill", MSL_FILL)?
+    res = metal.launch_1d(self.dev, k, self.numel(), [self.buf.raw()], [self.numel()], [0.0])
+    k.free()
+    res
+
+  free(self) -> Unit
+    self.buf.free()
+
+opaque class Labels
+  dev: metal.Device
+  buf: metal.MetalU32
+  count: Int
+  max_label: Int
+
+  length(self) -> Int = self.count
+  free(self) -> Unit = self.buf.free()
+
+opaque class AdamState
+  dev: metal.Device
+  m: metal.MetalF32
+  v: metal.MetalF32
+  step_cell: U64
+
+  step_count(self) -> Int
+    if self.step_cell == U64(0) then 0 else c_load_i64(self.step_cell, 0)
+
+  free(self) -> Unit
+    self.m.free()
+    self.v.free()
+    if self.step_cell != U64(0)
+      c_free(self.step_cell)
+    unit
+
+class LinearLayer
+  w: Tensor
+  b: Tensor
+  dw: Tensor
+  db: Tensor
+  opt_w: AdamState
+  opt_b: AdamState
+
+  free(self) -> Unit
+    self.w.free()
+    self.b.free()
+    self.dw.free()
+    self.db.free()
+    self.opt_w.free()
+    self.opt_b.free()
+
+// --- Tensor & Label Creation ---
+
+zeros(dev: metal.Device, rows: Int, cols: Int) -> Result[Tensor, String]
+  if not valid_shape(rows, cols)
+    return Err("metal_tensor.zeros requires positive dimensions within the f32 buffer size limit")
+  b = metal.f32_zeros(dev, rows * cols)?
+  Ok(Tensor(dev, b, rows, cols))
+
+ones(dev: metal.Device, rows: Int, cols: Int) -> Result[Tensor, String]
+  t = zeros(dev, rows, cols)?
+  k = match metal.compile_kernel(dev, "thea_mt_fill", MSL_FILL)
+    Ok(kk)
+      kk
+    Err(e)
+      t.free()
+      return Err(e)
+  n = rows * cols
+  res = metal.launch_1d(dev, k, n, [t.buf.raw()], [n], [1.0])
+  k.free()
+  finish_alloc(t, res)
+
+from_list(dev: metal.Device, rows: Int, cols: Int, data: List[Float]) -> Result[Tensor, String]
+  if not valid_shape(rows, cols) or len(data) != rows * cols
+    return Err("metal_tensor.from_list shape mismatch")
+  b = metal.f32_from_list(dev, data)?
+  Ok(Tensor(dev, b, rows, cols))
+
+from_array(dev: metal.Device, rows: Int, cols: Int, data: Array[Float]) -> Result[Tensor, String]
+  if not valid_shape(rows, cols) or len(data) != rows * cols
+    return Err("metal_tensor.from_array shape mismatch")
+  b = metal.f32_from_array(dev, data)?
+  Ok(Tensor(dev, b, rows, cols))
+
+randn_seeded(dev: metal.Device, rows: Int, cols: Int, seed: Int, std: Float = 1.0) -> Result[Tensor, String]
+  if not is_finite_f(std) or std < 0.0
+    return Err("metal_tensor.randn_seeded requires finite std >= 0")
+  t = zeros(dev, rows, cols)?
+  k = match metal.compile_kernel(dev, "thea_mt_randn", MSL_RANDN)
+    Ok(kk)
+      kk
+    Err(e)
+      t.free()
+      return Err(e)
+  n = rows * cols
+  res = metal.launch_1d(dev, k, n, [t.buf.raw()], [n, seed], [std])
+  k.free()
+  finish_alloc(t, res)
+
+labels_from_list(dev: metal.Device, targets: List[Int]) -> Result[Labels, String]
+  if len(targets) <= 0
+    return Err("metal_tensor.labels_from_list requires non-empty targets")
+  mut largest = 0
+  for target in targets
+    if target < 0 or target > 4294967295
+      return Err("metal_tensor class index outside u32 range")
+    if target > largest
+      largest = target
+  b = metal.u32_from_list(dev, targets)?
+  Ok(Labels(dev, b, len(targets), largest))
+
+adam_state(dev: metal.Device, param: Tensor) -> Result[AdamState, String]
+  n = param.numel()
+  m = metal.f32_zeros(dev, n)?
+  v = match metal.f32_zeros(dev, n)
+    Ok(vv)
+      vv
+    Err(e)
+      m.free()
+      return Err(e)
+  cell = c_alloc_zero(8)
+  if cell == U64(0)
+    m.free()
+    v.free()
+    return Err("metal_tensor.adam_state host OOM")
+  Ok(AdamState(dev, m, v, cell))
+
+linear_layer(dev: metal.Device, in_dim: Int, out_dim: Int, seed: Int) -> Result[LinearLayer, String]
+  if not valid_shape(in_dim, out_dim)
+    return Err("metal_tensor.linear_layer requires positive dimensions within safe buffer limits")
+  scale = sqrt(2.0 / Float(in_dim))
+  w = randn_seeded(dev, in_dim, out_dim, seed, scale)?
+  b = match zeros(dev, 1, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      return Err(e)
+  dw = match zeros(dev, in_dim, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      b.free()
+      return Err(e)
+  db = match zeros(dev, 1, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      return Err(e)
+  ow = match adam_state(dev, w)
+    Ok(st)
+      st
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      db.free()
+      return Err(e)
+  ob = match adam_state(dev, b)
+    Ok(st)
+      st
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      db.free()
+      ow.free()
+      return Err(e)
+  Ok(LinearLayer(w, b, dw, db, ow, ob))
+
+sync(dev: metal.Device) -> Result[Unit, String]
+  metal.sync(dev)
+
+// --- Forward & Backward Matrix Ops (Apple Silicon simdgroup_float8x8 MMA!) ---
+
+matmul_into(dev: metal.Device, a: Tensor, b: Tensor, out: Tensor) -> Result[Unit, String]
+  if a.n_cols != b.n_rows or out.n_rows != a.n_rows or out.n_cols != b.n_cols
+    return Err("metal_tensor.matmul shape mismatch")
+  metal.tiled_gemm(dev, a.buf, b.buf, out.buf, a.n_rows, b.n_cols, a.n_cols)
+
+matmul(dev: metal.Device, a: Tensor, b: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, a.n_rows, b.n_cols)?
+  finish_alloc(out, matmul_into(dev, a, b, out))
+
+matmul_at_b_into(dev: metal.Device, a: Tensor, b: Tensor, out: Tensor) -> Result[Unit, String]
+  if a.n_rows != b.n_rows or out.n_rows != a.n_cols or out.n_cols != b.n_cols
+    return Err("metal_tensor.matmul_at_b shape mismatch")
+  k = metal.compile_kernel(dev, "thea_mt_mm_at_b", MSL_MATMUL_AT_B)?
+  m = a.n_cols
+  n = b.n_cols
+  kk = a.n_rows
+  res = metal.launch_groups(dev, k, ceil_div(n, 32), ceil_div(m, 32), 1, 128, 1, 1, [a.buf.raw(), b.buf.raw(), out.buf.raw()], [m, n, kk])
+  k.free()
+  res
+
+matmul_at_b(dev: metal.Device, a: Tensor, b: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, a.n_cols, b.n_cols)?
+  finish_alloc(out, matmul_at_b_into(dev, a, b, out))
+
+matmul_a_bt_into(dev: metal.Device, a: Tensor, b: Tensor, out: Tensor) -> Result[Unit, String]
+  if a.n_cols != b.n_cols or out.n_rows != a.n_rows or out.n_cols != b.n_rows
+    return Err("metal_tensor.matmul_a_bt shape mismatch")
+  k = metal.compile_kernel(dev, "thea_mt_mm_a_bt", MSL_MATMUL_A_BT)?
+  m = a.n_rows
+  n = b.n_rows
+  kk = a.n_cols
+  res = metal.launch_groups(dev, k, ceil_div(n, 32), ceil_div(m, 32), 1, 128, 1, 1, [a.buf.raw(), b.buf.raw(), out.buf.raw()], [m, n, kk])
+  k.free()
+  res
+
+matmul_a_bt(dev: metal.Device, a: Tensor, b: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, a.n_rows, b.n_rows)?
+  finish_alloc(out, matmul_a_bt_into(dev, a, b, out))
+
+transpose_into(dev: metal.Device, x: Tensor, out: Tensor) -> Result[Unit, String]
+  if out.n_rows != x.n_cols or out.n_cols != x.n_rows
+    return Err("metal_tensor.transpose shape mismatch")
+  k = metal.compile_kernel(dev, "thea_mt_transpose", MSL_TRANSPOSE)?
+  res = metal.launch_1d(dev, k, x.numel(), [x.buf.raw(), out.buf.raw()], [x.n_rows, x.n_cols])
+  k.free()
+  res
+
+transpose(dev: metal.Device, x: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_cols, x.n_rows)?
+  finish_alloc(out, transpose_into(dev, x, out))
+
+// --- Bias Add & Bias Grad ---
+
+add_bias_into(dev: metal.Device, x: Tensor, bias: Tensor, out: Tensor) -> Result[Unit, String]
+  if bias.numel() != x.n_cols or out.n_rows != x.n_rows or out.n_cols != x.n_cols
+    return Err("metal_tensor.add_bias shape mismatch")
+  k = metal.compile_kernel(dev, "thea_mt_add_bias", MSL_ADD_BIAS)?
+  res = metal.launch_1d(dev, k, x.numel(), [x.buf.raw(), bias.buf.raw(), out.buf.raw()], [x.n_rows, x.n_cols])
+  k.free()
+  res
+
+add_bias(dev: metal.Device, x: Tensor, bias: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(out, add_bias_into(dev, x, bias, out))
+
+bias_grad_into(dev: metal.Device, dy: Tensor, db: Tensor) -> Result[Unit, String]
+  if db.numel() != dy.n_cols
+    return Err("metal_tensor.bias_grad shape mismatch")
+  k = metal.compile_kernel(dev, "thea_mt_bias_grad", MSL_BIAS_GRAD)?
+  res = metal.launch_groups(dev, k, dy.n_cols, 1, 1, 256, 1, 1, [dy.buf.raw(), db.buf.raw()], [dy.n_rows, dy.n_cols])
+  k.free()
+  res
+
+bias_grad(dev: metal.Device, dy: Tensor) -> Result[Tensor, String]
+  db = zeros(dev, 1, dy.n_cols)?
+  finish_alloc(db, bias_grad_into(dev, dy, db))
+
+// --- Linear Layer Helpers (batched into 1 single Metal CB per call!) ---
+
+linear_forward_into(dev: metal.Device, layer: LinearLayer, x: Tensor, out: Tensor) -> Result[Unit, String]
+  mut batch_closed = false
+  _ = metal.begin_batch(dev)?
+  defer end_batch_if(not batch_closed, dev)
+  match matmul_into(dev, x, layer.w, out)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match add_bias_into(dev, out, layer.b, out)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  batch_closed = true
+  match metal.end_batch(dev)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)
+
+linear_backward_into(dev: metal.Device, layer: LinearLayer, x: Tensor, dy: Tensor, dx: Tensor) -> Result[Unit, String]
+  mut batch_closed = false
+  _ = metal.begin_batch(dev)?
+  defer end_batch_if(not batch_closed, dev)
+  match matmul_at_b_into(dev, x, dy, layer.dw)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match bias_grad_into(dev, dy, layer.db)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match matmul_a_bt_into(dev, dy, layer.w, dx)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  batch_closed = true
+  match metal.end_batch(dev)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)
+
+linear_backward_params_into(dev: metal.Device, layer: LinearLayer, x: Tensor, dy: Tensor) -> Result[Unit, String]
+  mut batch_closed = false
+  _ = metal.begin_batch(dev)?
+  defer end_batch_if(not batch_closed, dev)
+  match matmul_at_b_into(dev, x, dy, layer.dw)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match bias_grad_into(dev, dy, layer.db)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  batch_closed = true
+  match metal.end_batch(dev)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)
+
+// --- ReLU & GELU Forward + Backward (zero-list direct MSL launchers!) ---
+
+relu_into(dev: metal.Device, x: Tensor, out: Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if out.numel() != n
+    return Err("metal_tensor.relu shape mismatch")
+  metal.launch_1d_msl_2buf_1i(dev, "thea_mt_relu", MSL_RELU, n, x.buf.raw(), out.buf.raw(), n)
+
+relu(dev: metal.Device, x: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(out, relu_into(dev, x, out))
+
+relu_backward_into(dev: metal.Device, x: Tensor, dy: Tensor, dx: Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if dy.numel() != n or dx.numel() != n
+    return Err("metal_tensor.relu_backward shape mismatch")
+  metal.launch_1d_msl_3buf_1i(dev, "thea_mt_relu_bwd", MSL_RELU_BWD, n, x.buf.raw(), dy.buf.raw(), dx.buf.raw(), n)
+
+relu_backward(dev: metal.Device, x: Tensor, dy: Tensor) -> Result[Tensor, String]
+  dx = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(dx, relu_backward_into(dev, x, dy, dx))
+
+gelu_into(dev: metal.Device, x: Tensor, out: Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if out.numel() != n
+    return Err("metal_tensor.gelu shape mismatch")
+  metal.launch_1d_msl_2buf_1i(dev, "thea_mt_gelu", MSL_GELU, n, x.buf.raw(), out.buf.raw(), n)
+
+gelu(dev: metal.Device, x: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(out, gelu_into(dev, x, out))
+
+gelu_backward_into(dev: metal.Device, x: Tensor, dy: Tensor, dx: Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if dy.numel() != n or dx.numel() != n
+    return Err("metal_tensor.gelu_backward shape mismatch")
+  metal.launch_1d_msl_3buf_1i(dev, "thea_mt_gelu_bwd", MSL_GELU_BWD, n, x.buf.raw(), dy.buf.raw(), dx.buf.raw(), n)
+
+gelu_backward(dev: metal.Device, x: Tensor, dy: Tensor) -> Result[Tensor, String]
+  dx = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(dx, gelu_backward_into(dev, x, dy, dx))
+
+// --- MSE Loss & Softmax Cross-Entropy Loss + Backward ---
+
+mse_loss(dev: metal.Device, pred: Tensor, target: Tensor) -> Result[Float, String]
+  n = pred.numel()
+  if target.numel() != n
+    return Err("metal_tensor.mse_loss shape mismatch")
+  sq = metal.f32_zeros(dev, n)?
+  k = match metal.compile_kernel(dev, "thea_mt_mse_fwd", MSL_MSE_FWD)
+    Ok(kk)
+      kk
+    Err(e)
+      sq.free()
+      return Err(e)
+  res = metal.launch_1d(dev, k, n, [pred.buf.raw(), target.buf.raw(), sq.raw()], [n])
+  k.free()
+  match res
+    Err(e)
+      sq.free()
+      Err(e)
+    Ok(_)
+      s_res = metal.reduce_sum(dev, sq)
+      sq.free()
+      s = s_res?
+      Ok(s / Float(n))
+
+mse_loss_backward_into(dev: metal.Device, pred: Tensor, target: Tensor, dpred: Tensor) -> Result[Unit, String]
+  n = pred.numel()
+  if target.numel() != n or dpred.numel() != n
+    return Err("metal_tensor.mse_loss_backward shape mismatch")
+  metal.launch_1d_msl_3buf_1i(dev, "thea_mt_mse_bwd", MSL_MSE_BWD, n, pred.buf.raw(), target.buf.raw(), dpred.buf.raw(), n)
+
+mse_loss_backward(dev: metal.Device, pred: Tensor, target: Tensor) -> Result[Tensor, String]
+  dp = zeros(dev, pred.n_rows, pred.n_cols)?
+  finish_alloc(dp, mse_loss_backward_into(dev, pred, target, dp))
+
+softmax_cross_entropy_grad_into(dev: metal.Device, logits: Tensor, targets: Labels, dlogits: Tensor, losses: Tensor) -> Result[Unit, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("metal_tensor class index out of bounds")
+  if targets.count != b or dlogits.n_rows != b or dlogits.n_cols != c or losses.numel() != b
+    return Err("metal_tensor.softmax_cross_entropy_grad_into shape mismatch")
+  k = metal.compile_kernel(dev, "thea_mt_sce_fb", MSL_SCE_FWD_BWD)?
+  res = metal.launch_groups(dev, k, b, 1, 1, 256, 1, 1, [logits.buf.raw(), targets.buf.raw(), dlogits.buf.raw(), losses.buf.raw()], [b, c, 1])
+  k.free()
+  res
+
+softmax_cross_entropy_backward_into(dev: metal.Device, logits: Tensor, targets: Labels, dlogits: Tensor) -> Result[Float, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("metal_tensor class index out of bounds")
+  if targets.count != b or dlogits.n_rows != b or dlogits.n_cols != c
+    return Err("metal_tensor.softmax_cross_entropy shape mismatch")
+  losses = metal.f32_zeros(dev, b)?
+  k = match metal.compile_kernel(dev, "thea_mt_sce_fb", MSL_SCE_FWD_BWD)
+    Ok(kk)
+      kk
+    Err(e)
+      losses.free()
+      return Err(e)
+  res = metal.launch_groups(dev, k, b, 1, 1, 256, 1, 1, [logits.buf.raw(), targets.buf.raw(), dlogits.buf.raw(), losses.raw()], [b, c, 1])
+  k.free()
+  match res
+    Err(e)
+      losses.free()
+      Err(e)
+    Ok(_)
+      tot_res = metal.reduce_sum(dev, losses)
+      losses.free()
+      tot = tot_res?
+      Ok(tot / Float(b))
+
+softmax_cross_entropy(dev: metal.Device, logits: Tensor, targets: Labels) -> Result[Float, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("metal_tensor class index out of bounds")
+  if targets.count != b
+    return Err("metal_tensor.softmax_cross_entropy shape mismatch")
+  losses = metal.f32_zeros(dev, b)?
+  k = match metal.compile_kernel(dev, "thea_mt_sce_fb", MSL_SCE_FWD_BWD)
+    Ok(kk)
+      kk
+    Err(e)
+      losses.free()
+      return Err(e)
+  res = metal.launch_groups(dev, k, b, 1, 1, 256, 1, 1, [logits.buf.raw(), targets.buf.raw(), logits.buf.raw(), losses.raw()], [b, c, 0])
+  k.free()
+  match res
+    Err(e)
+      losses.free()
+      Err(e)
+    Ok(_)
+      tot_res = metal.reduce_sum(dev, losses)
+      losses.free()
+      tot = tot_res?
+      Ok(tot / Float(b))
+
+softmax_cross_entropy_backward(dev: metal.Device, logits: Tensor, targets: Labels) -> Result[Tensor, String]
+  dl = zeros(dev, logits.n_rows, logits.n_cols)?
+  match softmax_cross_entropy_backward_into(dev, logits, targets, dl)
+    Ok(_)
+      Ok(dl)
+    Err(e)
+      dl.free()
+      Err(e)
+
+accuracy(dev: metal.Device, logits: Tensor, targets: Labels) -> Result[Float, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("metal_tensor class index out of bounds")
+  if targets.count != b
+    return Err("metal_tensor.accuracy shape mismatch")
+  corr = metal.f32_zeros(dev, b)?
+  k = match metal.compile_kernel(dev, "thea_mt_acc", MSL_ACCURACY)
+    Ok(kk)
+      kk
+    Err(e)
+      corr.free()
+      return Err(e)
+  res = metal.launch_1d(dev, k, b, [logits.buf.raw(), targets.buf.raw(), corr.raw()], [b, c])
+  k.free()
+  match res
+    Err(e)
+      corr.free()
+      Err(e)
+    Ok(_)
+      s_res = metal.reduce_sum(dev, corr)
+      corr.free()
+      s = s_res?
+      Ok(s / Float(b))
+
+// --- Optimizers (SGD & Adam — 100% On-GPU) ---
+
+sgd_step(dev: metal.Device, param: Tensor, grad: Tensor, lr: Float, weight_decay: Float = 0.0) -> Result[Unit, String]
+  n = param.numel()
+  if grad.numel() != n
+    return Err("metal_tensor.sgd_step shape mismatch")
+  if not is_finite_f(lr) or lr < 0.0 or not is_finite_f(weight_decay) or weight_decay < 0.0
+    return Err("metal_tensor.sgd_step requires finite lr >= 0 and weight_decay >= 0")
+  k = metal.compile_kernel(dev, "thea_mt_sgd", MSL_SGD)?
+  res = metal.launch_1d(dev, k, n, [param.buf.raw(), grad.buf.raw()], [n], [lr, weight_decay])
+  k.free()
+  res
+
+adam_step(dev: metal.Device, param: Tensor, grad: Tensor, state: AdamState, lr: Float, beta1: Float = 0.9, beta2: Float = 0.999, eps: Float = 0.00000001, weight_decay: Float = 0.0) -> Result[Unit, String]
+  n = param.numel()
+  if grad.numel() != n or state.m.length() != n
+    return Err("metal_tensor.adam_step shape mismatch")
+  if state.step_cell == U64(0)
+    return Err("metal_tensor.adam_step called with uninitialized/freed AdamState")
+  if not is_finite_f(lr) or lr < 0.0 or not is_finite_f(weight_decay) or weight_decay < 0.0 or not is_finite_f(beta1) or beta1 < 0.0 or beta1 >= 1.0 or not is_finite_f(beta2) or beta2 < 0.0 or beta2 >= 1.0 or not is_finite_f(eps) or eps <= 0.0
+    return Err("metal_tensor.adam_step invalid optimizer hyperparameters")
+  step = c_load_i64(state.step_cell, 0) + 1
+  bc1 = 1.0 - pow(beta1, Float(step))
+  bc2 = 1.0 - pow(beta2, Float(step))
+  k = metal.compile_kernel(dev, "thea_mt_adam", MSL_ADAM)?
+  res = metal.launch_1d(dev, k, n, [param.buf.raw(), grad.buf.raw(), state.m.raw(), state.v.raw()], [n], [lr, beta1, beta2, eps, weight_decay, bc1, bc2])
+  k.free()
+  res?
+  c_store_i64(state.step_cell, 0, step)
+  Ok(unit)
+
+linear_adam_step(dev: metal.Device, layer: LinearLayer, lr: Float, weight_decay: Float = 0.0) -> Result[Unit, String]
+  mut batch_closed = false
+  _ = metal.begin_batch(dev)?
+  defer end_batch_if(not batch_closed, dev)
+  match adam_step(dev, layer.w, layer.dw, layer.opt_w, lr, 0.9, 0.999, 0.00000001, weight_decay)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match adam_step(dev, layer.b, layer.db, layer.opt_b, lr, 0.9, 0.999, 0.00000001, 0.0)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  batch_closed = true
+  match metal.end_batch(dev)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)

@@ -1,0 +1,390 @@
+from thea.runtime.bytecode.opcodes import *
+from thea.runtime.bytecode.machine import *
+
+class ReadInt
+  value: Int
+  next: Int
+
+class ReadText
+  value: String
+  next: Int
+
+class ReadStrings
+  values: List[String]
+  next: Int
+
+class ReadValues
+  values: List[VmValue]
+  next: Int
+
+class ReadLines
+  values: List[TbcLineRun]
+  next: Int
+
+class ReadFunction
+  value: TbcFunction
+  next: Int
+
+class ReadFunctions
+  values: List[TbcFunction]
+  next: Int
+
+tbc_need(data, at, count, what)
+  if at < 0
+    abort("TBC2 has a negative offset while reading " + what)
+  else
+    if count < 0
+      abort("TBC2 has a negative length while reading " + what)
+    else
+      if at + count > len(data)
+        abort("TBC2 is truncated while reading " + what)
+      else
+        0
+
+tbc_u8(data, at, what)
+  checked = tbc_need(data, at, 1, what)
+  ReadInt(byte_at(data, at), at + 1)
+
+tbc_u32(data, at, what)
+  checked = tbc_need(data, at, 4, what)
+  a = byte_at(data, at)
+  b = byte_at(data, at + 1)
+  c = byte_at(data, at + 2)
+  d = byte_at(data, at + 3)
+  value = a + b * 256 + c * 65536 + d * 16777216
+  if value > 10000000
+    abort("TBC2 has an oversized " + what)
+  else
+    ReadInt(value, at + 4)
+
+tbc_i64_lower(data, at, index, value)
+  if index < 0
+    value
+  else
+    tbc_i64_lower(data, at, index - 1, value * 256 + byte_at(data, at + index))
+
+tbc_i64(data, at)
+  checked = tbc_need(data, at, 8, "integer constant")
+  high = byte_at(data, at + 7)
+  signed_high = tbc_signed_high(high)
+  ReadInt(tbc_i64_lower(data, at, 6, signed_high), at + 8)
+
+tbc_signed_high(high)
+  if high >= 128
+    high - 256
+  else
+    high
+
+tbc_text(data, at, what)
+  match tbc_u32(data, at, what + " length")
+    ReadInt(count, start)
+      checked = tbc_need(data, start, count, what)
+      ReadText(data[start:start + count], start + count)
+
+tbc_strings(data, at, count, reversed)
+  if count == 0
+    ReadStrings(reverse_runtime_strings(reversed, []), at)
+  else
+    match tbc_text(data, at, "text table value")
+      ReadText(value, next)
+        tbc_strings(data, next, count - 1, [value] + reversed)
+
+reverse_runtime_strings(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_runtime_strings(tail(input), [head(input)] + output)
+
+reverse_runtime_values(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_runtime_values(tail(input), [head(input)] + output)
+
+reverse_runtime_functions(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_runtime_functions(tail(input), [head(input)] + output)
+
+tbc_constant(data, at, version)
+  match tbc_u8(data, at, "constant tag")
+    ReadInt(tag, payload)
+      if tag == 0
+        match tbc_i64(data, payload)
+          ReadInt(value, next)
+            ReadValues([VmInt(value)], next)
+      else
+        if tag == 1
+          match tbc_text(data, payload, "String constant")
+            ReadText(value, next)
+              ReadValues([VmString(value)], next)
+        else
+          if tag == 2
+            match tbc_u32(data, payload, "function reference")
+              ReadInt(id, next)
+                ReadValues([VmFunction(id)], next)
+          else
+            if tag == 3
+              match tbc_text(data, payload, "constructor type")
+                ReadText(type_name, after_type)
+                  match tbc_text(data, after_type, "constructor name")
+                    ReadText(name, after_name)
+                      match tbc_u32(data, after_name, "constructor field count")
+                        ReadInt(count, fields_at)
+                          match tbc_strings(data, fields_at, count, [])
+                            ReadStrings(field_names, next)
+                              ReadValues([VmConstructor(type_name, name, field_names)], next)
+            else
+              if tag == 4
+                if version < 1
+                  abort("TBC2 Float constant requires format version 1")
+                else
+                  match tbc_text(data, payload, "Float constant")
+                    ReadText(text, next)
+                      ReadValues([VmFloat(parse_float(text))], next)
+              else
+                if tag == 5
+                  if version < 1
+                    abort("TBC2 Bool constant requires format version 1")
+                  else
+                    match tbc_u8(data, payload, "Bool constant")
+                      ReadInt(flag, next)
+                        if flag == 0
+                          ReadValues([VmBool(false)], next)
+                        else
+                          if flag == 1
+                            ReadValues([VmBool(true)], next)
+                          else
+                            abort("TBC2 has an invalid Bool constant")
+                else
+                  abort("TBC2 has an unknown constant tag")
+
+tbc_constants(data, at, count, version, reversed)
+  if count == 0
+    ReadValues(reverse_runtime_values(reversed, []), at)
+  else
+    match tbc_constant(data, at, version)
+      ReadValues(one, next)
+        tbc_constants(data, next, count - 1, version, [head(one)] + reversed)
+
+tbc_read_line_runs(data, at, count, expanded, code_size, reversed)
+  if count == 0
+    if expanded == code_size
+      ReadLines(tbc_reverse_lines(reversed, []), at)
+    else
+      abort("TBC2 code and source-line runs differ")
+  else
+    match tbc_u32(data, at, "source-line run length")
+      ReadInt(run, after_run)
+        match tbc_u32(data, after_run, "source line")
+          ReadInt(line, next)
+            if run == 0
+              abort("TBC2 has an empty source-line run")
+            else
+              if line == 0
+                abort("TBC2 has source line zero")
+              else
+                if expanded + run > code_size
+                  abort("TBC2 source-line runs exceed code")
+                else
+                  tbc_read_line_runs(data, next, count - 1, expanded + run, code_size, [TbcLineRun(expanded + run, line)] + reversed)
+
+tbc_function(data, at, expected_id, version)
+  match tbc_u32(data, at, "function id")
+    ReadInt(id, after_id)
+      if id != expected_id
+        abort("TBC2 function ids are not sequential")
+      else
+        match tbc_text(data, after_id, "function name")
+          ReadText(name, after_name)
+            match tbc_u8(data, after_name, "function arity")
+              ReadInt(arity, after_arity)
+                match tbc_u8(data, after_arity, "function locals")
+                  ReadInt(locals, after_locals)
+                    if locals < arity
+                      abort("TBC2 function has fewer locals than parameters")
+                    else
+                      match tbc_u32(data, after_locals, "code size")
+                        ReadInt(code_size, code_at)
+                          checked = tbc_need(data, code_at, code_size, "bytecode")
+                          code = data[code_at:code_at + code_size]
+                          match tbc_u32(data, code_at + code_size, "source-line run count")
+                            ReadInt(run_count, runs_at)
+                              match tbc_read_line_runs(data, runs_at, run_count, 0, code_size, [])
+                                ReadLines(lines, names_count_at)
+                                  match tbc_u32(data, names_count_at, "name count")
+                                    ReadInt(name_count, names_at)
+                                      match tbc_strings(data, names_at, name_count, [])
+                                        ReadStrings(names, constants_count_at)
+                                          match tbc_u32(data, constants_count_at, "constant count")
+                                            ReadInt(constant_count, constants_at)
+                                              match tbc_constants(data, constants_at, constant_count, version, [])
+                                                ReadValues(constants, next)
+                                                  ReadFunction(TbcFunction(id, name, arity, locals, lines, code, names, constants), next)
+
+tbc_functions(data, at, count, version, id, reversed)
+  if id == count
+    ReadFunctions(reverse_runtime_functions(reversed, []), at)
+  else
+    match tbc_function(data, at, id, version)
+      ReadFunction(value, next)
+        tbc_functions(data, next, count, version, id + 1, [value] + reversed)
+
+read_tbc2(data)
+  if len(data) < 4
+    abort("artifact is too short")
+  else
+    if data[:4] != "TBC2"
+      abort("artifact is not TBC2")
+    else
+      match tbc_u32(data, 4, "format version")
+        ReadInt(version, after_version)
+          if version > 10
+            abort("TBC2 format version is newer than this runtime")
+          else
+            match tbc_u32(data, after_version, "function count")
+              ReadInt(count, functions_at)
+                if count == 0
+                  abort("TBC2 has no entry function")
+                else
+                  match tbc_functions(data, functions_at, count, version, 0, [])
+                    ReadFunctions(functions, next)
+                      if next != len(data)
+                        abort("TBC2 has trailing data")
+                      else
+                        checked = tbc_validate_functions(functions, count)
+                        TbcProgram(version, functions)
+
+tbc_reverse_lines(input: List[TbcLineRun], output: List[TbcLineRun]) -> List[TbcLineRun]
+  if len(input) == 0
+    output
+  else
+    tbc_reverse_lines(tail(input), [head(input)] + output)
+
+tbc_code_u16(code: String, at: Int) -> Int = byte_at(code, at + 1) * 256 + byte_at(code, at + 2)
+
+tbc_instruction_starts(function: TbcFunction, at: Int, starts: List[Int]) -> List[Int]
+  if at == len(function.code)
+    starts
+  else
+    op = byte_at(function.code, at)
+    if op > VM_OP_GREATER_EQUAL_STRING
+      abort("TBC2 has an unknown opcode in " + function.name)
+    else
+      width = vm_opcode_size(op)
+      checked = tbc_need(function.code, at, width, "instruction in " + function.name)
+      operand = tbc_validate_operand(function, op, at)
+      tbc_instruction_starts(function, at + width, [at] + starts)
+
+tbc_validate_operand(function: TbcFunction, op: Int, at: Int) -> Int
+  if op == VM_OP_GET_LOCAL or op == VM_OP_SET_LOCAL
+    if byte_at(function.code, at + 1) >= function.local_count
+      abort("TBC2 local slot exceeds declared local count in " + function.name)
+    else
+      0
+  else
+    if op == VM_OP_CONST or op == VM_OP_IS_VARIANT
+      if tbc_code_u16(function.code, at) >= len(function.constants)
+        abort("TBC2 constant operand is out of range in " + function.name)
+      else
+        0
+    else
+      if op == VM_OP_GET_GLOBAL or op == VM_OP_SET_GLOBAL
+        if tbc_code_u16(function.code, at) >= len(function.names)
+          abort("TBC2 name operand is out of range in " + function.name)
+        else
+          0
+      else
+        if op == VM_OP_SLICE_STRING or op == VM_OP_SLICE_LIST
+          if byte_at(function.code, at + 1) > 3
+            abort("TBC2 has invalid slice flags in " + function.name)
+          else
+            0
+        else
+          0
+
+// Starts are descending. Binary search avoids scanning a whole function for
+// every jump when loading a large artifact.
+tbc_has_start(starts: List[Int], target: Int, low: Int, high: Int) -> Bool
+  if low >= high
+    false
+  else
+    middle = low + (high - low) / 2
+    found = starts[middle]
+    if found == target
+      true
+    else
+      if found > target
+        tbc_has_start(starts, target, middle + 1, high)
+      else
+        tbc_has_start(starts, target, low, middle)
+
+tbc_validate_jumps(function: TbcFunction, starts: List[Int], at: Int) -> Int
+  if at == len(function.code)
+    0
+  else
+    op = byte_at(function.code, at)
+    if op == VM_OP_JUMP or op == VM_OP_JUMP_IF_FALSE
+      bits = tbc_code_u16(function.code, at)
+      target = tbc_jump_target(at, bits)
+      if not tbc_has_start(starts, target, 0, len(starts))
+        abort("TBC2 jump does not target an instruction in " + function.name)
+      else
+        tbc_validate_jumps(function, starts, at + 3)
+    else
+      tbc_validate_jumps(function, starts, at + vm_opcode_size(op))
+
+tbc_jump_target(at: Int, bits: Int) -> Int
+  if bits >= 32768
+    at + 3 + bits - 65536
+  else
+    at + 3 + bits
+
+tbc_validate_reference(constant: VmValue, count: Int) -> Int
+  match constant
+    VmFunction(id)
+      if id < 0 or id >= count
+        abort("TBC2 references an unknown function")
+      else
+        0
+    VmInt(value)
+      0
+    VmFixedInt(kind, bits)
+      0
+    VmFloat(value)
+      0
+    VmBool(value)
+      0
+    VmString(value)
+      0
+    VmList(values)
+      0
+    VmArray(kind, values)
+      0
+    VmNative(name)
+      0
+    VmConstructor(type_name, name, field_names)
+      0
+    VmVariant(type_name, name, field_names, fields)
+      0
+
+tbc_validate_references(values: List[VmValue], count: Int) -> Int
+  if len(values) == 0
+    0
+  else
+    checked = tbc_validate_reference(head(values), count)
+    tbc_validate_references(tail(values), count)
+
+tbc_validate_functions(functions: List[TbcFunction], count: Int) -> Int
+  if len(functions) == 0
+    0
+  else
+    function = head(functions)
+    if len(function.code) == 0
+      abort("TBC2 has an empty function")
+    else
+      starts = tbc_instruction_starts(function, 0, [])
+      jumps = tbc_validate_jumps(function, starts, 0)
+      references = tbc_validate_references(function.constants, count)
+      tbc_validate_functions(tail(functions), count)

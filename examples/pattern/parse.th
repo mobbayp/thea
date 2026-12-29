@@ -1,0 +1,369 @@
+from syntax import Range, Regex, Empty, Lit, Dot, Cls, Concat, Alt, Star, Plus, Quest, Bol, Eol, WordBound, NotWordBound
+
+export parse_regex, ParseRegex, RegexOk, RegexBad
+
+MAX_REPEAT = 64
+
+type ParseRegex
+  RegexOk(value: Regex)
+  RegexBad(message: String)
+
+class Cursor
+  text: String
+  index: Int
+  error: String
+
+type AtomParse
+  AtomOk(value: Regex, cursor: Cursor)
+  AtomBad(cursor: Cursor)
+
+type RangesParse
+  RangesOk(ranges: List[Range], cursor: Cursor)
+  RangesBad(cursor: Cursor)
+
+type ByteParse
+  ByteOk(value: Int, cursor: Cursor)
+  ByteBad(cursor: Cursor)
+
+type NatParse
+  NatOk(value: Int, cursor: Cursor)
+  NatNone(cursor: Cursor)
+
+type ClassAtom
+  ClassEnd(cursor: Cursor)
+  ClassByte(value: Int, cursor: Cursor)
+  ClassRanges(ranges: List[Range], cursor: Cursor)
+  ClassBad(cursor: Cursor)
+
+peek_byte(cursor: Cursor) -> Int
+  if cursor.index >= len(cursor.text) then -1 else byte_at(cursor.text, cursor.index)
+
+advance(cursor: Cursor) -> Cursor
+  if cursor.index >= len(cursor.text) then cursor else cursor.with(index = cursor.index + 1)
+
+fail(cursor: Cursor, message: String) -> Cursor
+  cursor.with(error = message)
+
+digit_byte(value: Int) -> Bool = value >= 48 and value <= 57
+
+hex_value(value: Int) -> Int
+  if digit_byte(value)
+    value - 48
+  elif value >= 97 and value <= 102
+    value - 87
+  elif value >= 65 and value <= 70
+    value - 55
+  else
+    -1
+
+class_escape(code: Int) -> List[Range]
+  if code == 100
+    [Range(48, 57)]
+  elif code == 68
+    [Range(0, 47), Range(58, 255)]
+  elif code == 115
+    [Range(9, 13), Range(32, 32)]
+  elif code == 83
+    [Range(0, 8), Range(14, 31), Range(33, 255)]
+  elif code == 119
+    [Range(48, 57), Range(65, 90), Range(95, 95), Range(97, 122)]
+  elif code == 87
+    [Range(0, 47), Range(58, 64), Range(91, 94), Range(96, 96), Range(123, 255)]
+  else
+    []
+
+single_escape(code: Int) -> Int
+  if code == 110 then 10 elif code == 116 then 9 elif code == 114 then 13 else code
+
+parse_hex(cursor: Cursor) -> ByteParse
+  first = hex_value(peek_byte(cursor))
+  if first < 0
+    ByteBad(fail(cursor, "expected two hex digits after \\x"))
+  else
+    rest = advance(cursor)
+    second = hex_value(peek_byte(rest))
+    if second < 0
+      ByteBad(fail(rest, "expected two hex digits after \\x"))
+    else
+      ByteOk(first * 16 + second, advance(rest))
+
+parse_nat(cursor: Cursor, value: Int, digits: Int) -> NatParse
+  code = peek_byte(cursor)
+  if digit_byte(code)
+    if value > 9223372036854775807 / 10
+      parse_nat(advance(cursor), value, digits + 1)
+    else
+      parse_nat(advance(cursor), value * 10 + (code - 48), digits + 1)
+  else
+    if digits == 0 then NatNone(cursor) else NatOk(value, cursor)
+
+repeat_exact(inner: Regex, count: Int) -> Regex
+  if count == 0
+    Empty()
+  elif count == 1
+    inner
+  else
+    Concat(inner, repeat_exact(inner, count - 1))
+
+repeat_quest(inner: Regex, count: Int) -> Regex
+  if count == 0
+    Empty()
+  elif count == 1
+    Quest(inner)
+  else
+    Concat(Quest(inner), repeat_quest(inner, count - 1))
+
+counted(inner: Regex, minimum: Int, maximum: Int, unbounded: Bool) -> Regex
+  prefix = repeat_exact(inner, minimum)
+  if unbounded
+    if minimum == 0 then Star(inner) else Concat(prefix, Star(inner))
+  else
+    extra = maximum - minimum
+    opts = repeat_quest(inner, extra)
+    if extra == 0
+      prefix
+    elif minimum == 0
+      opts
+    else
+      Concat(prefix, opts)
+
+reject_lazy(cursor: Cursor, value: Regex) -> AtomParse
+  if peek_byte(cursor) == 63
+    AtomBad(fail(cursor, "lazy quantifiers are not supported"))
+  else
+    AtomOk(value, cursor)
+
+parse_counted(inner: Regex, cursor: Cursor) -> AtomParse
+  after_open = advance(cursor)
+  match parse_nat(after_open, 0, 0)
+    NatNone(none)
+      AtomOk(inner, cursor)
+    NatOk(minimum, after_min)
+      mark = peek_byte(after_min)
+      if mark == 125
+        if minimum > MAX_REPEAT
+          AtomBad(fail(after_min, "counted repetition is limited to 64"))
+        else
+          reject_lazy(advance(after_min), counted(inner, minimum, minimum, false))
+      elif mark == 44
+        after_comma = advance(after_min)
+        if peek_byte(after_comma) == 125
+          if minimum > MAX_REPEAT
+            AtomBad(fail(after_min, "counted repetition is limited to 64"))
+          else
+            reject_lazy(advance(after_comma), counted(inner, minimum, minimum, true))
+        else
+          match parse_nat(after_comma, 0, 0)
+            NatNone(none)
+              AtomOk(inner, cursor)
+            NatOk(maximum, after_max)
+              if peek_byte(after_max) != 125
+                AtomOk(inner, cursor)
+              elif minimum > maximum
+                AtomBad(fail(after_max, "counted repetition minimum exceeds maximum"))
+              elif maximum > MAX_REPEAT
+                AtomBad(fail(after_max, "counted repetition is limited to 64"))
+              else
+                reject_lazy(advance(after_max), counted(inner, minimum, maximum, false))
+      else
+        AtomOk(inner, cursor)
+
+parse_class_atom(cursor: Cursor) -> ClassAtom
+  code = peek_byte(cursor)
+  if code < 0
+    ClassBad(fail(cursor, "unterminated character class"))
+  elif code == 93
+    ClassEnd(cursor)
+  elif code == 92
+    next = advance(cursor)
+    esc = peek_byte(next)
+    if esc < 0
+      ClassBad(fail(next, "unterminated escape in character class"))
+    elif esc == 120
+      match parse_hex(advance(next))
+        ByteBad(bad)
+          ClassBad(bad)
+        ByteOk(value, after)
+          ClassByte(value, after)
+    elif esc == 98
+      ClassByte(8, advance(next))
+    elif esc == 66
+      ClassBad(fail(next, "\\B is not valid in a character class"))
+    else
+      extra = class_escape(esc)
+      if len(extra) > 0
+        ClassRanges(extra, advance(next))
+      else
+        ClassByte(single_escape(esc), advance(next))
+  else
+    ClassByte(code, advance(cursor))
+
+parse_class_ranges(cursor: Cursor, ranges: List[Range]) -> RangesParse
+  match parse_class_atom(cursor)
+    ClassBad(bad)
+      RangesBad(bad)
+    ClassEnd(after)
+      RangesOk(list_reverse(ranges), after)
+    ClassRanges(extra, after)
+      parse_class_ranges(after, extra + ranges)
+    ClassByte(lo, after)
+      if peek_byte(after) != 45
+        parse_class_ranges(after, [Range(lo, lo)] + ranges)
+      else
+        after_dash = advance(after)
+        if peek_byte(after_dash) < 0 or peek_byte(after_dash) == 93
+          parse_class_ranges(after, [Range(lo, lo)] + ranges)
+        else
+          match parse_class_atom(after_dash)
+            ClassBad(bad)
+              RangesBad(bad)
+            ClassEnd(end)
+              parse_class_ranges(after, [Range(lo, lo)] + ranges)
+            ClassRanges(extra, rest)
+              parse_class_ranges(rest, extra + [Range(45, 45), Range(lo, lo)] + ranges)
+            ClassByte(hi, rest)
+              if hi < lo
+                RangesBad(fail(rest, "character class range is reversed"))
+              else
+                parse_class_ranges(rest, [Range(lo, hi)] + ranges)
+
+parse_class(cursor: Cursor) -> RangesParse
+  code = peek_byte(cursor)
+  if code == 93
+    parse_class_ranges(advance(cursor), [Range(93, 93)])
+  elif code == 94
+    rest = advance(cursor)
+    if peek_byte(rest) == 93
+      parse_class_ranges(advance(rest), [Range(93, 93)])
+    else
+      parse_class_ranges(rest, [])
+  else
+    parse_class_ranges(cursor, [])
+
+wrap_class(negated: Bool, parsed: RangesParse) -> AtomParse
+  match parsed
+    RangesBad(bad)
+      AtomBad(bad)
+    RangesOk(ranges, after)
+      AtomOk(Cls(negated, ranges), after)
+
+parse_group(cursor: Cursor) -> AtomParse
+  match parse_alt(cursor)
+    AtomBad(bad)
+      AtomBad(bad)
+    AtomOk(inner, after)
+      if peek_byte(after) == 41 then AtomOk(inner, advance(after)) else AtomBad(fail(after, "unclosed group"))
+
+parse_atom(cursor: Cursor) -> AtomParse
+  code = peek_byte(cursor)
+  if code < 0
+    AtomBad(fail(cursor, "expected an atom"))
+  elif code == 46
+    AtomOk(Dot(), advance(cursor))
+  elif code == 94
+    AtomOk(Bol(), advance(cursor))
+  elif code == 36
+    AtomOk(Eol(), advance(cursor))
+  elif code == 40
+    inner = advance(cursor)
+    if peek_byte(inner) != 63
+      parse_group(inner)
+    else
+      mark = advance(inner)
+      if peek_byte(mark) == 58
+        parse_group(advance(mark))
+      else
+        AtomBad(fail(inner, "lookaround, flags, and named groups are not supported"))
+  elif code == 41 or code == 42 or code == 43 or code == 63 or code == 124
+    AtomBad(fail(cursor, "unexpected '" + cursor.text[cursor.index:cursor.index + 1] + "'"))
+  elif code == 91
+    negated = peek_byte(advance(cursor)) == 94
+    match wrap_class(negated, parse_class(advance(cursor)))
+      AtomBad(bad)
+        AtomBad(bad)
+      AtomOk(value, after)
+        if peek_byte(after) == 93 then AtomOk(value, advance(after)) else AtomBad(fail(after, "unterminated character class"))
+  elif code == 92
+    next = advance(cursor)
+    esc = peek_byte(next)
+    if esc < 0
+      AtomBad(fail(next, "trailing backslash"))
+    elif esc == 120
+      match parse_hex(advance(next))
+        ByteBad(bad)
+          AtomBad(bad)
+        ByteOk(value, after)
+          AtomOk(Lit(value), after)
+    elif esc == 98
+      AtomOk(WordBound(), advance(next))
+    elif esc == 66
+      AtomOk(NotWordBound(), advance(next))
+    else
+      extra = class_escape(esc)
+      if len(extra) > 0
+        AtomOk(Cls(false, extra), advance(next))
+      else
+        AtomOk(Lit(single_escape(esc)), advance(next))
+  else
+    AtomOk(Lit(code), advance(cursor))
+
+apply_repeat(inner: Regex, mark: Int) -> Regex
+  if mark == 42 then Star(inner) elif mark == 43 then Plus(inner) else Quest(inner)
+
+parse_repeat(cursor: Cursor) -> AtomParse
+  match parse_atom(cursor)
+    AtomBad(bad)
+      AtomBad(bad)
+    AtomOk(inner, after)
+      mark = peek_byte(after)
+      if mark == 42 or mark == 43 or mark == 63
+        reject_lazy(advance(after), apply_repeat(inner, mark))
+      elif mark == 123
+        parse_counted(inner, after)
+      else
+        AtomOk(inner, after)
+
+parse_concat(cursor: Cursor) -> AtomParse
+  next = peek_byte(cursor)
+  if next < 0 or next == 41 or next == 124
+    AtomOk(Empty(), cursor)
+  else
+    match parse_repeat(cursor)
+      AtomBad(bad)
+        AtomBad(bad)
+      AtomOk(left, after)
+        mark = peek_byte(after)
+        if mark < 0 or mark == 41 or mark == 124
+          AtomOk(left, after)
+        else
+          match parse_concat(after)
+            AtomBad(bad)
+              AtomBad(bad)
+            AtomOk(right, rest)
+              AtomOk(Concat(left, right), rest)
+
+parse_alt(cursor: Cursor) -> AtomParse
+  match parse_concat(cursor)
+    AtomBad(bad)
+      AtomBad(bad)
+    AtomOk(left, after)
+      if peek_byte(after) != 124
+        AtomOk(left, after)
+      else
+        match parse_alt(advance(after))
+          AtomBad(bad)
+            AtomBad(bad)
+          AtomOk(right, rest)
+            AtomOk(Alt(left, right), rest)
+
+parse_regex(text: String) -> ParseRegex
+  match parse_alt(Cursor(text, 0, ""))
+    AtomBad(bad)
+      RegexBad(if len(bad.error) == 0 then "invalid pattern" else bad.error)
+    AtomOk(value, after)
+      if after.index != len(text)
+        RegexBad("unexpected trailing pattern text")
+      elif len(after.error) > 0
+        RegexBad(after.error)
+      else
+        RegexOk(value)

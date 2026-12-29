@@ -1,0 +1,1248 @@
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.checker_context import *
+from thea.compiler.analysis.checker_expression import *
+from thea.compiler.analysis.type_system import *
+from thea.language.program.tokens import TOKEN_PLUS
+from thea.language.source_location import Diagnostic, Span
+
+// Closed-program callable provenance, not a runtime effect or a new type.
+// Targets are identities reachable directly or inside an immutable aggregate.
+// Container elements/fields are conservatively joined. Local environments stay
+// separate: putting [safe, print] in a list must not taint the function safe.
+class CallableBinding
+  name: String
+  targets: List[String]
+
+type CallableLookup
+  CallableMissing()
+  CallableFound(targets: List[String])
+
+class CallableFunction
+  name: String
+  inputs: List[List[String]]
+  result: List[String]
+
+type CallableFnMap
+  EmptyCallableFnMap()
+  CallableFnMapNode8(entries: List[CallableFunction], c0: CallableFnMap, c1: CallableFnMap, c2: CallableFnMap, c3: CallableFnMap, c4: CallableFnMap, c5: CallableFnMap, c6: CallableFnMap, c7: CallableFnMap)
+
+type CallableBindMap
+  EmptyCallableBindMap()
+  CallableBindMapNode8(entries: List[CallableBinding], c0: CallableBindMap, c1: CallableBindMap, c2: CallableBindMap, c3: CallableBindMap, c4: CallableBindMap, c5: CallableBindMap, c6: CallableBindMap, c7: CallableBindMap)
+
+class CallableState
+  globals: CallableBindMap
+  functions: CallableFnMap
+  changed: Bool
+  checking: Bool
+  errors: List[Diagnostic]
+  returned: List[String]
+
+empty_callable_state() -> CallableState
+  CallableState(EmptyCallableBindMap(), EmptyCallableFnMap(), false, false, [], [])
+
+class CallableValue
+  targets: List[String]
+  environment: List[CallableBinding]
+  state: CallableState
+
+class CallableArguments
+  targets: List[List[String]]
+  environment: List[CallableBinding]
+  state: CallableState
+
+class CallableBlock
+  targets: List[String]
+  environment: List[CallableBinding]
+  state: CallableState
+
+type CallableCheckResult
+  CallableCheckOk()
+  CallableCheckError(error: Diagnostic)
+
+callable_union(values: List[String], base: List[String]) -> List[String]
+  mut out = base
+  for v in values
+    if not string_member(v, out)
+      out = [v] + out
+  out
+
+callable_union_arguments(values: List[List[String]], output: List[String]) -> List[String]
+  mut out = output
+  for v in values
+    out = callable_union(v, out)
+  out
+
+callable_lookup(name: String, bindings: List[CallableBinding]) -> CallableLookup
+  mut i = 0
+  n = len(bindings)
+  while i < n
+    item = bindings[i]
+    if item.name == name
+      return CallableFound(item.targets)
+    i = wrapping_add(i, 1)
+  CallableMissing()
+
+callable_global_lookup_at(id: Int, name: String, globals: CallableBindMap) -> CallableLookup
+  mut cur_id = id
+  mut cur = globals
+  while true
+    match cur
+      EmptyCallableBindMap()
+        return CallableMissing()
+      CallableBindMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return callable_lookup(name, entries)
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+  CallableMissing()
+
+callable_global_lookup(name: String, globals: CallableBindMap) -> CallableLookup
+  callable_global_lookup_at(symbol_hash(0, name), name, globals)
+
+callable_bind_bucket_put(entry: CallableBinding, entries: List[CallableBinding]) -> List[CallableBinding]
+  mut rev: List[CallableBinding] = []
+  mut replaced = false
+  mut i = 0
+  n = len(entries)
+  while i < n
+    cur = entries[i]
+    if not replaced and cur.name == entry.name
+      rev = [entry] + rev
+      replaced = true
+    else
+      rev = [cur] + rev
+    i = wrapping_add(i, 1)
+  if not replaced
+    rev = [entry] + rev
+  list_reverse(rev)
+
+callable_global_put_at(id: Int, entry: CallableBinding, globals: CallableBindMap) -> CallableBindMap
+  match globals
+    EmptyCallableBindMap()
+      e = EmptyCallableBindMap()
+      if id == 0
+        CallableBindMapNode8([entry], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        child = callable_global_put_at(id >> 3, entry, e)
+        if d == 0
+          CallableBindMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          CallableBindMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          CallableBindMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          CallableBindMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          CallableBindMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          CallableBindMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          CallableBindMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          CallableBindMapNode8([], e, e, e, e, e, e, e, child)
+    CallableBindMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        CallableBindMapNode8(callable_bind_bucket_put(entry, entries), c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next_id = id >> 3
+        if d == 0
+          CallableBindMapNode8(entries, callable_global_put_at(next_id, entry, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          CallableBindMapNode8(entries, c0, callable_global_put_at(next_id, entry, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          CallableBindMapNode8(entries, c0, c1, callable_global_put_at(next_id, entry, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          CallableBindMapNode8(entries, c0, c1, c2, callable_global_put_at(next_id, entry, c3), c4, c5, c6, c7)
+        elif d == 4
+          CallableBindMapNode8(entries, c0, c1, c2, c3, callable_global_put_at(next_id, entry, c4), c5, c6, c7)
+        elif d == 5
+          CallableBindMapNode8(entries, c0, c1, c2, c3, c4, callable_global_put_at(next_id, entry, c5), c6, c7)
+        elif d == 6
+          CallableBindMapNode8(entries, c0, c1, c2, c3, c4, c5, callable_global_put_at(next_id, entry, c6), c7)
+        else
+          CallableBindMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, callable_global_put_at(next_id, entry, c7))
+
+callable_global_put(entry: CallableBinding, globals: CallableBindMap) -> CallableBindMap
+  callable_global_put_at(symbol_hash(0, entry.name), entry, globals)
+
+callable_fn_bucket_lookup(name: String, entries: List[CallableFunction]) -> CallableFunction
+  mut i = 0
+  n = len(entries)
+  while i < n
+    item = entries[i]
+    if item.name == name
+      return item
+    i = wrapping_add(i, 1)
+  CallableFunction(name, [], [])
+
+callable_find_function_at(id: Int, name: String, functions: CallableFnMap) -> CallableFunction
+  mut cur_id = id
+  mut cur = functions
+  while true
+    match cur
+      EmptyCallableFnMap()
+        return CallableFunction(name, [], [])
+      CallableFnMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return callable_fn_bucket_lookup(name, entries)
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+  CallableFunction(name, [], [])
+
+callable_find_function(name: String, functions: CallableFnMap) -> CallableFunction
+  callable_find_function_at(symbol_hash(0, name), name, functions)
+
+callable_fn_bucket_put(entry: CallableFunction, entries: List[CallableFunction], insert_missing: Bool) -> List[CallableFunction]
+  mut rev: List[CallableFunction] = []
+  mut replaced = false
+  mut i = 0
+  n = len(entries)
+  while i < n
+    cur = entries[i]
+    if not replaced and cur.name == entry.name
+      rev = [entry] + rev
+      replaced = true
+    else
+      rev = [cur] + rev
+    i = wrapping_add(i, 1)
+  if not replaced and insert_missing
+    rev = [entry] + rev
+  list_reverse(rev)
+
+callable_fn_map_put_at(id: Int, entry: CallableFunction, functions: CallableFnMap, insert_missing: Bool) -> CallableFnMap
+  match functions
+    EmptyCallableFnMap()
+      if not insert_missing
+        EmptyCallableFnMap()
+      else
+        e = EmptyCallableFnMap()
+        if id == 0
+          CallableFnMapNode8([entry], e, e, e, e, e, e, e, e)
+        else
+          d = id & 7
+          child = callable_fn_map_put_at(id >> 3, entry, e, true)
+          if d == 0
+            CallableFnMapNode8([], child, e, e, e, e, e, e, e)
+          elif d == 1
+            CallableFnMapNode8([], e, child, e, e, e, e, e, e)
+          elif d == 2
+            CallableFnMapNode8([], e, e, child, e, e, e, e, e)
+          elif d == 3
+            CallableFnMapNode8([], e, e, e, child, e, e, e, e)
+          elif d == 4
+            CallableFnMapNode8([], e, e, e, e, child, e, e, e)
+          elif d == 5
+            CallableFnMapNode8([], e, e, e, e, e, child, e, e)
+          elif d == 6
+            CallableFnMapNode8([], e, e, e, e, e, e, child, e)
+          else
+            CallableFnMapNode8([], e, e, e, e, e, e, e, child)
+    CallableFnMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        CallableFnMapNode8(callable_fn_bucket_put(entry, entries, insert_missing), c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next_id = id >> 3
+        if d == 0
+          CallableFnMapNode8(entries, callable_fn_map_put_at(next_id, entry, c0, insert_missing), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          CallableFnMapNode8(entries, c0, callable_fn_map_put_at(next_id, entry, c1, insert_missing), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          CallableFnMapNode8(entries, c0, c1, callable_fn_map_put_at(next_id, entry, c2, insert_missing), c3, c4, c5, c6, c7)
+        elif d == 3
+          CallableFnMapNode8(entries, c0, c1, c2, callable_fn_map_put_at(next_id, entry, c3, insert_missing), c4, c5, c6, c7)
+        elif d == 4
+          CallableFnMapNode8(entries, c0, c1, c2, c3, callable_fn_map_put_at(next_id, entry, c4, insert_missing), c5, c6, c7)
+        elif d == 5
+          CallableFnMapNode8(entries, c0, c1, c2, c3, c4, callable_fn_map_put_at(next_id, entry, c5, insert_missing), c6, c7)
+        elif d == 6
+          CallableFnMapNode8(entries, c0, c1, c2, c3, c4, c5, callable_fn_map_put_at(next_id, entry, c6, insert_missing), c7)
+        else
+          CallableFnMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, callable_fn_map_put_at(next_id, entry, c7, insert_missing))
+
+callable_put_function(entry: CallableFunction, functions: CallableFnMap) -> CallableFnMap
+  callable_fn_map_put_at(symbol_hash(0, entry.name), entry, functions, true)
+
+callable_name(name: String, environment: List[CallableBinding], state: CallableState) -> List[String]
+  match callable_lookup(name, environment)
+    CallableFound(targets)
+      targets
+    CallableMissing()
+      match callable_global_lookup(name, state.globals)
+        CallableFound(targets)
+          targets
+        CallableMissing()
+          if name == "print" or name == "head" or name == "tail"
+            ["<builtin " + name + ">"]
+          else
+            // Other builtin names simply have no function summary and no
+            // callable result. Their scalar/array types exclude such results.
+            [name]
+
+callable_empty_inputs(params: List[String]) -> List[List[String]]
+  mut out: List[List[String]] = []
+  for _ in params
+    out = [[]] + out
+  out
+
+callable_collect_functions(values: List[CheckedStmt], output: CallableFnMap) -> CallableFnMap
+  mut out = output
+  for st in values
+    match st
+      CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        entry = CallableFunction(name, callable_empty_inputs(params), [])
+        out = callable_collect_nested(body, callable_put_function(entry, out))
+      CheckedBind(name, value, value_type, value_span)
+        out = callable_collect_nested_expr(value, out)
+      CheckedExprStmt(value, value_type, value_span)
+        out = callable_collect_nested_expr(value, out)
+      CheckedIf(condition, body, alternative, value_type, value_span)
+        c1 = callable_collect_nested_expr(condition, out)
+        c2 = callable_collect_functions(body, c1)
+        out = callable_collect_functions(alternative, c2)
+      CheckedType(name, variants, compact, value_type, value_span)
+        unit
+      CheckedMatch(target, arms, value_type, value_span)
+        c1 = callable_collect_nested_expr(target, out)
+        out = callable_collect_nested_arms(arms, c1)
+      CheckedMutBind(name, value, value_type, value_span)
+        out = callable_collect_nested_expr(value, out)
+      CheckedAssign(name, value, value_type, value_span)
+        out = callable_collect_nested_expr(value, out)
+      CheckedWhile(condition, body, value_type, value_span)
+        c1 = callable_collect_nested_expr(condition, out)
+        out = callable_collect_nested(body, c1)
+      CheckedFor(name, sequence, body, value_type, value_span)
+        c1 = callable_collect_nested_expr(sequence, out)
+        out = callable_collect_nested(body, c1)
+      CheckedTypeAlias(name, value_type, value_span)
+        unit
+      CheckedReturn(expression, value_type, value_span)
+        out = callable_collect_nested_expr(expression, out)
+      CheckedBreak(value_type, value_span)
+        unit
+      CheckedContinue(value_type, value_span)
+        unit
+  out
+
+callable_replace_function(entry: CallableFunction, values: CallableFnMap) -> CallableFnMap
+  callable_fn_map_put_at(symbol_hash(0, entry.name), entry, values, false)
+
+callable_join_inputs(values: List[List[String]], old: List[List[String]]) -> List[List[String]]
+  mut rev: List[List[String]] = []
+  mut i = 0
+  n = len(old)
+  while i < n
+    rev = [callable_union(values[i], old[i])] + rev
+    i = wrapping_add(i, 1)
+  list_reverse(rev)
+
+callable_input_sizes_equal(values: List[List[String]], old: List[List[String]]) -> Bool
+  if len(values) != len(old)
+    return false
+  mut i = 0
+  n = len(values)
+  while i < n
+    if len(values[i]) != len(old[i])
+      return false
+    i = wrapping_add(i, 1)
+  true
+
+callable_join_function(name: String, inputs: List[List[String]], result: List[String], state: CallableState) -> CallableState
+  old = callable_find_function(name, state.functions)
+  // Unknown builtin or a zero-argument function both have empty inputs.
+  if len(inputs) != len(old.inputs)
+    state
+  else
+    joined = CallableFunction(name, callable_join_inputs(inputs, old.inputs), callable_union(result, old.result))
+    if len(joined.result) == len(old.result) and callable_input_sizes_equal(joined.inputs, old.inputs)
+      state
+    else
+      state.with(functions = callable_replace_function(joined, state.functions), changed = true)
+
+callable_join_global(name: String, targets: List[String], state: CallableState) -> CallableState
+  match callable_global_lookup(name, state.globals)
+    CallableMissing()
+      state.with(globals = callable_global_put(CallableBinding(name, targets), state.globals), changed = true)
+    CallableFound(old)
+      joined = callable_union(targets, old)
+      if len(joined) == len(old)
+        state
+      else
+        state.with(globals = callable_global_put(CallableBinding(name, joined), state.globals), changed = true)
+
+callable_bind_params(names: List[String], targets: List[List[String]], environment: List[CallableBinding]) -> List[CallableBinding]
+  mut env = environment
+  mut i = 0
+  n = len(names)
+  while i < n
+    env = [CallableBinding(names[i], targets[i])] + env
+    i = wrapping_add(i, 1)
+  env
+
+callable_bind_match(names: List[String], targets: List[String], environment: List[CallableBinding]) -> List[CallableBinding]
+  mut env = environment
+  for nm in names
+    env = [CallableBinding(nm, targets)] + env
+  env
+
+callable_apply(targets: List[String], args: List[List[String]], environment: List[CallableBinding], state: CallableState, output: List[String]) -> CallableValue
+  mut cur_env = environment
+  mut cur_state = state
+  mut cur_out = output
+  for name in targets
+    if name == "<open parameter>"
+      cur_out = callable_union(["<open parameter>"], cur_out)
+    elif name == "<constructor>"
+      cur_out = callable_union_arguments(args, cur_out)
+    elif len(name) > 14 and name[:14] == "<bound method>"
+      actual = name[14:]
+      summary = callable_find_function(actual, cur_state.functions)
+      receiver = if len(summary.inputs) == 0 then [] else head(summary.inputs)
+      result = callable_apply([actual], [receiver] + args, cur_env, cur_state, cur_out)
+      cur_env = result.environment
+      cur_state = result.state
+      cur_out = result.targets
+    elif name == "<builtin print>" or name == "<builtin head>" or name == "<builtin tail>" or name == "list_reverse" or name == "list_compact" or name == "freeze"
+      if len(args) == 1
+        cur_out = callable_union(head(args), cur_out)
+    else
+      summary = callable_find_function(name, cur_state.functions)
+      if len(args) == len(summary.inputs)
+        next_state = callable_join_function(name, args, [], cur_state)
+        result = callable_find_function(name, next_state.functions).result
+        cur_state = next_state
+        cur_out = callable_union(result, cur_out)
+  CallableValue(cur_out, cur_env, cur_state)
+
+callable_print_guard(value: CheckedExpr, targets: List[String], value_span: Span, state: CallableState, context: CheckContext) -> CallableState
+  if state.checking == false or len(state.errors) != 0 or string_member("<builtin print>", targets) == false
+    state
+  else
+    inaccessible = checked_call_first_inaccessible_opaque(value, value_span, context)
+    if inaccessible != ""
+      state.with(errors = [opaque_access_diagnostic(inaccessible, "structurally printed", value_span, context)])
+    else
+      state
+
+callable_exprs(values: List[CheckedExpr], environment: List[CallableBinding], state: CallableState, context: CheckContext) -> CallableArguments
+  mut rev: List[List[String]] = []
+  mut cur_env = environment
+  mut cur_state = state
+  for e in values
+    first = callable_expr(e, cur_env, cur_state, context)
+    rev = [first.targets] + rev
+    cur_env = first.environment
+    cur_state = first.state
+  CallableArguments(list_reverse(rev), cur_env, cur_state)
+
+callable_optional(value: CheckedOptionalExpr, environment: List[CallableBinding], state: CallableState, context: CheckContext) -> CallableValue
+  match value
+    NoCheckedExpr()
+      CallableValue([], environment, state)
+    SomeCheckedExpr(expression)
+      callable_expr(expression, environment, state, context)
+
+callable_named_values(values: List[CheckedNamedValue], environment: List[CallableBinding], state: CallableState, context: CheckContext, targets: List[String]) -> CallableValue
+  mut cur_env = environment
+  mut cur_state = state
+  mut cur_targets = targets
+  for nv in values
+    first = callable_expr(nv.value, cur_env, cur_state, context)
+    cur_env = first.environment
+    cur_state = first.state
+    cur_targets = callable_union(first.targets, cur_targets)
+  CallableValue(cur_targets, cur_env, cur_state)
+
+callable_apply_buffer_push(args: List[CheckedExpr], arg_targets: List[List[String]], environment: List[CallableBinding], state: CallableState) -> (List[CallableBinding], CallableState)
+  if len(args) != 2 or len(arg_targets) != 2
+    return (environment, state)
+  elem_targets = arg_targets[1]
+  if len(elem_targets) == 0
+    return (environment, state)
+  match args[0]
+    CheckedName(bname, _, _)
+      match callable_lookup(bname, environment)
+        CallableFound(_)
+          (callable_update_binding(bname, elem_targets, environment), state)
+        CallableMissing()
+          (environment, callable_join_global(bname, elem_targets, state))
+    _
+      (environment, state)
+
+callable_expr(value: CheckedExpr, environment: List[CallableBinding], state: CallableState, context: CheckContext) -> CallableValue
+  match value
+    CheckedNumber(number, value_type, value_span)
+      CallableValue([], environment, state)
+    CheckedFloat(text, value_type, value_span)
+      CallableValue([], environment, state)
+    CheckedBool(flag, value_type, value_span)
+      CallableValue([], environment, state)
+    CheckedString(text, value_type, value_span)
+      CallableValue([], environment, state)
+    CheckedName(name, value_type, value_span)
+      CallableValue(callable_name(name, environment, state), environment, state)
+    CheckedConstructor(type_name, name, fields, layout, value_type, value_span)
+      CallableValue(["<constructor>"], environment, state)
+    CheckedList(elements, value_type, value_span)
+      result = callable_exprs(elements, environment, state, context)
+      CallableValue(callable_union_arguments(result.targets, []), result.environment, result.state)
+    CheckedUnary(op, right, value_type, value_span)
+      result = callable_expr(right, environment, state, context)
+      CallableValue([], result.environment, result.state)
+    CheckedBinary(op, left, right, value_type, value_span)
+      first = callable_expr(left, environment, state, context)
+      second = callable_expr(right, first.environment, first.state, context)
+      if op == TOKEN_PLUS
+        CallableValue(callable_union(first.targets, second.targets), second.environment, second.state)
+      else
+        CallableValue([], second.environment, second.state)
+    CheckedCall(callee, args, value_type, value_span)
+      function = callable_expr(callee, environment, state, context)
+      arguments_result = callable_exprs(args, function.environment, function.state, context)
+      guarded = callable_print_guard(value, function.targets, value_span, arguments_result.state, context)
+      pushed = if string_member("buffer_push", function.targets) then callable_apply_buffer_push(args, arguments_result.targets, arguments_result.environment, guarded) else (arguments_result.environment, guarded)
+      callable_apply(function.targets, arguments_result.targets, pushed.0, pushed.1, [])
+    CheckedRecordBuild(base, type_name, name, fields, values, layout, value_type, value_span)
+      original = callable_optional(base, environment, state, context)
+      if type_name == "<bound method>"
+        receiver = callable_expr(head(values).value, original.environment, original.state, context)
+        method = callable_find_function(name, receiver.state.functions)
+        inputs = if len(method.inputs) == 0 then [] else [receiver.targets] + tail(method.inputs)
+        joined = callable_join_function(name, inputs, [], receiver.state)
+        CallableValue(["<bound method>" + name], receiver.environment, joined)
+      else
+        callable_named_values(values, original.environment, original.state, context, original.targets)
+    CheckedFieldAccess(target, index, name, layout, value_type, value_span)
+      callable_expr(target, environment, state, context)
+    CheckedIndex(target, index, value_type, value_span)
+      first = callable_expr(target, environment, state, context)
+      second = callable_expr(index, first.environment, first.state, context)
+      CallableValue(first.targets, second.environment, second.state)
+    CheckedSlice(target, start, end, value_type, value_span)
+      first = callable_expr(target, environment, state, context)
+      second = callable_optional(start, first.environment, first.state, context)
+      third = callable_optional(end, second.environment, second.state, context)
+      CallableValue(first.targets, third.environment, third.state)
+    CheckedConditional(condition, consequent, alternative, value_type, value_span)
+      condition_result = callable_expr(condition, environment, state, context)
+      first = callable_expr(consequent, condition_result.environment, condition_result.state, context)
+      second = callable_expr(alternative, condition_result.environment, first.state, context)
+      merged_env = callable_merge_two_envs(condition_result.environment, first.environment, second.environment)
+      CallableValue(callable_union(first.targets, second.targets), merged_env, second.state)
+    CheckedBlockExpr(body, value_type, value_span)
+      result = callable_block(body, environment, true, state, context)
+      merged_env = callable_merge_two_envs(environment, environment, result.environment)
+      CallableValue(result.targets, merged_env, result.state)
+
+callable_arms(arms: List[CheckedMatchArm], targets: List[String], base_env: List[CallableBinding], merged_env: List[CallableBinding], state: CallableState, context: CheckContext, output: List[String]) -> CallableValue
+  if len(arms) == 0
+    CallableValue(output, merged_env, state)
+  else
+    arm = head(arms)
+    bound = callable_bind_match(arm.bindings, targets, base_env)
+    result = callable_block(arm.body, bound, true, state, context)
+    next_merged = callable_merge_two_envs(base_env, merged_env, result.environment)
+    callable_arms(tail(arms), targets, base_env, next_merged, result.state, context, callable_union(result.targets, output))
+
+callable_update_binding(name: String, targets: List[String], bindings: List[CallableBinding]) -> List[CallableBinding]
+  mut rev: List[CallableBinding] = []
+  mut replaced = false
+  mut i = 0
+  n = len(bindings)
+  while i < n
+    item = bindings[i]
+    if not replaced and item.name == name
+      rev = [CallableBinding(name, callable_union(targets, item.targets))] + rev
+      replaced = true
+    else
+      rev = [item] + rev
+    i = wrapping_add(i, 1)
+  list_reverse(rev)
+
+callable_merge_two_envs(outer: List[CallableBinding], left: List[CallableBinding], right: List[CallableBinding]) -> List[CallableBinding]
+  mut rev: List[CallableBinding] = []
+  mut i = 0
+  n = len(outer)
+  while i < n
+    item = outer[i]
+    lt = match callable_lookup(item.name, left)
+      CallableFound(v)
+        v
+      CallableMissing()
+        item.targets
+    rt = match callable_lookup(item.name, right)
+      CallableFound(v)
+        v
+      CallableMissing()
+        item.targets
+    merged = callable_union(lt, callable_union(rt, item.targets))
+    rev = [CallableBinding(item.name, merged)] + rev
+    i = wrapping_add(i, 1)
+  list_reverse(rev)
+
+callable_envs_same_sizes(a: List[CallableBinding], b: List[CallableBinding]) -> Bool
+  if len(a) != len(b)
+    return false
+  mut i = 0
+  n = len(a)
+  while i < n
+    if len(a[i].targets) != len(b[i].targets)
+      return false
+    i = wrapping_add(i, 1)
+  true
+
+callable_loop_fixpoint(body: List[CheckedStmt], env: List[CallableBinding], local: Bool, state: CallableState, context: CheckContext) -> CallableBlock
+  res = callable_block(body, env, local, state, context)
+  merged = callable_merge_two_envs(env, env, res.environment)
+  if callable_envs_same_sizes(env, merged)
+    CallableBlock(res.targets, merged, res.state)
+  else
+    callable_loop_fixpoint(body, merged, local, res.state, context)
+
+callable_while_fixpoint(condition: CheckedExpr, body: List[CheckedStmt], env: List[CallableBinding], local: Bool, state: CallableState, context: CheckContext) -> CallableBlock
+  cond_res = callable_expr(condition, env, state, context)
+  body_res = callable_block(body, cond_res.environment, local, cond_res.state, context)
+  merged = callable_merge_two_envs(env, cond_res.environment, body_res.environment)
+  if callable_envs_same_sizes(env, merged)
+    CallableBlock(body_res.targets, merged, body_res.state)
+  else
+    callable_while_fixpoint(condition, body, merged, local, body_res.state, context)
+
+callable_statement(value: CheckedStmt, environment: List[CallableBinding], local: Bool, state: CallableState, context: CheckContext) -> CallableBlock
+  match value
+    CheckedBind(name, expression, value_type, value_span)
+      result = callable_expr(expression, environment, state, context)
+      if local
+        CallableBlock([], [CallableBinding(name, result.targets)] + result.environment, result.state)
+      else
+        CallableBlock([], result.environment, callable_join_global(name, result.targets, result.state))
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      key = if local then callable_nested_key(name, value_span) else name
+      summary = callable_find_function(key, state.functions)
+      captured = if local then [CallableBinding(name, [key])] + environment else []
+      bound = callable_bind_params(params, summary.inputs, captured)
+      saved_returned = state.returned
+      result = callable_block(body, bound, true, state.with(returned = []), context)
+      combined_targets = callable_union(result.targets, result.state.returned)
+      joined = callable_join_function(key, summary.inputs, combined_targets, result.state.with(returned = saved_returned))
+      next_environment = if local then [CallableBinding(name, [key])] + environment else environment
+      CallableBlock([], next_environment, joined)
+    CheckedExprStmt(expression, value_type, value_span)
+      result = callable_expr(expression, environment, state, context)
+      CallableBlock(result.targets, result.environment, result.state)
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      condition_result = callable_expr(condition, environment, state, context)
+      first = callable_block(body, condition_result.environment, local, condition_result.state, context)
+      second = callable_block(alternative, condition_result.environment, local, first.state, context)
+      merged_env = if local then callable_merge_two_envs(condition_result.environment, first.environment, second.environment) else condition_result.environment
+      CallableBlock(callable_union(first.targets, second.targets), merged_env, second.state)
+    CheckedType(name, variants, compact, value_type, value_span)
+      CallableBlock([], environment, state)
+    CheckedMatch(target, arms, value_type, value_span)
+      target_result = callable_expr(target, environment, state, context)
+      result = callable_arms(arms, target_result.targets, target_result.environment, target_result.environment, target_result.state, context, [])
+      out_env = if local then result.environment else target_result.environment
+      CallableBlock(result.targets, out_env, result.state)
+    CheckedMutBind(name, expression, value_type, value_span)
+      result = callable_expr(expression, environment, state, context)
+      if local
+        CallableBlock([], [CallableBinding(name, result.targets)] + result.environment, result.state)
+      else
+        CallableBlock([], result.environment, callable_join_global(name, result.targets, result.state))
+    CheckedAssign(name, expression, value_type, value_span)
+      result = callable_expr(expression, environment, state, context)
+      match callable_lookup(name, result.environment)
+        CallableFound(_)
+          CallableBlock([], callable_update_binding(name, result.targets, result.environment), result.state)
+        CallableMissing()
+          CallableBlock([], result.environment, callable_join_global(name, result.targets, result.state))
+    CheckedWhile(condition, body, value_type, value_span)
+      if local
+        callable_while_fixpoint(condition, body, environment, local, state, context)
+      else
+        condition_result = callable_expr(condition, environment, state, context)
+        result = callable_block(body, condition_result.environment, local, condition_result.state, context)
+        CallableBlock(result.targets, result.environment, result.state)
+    CheckedFor(name, sequence, body, value_type, value_span)
+      sequence_result = callable_expr(sequence, environment, state, context)
+      bound = [CallableBinding(name, sequence_result.targets)] + sequence_result.environment
+      result = if local then callable_loop_fixpoint(body, bound, local, sequence_result.state, context) else callable_block(body, bound, local, sequence_result.state, context)
+      merged_env = if local then callable_merge_two_envs(sequence_result.environment, sequence_result.environment, result.environment) else sequence_result.environment
+      CallableBlock(result.targets, merged_env, result.state)
+    CheckedTypeAlias(name, value_type, value_span)
+      CallableBlock([], environment, state)
+    CheckedReturn(expression, value_type, value_span)
+      result = callable_expr(expression, environment, state, context)
+      next_state = result.state.with(returned = callable_union(result.targets, result.state.returned))
+      CallableBlock([], result.environment, next_state)
+    CheckedBreak(value_type, value_span)
+      CallableBlock([], environment, state)
+    CheckedContinue(value_type, value_span)
+      CallableBlock([], environment, state)
+
+callable_block(values: List[CheckedStmt], environment: List[CallableBinding], local: Bool, state: CallableState, context: CheckContext) -> CallableBlock
+  mut cur_targets: List[String] = []
+  mut cur_env = environment
+  mut cur_state = state
+  for st in values
+    step = callable_statement(st, cur_env, local, cur_state, context)
+    cur_targets = step.targets
+    cur_env = step.environment
+    cur_state = step.state
+  CallableBlock(cur_targets, cur_env, cur_state)
+
+callable_solve(values: List[CheckedStmt], state: CallableState, context: CheckContext) -> CallableState
+  result = callable_block(values, [], false, state.with(changed = false), context)
+  if result.state.changed
+    callable_solve(values, result.state, context)
+  else
+    result.state
+
+// Most programs (including the compiler) call print directly. Avoid a points-
+// to fixed point when no first-class reference can introduce a hidden print.
+callable_has_print_exprs(values: List[CheckedExpr]) -> Bool
+  if len(values) == 0
+    false
+  else
+    if callable_has_print_expr(head(values))
+      true
+    else
+      callable_has_print_exprs(tail(values))
+
+callable_has_print_optional(value: CheckedOptionalExpr) -> Bool
+  match value
+    NoCheckedExpr()
+      false
+    SomeCheckedExpr(expression)
+      callable_has_print_expr(expression)
+
+callable_has_print_named(values: List[CheckedNamedValue]) -> Bool
+  if len(values) == 0
+    false
+  else
+    if callable_has_print_expr(head(values).value)
+      true
+    else
+      callable_has_print_named(tail(values))
+
+callable_has_print_expr(value: CheckedExpr) -> Bool
+  match value
+    CheckedName(name, value_type, value_span)
+      name == "print"
+    CheckedCall(callee, args, value_type, value_span)
+      (checked_name_is_print(callee) == false and callable_has_print_expr(callee)) or callable_has_print_exprs(args)
+    CheckedList(elements, value_type, value_span)
+      callable_has_print_exprs(elements)
+    CheckedUnary(op, right, value_type, value_span)
+      callable_has_print_expr(right)
+    CheckedBinary(op, left, right, value_type, value_span)
+      callable_has_print_expr(left) or callable_has_print_expr(right)
+    CheckedRecordBuild(base, type_name, name, fields, values, layout, value_type, value_span)
+      callable_has_print_optional(base) or callable_has_print_named(values)
+    CheckedFieldAccess(target, index, name, layout, value_type, value_span)
+      callable_has_print_expr(target)
+    CheckedIndex(target, index, value_type, value_span)
+      callable_has_print_expr(target) or callable_has_print_expr(index)
+    CheckedSlice(target, start, end, value_type, value_span)
+      callable_has_print_expr(target) or callable_has_print_optional(start) or callable_has_print_optional(end)
+    CheckedConditional(condition, consequent, alternative, value_type, value_span)
+      callable_has_print_expr(condition) or callable_has_print_expr(consequent) or callable_has_print_expr(alternative)
+    CheckedNumber(number, value_type, value_span)
+      false
+    CheckedFloat(text, value_type, value_span)
+      false
+    CheckedBool(flag, value_type, value_span)
+      false
+    CheckedString(text, value_type, value_span)
+      false
+    CheckedConstructor(type_name, name, fields, layout, value_type, value_span)
+      false
+    CheckedBlockExpr(body, value_type, value_span)
+      callable_has_print_statements(body)
+
+callable_has_print_arms(arms: List[CheckedMatchArm]) -> Bool
+  if len(arms) == 0
+    false
+  else
+    if callable_has_print_statements(head(arms).body)
+      true
+    else
+      callable_has_print_arms(tail(arms))
+
+callable_has_print_statement(value: CheckedStmt) -> Bool
+  match value
+    CheckedBind(name, expression, value_type, value_span)
+      callable_has_print_expr(expression)
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      callable_has_print_statements(body)
+    CheckedExprStmt(expression, value_type, value_span)
+      callable_has_print_expr(expression)
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      callable_has_print_expr(condition) or callable_has_print_statements(body) or callable_has_print_statements(alternative)
+    CheckedType(name, variants, compact, value_type, value_span)
+      false
+    CheckedMatch(target, arms, value_type, value_span)
+      callable_has_print_expr(target) or callable_has_print_arms(arms)
+    CheckedMutBind(name, expression, value_type, value_span)
+      callable_has_print_expr(expression)
+    CheckedAssign(name, expression, value_type, value_span)
+      callable_has_print_expr(expression)
+    CheckedWhile(condition, body, value_type, value_span)
+      callable_has_print_expr(condition) or callable_has_print_statements(body)
+    CheckedFor(name, sequence, body, value_type, value_span)
+      callable_has_print_expr(sequence) or callable_has_print_statements(body)
+    CheckedTypeAlias(name, value_type, value_span)
+      false
+    CheckedReturn(expression, value_type, value_span)
+      callable_has_print_expr(expression)
+    CheckedBreak(value_type, value_span)
+      false
+    CheckedContinue(value_type, value_span)
+      false
+
+callable_has_print_statements(values: List[CheckedStmt]) -> Bool
+  for st in values
+    if callable_has_print_statement(st)
+      return true
+  false
+
+validate_callable_prints(values: List[CheckedStmt], context: CheckContext) -> CallableCheckResult
+  if callable_has_print_statements(values) == false
+    CallableCheckOk()
+  else
+    initial = CallableState(EmptyCallableBindMap(), callable_collect_functions(values, EmptyCallableFnMap()), false, false, [], [])
+    stable = callable_solve(values, initial, context)
+    checked = callable_block(values, [], false, stable.with(checking = true), context)
+    if len(checked.state.errors) == 0
+      CallableCheckOk()
+    else
+      CallableCheckError(head(checked.state.errors))
+
+callable_nominal_has_fn(name: String, full_type: TypeNode, context: CheckContext, seen: List[String]) -> Bool
+  if name == "Unit" or name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name) or string_member(name, seen)
+    return false
+  base = nominal_base_name(name)
+  if not context_has_symbol(SYMBOL_TYPE_VARIANTS, base, context) and not context_has_symbol(SYMBOL_TYPE_VARIANTS, name, context)
+    return false
+  next_seen = [name] + seen
+  variants = context_type_variant_names(name, context)
+  for vname in variants
+    entry = context_variant_for_type(vname, full_type, context)
+    for ft in entry.field_types
+      if callable_type_has_fn_seen(ft, context, next_seen)
+        return true
+  false
+
+callable_type_has_fn_seen(vt: TypeNode, context: CheckContext, seen: List[String]) -> Bool
+  pt = prune_type(vt, context_state(context))
+  match pt
+    FunctionType(_, _)
+      true
+    ListType(e)
+      callable_type_has_fn_seen(e, context, seen)
+    ArrayType(e)
+      callable_type_has_fn_seen(e, context, seen)
+    FixedArrayType(e, _)
+      callable_type_has_fn_seen(e, context, seen)
+    NominalType(name)
+      callable_nominal_has_fn(name, pt, context, seen)
+    AppliedNominalType(name, args)
+      for a in args
+        if callable_type_has_fn_seen(a, context, seen)
+          return true
+      callable_nominal_has_fn(name, pt, context, seen)
+    _
+      false
+
+callable_type_has_fn(vt: TypeNode, context: CheckContext) -> Bool
+  callable_type_has_fn_seen(vt, context, [])
+
+callable_mark_refs_opt(opt: CheckedOptionalExpr, locals: SymbolMap, refs: SymbolMap) -> SymbolMap
+  match opt
+    NoCheckedExpr()
+      refs
+    SomeCheckedExpr(e)
+      callable_mark_refs_expr(e, locals, refs)
+
+callable_mark_refs_expr(e: CheckedExpr, locals: SymbolMap, refs: SymbolMap) -> SymbolMap
+  match e
+    CheckedName(name, _, _)
+      if symbol_index(0, name, locals) >= 0 then refs else symbol_map_put(0, name, IndexSymbol(0), refs)
+    CheckedList(elems, _, _)
+      mut out = refs
+      for x in elems
+        out = callable_mark_refs_expr(x, locals, out)
+      out
+    CheckedUnary(_, r, _, _)
+      callable_mark_refs_expr(r, locals, refs)
+    CheckedBinary(_, l, r, _, _)
+      callable_mark_refs_expr(r, locals, callable_mark_refs_expr(l, locals, refs))
+    CheckedCall(c, args, _, _)
+      mut out = callable_mark_refs_expr(c, locals, refs)
+      for a in args
+        out = callable_mark_refs_expr(a, locals, out)
+      out
+    CheckedRecordBuild(base, _, _, _, vals, _, _, _)
+      mut out = callable_mark_refs_opt(base, locals, refs)
+      for v in vals
+        out = callable_mark_refs_expr(v.value, locals, out)
+      out
+    CheckedFieldAccess(t, _, _, _, _, _)
+      callable_mark_refs_expr(t, locals, refs)
+    CheckedIndex(t, i, _, _)
+      callable_mark_refs_expr(i, locals, callable_mark_refs_expr(t, locals, refs))
+    CheckedSlice(t, s, en, _, _)
+      callable_mark_refs_opt(en, locals, callable_mark_refs_opt(s, locals, callable_mark_refs_expr(t, locals, refs)))
+    CheckedConditional(c, y, n, _, _)
+      callable_mark_refs_expr(n, locals, callable_mark_refs_expr(y, locals, callable_mark_refs_expr(c, locals, refs)))
+    CheckedBlockExpr(body, _, _)
+      callable_mark_refs_stmts(body, locals, refs)
+    _
+      refs
+
+callable_mark_refs_stmts(stmts: List[CheckedStmt], initial_locals: SymbolMap, refs: SymbolMap) -> SymbolMap
+  mut locals = initial_locals
+  mut out = refs
+  for st in stmts
+    match st
+      CheckedBind(name, val, _, _)
+        out = callable_mark_refs_expr(val, locals, out)
+        locals = symbol_map_put(0, name, IndexSymbol(0), locals)
+      CheckedMutBind(name, val, _, _)
+        out = callable_mark_refs_expr(val, locals, out)
+        locals = symbol_map_put(0, name, IndexSymbol(0), locals)
+      CheckedAssign(_, val, _, _)
+        out = callable_mark_refs_expr(val, locals, out)
+      CheckedExprStmt(val, _, _)
+        out = callable_mark_refs_expr(val, locals, out)
+      CheckedReturn(val, _, _)
+        out = callable_mark_refs_expr(val, locals, out)
+      CheckedIf(c, b, a, _, _)
+        out = callable_mark_refs_expr(c, locals, out)
+        out = callable_mark_refs_stmts(b, locals, out)
+        out = callable_mark_refs_stmts(a, locals, out)
+      CheckedWhile(c, b, _, _)
+        out = callable_mark_refs_expr(c, locals, out)
+        out = callable_mark_refs_stmts(b, locals, out)
+      CheckedFor(name, seq, b, _, _)
+        out = callable_mark_refs_expr(seq, locals, out)
+        out = callable_mark_refs_stmts(b, symbol_map_put(0, name, IndexSymbol(0), locals), out)
+      CheckedMatch(t, arms, _, _)
+        out = callable_mark_refs_expr(t, locals, out)
+        for arm in arms
+          mut arm_locals = locals
+          for bn in arm.bindings
+            arm_locals = symbol_map_put(0, bn, IndexSymbol(0), arm_locals)
+          out = callable_mark_refs_stmts(arm.body, arm_locals, out)
+      CheckedFunction(name, params, body, _, _, _)
+        mut fn_locals = symbol_map_put(0, name, IndexSymbol(0), locals)
+        for p in params
+          fn_locals = symbol_map_put(0, p, IndexSymbol(0), fn_locals)
+        out = callable_mark_refs_stmts(body, fn_locals, out)
+      _
+        unit
+  out
+
+callable_seed_open_roots(stmts: List[CheckedStmt], refs: SymbolMap, fns: CallableFnMap, context: CheckContext) -> CallableFnMap
+  state = context_state(context)
+  mut out = fns
+  for st in stmts
+    match st
+      CheckedFunction(name, params, _, vt, _, _)
+        if symbol_index(0, name, refs) < 0
+          match prune_type(vt, state)
+            FunctionType(ptypes, _)
+              if len(ptypes) == len(params)
+                mut seeded: List[List[String]] = []
+                mut any_open = false
+                for pt in ptypes
+                  if callable_type_has_fn(pt, context)
+                    any_open = true
+                    seeded = [["<open parameter>"]] + seeded
+                  else
+                    seeded = [[]] + seeded
+                if any_open
+                  out = callable_replace_function(CallableFunction(name, list_reverse(seeded), []), out)
+                unit
+              unit
+            _
+              unit
+        unit
+      _
+        unit
+  out
+
+solve_program_callables(values: List[CheckedStmt], context: CheckContext) -> CallableState
+  refs = callable_mark_refs_stmts(values, EmptySymbolMap(), EmptySymbolMap())
+  collected = callable_collect_functions(values, EmptyCallableFnMap())
+  seeded = callable_seed_open_roots(values, refs, collected, context)
+  initial = CallableState(EmptyCallableBindMap(), seeded, false, false, [], [])
+  callable_solve(values, initial, context)
+
+callable_function_param_env(fn_name: String, params: List[String], stable: CallableState) -> List[CallableBinding]
+  summary = callable_find_function(fn_name, stable.functions)
+  if len(params) == len(summary.inputs)
+    callable_bind_params(params, summary.inputs, [])
+  else
+    callable_bind_params(params, callable_empty_inputs(params), [])
+
+callable_eval_targets(expr: CheckedExpr, env: List[CallableBinding], stable: CallableState, context: CheckContext) -> List[String]
+  callable_expr(expr, env, stable, context).targets
+
+class CallableCallSite
+  span: Span
+  callee_name: String
+  indirect_local: Bool
+  targets: List[String]
+
+callable_sites_opt(opt: CheckedOptionalExpr, env: List[CallableBinding], stable: CallableState, context: CheckContext, acc: List[CallableCallSite]) -> (List[CallableBinding], List[CallableCallSite])
+  match opt
+    NoCheckedExpr()
+      (env, acc)
+    SomeCheckedExpr(e)
+      callable_sites_expr(e, env, stable, context, acc)
+
+callable_sites_exprs(exprs: List[CheckedExpr], initial_env: List[CallableBinding], stable: CallableState, context: CheckContext, acc: List[CallableCallSite]) -> (List[CallableBinding], List[CallableCallSite])
+  mut env = initial_env
+  mut out = acc
+  for e in exprs
+    r = callable_sites_expr(e, env, stable, context, out)
+    env = r.0
+    out = r.1
+  (env, out)
+
+callable_in_env(name: String, env: List[CallableBinding]) -> Bool
+  match callable_lookup(name, env)
+    CallableFound(_)
+      true
+    CallableMissing()
+      false
+
+callable_sites_expr(expr: CheckedExpr, env: List[CallableBinding], stable: CallableState, context: CheckContext, acc: List[CallableCallSite]) -> (List[CallableBinding], List[CallableCallSite])
+  match expr
+    CheckedCall(callee, args, _, sp)
+      after_c = callable_sites_expr(callee, env, stable, context, acc)
+      after_a = callable_sites_exprs(args, after_c.0, stable, context, after_c.1)
+      c_eval = callable_expr(callee, env, stable, context)
+      tgs = c_eval.targets
+      mut next_env = after_a.0
+      if string_member("buffer_push", tgs) and len(args) == 2
+        ev_args = callable_exprs(args, after_c.0, stable, context)
+        next_env = callable_apply_buffer_push(args, ev_args.targets, after_a.0, stable).0
+      mut sites = after_a.1
+      match callee
+        CheckedName(n, _, _)
+          sites = [CallableCallSite(sp, n, callable_in_env(n, env), tgs)] + after_a.1
+        CheckedConstructor(_, _, _, _, _, _)
+          unit
+        _
+          sites = [CallableCallSite(sp, "<indirect call>", true, tgs)] + after_a.1
+      (next_env, sites)
+    CheckedList(elems, _, _)
+      callable_sites_exprs(elems, env, stable, context, acc)
+    CheckedUnary(_, r, _, _)
+      callable_sites_expr(r, env, stable, context, acc)
+    CheckedBinary(_, l, r, _, _)
+      callable_sites_exprs([l, r], env, stable, context, acc)
+    CheckedRecordBuild(base, _, _, _, vals, _, _, _)
+      b_res = callable_sites_opt(base, env, stable, context, acc)
+      mut cur_env = b_res.0
+      mut out = b_res.1
+      for v in vals
+        r = callable_sites_expr(v.value, cur_env, stable, context, out)
+        cur_env = r.0
+        out = r.1
+      (cur_env, out)
+    CheckedFieldAccess(t, _, _, _, _, _)
+      callable_sites_expr(t, env, stable, context, acc)
+    CheckedIndex(t, i, _, _)
+      callable_sites_exprs([t, i], env, stable, context, acc)
+    CheckedSlice(t, s, en, _, _)
+      r1 = callable_sites_expr(t, env, stable, context, acc)
+      r2 = callable_sites_opt(s, r1.0, stable, context, r1.1)
+      callable_sites_opt(en, r2.0, stable, context, r2.1)
+    CheckedConditional(c, y, n, _, _)
+      rc = callable_sites_expr(c, env, stable, context, acc)
+      ry = callable_sites_expr(y, rc.0, stable, context, rc.1)
+      rn = callable_sites_expr(n, rc.0, stable, context, ry.1)
+      (callable_merge_two_envs(rc.0, ry.0, rn.0), rn.1)
+    CheckedBlockExpr(body, _, _)
+      rb = callable_sites_stmts(body, env, stable, context, acc)
+      (callable_merge_two_envs(env, env, rb.0), rb.1)
+    _
+      (env, acc)
+
+callable_sites_stmts(stmts: List[CheckedStmt], initial_env: List[CallableBinding], stable: CallableState, context: CheckContext, acc: List[CallableCallSite]) -> (List[CallableBinding], List[CallableCallSite])
+  mut env = initial_env
+  mut out = acc
+  for st in stmts
+    match st
+      CheckedBind(name, val, _, _)
+        rv = callable_sites_expr(val, env, stable, context, out)
+        out = rv.1
+        ev = callable_expr(val, env, stable, context)
+        env = [CallableBinding(name, ev.targets)] + rv.0
+      CheckedMutBind(name, val, _, _)
+        rv = callable_sites_expr(val, env, stable, context, out)
+        out = rv.1
+        ev = callable_expr(val, env, stable, context)
+        env = [CallableBinding(name, ev.targets)] + rv.0
+      CheckedAssign(name, val, _, _)
+        rv = callable_sites_expr(val, env, stable, context, out)
+        out = rv.1
+        ev = callable_expr(val, env, stable, context)
+        env = callable_update_binding(name, ev.targets, rv.0)
+      CheckedExprStmt(val, _, _)
+        rv = callable_sites_expr(val, env, stable, context, out)
+        env = rv.0
+        out = rv.1
+      CheckedReturn(val, _, _)
+        rv = callable_sites_expr(val, env, stable, context, out)
+        env = rv.0
+        out = rv.1
+      CheckedIf(c, yes, no, _, _)
+        rc = callable_sites_expr(c, env, stable, context, out)
+        yb = callable_sites_stmts(yes, rc.0, stable, context, rc.1)
+        nb = callable_sites_stmts(no, rc.0, stable, context, yb.1)
+        out = nb.1
+        env = callable_merge_two_envs(rc.0, yb.0, nb.0)
+      CheckedWhile(c, loop_b, _, _)
+        conv = callable_while_fixpoint(c, loop_b, env, true, stable, context)
+        rc = callable_sites_expr(c, conv.environment, stable, context, out)
+        lb = callable_sites_stmts(loop_b, conv.environment, stable, context, rc.1)
+        out = lb.1
+        env = conv.environment
+      CheckedFor(name, seq, loop_b, _, _)
+        rs = callable_sites_expr(seq, env, stable, context, out)
+        out = rs.1
+        seq_tgs = callable_eval_targets(seq, env, stable, context)
+        bound = [CallableBinding(name, seq_tgs)] + rs.0
+        conv = callable_loop_fixpoint(loop_b, bound, true, stable, context)
+        lb = callable_sites_stmts(loop_b, conv.environment, stable, context, out)
+        out = lb.1
+        env = callable_merge_two_envs(rs.0, rs.0, conv.environment)
+      CheckedMatch(t, arms, _, _)
+        rt = callable_sites_expr(t, env, stable, context, out)
+        out = rt.1
+        tt = callable_eval_targets(t, env, stable, context)
+        mut merged = rt.0
+        for arm in arms
+          ab = callable_sites_stmts(arm.body, callable_bind_match(arm.bindings, tt, rt.0), stable, context, out)
+          out = ab.1
+          merged = callable_merge_two_envs(rt.0, merged, ab.0)
+        env = merged
+      CheckedFunction(name, _, _, _, _, sp)
+        env = [CallableBinding(name, [callable_nested_key(name, sp)])] + env
+      _
+        unit
+  (env, out)
+
+callable_collect_call_sites(fn_name: String, params: List[String], body: List[CheckedStmt], stable: CallableState, context: CheckContext) -> List[CallableCallSite]
+  init_env = callable_function_param_env(fn_name, params, stable)
+  list_reverse(callable_sites_stmts(body, init_env, stable, context, []).1)
+
+callable_nested_key(name: String, value_span: Span) -> String
+  "<nested callable>" + value_span.path + ":" + number_text(value_span.start_line) + ":" + number_text(value_span.start_col) + ":" + name
+
+callable_collect_nested_arms(arms: List[CheckedMatchArm], output: CallableFnMap) -> CallableFnMap
+  mut out = output
+  for arm in arms
+    out = callable_collect_nested(arm.body, out)
+  out
+
+callable_collect_nested_exprs(values: List[CheckedExpr], output: CallableFnMap) -> CallableFnMap
+  mut out = output
+  for e in values
+    out = callable_collect_nested_expr(e, out)
+  out
+
+callable_collect_nested_optional(value: CheckedOptionalExpr, output: CallableFnMap) -> CallableFnMap
+  match value
+    NoCheckedExpr()
+      output
+    SomeCheckedExpr(expr)
+      callable_collect_nested_expr(expr, output)
+
+callable_collect_nested_named(values: List[CheckedNamedValue], output: CallableFnMap) -> CallableFnMap
+  mut out = output
+  for nv in values
+    out = callable_collect_nested_expr(nv.value, out)
+  out
+
+callable_collect_nested_expr(value: CheckedExpr, output: CallableFnMap) -> CallableFnMap
+  match value
+    CheckedNumber(_, _, _)
+      output
+    CheckedFloat(_, _, _)
+      output
+    CheckedBool(_, _, _)
+      output
+    CheckedString(_, _, _)
+      output
+    CheckedName(_, _, _)
+      output
+    CheckedConstructor(_, _, _, _, _, _)
+      output
+    CheckedList(elements, _, _)
+      callable_collect_nested_exprs(elements, output)
+    CheckedUnary(_, right, _, _)
+      callable_collect_nested_expr(right, output)
+    CheckedBinary(_, left, right, _, _)
+      callable_collect_nested_expr(right, callable_collect_nested_expr(left, output))
+    CheckedCall(callee, args, _, _)
+      callable_collect_nested_exprs(args, callable_collect_nested_expr(callee, output))
+    CheckedRecordBuild(base, _, _, _, values, _, _, _)
+      callable_collect_nested_named(values, callable_collect_nested_optional(base, output))
+    CheckedFieldAccess(target, _, _, _, _, _)
+      callable_collect_nested_expr(target, output)
+    CheckedIndex(target, index, _, _)
+      callable_collect_nested_expr(index, callable_collect_nested_expr(target, output))
+    CheckedSlice(target, start, end, _, _)
+      callable_collect_nested_optional(end, callable_collect_nested_optional(start, callable_collect_nested_expr(target, output)))
+    CheckedConditional(condition, consequent, alternative, _, _)
+      callable_collect_nested_expr(alternative, callable_collect_nested_expr(consequent, callable_collect_nested_expr(condition, output)))
+    CheckedBlockExpr(body, _, _)
+      callable_collect_nested(body, output)
+
+callable_collect_nested(values: List[CheckedStmt], output: CallableFnMap) -> CallableFnMap
+  mut out = output
+  for value in values
+    match value
+      CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        entry = CallableFunction(callable_nested_key(name, value_span), callable_empty_inputs(params), [])
+        out = callable_collect_nested(body, callable_put_function(entry, out))
+      CheckedIf(condition, body, alternative, value_type, value_span)
+        out = callable_collect_nested(alternative, callable_collect_nested(body, callable_collect_nested_expr(condition, out)))
+      CheckedWhile(condition, body, value_type, value_span)
+        out = callable_collect_nested(body, callable_collect_nested_expr(condition, out))
+      CheckedFor(name, sequence, body, value_type, value_span)
+        out = callable_collect_nested(body, callable_collect_nested_expr(sequence, out))
+      CheckedMatch(target, arms, value_type, value_span)
+        out = callable_collect_nested_arms(arms, callable_collect_nested_expr(target, out))
+      CheckedBind(name, expression, value_type, value_span)
+        out = callable_collect_nested_expr(expression, out)
+      CheckedExprStmt(expression, value_type, value_span)
+        out = callable_collect_nested_expr(expression, out)
+      CheckedType(name, variants, compact, value_type, value_span)
+        unit
+      CheckedMutBind(name, expression, value_type, value_span)
+        out = callable_collect_nested_expr(expression, out)
+      CheckedAssign(name, expression, value_type, value_span)
+        out = callable_collect_nested_expr(expression, out)
+      CheckedTypeAlias(name, value_type, value_span)
+        unit
+      CheckedReturn(expression, value_type, value_span)
+        out = callable_collect_nested_expr(expression, out)
+      CheckedBreak(value_type, value_span)
+        unit
+      CheckedContinue(value_type, value_span)
+        unit
+  out

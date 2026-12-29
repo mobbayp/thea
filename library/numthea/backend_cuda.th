@@ -1,0 +1,260 @@
+// Resident FP64 NumThea arrays. A plan borrows a CUDA device and owns the
+// compiled kernels. Every operation takes an explicit stream or uses the
+// device's default stream. No Thorch runtime or model state is involved.
+import cuda
+from numthea.ndarray import NDArray, to_array, from_array
+from option import Result, Ok, Err
+
+public
+opaque class Plan
+  dev: cuda.Device
+  linear: cuda.Kernel
+  reduce: cuda.Kernel
+  product: cuda.Kernel
+
+class DeviceArray
+  dev: cuda.Device
+  buf: cuda.Buffer
+  dims: List[Int]
+  count: Int
+
+private
+// affine(x) = alpha*x + beta. AXPY takes the additive term from y instead.
+// Load both inputs before storing so either input may serve as the output.
+nt_linear_f64(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  stride = cuda.int_arg(1)
+  use_y = cuda.int_arg(2)
+  alpha = cuda.float_arg(0)
+  beta = cuda.float_arg(1)
+  mut i = t.x
+  while i < n
+    x = cuda.load_f64(0, i)
+    y = if use_y == 1 then cuda.load_f64(1, i) else beta
+    cuda.store_f64(2, i, alpha * x + y)
+    i = i + stride
+  unit
+
+// One deterministic partial sum per block, then reuse this kernel for
+// the final scalar. Empty inputs contribute zero, including partial lanes.
+nt_reduce_f64(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  step = cuda.int_arg(1)
+  lane = t.local_x
+  mut i = t.x
+  mut total = 0.0
+  while i < n
+    total = total + cuda.load_f64(0, i)
+    i = i + step
+  cuda.shared_store_f64(256, lane, total)
+  cuda.barrier()
+  mut half = 128
+  while half > 0
+    if lane < half
+      left = cuda.shared_load_f64(256, lane)
+      right = cuda.shared_load_f64(256, lane + half)
+      cuda.shared_store_f64(256, lane, left + right)
+    cuda.barrier()
+    half = half / 2
+  if lane == 0
+    cuda.store_f64(1, t.group_x, cuda.shared_load_f64(256, 0))
+  unit
+
+// Each 16x16 block stages tiles of both row-major inputs in 4 KiB.
+// A flat grid lets tall matrices exceed the hardware grid.y limit.
+nt_product_f64(t: cuda.Thread) -> Unit
+  m = cuda.int_arg(0)
+  k = cuda.int_arg(1)
+  n = cuda.int_arg(2)
+  step = cuda.int_arg(3)
+  tx = t.local_x
+  ty = t.local_y
+  lane = ty * 16 + tx
+  cols = (n + 15) / 16
+  tiles = ((m + 15) / 16) * cols
+  mut tile = t.group_x
+  while tile < tiles
+    row = (tile / cols) * 16 + ty
+    col = (tile % cols) * 16 + tx
+    mut total = 0.0
+    mut base = 0
+    while base < k
+      mut a = 0.0
+      mut b = 0.0
+      if row < m and base + tx < k
+        a = cuda.load_f64(0, row * k + base + tx)
+      if col < n and base + ty < k
+        b = cuda.load_f64(1, (base + ty) * n + col)
+      cuda.shared_store_f64(512, lane, a)
+      cuda.shared_store_f64(512, lane + 256, b)
+      cuda.barrier()
+      mut j = 0
+      while j < 16
+        total = total + cuda.shared_load_f64(512, ty * 16 + j) * cuda.shared_load_f64(512, 256 + j * 16 + tx)
+        j = j + 1
+      cuda.barrier()
+      base = base + 16
+    if row < m and col < n
+      cuda.store_f64(2, row * n + col, total)
+    tile = tile + step
+  unit
+
+public
+modules() -> List[String]
+  [cuda.ptx(nt_linear_f64), cuda.ptx(nt_reduce_f64), cuda.ptx(nt_product_f64)]
+
+open(dev: cuda.Device) -> Result[Plan, String]
+  mut loaded: List[cuda.Kernel] = []
+  for module in [cuda.kernel(nt_linear_f64), cuda.kernel(nt_reduce_f64), cuda.kernel(nt_product_f64)]
+    match cuda.load_kernel(dev, module)
+      Ok(k)
+        loaded = loaded + [k]
+        unit
+      Err(e)
+        for k in loaded
+          cuda.close_kernel(dev, k)
+        return Err(e)
+  Ok(Plan(dev, loaded[0], loaded[1], loaded[2]))
+
+close(p: Plan) -> Unit
+  cuda.close_kernel(p.dev, p.product)
+  cuda.close_kernel(p.dev, p.reduce)
+  cuda.close_kernel(p.dev, p.linear)
+
+shape(x: DeviceArray) -> List[Int] = x.dims
+size(x: DeviceArray) -> Int = x.count
+
+// Share storage with custom kernels and numerical solvers. The array
+// remains the owner. Never expose the sentinel for an empty array.
+borrow_buffer(x: DeviceArray) -> Result[cuda.Buffer, String]
+  if x.count == 0
+    return Err("cannot borrow a device buffer from an empty NumThea array")
+  Ok(x.buf)
+
+free(x: DeviceArray) -> Unit
+  cuda.close_buffer(x.dev, x.buf)
+
+// Reject invalid metadata before multiplying dimensions or casting to bytes.
+// Empty arrays still own a valid allocation. No kernel reads its sentinel.
+empty(p: Plan, dims: List[Int]) -> Result[DeviceArray, String]
+  mut n = 1
+  mut has_zero = false
+  for d in dims
+    if d < 0 or d > 1152921504606846975 / n
+      return Err("NumThea CUDA invalid or oversized shape")
+    if d == 0
+      has_zero = true
+    else
+      n = n * d
+  count = if has_zero then 0 else n
+  match cuda.alloc(p.dev, if has_zero then 1 else n, "f64")
+    Ok(b)
+      Ok(DeviceArray(p.dev, b, dims, count))
+    Err(e)
+      Err(e)
+
+// Pack logical view order on the host exactly once. Borrow packed Float
+// storage for the byte copy without narrowing or per-element conversion.
+upload(p: Plan, x: NDArray) -> Result[DeviceArray, String]
+  out = empty(p, x.shape)?
+  if out.count == 0
+    return Ok(out)
+  match cuda.upload_f64(p.dev, out.buf, to_array(x))
+    Ok(_)
+      Ok(out)
+    Err(e)
+      free(out)
+      Err(e)
+
+// Wait on explicit streams before reading their results on the default stream.
+download(x: DeviceArray) -> Result[NDArray, String]
+  if x.count == 0
+    return Ok(from_array(x.dims, array_filled(0, 0.0)))
+  data = cuda.download_f64(x.dev, x.buf)?
+  Ok(from_array(x.dims, data))
+
+private
+// These enqueue-only operations neither allocate device memory nor wait.
+// Keep every argument live until the stream and any recorded graph finish.
+linear_into(p: Plan, stream: cuda.Stream, x: DeviceArray, y: DeviceArray, alpha: Float, beta: Float, use_y: Int, out: DeviceArray) -> Result[Unit, String]
+  if x.dims != y.dims or x.dims != out.dims
+    return Err("NumThea CUDA elementwise shape mismatch")
+  if x.count == 0
+    return Ok(unit)
+  needed = (x.count + 255) / 256
+  blocks = if needed < 65535 then needed else 65535
+  cuda.launch_on_stream(stream, p.linear, cuda.dim3(blocks, 1, 1), cuda.dim3(256, 1, 1), [x.buf, y.buf, out.buf], [x.count, blocks * 256, use_y], [alpha, beta])
+
+public
+affine_into(p: Plan, stream: cuda.Stream, x: DeviceArray, alpha: Float, beta: Float, out: DeviceArray) -> Result[Unit, String]
+  linear_into(p, stream, x, x, alpha, beta, 0, out)
+
+axpy_into(p: Plan, stream: cuda.Stream, x: DeviceArray, y: DeviceArray, alpha: Float, out: DeviceArray) -> Result[Unit, String]
+  linear_into(p, stream, x, y, alpha, 0.0, 1, out)
+
+private
+matrix_shape(a: DeviceArray, b: DeviceArray) -> Result[List[Int], String]
+  if len(a.dims) != 2 or len(b.dims) != 2 or a.dims[1] != b.dims[0]
+    return Err("NumThea CUDA matmul requires [m,k] and [k,n]")
+  Ok([a.dims[0], b.dims[1]])
+
+public
+matmul_into(p: Plan, stream: cuda.Stream, a: DeviceArray, b: DeviceArray, out: DeviceArray) -> Result[Unit, String]
+  dims = matrix_shape(a, b)?
+  if out.dims != dims or cuda.same_buffer(out.buf, a.buf) or cuda.same_buffer(out.buf, b.buf)
+    return Err("NumThea CUDA matmul needs a separate [m,n] output")
+  if out.count == 0
+    return Ok(unit)
+  tiles = ((dims[0] + 15) / 16) * ((dims[1] + 15) / 16)
+  blocks = if tiles < 65535 then tiles else 65535
+  cuda.launch_on_stream(stream, p.product, cuda.dim3(blocks, 1, 1), cuda.dim3(16, 16, 1), [a.buf, b.buf, out.buf], [dims[0], a.dims[1], dims[1], blocks])
+
+sum_workspace_size(x: DeviceArray) -> Int
+  blocks = (x.count + 255) / 256
+  if blocks < 1 then 1 elif blocks > 1024 then 1024 else blocks
+
+sum_into(p: Plan, stream: cuda.Stream, x: DeviceArray, scratch: DeviceArray, out: DeviceArray) -> Result[Unit, String]
+  blocks = sum_workspace_size(x)
+  if len(out.dims) != 0 or scratch.count < blocks
+    return Err("NumThea CUDA sum requires scalar output and sufficient workspace")
+  if cuda.same_buffer(scratch.buf, x.buf) or cuda.same_buffer(scratch.buf, out.buf) or cuda.same_buffer(x.buf, out.buf)
+    return Err("NumThea CUDA sum requires separate buffers")
+  block = cuda.dim3(256, 1, 1)
+  cuda.launch_on_stream(stream, p.reduce, cuda.dim3(blocks, 1, 1), block, [x.buf, scratch.buf], [x.count, blocks * 256])?
+  cuda.launch_on_stream(stream, p.reduce, cuda.dim3(1, 1, 1), block, [scratch.buf, out.buf], [blocks, 256])
+
+private
+// Convenience functions return newly allocated resident outputs.
+finish(out: DeviceArray, launched: Result[Unit, String]) -> Result[DeviceArray, String]
+  match launched
+    Ok(_)
+      Ok(out)
+    Err(e)
+      free(out)
+      Err(e)
+
+public
+affine(p: Plan, x: DeviceArray, alpha: Float, beta: Float) -> Result[DeviceArray, String]
+  out = empty(p, x.dims)?
+  finish(out, affine_into(p, cuda.default_stream(p.dev), x, alpha, beta, out))
+
+axpy(p: Plan, x: DeviceArray, y: DeviceArray, alpha: Float) -> Result[DeviceArray, String]
+  out = empty(p, x.dims)?
+  finish(out, axpy_into(p, cuda.default_stream(p.dev), x, y, alpha, out))
+
+matmul(p: Plan, a: DeviceArray, b: DeviceArray) -> Result[DeviceArray, String]
+  dims = matrix_shape(a, b)?
+  out = empty(p, dims)?
+  finish(out, matmul_into(p, cuda.default_stream(p.dev), a, b, out))
+
+sum(p: Plan, x: DeviceArray) -> Result[DeviceArray, String]
+  scratch = empty(p, [sum_workspace_size(x)])?
+  out = match empty(p, [])
+    Ok(value)
+      value
+    Err(e)
+      free(scratch)
+      return Err(e)
+  result = sum_into(p, cuda.default_stream(p.dev), x, scratch, out)
+  free(scratch)
+  finish(out, result)

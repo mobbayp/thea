@@ -1,0 +1,1009 @@
+// Open a metal.Device with metal.open(), then use to_metal(dev, host) and
+// to_cpu(tensor) for transfers. Operations borrow inputs and return fresh
+// f32 storage. Free tensors and close models before closing the device.
+import metal
+import metal.metal_tensor as mt
+import metal.metal_nn as nn
+from option import Result, Ok, Err, Optional, Some, None
+from thorch.tensor import Tensor, tensor_from_array, zeros, ones, randn_seeded, xavier_seeded, t_scale
+from thorch.safetensors import get_named_tensor
+
+private
+// Match metal_nn's tensor limit. Never multiply untrusted dimensions first.
+MAX_ELEMENTS = 1073741824
+
+valid_matrix(rows: Int, cols: Int) -> Bool
+  rows > 0 and cols > 0 and rows <= MAX_ELEMENTS / cols
+
+positive_f32(x: Float) -> Bool
+  x >= 1.401298464324817e-45 and x <= 3.4028234663852886e+38
+
+public
+// Keep the Thorch shape, folding leading dimensions into rows for Metal.
+// A scalar occupies one cell. metal_tensor requires nonempty storage.
+metal_tensor_layout(shape: List[Int]) -> Result[(Int, Int), String]
+  mut count = 1
+  mut cols = 1
+  for d in shape
+    if not valid_matrix(count, d)
+      return Err("Metal tensor requires positive dimensions within the element limit")
+    count = count * d
+    cols = d
+  Ok((count / cols, cols))
+
+class MetalTensor
+  buf: mt.Tensor
+  shape: List[Int]
+  numel: Int
+
+  free(self) -> Unit = self.buf.free()
+
+to_metal(dev: metal.Device, t: Tensor) -> Result[MetalTensor, String]
+  dims = metal_tensor_layout(t.shape)?
+  if t.numel != dims.0 * dims.1 or len(t.data) != t.numel
+    return Err("to_metal shape and storage disagree")
+  buf = mt.from_array(dev, dims.0, dims.1, t.data)?
+  Ok(MetalTensor(buf, t.shape, t.numel))
+
+to_cpu(t: MetalTensor) -> Result[Tensor, String]
+  check_tensor(t, "to_cpu")?
+  data = metal.to_f32_array(t.buf.gpu_buf())?
+  Ok(tensor_from_array(t.shape, data))
+
+metal_close(t: MetalTensor) -> Unit = t.free()
+
+private
+raw(t: mt.Tensor) -> metal.Buffer = t.gpu_buf().raw()
+
+wrap(t: mt.Tensor, shape: List[Int]) -> MetalTensor
+  MetalTensor(t, shape, t.numel())
+
+check_tensor(t: MetalTensor, op: String) -> Result[Unit, String]
+  dims = metal_tensor_layout(t.shape)?
+  if dims.0 != t.buf.rows() or dims.1 != t.buf.cols() or t.numel != t.buf.numel()
+    return Err(op + " shape and storage disagree")
+  Ok(unit)
+
+// Every allocation followed by a fallible dispatch has one owner on error.
+finish(out: mt.Tensor, result: Result[Unit, String]) -> Result[mt.Tensor, String]
+  match result
+    Ok(_)
+      Ok(out)
+    Err(e)
+      out.free()
+      Err(e)
+
+dispatch(dev: metal.Device, pipeline: metal.Pipeline, count: Int, buffers: List[metal.Buffer], ints: List[Int], floats: List[Float] = []) -> Result[Unit, String]
+  k = metal.load_kernel(dev, pipeline)?
+  defer k.free()
+  metal.launch_1d(dev, k, count, buffers, ints, floats)
+
+thorch_product(t: metal.Thread, args: metal.Bindings) -> Unit
+  if t.x < metal.int_arg(0)
+    metal.store_f32(2, t.x, metal.load_f32(0, t.x) * metal.load_f32(1, t.x))
+  unit
+
+// One thread per row. Center first to avoid subtracting nearly equal
+// second moments, and rescale rows whose squares could overflow FP32.
+thorch_layernorm(t: metal.Thread, args: metal.Bindings) -> Unit
+  cols = metal.int_arg(0)
+  rows = metal.int_arg(1)
+  if t.x < rows
+    base = t.x * cols
+    mut peak = 0.0
+    mut i = 0
+    while i < cols
+      a = abs_float(metal.load_f32(0, base + i))
+      if a > peak
+        peak = a
+      i = i + 1
+    scale = if peak > 1.0e14 and peak - peak == 0.0 then peak else 1.0
+    mut sum = 0.0
+    i = 0
+    while i < cols
+      v = metal.load_f32(0, base + i)
+      sum = sum + (if scale > 1.0 then v / scale else v)
+      i = i + 1
+    mean = sum / Float(cols)
+    mut squares = 0.0
+    i = 0
+    while i < cols
+      v = metal.load_f32(0, base + i)
+      d = (if scale > 1.0 then v / scale else v) - mean
+      squares = squares + d * d
+      i = i + 1
+    eps_scaled = if scale > 1.0 then (metal.float_arg(0) / scale) / scale else metal.float_arg(0)
+    denom = squares / Float(cols) + eps_scaled
+    inv = if denom == 0.0 then 0.0 else 1.0 / sqrt(denom)
+    i = 0
+    while i < cols
+      v = metal.load_f32(0, base + i)
+      u = if scale > 1.0 then v / scale else v
+      x = (u - mean) * inv
+      metal.store_f32(3, base + i, x * metal.load_f32(1, i) + metal.load_f32(2, i))
+      i = i + 1
+  unit
+
+multiply(dev: metal.Device, a: mt.Tensor, b: mt.Tensor) -> Result[mt.Tensor, String]
+  if a.numel() != b.numel()
+    return Err("metal_mul length mismatch")
+  out = mt.zeros(dev, a.rows(), a.cols())?
+  finish(out, dispatch(dev, metal.kernel(thorch_product), a.numel(), [raw(a), raw(b), raw(out)], [a.numel()]))
+
+layer_norm(dev: metal.Device, x: mt.Tensor, gain: mt.Tensor, bias: mt.Tensor, eps: Float) -> Result[mt.Tensor, String]
+  if gain.numel() != x.cols() or bias.numel() != x.cols() or not positive_f32(eps)
+    return Err("metal_layernorm requires a positive epsilon and one gain and bias per column")
+  out = mt.zeros(dev, x.rows(), x.cols())?
+  finish(out, dispatch(dev, metal.kernel(thorch_layernorm), x.rows(), [raw(x), raw(gain), raw(bias), raw(out)], [x.cols(), x.rows()], [eps]))
+
+rms_norm(dev: metal.Device, x: mt.Tensor, gain: mt.Tensor, eps: Float) -> Result[mt.Tensor, String]
+  if gain.numel() != x.cols() or not positive_f32(eps)
+    return Err("metal_rmsnorm requires a positive epsilon and one gain per column")
+  out = mt.zeros(dev, x.rows(), x.cols())?
+  finish(out, metal.rmsnorm(dev, x.gpu_buf(), gain.gpu_buf(), out.gpu_buf(), x.rows(), x.cols(), eps))
+
+public
+metal_matmul(dev: metal.Device, a: MetalTensor, b: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(a, "metal_matmul")?
+  check_tensor(b, "metal_matmul")?
+  if len(a.shape) != 2 or len(b.shape) != 2 or a.buf.cols() != b.buf.rows()
+    return Err("metal_matmul expects [M,K] and [K,N]")
+  if not valid_matrix(a.buf.rows(), b.buf.cols())
+    return Err("metal_matmul result exceeds the element limit")
+  out = mt.matmul(dev, a.buf, b.buf)?
+  Ok(wrap(out, [out.rows(), out.cols()]))
+
+metal_add(dev: metal.Device, a: MetalTensor, b: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(a, "metal_add")?
+  check_tensor(b, "metal_add")?
+  if a.shape == b.shape
+    return Ok(wrap(nn.add(dev, a.buf, b.buf)?, a.shape))
+  cols = a.buf.cols()
+  if len(a.shape) == 2 and (b.shape == [cols] or b.shape == [1, cols])
+    return Ok(wrap(mt.add_bias(dev, a.buf, b.buf)?, a.shape))
+  Err("metal_add expects equal shapes or a row bias for a matrix")
+
+metal_sub(dev: metal.Device, a: MetalTensor, b: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(a, "metal_sub")?
+  check_tensor(b, "metal_sub")?
+  if a.shape != b.shape
+    return Err("metal_sub requires matching shapes")
+  out = mt.zeros(dev, a.buf.rows(), a.buf.cols())?
+  diff = finish(out, metal.saxpy(dev, -1.0, b.buf.gpu_buf(), a.buf.gpu_buf(), out.gpu_buf()))?
+  Ok(wrap(diff, a.shape))
+
+metal_mul(dev: metal.Device, a: MetalTensor, b: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(a, "metal_mul")?
+  check_tensor(b, "metal_mul")?
+  if a.shape != b.shape
+    return Err("metal_mul requires matching shapes")
+  Ok(wrap(multiply(dev, a.buf, b.buf)?, a.shape))
+
+metal_scale(dev: metal.Device, x: MetalTensor, scalar: Float) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_scale")?
+  out = mt.zeros(dev, x.buf.rows(), x.buf.cols())?
+  scaled = finish(out, metal.scale(dev, x.buf.gpu_buf(), scalar, out.gpu_buf()))?
+  Ok(wrap(scaled, x.shape))
+
+metal_layernorm(dev: metal.Device, x: MetalTensor, gain: MetalTensor, bias: MetalTensor, eps: Float = 0.00001) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_layernorm")?
+  check_tensor(gain, "metal_layernorm")?
+  check_tensor(bias, "metal_layernorm")?
+  if len(x.shape) == 0
+    return Err("metal_layernorm needs a final dimension")
+  Ok(wrap(layer_norm(dev, x.buf, gain.buf, bias.buf, eps)?, x.shape))
+
+metal_rmsnorm(dev: metal.Device, x: MetalTensor, gain: MetalTensor, eps: Float = 0.000001) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_rmsnorm")?
+  check_tensor(gain, "metal_rmsnorm")?
+  if len(x.shape) == 0
+    return Err("metal_rmsnorm needs a final dimension")
+  Ok(wrap(rms_norm(dev, x.buf, gain.buf, eps)?, x.shape))
+
+metal_softmax(dev: metal.Device, x: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_softmax")?
+  if len(x.shape) == 0
+    return Err("metal_softmax needs a final dimension")
+  out = mt.zeros(dev, x.buf.rows(), x.buf.cols())?
+  probs = finish(out, metal.softmax(dev, x.buf.gpu_buf(), out.gpu_buf(), out.rows(), out.cols()))?
+  Ok(wrap(probs, x.shape))
+
+metal_relu(dev: metal.Device, x: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_relu")?
+  Ok(wrap(mt.relu(dev, x.buf)?, x.shape))
+
+metal_gelu(dev: metal.Device, x: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_gelu")?
+  Ok(wrap(nn.gelu(dev, x.buf)?, x.shape))
+
+metal_silu(dev: metal.Device, x: MetalTensor) -> Result[MetalTensor, String]
+  check_tensor(x, "metal_silu")?
+  Ok(wrap(nn.silu(dev, x.buf)?, x.shape))
+
+private
+// A model owns its parameters, gradients and AdamW moments. One batch owns
+// the activations. Always end a batch (including on an early Err) before
+// releasing scratch, without closing a caller's enclosing batch.
+type Temporary
+  Activation(tensor: mt.Tensor)
+  Tokens(ids: metal.MetalU32)
+  Attention(plan: nn.ScaledDotProductAttention)
+
+class Parameter
+  name: String
+  value: MetalTensor
+  grad: mt.Tensor
+  opt: nn.AdamWState
+
+  free(self) -> Unit
+    self.opt.free()
+    self.grad.free()
+    self.value.free()
+
+parameter(dev: metal.Device, name: String, host: Tensor) -> Result[Parameter, String]
+  w = to_metal(dev, host)?
+  grad = match mt.zeros(dev, w.buf.rows(), w.buf.cols())
+    Ok(g)
+      g
+    Err(e)
+      w.free()
+      return Err(e)
+  match nn.adamw_state(dev, w.buf)
+    Ok(opt)
+      Ok(Parameter(name, w, grad, opt))
+    Err(e)
+      grad.free()
+      w.free()
+      Err(e)
+
+release(params: List[Parameter]) -> Unit
+  for p in params
+    p.free()
+
+upload_parameters(dev: metal.Device, items: List[(String, Tensor)]) -> Result[List[Parameter], String]
+  mut params: List[Parameter] = []
+  for item in items
+    match parameter(dev, item.0, item.1)
+      Ok(p)
+        params = [p] + params
+        unit
+      Err(e)
+        release(params)
+        return Err(e)
+  Ok(list_compact(list_reverse(params)))
+
+checkpoint_root(prefix: String) -> String
+  if prefix == "" then "" else prefix + "."
+
+state_dict(params: List[Parameter], prefix: String) -> Result[List[(String, Tensor)], String]
+  root = checkpoint_root(prefix)
+  mut items: List[(String, Tensor)] = []
+  for p in params
+    host = to_cpu(p.value)?
+    items = [(root + p.name, host)] + items
+  Ok(list_compact(list_reverse(items)))
+
+valid_step(lr: Float, decay: Float, clip: Float) -> Bool
+  positive_f32(lr) and (decay == 0.0 or positive_f32(decay)) and (clip == 0.0 or positive_f32(clip)) and lr * decay <= 1.0
+
+// Validate the complete gradient before updating any parameter. Apply
+// decoupled weight decay to matrices only, preserving checkpoint semantics.
+update(dev: metal.Device, params: List[Parameter], loss: Float, lr: Float, decay: Float, clip: Float) -> Result[List[Parameter], String]
+  mut squares = 0.0
+  for p in params
+    g = p.grad.gpu_buf()
+    squares = squares + metal.dot(dev, g, g)?
+  if not (loss >= 0.0 and loss - loss == 0.0 and squares >= 0.0 and squares - squares == 0.0)
+    return Err("nonfinite Metal loss or gradient norm")
+  norm = sqrt(squares)
+  optimizer = nn.adamw(lr, decay)
+  mut next: List[Parameter] = []
+  for p in params
+    if clip > 0.0 and norm > clip
+      g = p.grad.gpu_buf()
+      metal.scale(dev, g, clip / (norm + 0.000001), g)?
+    mut state = p.opt
+    state.step(optimizer, p.value.buf, p.grad, len(p.value.shape) == 2)?
+    next = [p.with(opt = state)] + next
+  Ok(list_compact(list_reverse(next)))
+
+cross_entropy(dev: metal.Device, logits: mt.Tensor, targets: List[Int], dy: mt.Tensor) -> Result[Float, String]
+  labels = mt.labels_from_list(dev, targets)?
+  defer labels.free()
+  mt.softmax_cross_entropy_backward_into(dev, logits, labels, dy)
+
+// LayerNorm and RMSNorm differ by the two centering terms. Recompute
+// normalized values from the input, even when an affine gain is zero.
+thorch_norm_grad(t: metal.Thread, args: metal.Bindings) -> Unit
+  cols = metal.int_arg(0)
+  centered = metal.int_arg(1)
+  rows = metal.int_arg(2)
+  if t.x < rows
+    base = t.x * cols
+    mut peak = 0.0
+    mut j = 0
+    while j < cols
+      a = abs_float(metal.load_f32(0, base + j))
+      if a > peak
+        peak = a
+      j = j + 1
+    scale = if peak > 1.0e14 and peak - peak == 0.0 then peak else 1.0
+    mut mean = 0.0
+    mut avg = 0.0
+    j = 0
+    if centered == 1
+      while j < cols
+        v = metal.load_f32(0, base + j)
+        mean = mean + (if scale > 1.0 then v / scale else v)
+        avg = avg + metal.load_f32(1, j) * metal.load_f32(2, base + j)
+        j = j + 1
+      mean = mean / Float(cols)
+      avg = avg / Float(cols)
+    mut sq = 0.0
+    mut dot = 0.0
+    j = 0
+    while j < cols
+      v = metal.load_f32(0, base + j)
+      d = (if scale > 1.0 then v / scale else v) - mean
+      g = metal.load_f32(1, j) * metal.load_f32(2, base + j)
+      sq = sq + d * d
+      dot = dot + d * g
+      j = j + 1
+    eps_scaled = if scale > 1.0 then (metal.float_arg(0) / scale) / scale else metal.float_arg(0)
+    denom = sq / Float(cols) + eps_scaled
+    inv_u = if denom == 0.0 then 0.0 else 1.0 / sqrt(denom)
+    inv = if scale > 1.0 then inv_u / scale else inv_u
+    proj = dot * inv_u / Float(cols)
+    j = 0
+    while j < cols
+      idx = base + j
+      v = metal.load_f32(0, idx)
+      u = if scale > 1.0 then v / scale else v
+      xhat = (u - mean) * inv_u
+      dy = metal.load_f32(2, idx)
+      dx = inv * (metal.load_f32(1, j) * dy - avg - xhat * proj)
+      metal.store_f32(3, idx, dx)
+      metal.store_f32(4, idx, dy * xhat)
+      j = j + 1
+  unit
+
+public
+opaque class MetalMLP
+  dev: metal.Device
+  in_dim: Int
+  hidden_dim: Int
+  out_dim: Int
+  use_relu: Bool
+  use_layernorm: Bool
+  ln_eps: Float
+  step: Int
+  params: List[Parameter]
+
+  step_count(self) -> Int = self.step
+
+class MetalTrainStep
+  mlp: MetalMLP
+  loss: Float
+
+private
+class MlpTape
+  pre: mt.Tensor
+  activated: mt.Tensor
+  hidden: mt.Tensor
+  output: mt.Tensor
+
+// MiniGPT uses split-half RoPE and grouped keys and values. The parameter
+// order, seeds and [input, output] projections match the CUDA checkpoint.
+public
+class MetalGptConfig
+  vocab: Int
+  dim: Int
+  num_heads: Int
+  num_kv_heads: Int
+  ffn_dim: Int
+  num_layers: Int
+  max_seq: Int
+  rope_theta: Float
+  eps: Float
+
+  head_dim(self) -> Int = self.dim / self.num_heads
+
+opaque class MetalMiniGPT
+  dev: metal.Device
+  config: MetalGptConfig
+  params: List[Parameter]
+  step: Int
+
+class MetalGptStepResult
+  model: MetalMiniGPT
+  loss: Float
+
+metal_gpt_step(model: MetalMiniGPT) -> Int = model.step
+
+private
+class Block
+  norm1: Parameter
+  wq: Parameter
+  wk: Parameter
+  wv: Parameter
+  wo: Parameter
+  norm2: Parameter
+  gate: Parameter
+  up: Parameter
+  down: Parameter
+
+block_at(model: MetalMiniGPT, layer: Int) -> Block
+  i = 1 + 9 * layer
+  p = model.params
+  Block(p[i], p[i + 1], p[i + 2], p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7], p[i + 8])
+
+class BlockTape
+  weights: Block
+  input: mt.Tensor
+  norm1: mt.Tensor
+  q: mt.Tensor
+  k: mt.Tensor
+  v: mt.Tensor
+  attn: mt.Tensor
+  lse: mt.Tensor
+  wide: Optional[nn.ScaledDotProductAttention]
+  merged: mt.Tensor
+  residual: mt.Tensor
+  norm2: mt.Tensor
+  gate: mt.Tensor
+  up: mt.Tensor
+  activated: mt.Tensor
+  product: mt.Tensor
+  output: mt.Tensor
+
+class GptTape
+  blocks_rev: List[BlockTape]
+  last: mt.Tensor
+  normalized: mt.Tensor
+  logits: mt.Tensor
+
+thorch_embed(t: metal.Thread, args: metal.Bindings) -> Unit
+  cols = metal.int_arg(0)
+  total = metal.int_arg(1)
+  if t.x < total
+    token = Int(metal.load_u32(1, t.x / cols))
+    metal.store_f32(2, t.x, metal.load_f32(0, token * cols + t.x % cols))
+  unit
+
+// Each column has a single writer, including for repeated input tokens.
+thorch_embed_grad(t: metal.Thread, args: metal.Bindings) -> Unit
+  cols = metal.int_arg(0)
+  count = metal.int_arg(1)
+  if t.x < cols
+    mut pos = 0
+    while pos < count
+      index = Int(metal.load_u32(1, pos)) * cols + t.x
+      old = metal.load_f32(2, index)
+      metal.store_f32(2, index, old + metal.load_f32(0, pos * cols + t.x))
+      pos = pos + 1
+  unit
+
+// Convert [time, kv_heads, width] to [query_heads, time, width].
+// Backprop sums all replicas before the inverse rotation. Values skip RoPE.
+thorch_grouped_heads(t: metal.Thread, args: metal.Bindings) -> Unit
+  total = metal.int_arg(5)
+  if t.x < total
+    width = metal.int_arg(0)
+    count = metal.int_arg(1)
+    heads = metal.int_arg(2)
+    copies = metal.int_arg(3)
+    backward = metal.int_arg(4)
+    theta = metal.float_arg(0)
+    pairs = width / 2
+    col = t.x % pairs
+    row = t.x / pairs
+    pos = row % count
+    head_idx = row / count
+    src_head = if backward == 1 then head_idx else head_idx / copies
+    flat = (pos * heads + src_head) * width + col
+    packed = row * width + col
+    mut a = 0.0
+    mut b = 0.0
+    if backward == 1
+      mut j = 0
+      while j < copies
+        index = ((head_idx * copies + j) * count + pos) * width + col
+        a = a + metal.load_f32(0, index)
+        b = b + metal.load_f32(0, index + pairs)
+        j = j + 1
+    else
+      a = metal.load_f32(0, flat)
+      b = metal.load_f32(0, flat + pairs)
+    mut angle = 0.0
+    if theta > 0.0
+      angle = Float(pos) / pow(theta, Float(col) / Float(pairs))
+      if backward == 1
+        angle = 0.0 - angle
+    dst = if backward == 1 then flat else packed
+    metal.store_f32(1, dst, a * cos(angle) - b * sin(angle))
+    metal.store_f32(1, dst + pairs, a * sin(angle) + b * cos(angle))
+  unit
+
+// Only the selected token crosses back to the host. Use the same cutoff
+// and strided column order as the deterministic CUDA temperature sampler.
+thorch_sample(t: metal.Thread, args: metal.Bindings) -> Unit
+  if t.x == 0
+    offset = metal.int_arg(0)
+    cols = metal.int_arg(1)
+    temp = metal.float_arg(0)
+    mut peak = metal.load_f32(0, offset)
+    mut winner = 0
+    mut i = 1
+    while i < cols
+      score = metal.load_f32(0, offset + i)
+      if score > peak
+        winner = i
+        peak = score
+      i = i + 1
+    if temp > 0.0 and peak - peak == 0.0
+      cutoff = peak - 10.0 * temp
+      mut mass = 0.0
+      i = 0
+      while i < cols
+        score = metal.load_f32(0, offset + i)
+        if score >= cutoff
+          mass = mass + exp((score - peak) / temp)
+        i = i + 1
+      threshold = mass * metal.float_arg(1)
+      mut prefix = 0.0
+      mut lane = 0
+      while lane < 256
+        i = lane
+        while i < cols
+          score = metal.load_f32(0, offset + i)
+          if score >= cutoff
+            prefix = prefix + exp((score - peak) / temp)
+            if prefix >= threshold
+              winner = i
+              i = cols
+              lane = 256
+          i = i + 256
+        lane = lane + 1
+    metal.store_u32(1, 0, U32(winner))
+  unit
+
+public
+// Inspect the same-file kernels on hosts without a Metal device.
+metal_pipelines() -> List[metal.Pipeline]
+  [metal.kernel(thorch_product), metal.kernel(thorch_layernorm), metal.kernel(thorch_norm_grad),
+    metal.kernel(thorch_embed), metal.kernel(thorch_embed_grad), metal.kernel(thorch_grouped_heads), metal.kernel(thorch_sample)]
+
+private
+class Pass
+  dev: metal.Device
+  temps: List[Temporary]
+
+  keep(mut self, t: mt.Tensor) -> mt.Tensor
+    self.temps = [Activation(t)] + self.temps
+    t
+
+  alloc(mut self, rows: Int, cols: Int) -> Result[mt.Tensor, String]
+    if not valid_matrix(rows, cols)
+      return Err("Metal intermediate tensor exceeds the element limit")
+    Ok(self.keep(mt.zeros(self.dev, rows, cols)?))
+
+  mm(mut self, a: mt.Tensor, b: mt.Tensor) -> Result[mt.Tensor, String]
+    if not valid_matrix(a.rows(), b.cols())
+      return Err("Metal matrix product exceeds the element limit")
+    Ok(self.keep(mt.matmul(self.dev, a, b)?))
+
+  add(mut self, a: mt.Tensor, b: mt.Tensor) -> Result[mt.Tensor, String]
+    Ok(self.keep(nn.add(self.dev, a, b)?))
+
+  norm_backward(mut self, x: mt.Tensor, gain: Parameter, dy: mt.Tensor, eps: Float, centered: Bool) -> Result[mt.Tensor, String]
+    dx = self.alloc(x.rows(), x.cols())?
+    terms = self.alloc(x.rows(), x.cols())?
+    buffers = [raw(x), raw(gain.value.buf), raw(dy), raw(dx), raw(terms)]
+    dispatch(self.dev, metal.kernel(thorch_norm_grad), x.rows(), buffers, [x.cols(), if centered then 1 else 0, x.rows()], [eps])?
+    mt.bias_grad_into(self.dev, terms, gain.grad)?
+    Ok(dx)
+
+  project_backward(mut self, x: mt.Tensor, w: Parameter, dy: mt.Tensor) -> Result[mt.Tensor, String]
+    mt.matmul_at_b_into(self.dev, x, dy, w.grad)?
+    Ok(self.keep(mt.matmul_a_bt(self.dev, dy, w.value.buf)?))
+
+  // Parameter order follows the six-entry Metal/CUDA checkpoint schema.
+  eval_mlp(mut self, m: MetalMLP, x: mt.Tensor) -> Result[MlpTape, String]
+    p = m.params
+    pre = self.mm(x, p[0].value.buf)?
+    mt.add_bias_into(self.dev, pre, p[1].value.buf, pre)?
+    act = if m.use_relu then mt.relu(self.dev, pre) else nn.gelu(self.dev, pre)
+    activated = self.keep(act?)
+    mut hidden = activated
+    if m.use_layernorm
+      hidden = self.keep(layer_norm(self.dev, activated, p[2].value.buf, p[3].value.buf, m.ln_eps)?)
+    out = self.mm(hidden, p[4].value.buf)?
+    mt.add_bias_into(self.dev, out, p[5].value.buf, out)?
+    Ok(MlpTape(pre, activated, hidden, out))
+
+  predict_mlp(mut self, m: MetalMLP, x: Tensor) -> Result[Tensor, String]
+    input = to_metal(self.dev, x)?
+    self.keep(input.buf)
+    tape = self.eval_mlp(m, input.buf)?
+    to_cpu(wrap(tape.output, [x.shape[0], m.out_dim]))
+
+  train_mlp(mut self, m: MetalMLP, x: mt.Tensor, target: Optional[mt.Tensor], labels: List[Int], lr: Float, decay: Float, clip: Float) -> Result[MetalTrainStep, String]
+    p = m.params
+    tape = self.eval_mlp(m, x)?
+    dy = self.alloc(x.rows(), m.out_dim)?
+    loss = match target
+      Some(y)
+        mt.mse_loss_backward_into(self.dev, tape.output, y, dy)?
+        mt.mse_loss(self.dev, tape.output, y)?
+      None()
+        cross_entropy(self.dev, tape.output, labels, dy)?
+    mt.bias_grad_into(self.dev, dy, p[5].grad)?
+    dn = self.project_backward(tape.hidden, p[4], dy)?
+    mut dh = dn
+    if m.use_layernorm
+      mt.bias_grad_into(self.dev, dn, p[3].grad)?
+      dh = self.norm_backward(tape.activated, p[2], dn, m.ln_eps, true)?
+    dpre = self.alloc(x.rows(), m.hidden_dim)?
+    if m.use_relu
+      mt.relu_backward_into(self.dev, tape.pre, dh, dpre)?
+    else
+      nn.gelu_backward_into(self.dev, tape.pre, dh, dpre)?
+    mt.matmul_at_b_into(self.dev, x, dpre, p[0].grad)?
+    mt.bias_grad_into(self.dev, dpre, p[1].grad)?
+    params = update(self.dev, p, loss, lr, decay, clip)?
+    Ok(MetalTrainStep(m.with(step = m.step + 1, params = params), loss))
+
+  heads(mut self, c: MetalGptConfig, x: mt.Tensor, count: Int, heads: Int, rotate: Bool, backward: Bool) -> Result[mt.Tensor, String]
+    width = c.head_dim()
+    rows = if backward then count else c.num_heads * count
+    cols = if backward then heads * width else width
+    out = self.alloc(rows, cols)?
+    total = out.numel() / 2
+    ints = [width, count, heads, c.num_heads / heads, if backward then 1 else 0, total]
+    theta = if rotate then c.rope_theta else 0.0
+    dispatch(self.dev, metal.kernel(thorch_grouped_heads), total, [raw(x), raw(out)], ints, [theta])?
+    Ok(out)
+
+  eval_block(mut self, c: MetalGptConfig, w: Block, x: mt.Tensor) -> Result[BlockTape, String]
+    count = x.rows()
+    width = c.head_dim()
+    h = c.num_heads
+    rows = h * count
+    n1 = self.keep(rms_norm(self.dev, x, w.norm1.value.buf, c.eps)?)
+    q0 = self.mm(n1, w.wq.value.buf)?
+    k0 = self.mm(n1, w.wk.value.buf)?
+    v0 = self.mm(n1, w.wv.value.buf)?
+    q = self.heads(c, q0, count, h, true, false)?
+    k = self.heads(c, k0, count, c.num_kv_heads, true, false)?
+    v = self.heads(c, v0, count, c.num_kv_heads, false, false)?
+    attn = self.alloc(rows, width)?
+    lse = self.alloc(rows, 1)?
+    mut wide: Optional[nn.ScaledDotProductAttention] = None()
+    if width <= 64
+      nn.flash_attention_fwd_into(self.dev, q, k, v, attn, lse, h, count, width, true)?
+    else
+      plan = nn.sdpa(self.dev, h, count, width, true)?
+      self.temps = [Attention(plan)] + self.temps
+      wide = Some(plan)
+      plan.forward_into(q, k, v, attn)?
+    merged = self.alloc(count, c.dim)?
+    nn.unpack_heads_into(self.dev, attn, merged, 1, count, h, width)?
+    projected = self.mm(merged, w.wo.value.buf)?
+    residual = self.add(x, projected)?
+    n2 = self.keep(rms_norm(self.dev, residual, w.norm2.value.buf, c.eps)?)
+    gate = self.mm(n2, w.gate.value.buf)?
+    up = self.mm(n2, w.up.value.buf)?
+    activated = self.keep(nn.silu(self.dev, gate)?)
+    product = self.keep(multiply(self.dev, activated, up)?)
+    down = self.mm(product, w.down.value.buf)?
+    output = self.add(residual, down)?
+    Ok(BlockTape(w, x, n1, q, k, v, attn, lse, wide, merged, residual, n2, gate, up, activated, product, output))
+
+  backward_block(mut self, c: MetalGptConfig, a: BlockTape, dy: mt.Tensor) -> Result[mt.Tensor, String]
+    w = a.weights
+    count = dy.rows()
+    h = c.num_heads
+    width = c.head_dim()
+    rows = count * h
+    dp = self.project_backward(a.product, w.down, dy)?
+    dup = self.keep(multiply(self.dev, dp, a.activated)?)
+    dact = self.keep(multiply(self.dev, dp, a.up)?)
+    dgate = self.keep(nn.silu_backward(self.dev, a.gate, dact)?)
+    du = self.project_backward(a.norm2, w.up, dup)?
+    dg = self.project_backward(a.norm2, w.gate, dgate)?
+    dn2 = self.add(du, dg)?
+    dff = self.norm_backward(a.residual, w.norm2, dn2, c.eps, false)?
+    dr = self.add(dy, dff)?
+
+    dmerged = self.project_backward(a.merged, w.wo, dr)?
+    da = self.alloc(rows, width)?
+    nn.pack_heads_into(self.dev, dmerged, da, 1, count, h, width)?
+    dq = self.alloc(rows, width)?
+    dk = self.alloc(rows, width)?
+    dv = self.alloc(rows, width)?
+    match a.wide
+      Some(plan)
+        plan.backward_into(a.q, a.k, a.v, a.attn, da, dq, dk, dv)?
+      None()
+        delta = self.alloc(rows, 1)?
+        nn.flash_attention_bwd_into(self.dev, a.q, a.k, a.v, a.attn, da, a.lse, delta, dq, dk, dv, h, count, width, true)?
+    dq0 = self.heads(c, dq, count, h, true, true)?
+    dk0 = self.heads(c, dk, count, c.num_kv_heads, true, true)?
+    dv0 = self.heads(c, dv, count, c.num_kv_heads, false, true)?
+    from_q = self.project_backward(a.norm1, w.wq, dq0)?
+    from_k = self.project_backward(a.norm1, w.wk, dk0)?
+    from_v = self.project_backward(a.norm1, w.wv, dv0)?
+    qk = self.add(from_q, from_k)?
+    dn1 = self.add(qk, from_v)?
+    datt = self.norm_backward(a.input, w.norm1, dn1, c.eps, false)?
+    self.add(dr, datt)
+
+  eval_gpt(mut self, m: MetalMiniGPT, tokens: metal.MetalU32) -> Result[GptTape, String]
+    c = m.config
+    p = m.params
+    mut x = self.alloc(tokens.length(), c.dim)?
+    dispatch(self.dev, metal.kernel(thorch_embed), x.numel(), [raw(p[0].value.buf), tokens.raw(), raw(x)], [c.dim, x.numel()])?
+    mut blocks: List[BlockTape] = []
+    for i in 0..c.num_layers
+      tape = self.eval_block(c, block_at(m, i), x)?
+      blocks = [tape] + blocks
+      x = tape.output
+    normalized = self.keep(rms_norm(self.dev, x, p[len(p) - 2].value.buf, c.eps)?)
+    logits = self.mm(normalized, p[len(p) - 1].value.buf)?
+    Ok(GptTape(blocks, x, normalized, logits))
+
+  predict_gpt(mut self, m: MetalMiniGPT, tokens: metal.MetalU32) -> Result[Tensor, String]
+    tape = self.eval_gpt(m, tokens)?
+    to_cpu(wrap(tape.logits, [tokens.length(), m.config.vocab]))
+
+  train_gpt(mut self, m: MetalMiniGPT, tokens: metal.MetalU32, targets: List[Int], lr: Float, decay: Float, clip: Float) -> Result[MetalGptStepResult, String]
+    p = m.params
+    c = m.config
+    tape = self.eval_gpt(m, tokens)?
+    dy = self.alloc(tokens.length(), c.vocab)?
+    loss = cross_entropy(self.dev, tape.logits, targets, dy)?
+    dn = self.project_backward(tape.normalized, p[len(p) - 1], dy)?
+    mut dx = self.norm_backward(tape.last, p[len(p) - 2], dn, c.eps, false)?
+    for block in tape.blocks_rev
+      dx = self.backward_block(c, block, dx)?
+    p[0].grad.zero_()?
+    dispatch(self.dev, metal.kernel(thorch_embed_grad), c.dim, [raw(dx), tokens.raw(), raw(p[0].grad)], [c.dim, tokens.length()])?
+    params = update(self.dev, p, loss, lr, decay, clip)?
+    Ok(MetalGptStepResult(m.with(params = params, step = m.step + 1), loss))
+
+  sample_gpt(mut self, m: MetalMiniGPT, tokens: metal.MetalU32, winner: metal.MetalU32, temp: Float, draw: Float) -> Result[Unit, String]
+    tape = self.eval_gpt(m, tokens)?
+    cols = m.config.vocab
+    offset = tape.logits.numel() - cols
+    dispatch(self.dev, metal.kernel(thorch_sample), 1, [raw(tape.logits), winner.raw()], [offset, cols], [temp, draw])
+
+
+begin_pass(dev: metal.Device) -> Result[Pass, String]
+  metal.begin_batch_unit(dev)?
+  Ok(Pass(dev, []))
+
+finish_pass[T](s: Pass, result: Result[T, String]) -> Result[T, String]
+  ended = metal.end_batch_unit(s.dev)
+  for temp in s.temps
+    match temp
+      Activation(t)
+        t.free()
+      Tokens(ids)
+        ids.free()
+      Attention(plan)
+        plan.free()
+  match result
+    Err(e)
+      Err(e)
+    Ok(v)
+      ended?
+      Ok(v)
+
+valid_mlp(d: Int, h: Int, o: Int, eps: Float) -> Bool
+  valid_matrix(d, h) and valid_matrix(h, o) and positive_f32(eps)
+
+public
+metal_mlp_from_tensors(dev: metal.Device, w1: Tensor, b1: Tensor, gain: Tensor, bias: Tensor, w2: Tensor, b2: Tensor,
+    use_relu: Bool = false, use_layernorm: Bool = true, ln_eps: Float = 0.00001) -> Result[MetalMLP, String]
+  if len(w1.shape) != 2 or len(w2.shape) != 2
+    return Err("Metal MLP weights must be matrices")
+  d = w1.shape[0]
+  h = w1.shape[1]
+  o = w2.shape[1]
+  if not valid_mlp(d, h, o, ln_eps) or w2.shape[0] != h or b1.shape != [h] or gain.shape != [h] or bias.shape != [h] or b2.shape != [o]
+    return Err("invalid Metal MLP parameter shapes or LayerNorm epsilon")
+  params = upload_parameters(dev, [("w1", w1), ("b1", b1), ("ln.gamma", gain), ("ln.beta", bias), ("w2", w2), ("b2", b2)])?
+  Ok(MetalMLP(dev, d, h, o, use_relu, use_layernorm, ln_eps, 0, params))
+
+metal_mlp_init(dev: metal.Device, in_dim: Int, hidden_dim: Int, out_dim: Int, seed: Int = 42,
+    use_relu: Bool = false, use_layernorm: Bool = true, ln_eps: Float = 0.00001) -> Result[MetalMLP, String]
+  if not valid_mlp(in_dim, hidden_dim, out_dim, ln_eps)
+    return Err("invalid Metal MLP dimensions or LayerNorm epsilon")
+  w1 = xavier_seeded([in_dim, hidden_dim], in_dim, hidden_dim, seed + 1)
+  w2 = xavier_seeded([hidden_dim, out_dim], hidden_dim, out_dim, seed + 2)
+  metal_mlp_from_tensors(dev, w1, zeros([hidden_dim]), ones([hidden_dim]), zeros([hidden_dim]), w2, zeros([out_dim]), use_relu, use_layernorm, ln_eps)
+
+metal_mlp_forward(mlp: MetalMLP, x: Tensor) -> Result[Tensor, String]
+  if len(x.shape) != 2 or x.shape[1] != mlp.in_dim
+    return Err("metal_mlp_forward expects [batch, in_dim]")
+  mut s = begin_pass(mlp.dev)?
+  result = s.predict_mlp(mlp, x)
+  finish_pass(s, result)
+
+private
+train_mlp(mlp: MetalMLP, x: MetalTensor, y: Optional[mt.Tensor], labels: List[Int], lr: Float, decay: Float, clip: Float) -> Result[MetalTrainStep, String]
+  check_tensor(x, "Metal MLP input")?
+  if x.shape != [x.buf.rows(), mlp.in_dim] or x.buf.cols() != mlp.in_dim
+    return Err("Metal MLP expects [batch, in_dim]")
+  if not valid_step(lr, decay, clip)
+    return Err("invalid Metal MLP optimizer settings")
+  mut s = begin_pass(mlp.dev)?
+  result = s.train_mlp(mlp, x.buf, y, labels, lr, decay, clip)
+  finish_pass(s, result)
+
+public
+// A successful training step shares the model's allocations. Continue with
+// the returned model and close the final handle exactly once.
+metal_mlp_train_step_mse(mlp: MetalMLP, x: MetalTensor, target: MetalTensor, lr: Float,
+    weight_decay: Float = 0.01, max_grad_norm: Float = 0.0) -> Result[MetalTrainStep, String]
+  check_tensor(target, "Metal MLP target")?
+  if target.shape != [x.buf.rows(), mlp.out_dim]
+    return Err("Metal MLP target shape mismatch")
+  train_mlp(mlp, x, Some(target.buf), [], lr, weight_decay, max_grad_norm)
+
+metal_mlp_train_step_ce(mlp: MetalMLP, x: MetalTensor, labels: List[Int], lr: Float,
+    weight_decay: Float = 0.01, max_grad_norm: Float = 0.0) -> Result[MetalTrainStep, String]
+  train_mlp(mlp, x, None(), labels, lr, weight_decay, max_grad_norm)
+
+metal_mlp_state_dict(mlp: MetalMLP, prefix: String = "mlp") -> Result[List[(String, Tensor)], String]
+  state_dict(mlp.params, prefix)
+
+metal_mlp_close(mlp: MetalMLP) -> Unit = release(mlp.params)
+
+private
+validate_config(c: MetalGptConfig) -> Result[Unit, String]
+  if c.num_heads <= 0 or c.num_kv_heads <= 0 or c.dim % c.num_heads != 0 or c.num_heads % c.num_kv_heads != 0
+    return Err("Metal MiniGPT requires divisible query and KV heads")
+  width = c.head_dim()
+  if width <= 0 or width > 256 or width % 2 != 0
+    return Err("Metal MiniGPT needs even head width in 2..256")
+  if c.num_layers < 0 or not positive_f32(c.eps) or not positive_f32(c.rope_theta)
+    return Err("invalid Metal MiniGPT depth, epsilon or RoPE theta")
+  if not valid_matrix(c.dim, c.dim) or not valid_matrix(c.vocab, c.dim) or not valid_matrix(c.dim, c.ffn_dim)
+    return Err("invalid Metal MiniGPT weight size")
+  if not valid_matrix(c.max_seq, c.vocab) or not valid_matrix(c.max_seq, c.dim) or not valid_matrix(c.max_seq, c.ffn_dim)
+    return Err("invalid Metal MiniGPT context size")
+  if width > 64 and not valid_matrix(c.max_seq * c.num_heads, c.max_seq)
+    return Err("Metal MiniGPT attention matrix exceeds the element limit")
+  Ok(unit)
+
+projection(rows: Int, cols: Int, seed: Int) -> Tensor
+  xavier_seeded([rows, cols], rows, cols, seed)
+
+public
+// Deterministic host-side initialization is also usable for checkpoint
+// inspection without a device. Empty prefix gives model-relative names.
+metal_gpt_initial_state(c: MetalGptConfig, seed: Int = 1337, prefix: String = "gpt") -> Result[List[(String, Tensor)], String]
+  validate_config(c)?
+  root = checkpoint_root(prefix)
+  d = c.dim
+  kv = c.num_kv_heads * c.head_dim()
+  f = c.ffn_dim
+  embedding = t_scale(randn_seeded([c.vocab, d], seed + 1), 1.0 / sqrt(Float(d)))
+  mut items = [(root + "tok_emb.weight", embedding)]
+  for i in 0..c.num_layers
+    base = seed + 100 + 37 * i
+    path = root + "blocks." + number_text(i) + "."
+    items = items + [
+      (path + "norm1.gamma", ones([d])),
+      (path + "attn.wq", projection(d, d, base + 1)),
+      (path + "attn.wk", projection(d, kv, base + 2)),
+      (path + "attn.wv", projection(d, kv, base + 3)),
+      (path + "attn.wo", projection(d, d, base + 4)),
+      (path + "norm2.gamma", ones([d])),
+      (path + "ffn.w_gate", projection(d, f, base + 5)),
+      (path + "ffn.w_up", projection(d, f, base + 6)),
+      (path + "ffn.w_down", projection(f, d, base + 7))]
+  Ok(items + [(root + "final_norm.gamma", ones([d])), (root + "lm_head.weight", projection(d, c.vocab, seed + 2))])
+
+metal_gpt_init(dev: metal.Device, vocab: Int, dim: Int, num_heads: Int, num_kv_heads: Int, ffn_dim: Int, num_layers: Int,
+    max_seq: Int, seed: Int = 1337, rope_theta: Float = 10000.0, eps: Float = 0.000001) -> Result[MetalMiniGPT, String]
+  config = MetalGptConfig(vocab, dim, num_heads, num_kv_heads, ffn_dim, num_layers, max_seq, rope_theta, eps)
+  items = metal_gpt_initial_state(config, seed, "")?
+  params = upload_parameters(dev, items)?
+  Ok(MetalMiniGPT(dev, config, params, 0))
+
+metal_gpt_state_dict(model: MetalMiniGPT, prefix: String = "gpt") -> Result[List[(String, Tensor)], String]
+  state_dict(model.params, prefix)
+
+// Replace the original only on success. Any invalid name, shape or failed
+// allocation leaves it usable. New optimizer moments start at zero.
+metal_gpt_load_state_dict(model: MetalMiniGPT, items: List[(String, Tensor)], prefix: String = "gpt") -> Result[MetalMiniGPT, String]
+  if len(items) != len(model.params)
+    return Err("unexpected Metal MiniGPT state dictionary size")
+  root = checkpoint_root(prefix)
+  mut ordered: List[(String, Tensor)] = []
+  for p in model.params
+    name = root + p.name
+    t = get_named_tensor(items, name)?
+    if t.shape != p.value.shape or len(t.data) != p.value.numel or t.numel != p.value.numel
+      return Err("Metal MiniGPT shape mismatch for " + name)
+    ordered = [(p.name, t)] + ordered
+  params = upload_parameters(model.dev, list_reverse(ordered))?
+  release(model.params)
+  Ok(model.with(params = params, step = 0))
+
+metal_gpt_close(model: MetalMiniGPT) -> Unit = release(model.params)
+
+private
+valid_tokens(c: MetalGptConfig, ids: List[Int]) -> Bool
+  if len(ids) == 0 or len(ids) > c.max_seq
+    return false
+  for token in ids
+    if token < 0 or token >= c.vocab
+      return false
+  true
+
+token_pass(model: MetalMiniGPT, ids: List[Int]) -> Result[(Pass, metal.MetalU32), String]
+  if not valid_tokens(model.config, ids)
+    return Err("Metal MiniGPT input outside the context or vocabulary")
+  tokens = metal.u32_from_list(model.dev, ids)?
+  match metal.begin_batch_unit(model.dev)
+    Ok(_)
+      Ok((Pass(model.dev, [Tokens(tokens)]), tokens))
+    Err(e)
+      tokens.free()
+      Err(e)
+
+public
+metal_gpt_forward(model: MetalMiniGPT, input_tokens: List[Int]) -> Result[Tensor, String]
+  batch = token_pass(model, input_tokens)?
+  mut s = batch.0
+  result = s.predict_gpt(model, batch.1)
+  finish_pass(s, result)
+
+metal_gpt_train_step(model: MetalMiniGPT, input_tokens: List[Int], target_tokens: List[Int], lr: Float,
+    weight_decay: Float = 0.01, max_grad_norm: Float = 1.0) -> Result[MetalGptStepResult, String]
+  if len(input_tokens) != len(target_tokens) or not valid_tokens(model.config, target_tokens)
+    return Err("Metal MiniGPT expects one valid target per input token")
+  if not valid_step(lr, weight_decay, max_grad_norm)
+    return Err("invalid Metal MiniGPT optimizer settings")
+  batch = token_pass(model, input_tokens)?
+  mut s = batch.0
+  result = s.train_gpt(model, batch.1, target_tokens, lr, weight_decay, max_grad_norm)
+  finish_pass(s, result)
+
+private
+sample_draw(s: Int) -> Float
+  z1 = wrapping_mul(s ^ ((s >> 30) & 17179869183), -4658895280553007687)
+  z2 = wrapping_mul(z1 ^ ((z1 >> 27) & 137438953471), -7723592293110705685)
+  mixed = z2 ^ ((z2 >> 31) & 8589934591)
+  u = (Float(mixed & 4503599627370495) + 0.5) / 4503599627370496.0
+  if u > 0.999999 then 0.999999 else u
+
+generate(model: MetalMiniGPT, prompt: List[Int], count: Int, temp: Float, seed: Int, winner: metal.MetalU32) -> Result[List[Int], String]
+  mut tokens = list_compact(prompt)
+  mut rng = seed
+  mut i = 0
+  while i < count and len(tokens) < model.config.max_seq
+    batch = token_pass(model, tokens)?
+    mut s = batch.0
+    rng = wrapping_add(rng, -7046029254386353131)
+    result = s.sample_gpt(model, batch.1, winner, temp, sample_draw(rng))
+    finish_pass(s, result)?
+    metal.sync(model.dev)?
+    tokens = list_compact(tokens + [winner.get_host(0)])
+    i = i + 1
+  Ok(tokens)
+
+public
+metal_gpt_generate(model: MetalMiniGPT, prompt_tokens: List[Int], max_new_tokens: Int,
+    temperature: Float = 0.0, seed: Int = 42) -> Result[List[Int], String]
+  if not valid_tokens(model.config, prompt_tokens) or max_new_tokens < 0 or not (temperature >= 0.0 and temperature <= 3.4028234663852886e+38)
+    return Err("invalid Metal MiniGPT prompt, token count or temperature")
+  if max_new_tokens == 0 or len(prompt_tokens) == model.config.max_seq
+    return Ok(prompt_tokens)
+  temp = if temperature > 0.0 and temperature < 0.0001 then 0.0001 else temperature
+  winner = metal.u32_zeros(model.dev, 1)?
+  defer winner.free()
+  generate(model, prompt_tokens, max_new_tokens, temp, seed, winner)

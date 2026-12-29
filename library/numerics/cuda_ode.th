@@ -1,0 +1,151 @@
+// Batched classical RK4. One caller-owned f64 state contains independent
+// systems as consecutive rows. The plan owns its kernels, workspace and clock.
+import cuda
+from option import Result, Ok, Err
+
+private
+// Clock[0] is the time seen by the next RHS evaluation. Clock[1] holds
+// the start of the current step. Both stay on the device across graph replays.
+rk4_clock(t: cuda.Thread) -> Unit
+  start = cuda.float_arg(0)
+  cuda.store_f64(0, 0, start)
+  cuda.store_f64(0, 1, start)
+  unit
+
+// Each complete derivative launch separates two stages, so a user kernel
+// may read the entire trial vector even when its components are coupled.
+// Keep only the current slope, the next trial state and the weighted sum.
+rk4_stage(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  stage = cuda.int_arg(1)
+  h = cuda.float_arg(0)
+  i = t.x
+  if i < n
+    y = cuda.load_f64(0, i)
+    k = cuda.load_f64(1, i)
+    if stage == 4
+      total = cuda.load_f64(3, i) + k
+      cuda.store_f64(0, i, y + h / 6.0 * total)
+    else
+      if stage == 1
+        cuda.store_f64(3, i, k)
+      else
+        cuda.store_f64(3, i, cuda.load_f64(3, i) + 2.0 * k)
+      offset = if stage == 3 then h else 0.5 * h
+      cuda.store_f64(2, i, y + offset * k)
+  if i == 0
+    base = cuda.load_f64(4, 1)
+    if stage == 1
+      cuda.store_f64(4, 0, base + 0.5 * h)
+    if stage == 3
+      cuda.store_f64(4, 0, base + h)
+    if stage == 4
+      cuda.store_f64(4, 1, base + h)
+  unit
+
+public
+cuda_rk4_ptx() -> List[String]
+  [cuda.ptx(rk4_clock), cuda.ptx(rk4_stage)]
+
+opaque class CudaRK4
+  dev: cuda.Device
+  batch: Int
+  width: Int
+  autonomous: Bool
+  rhs: cuda.Kernel
+  reset: cuda.Kernel
+  stage: cuda.Kernel
+  slope: cuda.Buffer
+  trial: cuda.Buffer
+  weighted: cuda.Buffer
+  clock: cuda.Buffer
+
+private
+rk4_release(dev: cuda.Device, buffers: List[cuda.Buffer], kernels: List[cuda.Kernel]) -> Unit
+  for b in buffers
+    cuda.close_buffer(dev, b)
+  for k in kernels
+    cuda.close_kernel(dev, k)
+
+public
+// Finish all queued work and destroy any graphs using this plan first.
+cuda_rk4_close(p: CudaRK4) -> Unit
+  rk4_release(p.dev, [p.clock, p.weighted, p.trial, p.slope], [p.stage, p.reset, p.rhs])
+
+cuda_rk4_reset_time(p: CudaRK4, stream: cuda.Stream, start: Float) -> Result[Unit, String]
+  if not (start - start == 0.0)
+    return Err("RK4 initial time must be finite")
+  one = cuda.dim3(1, 1, 1)
+  cuda.launch_on_stream(stream, p.reset, one, one, [p.clock], [], [start])
+
+// Pass a cuda.kernel descriptor. The plan loads its own instance and
+// initializes time on the default stream before returning.
+cuda_rk4_open(dev: cuda.Device, derivative: cuda.Kernel, batch: Int, width: Int, start: Float = 0.0, autonomous: Bool = false) -> Result[CudaRK4, String]
+  if batch <= 0 or width <= 0 or batch > (1048575 * 256) / width
+    return Err("RK4 needs positive batch and state width within the CUDA grid limit")
+  if not (start - start == 0.0)
+    return Err("RK4 initial time must be finite")
+  n = batch * width
+  mut kernels: List[cuda.Kernel] = []
+  for module in [derivative, cuda.kernel(rk4_clock), cuda.kernel(rk4_stage)]
+    match cuda.load_kernel(dev, module)
+      Ok(k)
+        kernels = kernels + [k]
+        unit
+      Err(e)
+        rk4_release(dev, [], kernels)
+        return Err("loading RK4 kernel " + cuda.kernel_name(module) + " failed " + e)
+  mut buffers: List[cuda.Buffer] = []
+  for count in [n, n, n, 2]
+    match cuda.alloc(dev, count, "f64")
+      Ok(b)
+        buffers = buffers + [b]
+        unit
+      Err(e)
+        rk4_release(dev, buffers, kernels)
+        return Err(e)
+  plan = CudaRK4(dev, batch, width, autonomous, kernels[0], kernels[1], kernels[2], buffers[0], buffers[1], buffers[2], buffers[3])
+  stream = cuda.default_stream(dev)
+  initialized = match cuda_rk4_reset_time(plan, stream, start)
+    Ok(_)
+      cuda.stream_sync(stream)
+    Err(e)
+      Err(e)
+  match initialized
+    Ok(_)
+      Ok(plan)
+    Err(e)
+      cuda_rk4_close(plan)
+      Err(e)
+
+// The derivative runs one thread per system. Its buffers are state,
+// derivative, clock (unless autonomous), then caller parameters. Integer
+// arguments are state width and batch size. Constants follow as floats.
+// No allocation, transfer or synchronization on the GPU during submission.
+cuda_rk4_advance(p: CudaRK4, stream: cuda.Stream, state: cuda.Buffer, h: Float, steps: Int = 1, parameters: List[cuda.Buffer] = [], constants: List[Float] = []) -> Result[Unit, String]
+  n = p.batch * p.width
+  if cuda.buffer_dtype(state) != "f64" or cuda.buffer_length(state) != n * 8
+    return Err("RK4 state must contain batch times width f64 elements")
+  if steps <= 0 or h == 0.0 or not (h - h == 0.0)
+    return Err("RK4 needs positive steps and a finite nonzero step size")
+  for parameter in parameters
+    if cuda.same_buffer(parameter, state)
+      return Err("RK4 parameter aliases the mutable state")
+  block = cuda.dim3(256, 1, 1)
+  systems = cuda.dim3((p.batch + 255) / 256, 1, 1)
+  elements = cuda.dim3((n + 255) / 256, 1, 1)
+  extra = if p.autonomous then parameters else [p.clock] + parameters
+  first = [state, p.slope] + extra
+  trial = [p.trial, p.slope] + extra
+  update = [state, p.slope, p.trial, p.weighted, p.clock]
+  dims = [p.width, p.batch]
+  mut step = 0
+  while step < steps
+    mut stage = 1
+    while stage <= 4
+      inputs = if stage == 1 then first else trial
+      cuda.launch_on_stream(stream, p.rhs, systems, block, inputs, dims, constants)?
+      cuda.launch_on_stream(stream, p.stage, elements, block, update, [n, stage], [h])?
+      stage = stage + 1
+    step = step + 1
+  Ok(unit)

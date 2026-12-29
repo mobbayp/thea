@@ -1,0 +1,1729 @@
+// Native tabular DataFrame for NumThea.
+// Supports typed columns (FloatCol, IntCol, StrCol), CSV & JSON records I/O,
+// column operations, NaN handling, filtering, sorting, describe, group_mean,
+// group_agg, value_counts, corr_matrix, hash joins (inner/left), pretty
+// printing, and NDArray interop.
+
+from option import Result, Ok, Err, Optional, Some, None
+from bytes import byte_buffer
+from strings import trim
+from integers import parse as parse_int_checked, ParsedInt, InvalidInt
+from csv import parse as csv_parse, stringify as csv_stringify
+from json import JsonValue, JsonNull, JsonBool, JsonNumber, JsonString, JsonArray, JsonObject, JsonField
+from json import parse as json_parse, stringify as json_stringify, from_int as json_from_int, from_float as json_from_float, get as json_get
+from collections.ordered_maps import OrderedMap, ordered_map
+from io import read, write, FileRead, ReadError, FileWritten, WriteError
+from memory.scalar_buffer import Buffer, with_ints, with_floats
+from numthea.ndarray import NDArray, ndarray, zeros, contiguous_copy
+
+public
+// ============================================================================
+// Typed Column Representation
+// ============================================================================
+
+type Column
+  FloatCol(name: String, values: Array[Float])
+  IntCol(name: String, values: Array[Int])
+  StrCol(name: String, values: List[String])
+
+col_name(c: Column) -> String
+  match c
+    FloatCol(n, _)
+      n
+    IntCol(n, _)
+      n
+    StrCol(n, _)
+      n
+
+col_len(c: Column) -> Int
+  match c
+    FloatCol(_, v)
+      len(v)
+    IntCol(_, v)
+      len(v)
+    StrCol(_, v)
+      len(v)
+
+private
+col_take_indices(c: Column, indices: List[Int]) -> Column
+  idxs = list_compact(indices)
+  m = len(idxs)
+  match c
+    FloatCol(name, vals)
+      run_f(buf: Buffer[Float]) -> Array[Float]
+        mut i = 0
+        while i < m
+          buf.set(i, vals[idxs[i]])
+          i += 1
+        Array(buf.snapshot())
+      FloatCol(name, with_floats(m, 0.0, run_f))
+    IntCol(name, vals)
+      run_i(buf: Buffer[Int]) -> Array[Int]
+        mut i = 0
+        while i < m
+          buf.set(i, vals[idxs[i]])
+          i += 1
+        Array(buf.snapshot())
+      IntCol(name, with_ints(m, 0, run_i))
+    StrCol(name, vals)
+      compact_vals = list_compact(vals)
+      mut out: List[String] = []
+      mut i = 0
+      while i < m
+        out = [compact_vals[idxs[i]]] + out
+        i += 1
+      StrCol(name, list_compact(list_reverse(out)))
+
+col_slice(c: Column, start: Int, end: Int) -> Column
+  m = if end > start then end - start else 0
+  match c
+    FloatCol(name, vals)
+      run_f(buf: Buffer[Float]) -> Array[Float]
+        mut i = 0
+        while i < m
+          buf.set(i, vals[start + i])
+          i += 1
+        Array(buf.snapshot())
+      FloatCol(name, with_floats(m, 0.0, run_f))
+    IntCol(name, vals)
+      run_i(buf: Buffer[Int]) -> Array[Int]
+        mut i = 0
+        while i < m
+          buf.set(i, vals[start + i])
+          i += 1
+        Array(buf.snapshot())
+      IntCol(name, with_ints(m, 0, run_i))
+    StrCol(name, vals)
+      compact_vals = list_compact(vals)
+      StrCol(name, list_compact(compact_vals[start:start + m]))
+
+col_cell_text(c: Column, row: Int) -> String
+  match c
+    FloatCol(_, vals)
+      float_text(vals[row])
+    IntCol(_, vals)
+      number_text(vals[row])
+    StrCol(_, vals)
+      vals[row]
+
+col_as_floats(c: Column) -> Result[Array[Float], String]
+  match c
+    FloatCol(_, vals)
+      Ok(vals)
+    IntCol(_, vals)
+      n = len(vals)
+      widen(buf: Buffer[Float]) -> Array[Float]
+        mut i = 0
+        while i < n
+          buf.set(i, Float(vals[i]))
+          i += 1
+        Array(buf.snapshot())
+      Ok(with_floats(n, 0.0, widen))
+    StrCol(name, _)
+      Err("column '" + name + "' is a string column, not numeric")
+
+col_find_index(cols: List[Column], name: String) -> Int
+  n = len(cols)
+  mut i = 0
+  while i < n
+    if col_name(cols[i]) == name
+      return i
+    i += 1
+  -1
+
+// Stable O(N log N) bottom-up merge sort on row indices using Float key array
+df_argsort_floats(vals: Array[Float], ascending: Bool) -> List[Int]
+  n = len(vals)
+  if n == 0
+    return []
+  if n == 1
+    return [0]
+  run_idx(idx: Buffer[Int]) -> List[Int]
+    run_tmp(tmp: Buffer[Int]) -> List[Int]
+      mut i = 0
+      while i < n
+        idx.set(i, i)
+        i += 1
+      mut width = 1
+      while width < n
+        mut left = 0
+        while left < n
+          mid = if left + width < n then left + width else n
+          right = if left + 2 * width < n then left + 2 * width else n
+          mut p = left
+          mut q = mid
+          mut out_i = left
+          while p < mid and q < right
+            ip = idx.at(p)
+            iq = idx.at(q)
+            take_right = if ascending then vals[iq] < vals[ip] else vals[iq] > vals[ip]
+            if take_right
+              tmp.set(out_i, iq)
+              q += 1
+            else
+              tmp.set(out_i, ip)
+              p += 1
+            out_i += 1
+          while p < mid
+            tmp.set(out_i, idx.at(p))
+            p += 1
+            out_i += 1
+          while q < right
+            tmp.set(out_i, idx.at(q))
+            q += 1
+            out_i += 1
+          left = left + 2 * width
+        mut cp = 0
+        while cp < n
+          idx.set(cp, tmp.at(cp))
+          cp += 1
+        width = width * 2
+      idx.snapshot()
+    with_ints(n, 0, run_tmp)
+  with_ints(n, 0, run_idx)
+
+df_repeat_char(ch: String, count: Int) -> String
+  mut bb = byte_buffer()
+  mut i = 0
+  while i < count
+    bb = bb.append(ch)
+    i += 1
+  bb.finish()
+
+df_pad_right(s: String, width: Int) -> String
+  if len(s) >= width then s else s + df_repeat_char(" ", width - len(s))
+
+df_pad_left(s: String, width: Int) -> String
+  if len(s) >= width then s else df_repeat_char(" ", width - len(s)) + s
+
+df_col_is_numeric(c: Column) -> Bool
+  match c
+    FloatCol(_, _)
+      true
+    IntCol(_, _)
+      true
+    StrCol(_, _)
+      false
+
+public
+// ============================================================================
+// DataFrame Class
+// ============================================================================
+
+class DataFrame
+  cols: List[Column]
+  row_count: Int
+
+  nrows(self) -> Int = self.row_count
+  ncols(self) -> Int = len(self.cols)
+  columns(self) -> List[Column] = self.cols
+
+  col_names(self) -> List[String]
+    n = len(self.cols)
+    mut out: List[String] = []
+    mut i = 0
+    while i < n
+      out = [col_name(self.cols[i])] + out
+      i += 1
+    list_compact(list_reverse(out))
+
+  select(self, names: List[String]) -> Result[DataFrame, String]
+    req = list_compact(names)
+    m = len(req)
+    mut picked: List[Column] = []
+    mut i = 0
+    while i < m
+      nm = req[i]
+      idx = col_find_index(self.cols, nm)
+      if idx < 0
+        return Err("DataFrame.select: unknown column '" + nm + "'")
+      picked = [self.cols[idx]] + picked
+      i += 1
+    Ok(DataFrame(list_compact(list_reverse(picked)), self.row_count))
+
+  head(self, n: Int = 5) -> DataFrame
+    k = if n < 0 then 0 elif n > self.row_count then self.row_count else n
+    nc = len(self.cols)
+    mut out: List[Column] = []
+    mut i = 0
+    while i < nc
+      out = [col_slice(self.cols[i], 0, k)] + out
+      i += 1
+    DataFrame(list_compact(list_reverse(out)), k)
+
+  tail(self, n: Int = 5) -> DataFrame
+    k = if n < 0 then 0 elif n > self.row_count then self.row_count else n
+    start = self.row_count - k
+    nc = len(self.cols)
+    mut out: List[Column] = []
+    mut i = 0
+    while i < nc
+      out = [col_slice(self.cols[i], start, self.row_count)] + out
+      i += 1
+    DataFrame(list_compact(list_reverse(out)), k)
+
+  get_floats(self, name: String) -> Result[Array[Float], String]
+    idx = col_find_index(self.cols, name)
+    if idx < 0
+      return Err("DataFrame.get_floats: unknown column '" + name + "'")
+    col_as_floats(self.cols[idx])
+
+  get_ints(self, name: String) -> Result[Array[Int], String]
+    idx = col_find_index(self.cols, name)
+    if idx < 0
+      return Err("DataFrame.get_ints: unknown column '" + name + "'")
+    match self.cols[idx]
+      IntCol(_, vals)
+        Ok(vals)
+      FloatCol(_, _)
+        Err("DataFrame.get_ints: column '" + name + "' is FloatCol, not IntCol")
+      StrCol(_, _)
+        Err("DataFrame.get_ints: column '" + name + "' is StrCol, not IntCol")
+
+  get_strings(self, name: String) -> Result[List[String], String]
+    idx = col_find_index(self.cols, name)
+    if idx < 0
+      return Err("DataFrame.get_strings: unknown column '" + name + "'")
+    match self.cols[idx]
+      StrCol(_, vals)
+        Ok(vals)
+      FloatCol(_, _)
+        Err("DataFrame.get_strings: column '" + name + "' is FloatCol, not StrCol")
+      IntCol(_, _)
+        Err("DataFrame.get_strings: column '" + name + "' is IntCol, not StrCol")
+
+  take_rows(self, indices: List[Int]) -> DataFrame
+    idxs = list_compact(indices)
+    nc = len(self.cols)
+    mut out: List[Column] = []
+    mut i = 0
+    while i < nc
+      out = [col_take_indices(self.cols[i], idxs)] + out
+      i += 1
+    DataFrame(list_compact(list_reverse(out)), len(idxs))
+
+  filter_float_gt(self, name: String, threshold: Float) -> Result[DataFrame, String]
+    vals = match self.get_floats(name)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    mut kept: List[Int] = []
+    mut i = 0
+    while i < self.row_count
+      if vals[i] > threshold
+        kept = [i] + kept
+      i += 1
+    Ok(self.take_rows(list_reverse(kept)))
+
+  filter_float_lt(self, name: String, threshold: Float) -> Result[DataFrame, String]
+    vals = match self.get_floats(name)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    mut kept: List[Int] = []
+    mut i = 0
+    while i < self.row_count
+      if vals[i] < threshold
+        kept = [i] + kept
+      i += 1
+    Ok(self.take_rows(list_reverse(kept)))
+
+  filter_float_eq(self, name: String, target: Float) -> Result[DataFrame, String]
+    vals = match self.get_floats(name)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    mut kept: List[Int] = []
+    mut i = 0
+    while i < self.row_count
+      if vals[i] == target
+        kept = [i] + kept
+      i += 1
+    Ok(self.take_rows(list_reverse(kept)))
+
+  filter_str_eq(self, name: String, target: String) -> Result[DataFrame, String]
+    vals = match self.get_strings(name)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    compact_vals = list_compact(vals)
+    mut kept: List[Int] = []
+    mut i = 0
+    while i < self.row_count
+      if compact_vals[i] == target
+        kept = [i] + kept
+      i += 1
+    Ok(self.take_rows(list_reverse(kept)))
+
+  sort_by_float(self, name: String, ascending: Bool = true) -> Result[DataFrame, String]
+    vals = match self.get_floats(name)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    order = df_argsort_floats(vals, ascending)
+    Ok(self.take_rows(order))
+
+  describe(self) -> DataFrame
+    nc = len(self.cols)
+    mut names: List[String] = []
+    mut counts: List[Int] = []
+    mut means: List[Float] = []
+    mut stds: List[Float] = []
+    mut mins: List[Float] = []
+    mut maxs: List[Float] = []
+    mut ci = 0
+    while ci < nc
+      c = self.cols[ci]
+      if df_col_is_numeric(c)
+        vals = match col_as_floats(c)
+          Ok(v)
+            v
+          Err(_)
+            array_filled(0, 0.0)
+        n = len(vals)
+        names = [col_name(c)] + names
+        mut valid_n = 0
+        mut total = 0.0
+        mut lo = 0.0
+        mut hi = 0.0
+        mut r = 0
+        while r < n
+          v = vals[r]
+          if not df_is_nan(v)
+            if valid_n == 0
+              lo = v
+              hi = v
+              ()
+            else
+              if v < lo
+                lo = v
+              if v > hi
+                hi = v
+              ()
+            total = total + v
+            valid_n += 1
+            ()
+          r += 1
+        counts = [valid_n] + counts
+        if valid_n == 0
+          means = [0.0] + means
+          stds = [0.0] + stds
+          mins = [0.0] + mins
+          maxs = [0.0] + maxs
+          ()
+        else
+          m = total / Float(valid_n)
+          mut sq = 0.0
+          mut r2 = 0
+          while r2 < n
+            v2 = vals[r2]
+            if not df_is_nan(v2)
+              diff = v2 - m
+              sq = sq + diff * diff
+              ()
+            r2 += 1
+          s = if valid_n > 1 then sqrt(sq / Float(valid_n - 1)) else 0.0
+          means = [m] + means
+          stds = [s] + stds
+          mins = [lo] + mins
+          maxs = [hi] + maxs
+          ()
+        ()
+      ci += 1
+    out_names = list_compact(list_reverse(names))
+    out_counts = Array(list_reverse(counts))
+    out_means = Array(list_reverse(means))
+    out_stds = Array(list_reverse(stds))
+    out_mins = Array(list_reverse(mins))
+    out_maxs = Array(list_reverse(maxs))
+    DataFrame([
+      StrCol("column", out_names),
+      IntCol("count", out_counts),
+      FloatCol("mean", out_means),
+      FloatCol("std", out_stds),
+      FloatCol("min", out_mins),
+      FloatCol("max", out_maxs)
+    ], len(out_names))
+
+  group_mean(self, key_col: String, val_col: String) -> Result[DataFrame, String]
+    k_idx = col_find_index(self.cols, key_col)
+    if k_idx < 0
+      return Err("DataFrame.group_mean: unknown key column '" + key_col + "'")
+    vals = match self.get_floats(val_col)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    kc = self.cols[k_idx]
+    n = self.row_count
+    // Collect distinct stringified keys preserving first-seen order
+    mut key_count = 0
+    mut key_list: List[String] = []
+    mut row_group: List[Int] = []
+    mut r = 0
+    while r < n
+      ktxt = col_cell_text(kc, r)
+      // Find ktxt in key_list (stored in reverse for O(1) prepend, tracked by index)
+      mut found = -1
+      mut gi = 0
+      compact_keys = list_compact(key_list)
+      while gi < key_count and found < 0
+        if compact_keys[gi] == ktxt
+          found = gi
+        gi += 1
+      if found < 0
+        found = key_count
+        key_list = compact_keys + [ktxt]
+        key_count += 1
+        ()
+      row_group = [found] + row_group
+      r += 1
+    ordered_keys = list_compact(key_list)
+    rg = list_compact(list_reverse(row_group))
+    compute_groups(sbuf: Buffer[Float]) -> DataFrame
+      compute_cnts(cbuf: Buffer[Int]) -> DataFrame
+        mut i = 0
+        while i < n
+          g = rg[i]
+          sbuf.set(g, sbuf.at(g) + vals[i])
+          cbuf.set(g, cbuf.at(g) + 1)
+          i += 1
+        mut g_i = 0
+        while g_i < key_count
+          c_val = cbuf.at(g_i)
+          if c_val > 0
+            sbuf.set(g_i, sbuf.at(g_i) / Float(c_val))
+          g_i += 1
+        DataFrame([
+          StrCol(key_col, ordered_keys),
+          FloatCol(val_col, Array(sbuf.snapshot())),
+          IntCol("count", Array(cbuf.snapshot()))
+        ], key_count)
+      with_ints(key_count, 0, compute_cnts)
+    Ok(with_floats(key_count, 0.0, compute_groups))
+
+  to_ndarray(self, col_names: List[String]) -> Result[NDArray, String]
+    req = list_compact(col_names)
+    nc = len(req)
+    nr = self.row_count
+    mut arrays: List[Array[Float]] = []
+    mut ci = 0
+    while ci < nc
+      arr = match self.get_floats(req[ci])
+        Ok(a)
+          a
+        Err(e)
+          return Err(e)
+      arrays = [arr] + arrays
+      ci += 1
+    ordered = list_compact(list_reverse(arrays))
+    total = nr * nc
+    pack(buf: Buffer[Float]) -> Array[Float]
+      mut r = 0
+      while r < nr
+        base = r * nc
+        mut c = 0
+        while c < nc
+          buf.set(base + c, ordered[c][r])
+          c += 1
+        r += 1
+      Array(buf.snapshot())
+    Ok(ndarray([nr, nc], with_floats(total, 0.0, pack)))
+
+  to_csv(self) -> String
+    nc = len(self.cols)
+    mut rows: List[List[String]] = [self.col_names()]
+    mut r = 0
+    while r < self.row_count
+      mut row: List[String] = []
+      mut c = 0
+      while c < nc
+        row = [col_cell_text(self.cols[c], r)] + row
+        c += 1
+      rows = [list_compact(list_reverse(row))] + rows
+      r += 1
+    match csv_stringify(list_reverse(rows))
+      Ok(text)
+        text
+      Err(err)
+        abort("DataFrame.to_csv failed: " + err.message)
+
+  pretty(self, max_rows: Int = 20) -> String
+    nc = len(self.cols)
+    if nc == 0
+      return "DataFrame(0 rows x 0 cols)"
+    show_rows = if self.row_count <= max_rows then self.row_count else max_rows
+    names = self.col_names()
+    // Compute column widths
+    mut widths: List[Int] = []
+    mut ci = 0
+    while ci < nc
+      mut w = len(names[ci])
+      mut r = 0
+      while r < show_rows
+        cell = col_cell_text(self.cols[ci], r)
+        if len(cell) > w
+          w = len(cell)
+        r += 1
+      widths = [w] + widths
+      ci += 1
+    col_w = list_compact(list_reverse(widths))
+    mut bb = byte_buffer()
+    // Header row
+    mut h = 0
+    while h < nc
+      if h > 0
+        bb = bb.append(" | ")
+      bb = bb.append(df_pad_right(names[h], col_w[h]))
+      h += 1
+    bb = bb.append("\n")
+    // Separator row
+    mut s = 0
+    while s < nc
+      if s > 0
+        bb = bb.append("-+-")
+      bb = bb.append(df_repeat_char("-", col_w[s]))
+      s += 1
+    bb = bb.append("\n")
+    // Data rows
+    mut r = 0
+    while r < show_rows
+      mut c = 0
+      while c < nc
+        if c > 0
+          bb = bb.append(" | ")
+        cell = col_cell_text(self.cols[c], r)
+        formatted = if df_col_is_numeric(self.cols[c]) then df_pad_left(cell, col_w[c]) else df_pad_right(cell, col_w[c])
+        bb = bb.append(formatted)
+        c += 1
+      bb = bb.append("\n")
+      r += 1
+    if show_rows < self.row_count
+      bb = bb.append("... (" + number_text(self.row_count - show_rows) + " more rows)\n")
+    bb = bb.append("[" + number_text(self.row_count) + " rows x " + number_text(nc) + " cols]")
+    bb.finish()
+
+  drop_col(self, name: String) -> Result[DataFrame, String] = drop_col(self, name)
+  rename_col(self, old_name: String, new_name: String) -> Result[DataFrame, String] = rename_col(self, old_name, new_name)
+  add_float_col(self, name: String, values: Array[Float]) -> Result[DataFrame, String] = add_float_col(self, name, values)
+  add_int_col(self, name: String, values: Array[Int]) -> Result[DataFrame, String] = add_int_col(self, name, values)
+  add_str_col(self, name: String, values: List[String]) -> Result[DataFrame, String] = add_str_col(self, name, values)
+  isna_count(self, col_name: String) -> Result[Int, String] = isna_count(self, col_name)
+  dropna(self) -> DataFrame = dropna(self)
+  fillna_float(self, col_name: String, value: Float) -> Result[DataFrame, String] = fillna_float(self, col_name, value)
+  value_counts(self, col_name: String) -> Result[DataFrame, String] = value_counts(self, col_name)
+  unique_strings(self, col_name: String) -> Result[List[String], String] = unique_strings(self, col_name)
+  group_agg(self, key_col: String, val_col: String) -> Result[DataFrame, String] = group_agg(self, key_col, val_col)
+  corr_matrix(self) -> NDArray = corr_matrix(self)
+  filter_float_between(self, col_name: String, low: Float, high: Float) -> Result[DataFrame, String] = filter_float_between(self, col_name, low, high)
+  join_inner(self, right: DataFrame, key_col: String) -> Result[DataFrame, String] = join_inner(self, right, key_col)
+  join_left(self, right: DataFrame, key_col: String) -> Result[DataFrame, String] = join_left(self, right, key_col)
+  to_json_records(self) -> String = to_json_records(self)
+
+// ============================================================================
+// Constructors & CSV Auto-Inference I/O
+// ============================================================================
+
+dataframe(cols: List[Column]) -> Result[DataFrame, String]
+  compact = list_compact(cols)
+  nc = len(compact)
+  if nc == 0
+    return Ok(DataFrame([], 0))
+  nr = col_len(compact[0])
+  mut i = 0
+  while i < nc
+    c = compact[i]
+    if col_len(c) != nr
+      return Err("dataframe: column '" + col_name(c) + "' has length " + number_text(col_len(c)) + ", expected " + number_text(nr))
+    mut j = 0
+    while j < i
+      if col_name(compact[j]) == col_name(c)
+        return Err("dataframe: duplicate column name '" + col_name(c) + "'")
+      j += 1
+    i += 1
+  Ok(DataFrame(compact, nr))
+
+from_ndarray(arr: NDArray, col_names: List[String]) -> Result[DataFrame, String]
+  if len(arr.shape) != 2
+    return Err("from_ndarray requires a 2D NDArray")
+  nr = arr.shape[0]
+  nc = arr.shape[1]
+  names = list_compact(col_names)
+  if len(names) != nc
+    return Err("from_ndarray: expected " + number_text(nc) + " column names, got " + number_text(len(names)))
+  c = contiguous_copy(arr)
+  d = c.data
+  mut cols: List[Column] = []
+  mut ci = 0
+  while ci < nc
+    col_i = ci
+    extract(buf: Buffer[Float]) -> Array[Float]
+      mut r = 0
+      while r < nr
+        buf.set(r, d[r * nc + col_i])
+        r += 1
+      Array(buf.snapshot())
+    cols = [FloatCol(names[ci], with_floats(nr, 0.0, extract))] + cols
+    ci += 1
+  dataframe(list_reverse(cols))
+
+private
+df_is_valid_int_text(raw: String) -> Bool
+  match parse_int_checked(raw)
+    ParsedInt(_)
+      true
+    InvalidInt(_)
+      false
+
+df_is_digit(b: Int) -> Bool = b >= 48 and b <= 57
+
+df_is_valid_float_text(raw: String) -> Bool
+  s = trim(raw)
+  n = len(s)
+  if n == 0
+    return false
+  if s == "nan" or s == "NaN" or s == "NAN"
+    return true
+  mut i = 0
+  if byte_at(s, i) == 43 or byte_at(s, i) == 45
+    i += 1
+  if i >= n
+    return false
+  mut digits_before = 0
+  while i < n and df_is_digit(byte_at(s, i))
+    digits_before += 1
+    i += 1
+  mut digits_after = 0
+  if i < n and byte_at(s, i) == 46
+    i += 1
+    while i < n and df_is_digit(byte_at(s, i))
+      digits_after += 1
+      i += 1
+  if digits_before == 0 and digits_after == 0
+    return false
+  if i < n and (byte_at(s, i) == 101 or byte_at(s, i) == 69)
+    i += 1
+    if i < n and (byte_at(s, i) == 43 or byte_at(s, i) == 45)
+      i += 1
+    mut exp_digits = 0
+    while i < n and df_is_digit(byte_at(s, i))
+      exp_digits += 1
+      i += 1
+    if exp_digits == 0
+      return false
+  i == n
+
+df_row_is_blank(row: List[String]) -> Bool
+  n = len(row)
+  if n == 0
+    true
+  elif n == 1 and len(trim(row[0])) == 0
+    true
+  else
+    false
+
+public
+from_csv(text: String) -> Result[DataFrame, String]
+  raw_rows = match csv_parse(text)
+    Ok(r)
+      r
+    Err(err)
+      return Err("from_csv: " + err.message)
+  // Filter blank trailing/empty rows
+  mut clean_rows: List[List[String]] = []
+  mut ri = 0
+  total_raw = len(raw_rows)
+  while ri < total_raw
+    row = list_compact(raw_rows[ri])
+    if not df_row_is_blank(row)
+      clean_rows = [row] + clean_rows
+    ri += 1
+  rows = list_compact(list_reverse(clean_rows))
+  if len(rows) == 0
+    return Err("from_csv: CSV input is empty")
+  header = rows[0]
+  nc = len(header)
+  if nc == 0
+    return Err("from_csv: CSV header has zero columns")
+  nr = len(rows) - 1
+  mut rchk = 1
+  while rchk <= nr
+    if len(rows[rchk]) != nc
+      return Err("from_csv: row " + number_text(rchk) + " has " + number_text(len(rows[rchk])) + " columns, expected " + number_text(nc))
+    rchk += 1
+
+  mut cols: List[Column] = []
+  mut ci = 0
+  while ci < nc
+    cname = trim(header[ci])
+    mut all_int = nr > 0
+    mut all_float = nr > 0
+    mut r = 1
+    while r <= nr
+      cell = trim(rows[r][ci])
+      if all_int and not df_is_valid_int_text(cell)
+        all_int = false
+      if all_float and not df_is_valid_float_text(cell)
+        all_float = false
+      r += 1
+    col_i = ci
+    col = if all_int
+      parse_ints(buf: Buffer[Int]) -> Array[Int]
+        mut k = 0
+        while k < nr
+          buf.set(k, parse_number(trim(rows[k + 1][col_i])))
+          k += 1
+        Array(buf.snapshot())
+      IntCol(cname, with_ints(nr, 0, parse_ints))
+    elif all_float
+      parse_floats(buf: Buffer[Float]) -> Array[Float]
+        mut k = 0
+        while k < nr
+          buf.set(k, parse_float(trim(rows[k + 1][col_i])))
+          k += 1
+        Array(buf.snapshot())
+      FloatCol(cname, with_floats(nr, 0.0, parse_floats))
+    else
+      mut strs: List[String] = []
+      mut k = 0
+      while k < nr
+        strs = [rows[k + 1][col_i]] + strs
+        k += 1
+      StrCol(cname, list_compact(list_reverse(strs)))
+    cols = [col] + cols
+    ci += 1
+  dataframe(list_reverse(cols))
+
+read_csv_file(path: String) -> Result[DataFrame, String]
+  match read(path)
+    ReadError(_, msg)
+      Err("read_csv_file: " + msg)
+    FileRead(text)
+      from_csv(text)
+
+write_csv_file(path: String, df: DataFrame) -> Result[Unit, String]
+  match write(path, df.to_csv())
+    FileWritten(_)
+      Ok(unit)
+    WriteError(_, msg)
+      Err("write_csv_file: " + msg)
+
+private
+// ============================================================================
+// Column Ops, NaN Handling, Analytics, Hash Joins & JSON Records I/O
+// ============================================================================
+
+DF_FLOAT_MAX = 1.7976931348623157e308
+
+df_str_less(a: String, b: String) -> Bool = a < b
+
+df_nan() -> Float = parse_float("nan")
+
+df_is_nan(x: Float) -> Bool = x != x
+
+df_is_finite(x: Float) -> Bool = x == x and abs_float(x) <= DF_FLOAT_MAX
+
+df_rename_column(c: Column, new_name: String) -> Column
+  match c
+    FloatCol(_, vals)
+      FloatCol(new_name, vals)
+    IntCol(_, vals)
+      IntCol(new_name, vals)
+    StrCol(_, vals)
+      StrCol(new_name, vals)
+
+public
+drop_col(df: DataFrame, name: String) -> Result[DataFrame, String]
+  idx = col_find_index(df.cols, name)
+  if idx < 0
+    return Err("drop_col: unknown column '" + name + "'")
+  nc = len(df.cols)
+  mut kept: List[Column] = []
+  mut i = 0
+  while i < nc
+    if i != idx
+      kept = [df.cols[i]] + kept
+    i += 1
+  out_cols = list_compact(list_reverse(kept))
+  out_rows = if len(out_cols) == 0 then 0 else df.row_count
+  Ok(DataFrame(out_cols, out_rows))
+
+rename_col(df: DataFrame, old_name: String, new_name: String) -> Result[DataFrame, String]
+  idx = col_find_index(df.cols, old_name)
+  if idx < 0
+    return Err("rename_col: unknown column '" + old_name + "'")
+  if old_name != new_name and col_find_index(df.cols, new_name) >= 0
+    return Err("rename_col: column '" + new_name + "' already exists")
+  nc = len(df.cols)
+  mut out: List[Column] = []
+  mut i = 0
+  while i < nc
+    c = if i == idx then df_rename_column(df.cols[i], new_name) else df.cols[i]
+    out = [c] + out
+    i += 1
+  Ok(DataFrame(list_compact(list_reverse(out)), df.row_count))
+
+add_float_col(df: DataFrame, name: String, values: Array[Float]) -> Result[DataFrame, String]
+  if col_find_index(df.cols, name) >= 0
+    return Err("add_float_col: duplicate column '" + name + "'")
+  if len(df.cols) > 0 and len(values) != df.row_count
+    return Err("add_float_col: length " + number_text(len(values)) + " does not match row count " + number_text(df.row_count))
+  Ok(DataFrame(list_compact(df.cols + [FloatCol(name, values)]), len(values)))
+
+add_int_col(df: DataFrame, name: String, values: Array[Int]) -> Result[DataFrame, String]
+  if col_find_index(df.cols, name) >= 0
+    return Err("add_int_col: duplicate column '" + name + "'")
+  if len(df.cols) > 0 and len(values) != df.row_count
+    return Err("add_int_col: length " + number_text(len(values)) + " does not match row count " + number_text(df.row_count))
+  Ok(DataFrame(list_compact(df.cols + [IntCol(name, values)]), len(values)))
+
+add_str_col(df: DataFrame, name: String, values: List[String]) -> Result[DataFrame, String]
+  compact_vals = list_compact(values)
+  if col_find_index(df.cols, name) >= 0
+    return Err("add_str_col: duplicate column '" + name + "'")
+  if len(df.cols) > 0 and len(compact_vals) != df.row_count
+    return Err("add_str_col: length " + number_text(len(compact_vals)) + " does not match row count " + number_text(df.row_count))
+  Ok(DataFrame(list_compact(df.cols + [StrCol(name, compact_vals)]), len(compact_vals)))
+
+isna_count(df: DataFrame, col_name: String) -> Result[Int, String]
+  idx = col_find_index(df.cols, col_name)
+  if idx < 0
+    return Err("isna_count: unknown column '" + col_name + "'")
+  match df.cols[idx]
+    FloatCol(_, vals)
+      n = len(vals)
+      mut cnt = 0
+      mut i = 0
+      while i < n
+        if df_is_nan(vals[i])
+          cnt += 1
+        i += 1
+      Ok(cnt)
+    IntCol(_, _)
+      Ok(0)
+    StrCol(_, _)
+      Ok(0)
+
+dropna(df: DataFrame) -> DataFrame
+  nr = df.row_count
+  nc = len(df.cols)
+  mut kept: List[Int] = []
+  mut r = 0
+  while r < nr
+    mut ok_row = true
+    mut c = 0
+    while c < nc and ok_row
+      match df.cols[c]
+        FloatCol(_, vals)
+          if df_is_nan(vals[r])
+            ok_row = false
+          ()
+        IntCol(_, _)
+          ()
+        StrCol(_, _)
+          ()
+      c += 1
+    if ok_row
+      kept = [r] + kept
+    r += 1
+  df.take_rows(list_reverse(kept))
+
+fillna_float(df: DataFrame, col_name: String, value: Float) -> Result[DataFrame, String]
+  idx = col_find_index(df.cols, col_name)
+  if idx < 0
+    return Err("fillna_float: unknown column '" + col_name + "'")
+  new_col = match df.cols[idx]
+    FloatCol(nm, vals)
+      n = len(vals)
+      fill_fn(buf: Buffer[Float]) -> Array[Float]
+        mut i = 0
+        while i < n
+          v = vals[i]
+          buf.set(i, if df_is_nan(v) then value else v)
+          i += 1
+        Array(buf.snapshot())
+      FloatCol(nm, with_floats(n, 0.0, fill_fn))
+    IntCol(nm, vals)
+      IntCol(nm, vals)
+    StrCol(_, _)
+      return Err("fillna_float: column '" + col_name + "' is a string column, not numeric")
+  nc = len(df.cols)
+  mut out: List[Column] = []
+  mut i = 0
+  while i < nc
+    c = if i == idx then new_col else df.cols[i]
+    out = [c] + out
+    i += 1
+  Ok(DataFrame(list_compact(list_reverse(out)), df.row_count))
+
+private
+// Stable O(N log N) merge sort on indices by Int key array (descending when ascending=false)
+df_argsort_ints(vals: Array[Int], ascending: Bool) -> List[Int]
+  n = len(vals)
+  if n == 0
+    return []
+  if n == 1
+    return [0]
+  run_idx(idx: Buffer[Int]) -> List[Int]
+    run_tmp(tmp: Buffer[Int]) -> List[Int]
+      mut i = 0
+      while i < n
+        idx.set(i, i)
+        i += 1
+      mut width = 1
+      while width < n
+        mut left = 0
+        while left < n
+          mid = if left + width < n then left + width else n
+          right = if left + 2 * width < n then left + 2 * width else n
+          mut p = left
+          mut q = mid
+          mut out_i = left
+          while p < mid and q < right
+            ip = idx.at(p)
+            iq = idx.at(q)
+            take_right = if ascending then vals[iq] < vals[ip] else vals[iq] > vals[ip]
+            if take_right
+              tmp.set(out_i, iq)
+              q += 1
+            else
+              tmp.set(out_i, ip)
+              p += 1
+            out_i += 1
+          while p < mid
+            tmp.set(out_i, idx.at(p))
+            p += 1
+            out_i += 1
+          while q < right
+            tmp.set(out_i, idx.at(q))
+            q += 1
+            out_i += 1
+          left = left + 2 * width
+        mut cp = 0
+        while cp < n
+          idx.set(cp, tmp.at(cp))
+          cp += 1
+        width = width * 2
+      idx.snapshot()
+    with_ints(n, 0, run_tmp)
+  with_ints(n, 0, run_idx)
+
+public
+unique_strings(df: DataFrame, col_name: String) -> Result[List[String], String]
+  idx = col_find_index(df.cols, col_name)
+  if idx < 0
+    return Err("unique_strings: unknown column '" + col_name + "'")
+  col = df.cols[idx]
+  n = df.row_count
+  mut seen: OrderedMap[String, Int] = ordered_map(df_str_less)
+  mut uniq: List[String] = []
+  mut r = 0
+  while r < n
+    s = col_cell_text(col, r)
+    if not seen.contains(s)
+      seen = seen.add(s, 1)
+      uniq = [s] + uniq
+      ()
+    r += 1
+  Ok(list_compact(list_reverse(uniq)))
+
+value_counts(df: DataFrame, col_name: String) -> Result[DataFrame, String]
+  idx = col_find_index(df.cols, col_name)
+  if idx < 0
+    return Err("value_counts: unknown column '" + col_name + "'")
+  col = df.cols[idx]
+  n = df.row_count
+  mut key_to_id: OrderedMap[String, Int] = ordered_map(df_str_less)
+  mut keys_rev: List[String] = []
+  mut row_ids_rev: List[Int] = []
+  mut k_cnt = 0
+  mut r = 0
+  while r < n
+    s = col_cell_text(col, r)
+    gid = match key_to_id.get(s)
+      Some(existing)
+        existing
+      None()
+        nid = k_cnt
+        key_to_id = key_to_id.add(s, nid)
+        keys_rev = [s] + keys_rev
+        k_cnt += 1
+        nid
+    row_ids_rev = [gid] + row_ids_rev
+    r += 1
+  ordered_keys = list_compact(list_reverse(keys_rev))
+  row_ids = list_compact(list_reverse(row_ids_rev))
+  if k_cnt == 0
+    return Ok(DataFrame([StrCol(col_name, []), IntCol("count", array_filled(0, 0))], 0))
+  tally(cbuf: Buffer[Int]) -> DataFrame
+    mut i = 0
+    while i < n
+      g = row_ids[i]
+      cbuf.set(g, cbuf.at(g) + 1)
+      i += 1
+    raw_counts = Array(cbuf.snapshot())
+    order = df_argsort_ints(raw_counts, false)
+    ord_c = list_compact(order)
+    mut s_keys_rev: List[String] = []
+    mut j = 0
+    while j < k_cnt
+      s_keys_rev = [ordered_keys[ord_c[j]]] + s_keys_rev
+      j += 1
+    pack_cnt(out_b: Buffer[Int]) -> Array[Int]
+      mut p = 0
+      while p < k_cnt
+        out_b.set(p, raw_counts[ord_c[p]])
+        p += 1
+      Array(out_b.snapshot())
+    DataFrame([StrCol(col_name, list_compact(list_reverse(s_keys_rev))), IntCol("count", with_ints(k_cnt, 0, pack_cnt))], k_cnt)
+  Ok(with_ints(k_cnt, 0, tally))
+
+group_agg(df: DataFrame, key_col: String, val_col: String) -> Result[DataFrame, String]
+  k_idx = col_find_index(df.cols, key_col)
+  if k_idx < 0
+    return Err("group_agg: unknown key column '" + key_col + "'")
+  vals = match df.get_floats(val_col)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  kc = df.cols[k_idx]
+  n = df.row_count
+  mut key_to_id: OrderedMap[String, Int] = ordered_map(df_str_less)
+  mut keys_rev: List[String] = []
+  mut row_g_rev: List[Int] = []
+  mut g_cnt = 0
+  mut r = 0
+  while r < n
+    ktxt = col_cell_text(kc, r)
+    gid = match key_to_id.get(ktxt)
+      Some(existing)
+        existing
+      None()
+        nid = g_cnt
+        key_to_id = key_to_id.add(ktxt, nid)
+        keys_rev = [ktxt] + keys_rev
+        g_cnt += 1
+        nid
+    row_g_rev = [gid] + row_g_rev
+    r += 1
+  ordered_keys = list_compact(list_reverse(keys_rev))
+  rg = list_compact(list_reverse(row_g_rev))
+  if g_cnt == 0
+    return Ok(DataFrame([
+      StrCol(key_col, []),
+      IntCol("count", array_filled(0, 0)),
+      FloatCol("sum", array_filled(0, 0.0)),
+      FloatCol("mean", array_filled(0, 0.0)),
+      FloatCol("std", array_filled(0, 0.0)),
+      FloatCol("min", array_filled(0, 0.0)),
+      FloatCol("max", array_filled(0, 0.0))
+    ], 0))
+  nan_val = df_nan()
+  run_cnt(cbuf: Buffer[Int]) -> DataFrame
+    run_sum(sbuf: Buffer[Float]) -> DataFrame
+      run_mean(mbuf: Buffer[Float]) -> DataFrame
+        run_sq(sqbuf: Buffer[Float]) -> DataFrame
+          run_min(minbuf: Buffer[Float]) -> DataFrame
+            run_max(maxbuf: Buffer[Float]) -> DataFrame
+              // Pass 1: count, sum, min, max (skipping NaN values)
+              mut i = 0
+              while i < n
+                v = vals[i]
+                if not df_is_nan(v)
+                  g = rg[i]
+                  prev_c = cbuf.at(g)
+                  cbuf.set(g, prev_c + 1)
+                  sbuf.set(g, sbuf.at(g) + v)
+                  if prev_c == 0
+                    minbuf.set(g, v)
+                    maxbuf.set(g, v)
+                    ()
+                  else
+                    if v < minbuf.at(g)
+                      minbuf.set(g, v)
+                    if v > maxbuf.at(g)
+                      maxbuf.set(g, v)
+                    ()
+                i += 1
+              // Compute means
+              mut g0 = 0
+              while g0 < g_cnt
+                cnt = cbuf.at(g0)
+                if cnt > 0
+                  mbuf.set(g0, sbuf.at(g0) / Float(cnt))
+                else
+                  mbuf.set(g0, nan_val)
+                  minbuf.set(g0, nan_val)
+                  maxbuf.set(g0, nan_val)
+                  ()
+                g0 += 1
+              // Pass 2: sum of squared deviations for numerically stable sample std (ddof=1)
+              mut i2 = 0
+              while i2 < n
+                v = vals[i2]
+                if not df_is_nan(v)
+                  g = rg[i2]
+                  dv = v - mbuf.at(g)
+                  sqbuf.set(g, sqbuf.at(g) + dv * dv)
+                i2 += 1
+              mut g1 = 0
+              while g1 < g_cnt
+                cnt = cbuf.at(g1)
+                if cnt > 1
+                  sqbuf.set(g1, sqrt(sqbuf.at(g1) / Float(cnt - 1)))
+                elif cnt == 1
+                  sqbuf.set(g1, 0.0)
+                else
+                  sqbuf.set(g1, nan_val)
+                g1 += 1
+              DataFrame([
+                StrCol(key_col, ordered_keys),
+                IntCol("count", Array(cbuf.snapshot())),
+                FloatCol("sum", Array(sbuf.snapshot())),
+                FloatCol("mean", Array(mbuf.snapshot())),
+                FloatCol("std", Array(sqbuf.snapshot())),
+                FloatCol("min", Array(minbuf.snapshot())),
+                FloatCol("max", Array(maxbuf.snapshot()))
+              ], g_cnt)
+            with_floats(g_cnt, 0.0, run_max)
+          with_floats(g_cnt, 0.0, run_min)
+        with_floats(g_cnt, 0.0, run_sq)
+      with_floats(g_cnt, 0.0, run_mean)
+    with_floats(g_cnt, 0.0, run_sum)
+  Ok(with_ints(g_cnt, 0, run_cnt))
+
+corr_matrix(df: DataFrame) -> NDArray
+  nc = len(df.cols)
+  mut num_cols_rev: List[Array[Float]] = []
+  mut ci = 0
+  while ci < nc
+    c = df.cols[ci]
+    if df_col_is_numeric(c)
+      arr = match col_as_floats(c)
+        Ok(v)
+          v
+        Err(_)
+          array_filled(0, 0.0)
+      num_cols_rev = [arr] + num_cols_rev
+    ci += 1
+  num_cols = list_compact(list_reverse(num_cols_rev))
+  p = len(num_cols)
+  if p == 0
+    return zeros([0, 0])
+  nr = df.row_count
+  run_corr(buf: Buffer[Float]) -> Array[Float]
+    mut i = 0
+    while i < p
+      xi = num_cols[i]
+      mut j = i
+      while j < p
+        xj = num_cols[j]
+        mut cnt = 0
+        mut sum_x = 0.0
+        mut sum_y = 0.0
+        mut r = 0
+        while r < nr
+          vx = xi[r]
+          vy = xj[r]
+          if not df_is_nan(vx) and not df_is_nan(vy)
+            sum_x = sum_x + vx
+            sum_y = sum_y + vy
+            cnt += 1
+          r += 1
+        corr_v = if cnt < 2
+          0.0
+        else
+          mx = sum_x / Float(cnt)
+          my = sum_y / Float(cnt)
+          mut sxx = 0.0
+          mut syy = 0.0
+          mut sxy = 0.0
+          mut r2 = 0
+          while r2 < nr
+            vx = xi[r2]
+            vy = xj[r2]
+            if not df_is_nan(vx) and not df_is_nan(vy)
+              dx = vx - mx
+              dy = vy - my
+              sxx = sxx + dx * dx
+              syy = syy + dy * dy
+              sxy = sxy + dx * dy
+            r2 += 1
+          denom = sqrt(sxx * syy)
+          if denom == 0.0
+            0.0
+          else
+            raw = sxy / denom
+            if raw > 1.0 then 1.0 elif raw < -1.0 then -1.0 else raw
+        buf.set(i * p + j, corr_v)
+        buf.set(j * p + i, corr_v)
+        j += 1
+      i += 1
+    Array(buf.snapshot())
+  ndarray([p, p], with_floats(p * p, 0.0, run_corr))
+
+filter_float_between(df: DataFrame, col_name: String, low: Float, high: Float) -> Result[DataFrame, String]
+  vals = match df.get_floats(col_name)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  mut kept: List[Int] = []
+  mut i = 0
+  while i < df.row_count
+    v = vals[i]
+    if v >= low and v <= high
+      kept = [i] + kept
+    i += 1
+  Ok(df.take_rows(list_reverse(kept)))
+
+private
+// ============================================================================
+// Hash Joins: join_inner & join_left (O(N + M + output) bucketed hash index)
+// ============================================================================
+
+df_hash_str(s: String) -> Int
+  n = len(s)
+  mut h = 5381
+  mut i = 0
+  while i < n
+    h = (h * 131 + byte_at(s, i)) & 2147483647
+    i += 1
+  h
+
+df_hash_int(v: Int) -> Int
+  x = (v & 1073741823) ^ ((v >> 16) & 1073741823) ^ ((v >> 32) & 1073741823)
+  (x * 16777619 + 314159) & 2147483647
+
+df_next_pow2_min16(n: Int) -> Int
+  mut p = 16
+  target = n * 2
+  while p < target
+    p = p << 1
+  p
+
+df_unique_right_name(base: String, existing: List[String]) -> String
+  mut cand = base
+  mut done = false
+  while not done
+    mut clash = false
+    mut i = 0
+    while i < len(existing) and not clash
+      if existing[i] == cand
+        clash = true
+      i += 1
+    if clash
+      cand = cand + "_right"
+      ()
+    else
+      done = true
+      ()
+  cand
+
+df_col_take_nullable(c: Column, out_name: String, indices: List[Int], has_unmatched: Bool) -> Column
+  idxs = list_compact(indices)
+  m = len(idxs)
+  nan_val = df_nan()
+  match c
+    FloatCol(_, vals)
+      run_f(buf: Buffer[Float]) -> Array[Float]
+        mut i = 0
+        while i < m
+          ri = idxs[i]
+          buf.set(i, if ri >= 0 then vals[ri] else nan_val)
+          i += 1
+        Array(buf.snapshot())
+      FloatCol(out_name, with_floats(m, 0.0, run_f))
+    IntCol(_, vals)
+      if not has_unmatched
+        run_i(buf: Buffer[Int]) -> Array[Int]
+          mut i = 0
+          while i < m
+            buf.set(i, vals[idxs[i]])
+            i += 1
+          Array(buf.snapshot())
+        IntCol(out_name, with_ints(m, 0, run_i))
+      else
+        run_if(buf: Buffer[Float]) -> Array[Float]
+          mut i = 0
+          while i < m
+            ri = idxs[i]
+            buf.set(i, if ri >= 0 then Float(vals[ri]) else nan_val)
+            i += 1
+          Array(buf.snapshot())
+        FloatCol(out_name, with_floats(m, 0.0, run_if))
+    StrCol(_, vals)
+      compact_vals = list_compact(vals)
+      mut out: List[String] = []
+      mut i = 0
+      while i < m
+        ri = idxs[i]
+        out = [if ri >= 0 then compact_vals[ri] else ""] + out
+        i += 1
+      StrCol(out_name, list_compact(list_reverse(out)))
+
+df_hash_join(left: DataFrame, right: DataFrame, key_col: String, is_left: Bool) -> Result[DataFrame, String]
+  lk_idx = col_find_index(left.cols, key_col)
+  if lk_idx < 0
+    return Err("join: unknown key column '" + key_col + "' in left DataFrame")
+  rk_idx = col_find_index(right.cols, key_col)
+  if rk_idx < 0
+    return Err("join: unknown key column '" + key_col + "' in right DataFrame")
+
+  lc = left.cols[lk_idx]
+  rc = right.cols[rk_idx]
+  nl = left.row_count
+  nr = right.row_count
+  nbuckets = df_next_pow2_min16(nr)
+  mask = nbuckets - 1
+
+  // Build hash index on right key column and probe with left key column
+  pairs_res = match lc
+    StrCol(_, lvals_raw)
+      match rc
+        StrCol(_, rvals_raw)
+          lvals = list_compact(lvals_raw)
+          rvals = list_compact(rvals_raw)
+          run_h(heads: Buffer[Int]) -> Result[(List[Int], List[Int], Bool), String]
+            run_n(nexts: Buffer[Int]) -> Result[(List[Int], List[Int], Bool), String]
+              // Insert right rows in reverse order so bucket chains visit ascending order
+              mut r = nr - 1
+              while r >= 0
+                b = df_hash_str(rvals[r]) & mask
+                nexts.set(r, heads.at(b))
+                heads.set(b, r)
+                r -= 1
+              mut l_out: List[Int] = []
+              mut r_out: List[Int] = []
+              mut any_unmatched = false
+              mut l = 0
+              while l < nl
+                lk = lvals[l]
+                b = df_hash_str(lk) & mask
+                mut cur = heads.at(b)
+                mut matched = false
+                while cur >= 0
+                  if rvals[cur] == lk
+                    l_out = [l] + l_out
+                    r_out = [cur] + r_out
+                    matched = true
+                    ()
+                  cur = nexts.at(cur)
+                if is_left and not matched
+                  l_out = [l] + l_out
+                  r_out = [-1] + r_out
+                  any_unmatched = true
+                  ()
+                l += 1
+              Ok((list_compact(list_reverse(l_out)), list_compact(list_reverse(r_out)), any_unmatched))
+            with_ints(nr, -1, run_n)
+          with_ints(nbuckets, -1, run_h)
+        IntCol(_, _)
+          Err("join: key column '" + key_col + "' type mismatch (StrCol vs IntCol)")
+        FloatCol(_, _)
+          Err("join: key column '" + key_col + "' type mismatch (StrCol vs FloatCol)")
+    IntCol(_, lvals)
+      match rc
+        IntCol(_, rvals)
+          run_h(heads: Buffer[Int]) -> Result[(List[Int], List[Int], Bool), String]
+            run_n(nexts: Buffer[Int]) -> Result[(List[Int], List[Int], Bool), String]
+              mut r = nr - 1
+              while r >= 0
+                b = df_hash_int(rvals[r]) & mask
+                nexts.set(r, heads.at(b))
+                heads.set(b, r)
+                r -= 1
+              mut l_out: List[Int] = []
+              mut r_out: List[Int] = []
+              mut any_unmatched = false
+              mut l = 0
+              while l < nl
+                lk = lvals[l]
+                b = df_hash_int(lk) & mask
+                mut cur = heads.at(b)
+                mut matched = false
+                while cur >= 0
+                  if rvals[cur] == lk
+                    l_out = [l] + l_out
+                    r_out = [cur] + r_out
+                    matched = true
+                    ()
+                  cur = nexts.at(cur)
+                if is_left and not matched
+                  l_out = [l] + l_out
+                  r_out = [-1] + r_out
+                  any_unmatched = true
+                  ()
+                l += 1
+              Ok((list_compact(list_reverse(l_out)), list_compact(list_reverse(r_out)), any_unmatched))
+            with_ints(nr, -1, run_n)
+          with_ints(nbuckets, -1, run_h)
+        StrCol(_, _)
+          Err("join: key column '" + key_col + "' type mismatch (IntCol vs StrCol)")
+        FloatCol(_, _)
+          Err("join: key column '" + key_col + "' type mismatch (IntCol vs FloatCol)")
+    FloatCol(_, _)
+      Err("join: key column '" + key_col + "' must be StrCol or IntCol, not FloatCol")
+
+  pairs = match pairs_res
+    Ok(p)
+      p
+    Err(e)
+      return Err(e)
+
+  l_idxs = pairs.0
+  r_idxs = pairs.1
+  any_unmatched = pairs.2
+  out_nrows = len(l_idxs)
+
+  mut out_cols: List[Column] = []
+  mut used_names: List[String] = []
+  n_lc = len(left.cols)
+  mut ci = 0
+  while ci < n_lc
+    c = left.cols[ci]
+    out_cols = [col_take_indices(c, l_idxs)] + out_cols
+    used_names = list_compact(used_names + [col_name(c)])
+    ci += 1
+
+  n_rc = len(right.cols)
+  mut rci = 0
+  while rci < n_rc
+    if rci != rk_idx
+      c = right.cols[rci]
+      nm = df_unique_right_name(col_name(c), used_names)
+      out_cols = [df_col_take_nullable(c, nm, r_idxs, any_unmatched)] + out_cols
+      used_names = list_compact(used_names + [nm])
+      ()
+    rci += 1
+
+  Ok(DataFrame(list_compact(list_reverse(out_cols)), out_nrows))
+
+public
+join_inner(left: DataFrame, right: DataFrame, key_col: String) -> Result[DataFrame, String]
+  df_hash_join(left, right, key_col, false)
+
+join_left(left: DataFrame, right: DataFrame, key_col: String) -> Result[DataFrame, String]
+  df_hash_join(left, right, key_col, true)
+
+// ============================================================================
+// JSON Records I/O (via library/data/json.th)
+// ============================================================================
+
+to_json_records(df: DataFrame) -> String
+  nr = df.row_count
+  nc = len(df.cols)
+  names = df.col_names()
+  mut row_objs: List[JsonValue] = []
+  mut r = 0
+  while r < nr
+    mut fields: List[JsonField] = []
+    mut c = 0
+    while c < nc
+      nm = names[c]
+      jv = match df.cols[c]
+        FloatCol(_, vals)
+          v = vals[r]
+          if not df_is_finite(v)
+            JsonNull()
+          else
+            match json_from_float(v)
+              Ok(num_v)
+                num_v
+              Err(_)
+                JsonNull()
+        IntCol(_, vals)
+          json_from_int(vals[r])
+        StrCol(_, vals)
+          JsonString(vals[r])
+      fields = [JsonField(nm, jv)] + fields
+      c += 1
+    row_objs = [JsonObject(list_compact(list_reverse(fields)))] + row_objs
+    r += 1
+  match json_stringify(JsonArray(list_compact(list_reverse(row_objs))))
+    Ok(text)
+      text
+    Err(err)
+      abort("to_json_records failed: " + err.message)
+
+from_json_records(text: String) -> Result[DataFrame, String]
+  root = match json_parse(text)
+    Ok(v)
+      v
+    Err(err)
+      return Err("from_json_records: " + err.message)
+  items = match root
+    JsonArray(arr)
+      list_compact(arr)
+    JsonNull()
+      return Err("from_json_records: expected top-level JSON array")
+    JsonBool(_)
+      return Err("from_json_records: expected top-level JSON array")
+    JsonNumber(_)
+      return Err("from_json_records: expected top-level JSON array")
+    JsonString(_)
+      return Err("from_json_records: expected top-level JSON array")
+    JsonObject(_)
+      return Err("from_json_records: expected top-level JSON array")
+
+  nr = len(items)
+  if nr == 0
+    return Ok(DataFrame([], 0))
+
+  // Validate all elements are objects and collect union of keys in first-seen order
+  mut seen_keys: OrderedMap[String, Int] = ordered_map(df_str_less)
+  mut col_names_rev: List[String] = []
+  mut r0 = 0
+  while r0 < nr
+    match items[r0]
+      JsonObject(fields)
+        f_comp = list_compact(fields)
+        nf = len(f_comp)
+        mut fi = 0
+        while fi < nf
+          k = f_comp[fi].key
+          if not seen_keys.contains(k)
+            seen_keys = seen_keys.add(k, 1)
+            col_names_rev = [k] + col_names_rev
+            ()
+          fi += 1
+        ()
+      JsonNull()
+        return Err("from_json_records: row " + number_text(r0) + " is not a JSON object")
+      JsonBool(_)
+        return Err("from_json_records: row " + number_text(r0) + " is not a JSON object")
+      JsonNumber(_)
+        return Err("from_json_records: row " + number_text(r0) + " is not a JSON object")
+      JsonString(_)
+        return Err("from_json_records: row " + number_text(r0) + " is not a JSON object")
+      JsonArray(_)
+        return Err("from_json_records: row " + number_text(r0) + " is not a JSON object")
+    r0 += 1
+
+  col_names = list_compact(list_reverse(col_names_rev))
+  nc = len(col_names)
+  nan_val = df_nan()
+  mut cols: List[Column] = []
+  mut ci = 0
+  while ci < nc
+    cname = col_names[ci]
+    mut all_int = true
+    mut all_num = true
+    mut has_num = false
+    mut has_null = false
+    mut r = 0
+    while r < nr
+      match json_get(items[r], cname)
+        None()
+          has_null = true
+          all_int = false
+          ()
+        Some(val)
+          match val
+            JsonNull()
+              has_null = true
+              all_int = false
+              ()
+            JsonNumber(lex)
+              has_num = true
+              if all_int and not df_is_valid_int_text(lex)
+                all_int = false
+              ()
+            JsonString(_)
+              all_int = false
+              all_num = false
+              ()
+            JsonBool(_)
+              all_int = false
+              all_num = false
+              ()
+            JsonArray(_)
+              return Err("from_json_records: nested JSON array unsupported in column '" + cname + "'")
+            JsonObject(_)
+              return Err("from_json_records: nested JSON object unsupported in column '" + cname + "'")
+          ()
+      r += 1
+
+    col = if all_int and has_num and not has_null
+      build_i(buf: Buffer[Int]) -> Array[Int]
+        mut k = 0
+        while k < nr
+          v = match json_get(items[k], cname)
+            Some(jv)
+              match jv
+                JsonNumber(lex)
+                  parse_number(lex)
+                JsonNull()
+                  0
+                JsonBool(_)
+                  0
+                JsonString(_)
+                  0
+                JsonArray(_)
+                  0
+                JsonObject(_)
+                  0
+            None()
+              0
+          buf.set(k, v)
+          k += 1
+        Array(buf.snapshot())
+      IntCol(cname, with_ints(nr, 0, build_i))
+    elif all_num and has_num
+      build_f(buf: Buffer[Float]) -> Array[Float]
+        mut k = 0
+        while k < nr
+          v = match json_get(items[k], cname)
+            Some(jv)
+              match jv
+                JsonNumber(lex)
+                  parse_float(lex)
+                JsonNull()
+                  nan_val
+                JsonBool(_)
+                  nan_val
+                JsonString(_)
+                  nan_val
+                JsonArray(_)
+                  nan_val
+                JsonObject(_)
+                  nan_val
+            None()
+              nan_val
+          buf.set(k, v)
+          k += 1
+        Array(buf.snapshot())
+      FloatCol(cname, with_floats(nr, 0.0, build_f))
+    else
+      mut strs: List[String] = []
+      mut k = 0
+      while k < nr
+        s = match json_get(items[k], cname)
+          Some(jv)
+            match jv
+              JsonString(txt)
+                txt
+              JsonNumber(lex)
+                lex
+              JsonBool(b)
+                if b then "true" else "false"
+              JsonNull()
+                ""
+              JsonArray(_)
+                ""
+              JsonObject(_)
+                ""
+          None()
+            ""
+        strs = [s] + strs
+        k += 1
+      StrCol(cname, list_compact(list_reverse(strs)))
+    cols = [col] + cols
+    ci += 1
+  dataframe(list_reverse(cols))

@@ -1,0 +1,32 @@
+// Explicit Apple Silicon Metal GPU compute sample in Thea Language v2.
+// Demonstrates explicit `import metal`, runtime availability gating,
+// embedded MSL with threadgroup SRAM + `mem_flags::mem_threadgroup`,
+// and zero-alloc fixed-arity dispatch (`metal.launch_1d_2buf_1i`).
+import metal
+from option import Result, Ok, Err
+
+private
+MSL_SCALE = "#include <metal_stdlib>\nusing namespace metal;\nstruct TheaMetalParams { long ints[32]; float floats[32]; ulong int_count; ulong float_count; ulong buf_lens[16]; };\nkernel void scale_tile(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]], constant TheaMetalParams& p [[buffer(16)]], uint gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  threadgroup float smem[256];\n  long n = p.ints[0];\n  smem[tid] = ((long)gid < n) ? src[gid] : 0.0f;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if ((long)gid < n) { dst[gid] = smem[tid] * 2.0f + 1.0f; }\n}\n"
+
+public
+run_metal_scale(values: Array[Float]) -> Result[Array[Float], String]
+  if not metal.available()
+    return Err("Metal backend unavailable on this host")
+  dev = metal.open()?
+  src = metal.f32_from_array(dev, values)?
+  dst = metal.f32_zeros(dev, len(values))?
+  kern = metal.compile_kernel(dev, "scale_tile", MSL_SCALE)?
+  launch_res = metal.launch_1d_2buf_1i(dev, kern, len(values), src.raw(), dst.raw(), len(values))
+  out_res = match launch_res
+    Ok(_) => metal.to_f32_array(dst)
+    Err(msg) => Err(msg)
+  metal.free_kernel(kern)
+  dst.free()
+  src.free()
+  metal.close(dev)
+  out_res
+
+if metal.available()
+  print(f"Metal device: {metal.device_name()}")
+else
+  print("Metal unavailable")

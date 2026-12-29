@@ -1,0 +1,546 @@
+// Pure-Thea NVIDIA CUDA 2D Tensor & Autograd Micro-Library (`import cuda_tensor`).
+// Built explicitly on top of `import cuda` (cuBLAS SGEMM + live NVRTC native SM kernels).
+// Mirrors `library/metal/metal_tensor.th` with an identical PyTorch-like ergonomic API.
+import cuda
+from option import Result, Ok, Err
+
+private
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else 1 + (a - 1) / b
+
+valid_shape(rows: Int, cols: Int) -> Bool
+  rows > 0 and cols > 0 and rows <= (9223372036854775807 / 4) / cols
+
+is_finite_f(x: Float) -> Bool
+  x == x and (x - x) == 0.0
+
+finish_alloc(t: Tensor, res: Result[Unit, String]) -> Result[Tensor, String]
+  match res
+    Ok(_)
+      Ok(t)
+    Err(e)
+      t.free()
+      Err(e)
+
+// --- GPU Kernels (compiled once per Device via NVRTC & cached inside cuda_bridge.c) ---
+
+CU_RANDN = "extern \"C\" __global__ void thea_t_randn(float *out, long long n, long long seed, double std_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i >= n) return;\n  unsigned long long s1 = (unsigned long long)i * 6364136223846793005ULL + (unsigned long long)seed * 1442695040888963407ULL + 1ULL;\n  s1 ^= s1 >> 30; s1 *= 0xbf58476d1ce4e5b9ULL; s1 ^= s1 >> 27; s1 *= 0x94d049bb133111ebULL; s1 ^= s1 >> 31;\n  unsigned long long s2 = s1 * 6364136223846793005ULL + 1442695040888963407ULL;\n  s2 ^= s2 >> 30; s2 *= 0xbf58476d1ce4e5b9ULL; s2 ^= s2 >> 27; s2 *= 0x94d049bb133111ebULL; s2 ^= s2 >> 31;\n  float u1 = ((float)((s1 >> 40) & 0xFFFFFFu) + 1.0f) * (1.0f / 16777217.0f);\n  float u2 = ((float)((s2 >> 40) & 0xFFFFFFu) + 0.5f) * (1.0f / 16777216.0f);\n  float r = sqrtf(-2.0f * logf(u1));\n  out[i] = r * cosf(6.283185307179586f * u2) * (float)std_d;\n}\n"
+
+CU_FILL = "extern \"C\" __global__ void thea_t_fill(float *out, long long n, double val_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) out[i] = (float)val_d;\n}\n"
+
+// 32x32 shared-memory tiled A^T @ B: A is [K, M], B is [K, N], C is [M, N]
+CU_MATMUL_AT_B = "extern \"C\" __global__ void thea_t_mm_at_b(const float *A, const float *B, float *C, long long M, long long N, long long K) {\n  __shared__ float As[32][33];\n  __shared__ float Bs[32][33];\n  long long row = (long long)blockIdx.y * 32 + threadIdx.y;\n  long long col = (long long)blockIdx.x * 32 + threadIdx.x;\n  float acc = 0.0f;\n  long long tiles = (K + 31) / 32;\n  for (long long t = 0; t < tiles; ++t) {\n    long long ak = t * 32 + threadIdx.x;\n    long long bk = t * 32 + threadIdx.y;\n    As[threadIdx.y][threadIdx.x] = (row < M && ak < K) ? A[ak * M + row] : 0.0f;\n    Bs[threadIdx.y][threadIdx.x] = (bk < K && col < N) ? B[bk * N + col] : 0.0f;\n    __syncthreads();\n    #pragma unroll\n    for (int i = 0; i < 32; ++i) acc = fmaf(As[threadIdx.y][i], Bs[i][threadIdx.x], acc);\n    __syncthreads();\n  }\n  if (row < M && col < N) C[row * N + col] = acc;\n}\n"
+
+// 32x32 shared-memory tiled A @ B^T: A is [M, K], B is [N, K], C is [M, N]
+CU_MATMUL_A_BT = "extern \"C\" __global__ void thea_t_mm_a_bt(const float *A, const float *B, float *C, long long M, long long N, long long K) {\n  __shared__ float As[32][33];\n  __shared__ float Bs[32][33];\n  long long row = (long long)blockIdx.y * 32 + threadIdx.y;\n  long long col = (long long)blockIdx.x * 32 + threadIdx.x;\n  float acc = 0.0f;\n  long long tiles = (K + 31) / 32;\n  for (long long t = 0; t < tiles; ++t) {\n    long long ak = t * 32 + threadIdx.x;\n    long long bk = t * 32 + threadIdx.y;\n    As[threadIdx.y][threadIdx.x] = (row < M && ak < K) ? A[row * K + ak] : 0.0f;\n    Bs[threadIdx.y][threadIdx.x] = (bk < K && col < N) ? B[col * K + bk] : 0.0f;\n    __syncthreads();\n    #pragma unroll\n    for (int i = 0; i < 32; ++i) acc = fmaf(As[threadIdx.y][i], Bs[i][threadIdx.x], acc);\n    __syncthreads();\n  }\n  if (row < M && col < N) C[row * N + col] = acc;\n}\n"
+
+CU_TRANSPOSE = "extern \"C\" __global__ void thea_t_transpose(const float *X, float *Y, long long R, long long C) {\n  __shared__ float tile[32][33];\n  long long x = (long long)blockIdx.x * 32 + threadIdx.x;\n  long long y = (long long)blockIdx.y * 32 + threadIdx.y;\n  if (x < C && y < R) tile[threadIdx.y][threadIdx.x] = X[y * C + x];\n  __syncthreads();\n  long long ox = (long long)blockIdx.y * 32 + threadIdx.x;\n  long long oy = (long long)blockIdx.x * 32 + threadIdx.y;\n  if (ox < R && oy < C) Y[oy * R + ox] = tile[threadIdx.x][threadIdx.y];\n}\n"
+
+CU_ADD_BIAS = "extern \"C\" __global__ void thea_t_add_bias(const float *x, const float *b, float *out, long long rows, long long cols) {\n  long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  long long total = rows * cols;\n  if (idx < total) out[idx] = x[idx] + b[idx % cols];\n}\n"
+
+CU_BIAS_GRAD = "extern \"C\" __global__ void thea_t_bias_grad(const float *dy, float *db, long long rows, long long cols) {\n  long long col = blockIdx.x;\n  if (col >= cols) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  float acc = 0.0f;\n  for (long long r = tid; r < rows; r += blockDim.x) acc += dy[r * cols + col];\n  smem[tid] = acc;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  if (tid == 0) db[col] = smem[0];\n}\n"
+
+CU_RELU = "extern \"C\" __global__ void thea_t_relu(const float *x, float *out, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) { float v = x[i]; out[i] = v > 0.0f ? v : 0.0f; }\n}\n"
+
+CU_RELU_BWD = "extern \"C\" __global__ void thea_t_relu_bwd(const float *x, const float *dy, float *dx, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) dx[i] = x[i] > 0.0f ? dy[i] : 0.0f;\n}\n"
+
+CU_GELU = "extern \"C\" __global__ void thea_t_gelu(const float *x, float *out, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float v = x[i];\n    float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);\n    out[i] = 0.5f * v * (1.0f + tanhf(fminf(12.0f, fmaxf(-12.0f, u))));\n  }\n}\n"
+
+CU_GELU_BWD = "extern \"C\" __global__ void thea_t_gelu_bwd(const float *x, const float *dy, float *dx, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float v = x[i];\n    float v2 = v * v;\n    float u = 0.7978845608028654f * (v + 0.044715f * v2 * v);\n    float t = tanhf(fminf(12.0f, fmaxf(-12.0f, u)));\n    float sech2 = 1.0f - t * t;\n    float du = 0.7978845608028654f * (1.0f + 0.134145f * v2);\n    float dgelu = 0.5f * (1.0f + t) + 0.5f * v * sech2 * du;\n    dx[i] = dy[i] * dgelu;\n  }\n}\n"
+
+CU_MSE_FWD = "extern \"C\" __global__ void thea_t_mse_fwd(const float *pred, const float *target, float *sq, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) { float d = pred[i] - target[i]; sq[i] = d * d; }\n}\n"
+
+CU_MSE_BWD = "extern \"C\" __global__ void thea_t_mse_bwd(const float *pred, const float *target, float *dpred, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) dpred[i] = (2.0f / (float)n) * (pred[i] - target[i]);\n}\n"
+
+// Fused numerically stable Softmax Cross-Entropy Forward + Backward (1 block per sample row)
+CU_SCE_FWD_BWD = "extern \"C\" __global__ void thea_t_sce_fb(const float *logits, const unsigned int *targets, float *dlogits, float *losses, long long B, long long C, long long write_grad) {\n  long long row = blockIdx.x;\n  if (row >= B) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  const float *xr = logits + row * C;\n  float *dr = dlogits + row * C;\n  float lmax = -3.402823466e+38f;\n  for (long long j = tid; j < C; j += blockDim.x) { float v = xr[j]; if (v > lmax) lmax = v; }\n  smem[tid] = lmax;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s && smem[tid + s] > smem[tid]) smem[tid] = smem[tid + s];\n    __syncthreads();\n  }\n  float rmax = smem[0];\n  __syncthreads();\n  float lsum = 0.0f;\n  for (long long j = tid; j < C; j += blockDim.x) lsum += expf(xr[j] - rmax);\n  smem[tid] = lsum;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float sum_exp = smem[0];\n  float log_sum = logf(sum_exp);\n  unsigned int y = targets[row];\n  if (tid == 0) losses[row] = (y < (unsigned int)C) ? -(xr[y] - rmax - log_sum) : 0.0f;\n  if (write_grad != 0) {\n    float inv_sum = 1.0f / sum_exp;\n    float inv_B = 1.0f / (float)B;\n    for (long long j = tid; j < C; j += blockDim.x) {\n      float p = expf(xr[j] - rmax) * inv_sum;\n      float g = p - ((unsigned int)j == y ? 1.0f : 0.0f);\n      dr[j] = g * inv_B;\n    }\n  }\n}\n"
+
+CU_ACCURACY = "extern \"C\" __global__ void thea_t_acc(const float *logits, const unsigned int *targets, float *correct, long long B, long long C) {\n  long long row = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (row >= B) return;\n  const float *xr = logits + row * C;\n  long long best = 0;\n  float best_v = xr[0];\n  for (long long j = 1; j < C; ++j) {\n    float v = xr[j];\n    if (v > best_v) { best_v = v; best = j; }\n  }\n  correct[row] = ((unsigned int)best == targets[row]) ? 1.0f : 0.0f;\n}\n"
+
+CU_SGD = "extern \"C\" __global__ void thea_t_sgd(float *param, const float *grad, long long n, double lr_d, double wd_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float g = grad[i] + (float)wd_d * param[i];\n    param[i] -= (float)lr_d * g;\n  }\n}\n"
+
+CU_ADAM = "extern \"C\" __global__ void thea_t_adam(float *param, const float *grad, float *m, float *v, long long n, double lr_d, double b1_d, double b2_d, double eps_d, double wd_d, double bc1_d, double bc2_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float p = param[i];\n    float g = grad[i] + (float)wd_d * p;\n    float b1 = (float)b1_d;\n    float b2 = (float)b2_d;\n    float mi = b1 * m[i] + (1.0f - b1) * g;\n    float vi = b2 * v[i] + (1.0f - b2) * g * g;\n    m[i] = mi;\n    v[i] = vi;\n    float mhat = mi / (float)bc1_d;\n    float vhat = vi / (float)bc2_d;\n    param[i] = p - (float)lr_d * mhat / (sqrtf(vhat) + (float)eps_d);\n  }\n}\n"
+
+public
+
+opaque class Tensor
+  dev: cuda.Device
+  buf: cuda.GpuF32
+  n_rows: Int
+  n_cols: Int
+
+  rows(self) -> Int = self.n_rows
+  cols(self) -> Int = self.n_cols
+  numel(self) -> Int = self.n_rows * self.n_cols
+  gpu_buf(self) -> cuda.GpuF32 = self.buf
+
+  to_list(self) -> Result[List[Float], String]
+    self.buf.to_list()
+
+  to_array(self) -> Result[Array[Float], String]
+    self.buf.to_array()
+
+  clone(self) -> Result[Tensor, String]
+    dst = zeros(self.dev, self.n_rows, self.n_cols)?
+    finish_alloc(dst, self.buf.copy_to(dst.buf))
+
+  zero_(self) -> Result[Unit, String]
+    cuda.zero_buffer(self.dev, self.buf.raw())
+
+  free(self) -> Unit
+    self.buf.free()
+
+opaque class Labels
+  dev: cuda.Device
+  buf: cuda.GpuU32
+  count: Int
+  max_label: Int
+
+  length(self) -> Int = self.count
+  free(self) -> Unit = self.buf.free()
+
+opaque class AdamState
+  dev: cuda.Device
+  m: cuda.GpuF32
+  v: cuda.GpuF32
+  step_cell: U64
+
+  step_count(self) -> Int
+    if self.step_cell == U64(0) then 0 else c_load_i64(self.step_cell, 0)
+
+  free(self) -> Unit
+    self.m.free()
+    self.v.free()
+    if self.step_cell != U64(0)
+      c_free(self.step_cell)
+    unit
+
+class LinearLayer
+  w: Tensor
+  b: Tensor
+  dw: Tensor
+  db: Tensor
+  opt_w: AdamState
+  opt_b: AdamState
+
+  free(self) -> Unit
+    self.w.free()
+    self.b.free()
+    self.dw.free()
+    self.db.free()
+    self.opt_w.free()
+    self.opt_b.free()
+
+// --- Tensor & Label Creation ---
+
+zeros(dev: cuda.Device, rows: Int, cols: Int) -> Result[Tensor, String]
+  if not valid_shape(rows, cols)
+    return Err("cuda_tensor.zeros requires positive dimensions within the f32 buffer size limit")
+  b = cuda.f32_zeros(dev, rows * cols)?
+  Ok(Tensor(dev, b, rows, cols))
+
+ones(dev: cuda.Device, rows: Int, cols: Int) -> Result[Tensor, String]
+  t = zeros(dev, rows, cols)?
+  k = match cuda.compile_cuda_c(dev, "thea_t_fill", CU_FILL)
+    Ok(kk)
+      kk
+    Err(e)
+      t.free()
+      return Err(e)
+  n = rows * cols
+  finish_alloc(t, cuda.launch_1d(dev, k, n, [t.buf.raw()], [n], [1.0]))
+
+from_list(dev: cuda.Device, rows: Int, cols: Int, data: List[Float]) -> Result[Tensor, String]
+  if not valid_shape(rows, cols) or len(data) != rows * cols
+    return Err("cuda_tensor.from_list shape mismatch")
+  b = cuda.f32_from_list(dev, data)?
+  Ok(Tensor(dev, b, rows, cols))
+
+from_array(dev: cuda.Device, rows: Int, cols: Int, data: Array[Float]) -> Result[Tensor, String]
+  if not valid_shape(rows, cols) or len(data) != rows * cols
+    return Err("cuda_tensor.from_array shape mismatch")
+  b = cuda.f32_from_array(dev, data)?
+  Ok(Tensor(dev, b, rows, cols))
+
+randn_seeded(dev: cuda.Device, rows: Int, cols: Int, seed: Int, std: Float = 1.0) -> Result[Tensor, String]
+  if not is_finite_f(std) or std < 0.0
+    return Err("cuda_tensor.randn_seeded requires finite std >= 0")
+  t = zeros(dev, rows, cols)?
+  k = match cuda.compile_cuda_c(dev, "thea_t_randn", CU_RANDN)
+    Ok(kk)
+      kk
+    Err(e)
+      t.free()
+      return Err(e)
+  n = rows * cols
+  finish_alloc(t, cuda.launch_1d(dev, k, n, [t.buf.raw()], [n, seed], [std]))
+
+labels_from_list(dev: cuda.Device, targets: List[Int]) -> Result[Labels, String]
+  if len(targets) <= 0
+    return Err("cuda_tensor.labels_from_list requires non-empty targets")
+  mut largest = 0
+  for target in targets
+    if target < 0 or target > 4294967295
+      return Err("cuda_tensor class index outside u32 range")
+    if target > largest
+      largest = target
+  b = cuda.u32_from_list(dev, targets)?
+  Ok(Labels(dev, b, len(targets), largest))
+
+adam_state(dev: cuda.Device, param: Tensor) -> Result[AdamState, String]
+  n = param.numel()
+  m = cuda.f32_zeros(dev, n)?
+  v = match cuda.f32_zeros(dev, n)
+    Ok(vv)
+      vv
+    Err(e)
+      m.free()
+      return Err(e)
+  cell = c_alloc_zero(8)
+  if cell == U64(0)
+    m.free()
+    v.free()
+    return Err("cuda_tensor.adam_state host OOM")
+  Ok(AdamState(dev, m, v, cell))
+
+linear_layer(dev: cuda.Device, in_dim: Int, out_dim: Int, seed: Int) -> Result[LinearLayer, String]
+  if not valid_shape(in_dim, out_dim)
+    return Err("cuda_tensor.linear_layer requires positive dimensions within safe buffer limits")
+  // He / Kaiming scale sqrt(2 / in_dim) works great for both ReLU and GELU MLPs
+  scale = sqrt(2.0 / Float(in_dim))
+  w = randn_seeded(dev, in_dim, out_dim, seed, scale)?
+  b = match zeros(dev, 1, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      return Err(e)
+  dw = match zeros(dev, in_dim, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      b.free()
+      return Err(e)
+  db = match zeros(dev, 1, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      return Err(e)
+  ow = match adam_state(dev, w)
+    Ok(st)
+      st
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      db.free()
+      return Err(e)
+  ob = match adam_state(dev, b)
+    Ok(st)
+      st
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      db.free()
+      ow.free()
+      return Err(e)
+  Ok(LinearLayer(w, b, dw, db, ow, ob))
+
+sync(dev: cuda.Device) -> Result[Unit, String]
+  cuda.sync(dev)
+
+// --- Forward & Backward Matrix Ops ---
+
+matmul_into(dev: cuda.Device, a: Tensor, b: Tensor, out: Tensor) -> Result[Unit, String]
+  if a.n_cols != b.n_rows or out.n_rows != a.n_rows or out.n_cols != b.n_cols
+    return Err("cuda_tensor.matmul shape mismatch")
+  cuda.gemm(dev, a.buf, b.buf, out.buf, a.n_rows, b.n_cols, a.n_cols, 1.0, 0.0)
+
+matmul(dev: cuda.Device, a: Tensor, b: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, a.n_rows, b.n_cols)?
+  finish_alloc(out, matmul_into(dev, a, b, out))
+
+// out[M, N] = A[K, M]^T @ B[K, N]
+matmul_at_b_into(dev: cuda.Device, a: Tensor, b: Tensor, out: Tensor) -> Result[Unit, String]
+  if a.n_rows != b.n_rows or out.n_rows != a.n_cols or out.n_cols != b.n_cols
+    return Err("cuda_tensor.matmul_at_b shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_mm_at_b", CU_MATMUL_AT_B)?
+  m = a.n_cols
+  n = b.n_cols
+  kk = a.n_rows
+  cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(ceil_div(n, 32), ceil_div(m, 32), 1), cuda.Dim3(32, 32, 1), [a.buf.raw(), b.buf.raw(), out.buf.raw()], [m, n, kk], [], 0)
+
+matmul_at_b(dev: cuda.Device, a: Tensor, b: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, a.n_cols, b.n_cols)?
+  finish_alloc(out, matmul_at_b_into(dev, a, b, out))
+
+// out[M, N] = A[M, K] @ B[N, K]^T
+matmul_a_bt_into(dev: cuda.Device, a: Tensor, b: Tensor, out: Tensor) -> Result[Unit, String]
+  if a.n_cols != b.n_cols or out.n_rows != a.n_rows or out.n_cols != b.n_rows
+    return Err("cuda_tensor.matmul_a_bt shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_mm_a_bt", CU_MATMUL_A_BT)?
+  m = a.n_rows
+  n = b.n_rows
+  kk = a.n_cols
+  cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(ceil_div(n, 32), ceil_div(m, 32), 1), cuda.Dim3(32, 32, 1), [a.buf.raw(), b.buf.raw(), out.buf.raw()], [m, n, kk], [], 0)
+
+matmul_a_bt(dev: cuda.Device, a: Tensor, b: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, a.n_rows, b.n_rows)?
+  finish_alloc(out, matmul_a_bt_into(dev, a, b, out))
+
+transpose_into(dev: cuda.Device, x: Tensor, out: Tensor) -> Result[Unit, String]
+  if out.n_rows != x.n_cols or out.n_cols != x.n_rows
+    return Err("cuda_tensor.transpose shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_transpose", CU_TRANSPOSE)?
+  cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(ceil_div(x.n_cols, 32), ceil_div(x.n_rows, 32), 1), cuda.Dim3(32, 32, 1), [x.buf.raw(), out.buf.raw()], [x.n_rows, x.n_cols], [], 0)
+
+transpose(dev: cuda.Device, x: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_cols, x.n_rows)?
+  finish_alloc(out, transpose_into(dev, x, out))
+
+// --- Bias Add & Bias Grad ---
+
+add_bias_into(dev: cuda.Device, x: Tensor, bias: Tensor, out: Tensor) -> Result[Unit, String]
+  if bias.numel() != x.n_cols or out.n_rows != x.n_rows or out.n_cols != x.n_cols
+    return Err("cuda_tensor.add_bias shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_add_bias", CU_ADD_BIAS)?
+  cuda.launch_1d(dev, k, x.numel(), [x.buf.raw(), bias.buf.raw(), out.buf.raw()], [x.n_rows, x.n_cols])
+
+add_bias(dev: cuda.Device, x: Tensor, bias: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(out, add_bias_into(dev, x, bias, out))
+
+bias_grad_into(dev: cuda.Device, dy: Tensor, db: Tensor) -> Result[Unit, String]
+  if db.numel() != dy.n_cols
+    return Err("cuda_tensor.bias_grad shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_bias_grad", CU_BIAS_GRAD)?
+  cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(dy.n_cols, 1, 1), cuda.Dim3(256, 1, 1), [dy.buf.raw(), db.buf.raw()], [dy.n_rows, dy.n_cols], [], 0)
+
+bias_grad(dev: cuda.Device, dy: Tensor) -> Result[Tensor, String]
+  db = zeros(dev, 1, dy.n_cols)?
+  finish_alloc(db, bias_grad_into(dev, dy, db))
+
+// --- Linear Layer Helpers ---
+
+linear_forward_into(dev: cuda.Device, layer: LinearLayer, x: Tensor, out: Tensor) -> Result[Unit, String]
+  matmul_into(dev, x, layer.w, out)?
+  add_bias_into(dev, out, layer.b, out)
+
+linear_backward_into(dev: cuda.Device, layer: LinearLayer, x: Tensor, dy: Tensor, dx: Tensor) -> Result[Unit, String]
+  matmul_at_b_into(dev, x, dy, layer.dw)?
+  bias_grad_into(dev, dy, layer.db)?
+  matmul_a_bt_into(dev, dy, layer.w, dx)
+
+linear_backward_params_into(dev: cuda.Device, layer: LinearLayer, x: Tensor, dy: Tensor) -> Result[Unit, String]
+  matmul_at_b_into(dev, x, dy, layer.dw)?
+  bias_grad_into(dev, dy, layer.db)
+
+// --- ReLU & GELU Forward + Backward ---
+
+relu_into(dev: cuda.Device, x: Tensor, out: Tensor) -> Result[Unit, String]
+  if out.numel() != x.numel()
+    return Err("cuda_tensor.relu shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_relu", CU_RELU)?
+  cuda.launch_1d(dev, k, x.numel(), [x.buf.raw(), out.buf.raw()], [x.numel()])
+
+relu(dev: cuda.Device, x: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(out, relu_into(dev, x, out))
+
+relu_backward_into(dev: cuda.Device, x: Tensor, dy: Tensor, dx: Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if dy.numel() != n or dx.numel() != n
+    return Err("cuda_tensor.relu_backward shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_relu_bwd", CU_RELU_BWD)?
+  cuda.launch_1d(dev, k, n, [x.buf.raw(), dy.buf.raw(), dx.buf.raw()], [n])
+
+relu_backward(dev: cuda.Device, x: Tensor, dy: Tensor) -> Result[Tensor, String]
+  dx = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(dx, relu_backward_into(dev, x, dy, dx))
+
+gelu_into(dev: cuda.Device, x: Tensor, out: Tensor) -> Result[Unit, String]
+  if out.numel() != x.numel()
+    return Err("cuda_tensor.gelu shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_gelu", CU_GELU)?
+  cuda.launch_1d(dev, k, x.numel(), [x.buf.raw(), out.buf.raw()], [x.numel()])
+
+gelu(dev: cuda.Device, x: Tensor) -> Result[Tensor, String]
+  out = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(out, gelu_into(dev, x, out))
+
+gelu_backward_into(dev: cuda.Device, x: Tensor, dy: Tensor, dx: Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if dy.numel() != n or dx.numel() != n
+    return Err("cuda_tensor.gelu_backward shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_gelu_bwd", CU_GELU_BWD)?
+  cuda.launch_1d(dev, k, n, [x.buf.raw(), dy.buf.raw(), dx.buf.raw()], [n])
+
+gelu_backward(dev: cuda.Device, x: Tensor, dy: Tensor) -> Result[Tensor, String]
+  dx = zeros(dev, x.n_rows, x.n_cols)?
+  finish_alloc(dx, gelu_backward_into(dev, x, dy, dx))
+
+// --- MSE Loss & Softmax Cross-Entropy Loss + Backward ---
+
+mse_loss(dev: cuda.Device, pred: Tensor, target: Tensor) -> Result[Float, String]
+  n = pred.numel()
+  if target.numel() != n
+    return Err("cuda_tensor.mse_loss shape mismatch")
+  sq = cuda.f32_zeros(dev, n)?
+  k = match cuda.compile_cuda_c(dev, "thea_t_mse_fwd", CU_MSE_FWD)
+    Ok(kk)
+      kk
+    Err(e)
+      sq.free()
+      return Err(e)
+  match cuda.launch_1d(dev, k, n, [pred.buf.raw(), target.buf.raw(), sq.raw()], [n])
+    Err(e)
+      sq.free()
+      return Err(e)
+    Ok(_)
+      unit
+  s_res = cuda.reduce_sum(dev, sq)
+  sq.free()
+  s = s_res?
+  Ok(s / Float(n))
+
+mse_loss_backward_into(dev: cuda.Device, pred: Tensor, target: Tensor, dpred: Tensor) -> Result[Unit, String]
+  n = pred.numel()
+  if target.numel() != n or dpred.numel() != n
+    return Err("cuda_tensor.mse_loss_backward shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_mse_bwd", CU_MSE_BWD)?
+  cuda.launch_1d(dev, k, n, [pred.buf.raw(), target.buf.raw(), dpred.buf.raw()], [n])
+
+mse_loss_backward(dev: cuda.Device, pred: Tensor, target: Tensor) -> Result[Tensor, String]
+  dp = zeros(dev, pred.n_rows, pred.n_cols)?
+  finish_alloc(dp, mse_loss_backward_into(dev, pred, target, dp))
+
+softmax_cross_entropy_grad_into(dev: cuda.Device, logits: Tensor, targets: Labels, dlogits: Tensor, losses: Tensor) -> Result[Unit, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("cuda_tensor class index out of bounds")
+  if targets.count != b or dlogits.n_rows != b or dlogits.n_cols != c or losses.numel() != b
+    return Err("cuda_tensor.softmax_cross_entropy_grad_into shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_t_sce_fb", CU_SCE_FWD_BWD)?
+  cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(b, 1, 1), cuda.Dim3(256, 1, 1), [logits.buf.raw(), targets.buf.raw(), dlogits.buf.raw(), losses.buf.raw()], [b, c, 1], [], 0)
+
+softmax_cross_entropy_backward_into(dev: cuda.Device, logits: Tensor, targets: Labels, dlogits: Tensor) -> Result[Float, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("cuda_tensor class index out of bounds")
+  if targets.count != b or dlogits.n_rows != b or dlogits.n_cols != c
+    return Err("cuda_tensor.softmax_cross_entropy shape mismatch")
+  losses = cuda.f32_zeros(dev, b)?
+  k = match cuda.compile_cuda_c(dev, "thea_t_sce_fb", CU_SCE_FWD_BWD)
+    Ok(kk)
+      kk
+    Err(e)
+      losses.free()
+      return Err(e)
+  match cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(b, 1, 1), cuda.Dim3(256, 1, 1), [logits.buf.raw(), targets.buf.raw(), dlogits.buf.raw(), losses.raw()], [b, c, 1], [], 0)
+    Err(e)
+      losses.free()
+      return Err(e)
+    Ok(_)
+      unit
+  tot_res = cuda.reduce_sum(dev, losses)
+  losses.free()
+  tot = tot_res?
+  Ok(tot / Float(b))
+
+softmax_cross_entropy(dev: cuda.Device, logits: Tensor, targets: Labels) -> Result[Float, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("cuda_tensor class index out of bounds")
+  if targets.count != b
+    return Err("cuda_tensor.softmax_cross_entropy shape mismatch")
+  losses = cuda.f32_zeros(dev, b)?
+  k = match cuda.compile_cuda_c(dev, "thea_t_sce_fb", CU_SCE_FWD_BWD)
+    Ok(kk)
+      kk
+    Err(e)
+      losses.free()
+      return Err(e)
+  match cuda.launch_on_stream(cuda.default_stream(dev), k, cuda.Dim3(b, 1, 1), cuda.Dim3(256, 1, 1), [logits.buf.raw(), targets.buf.raw(), logits.buf.raw(), losses.raw()], [b, c, 0], [], 0)
+    Err(e)
+      losses.free()
+      return Err(e)
+    Ok(_)
+      unit
+  tot_res = cuda.reduce_sum(dev, losses)
+  losses.free()
+  tot = tot_res?
+  Ok(tot / Float(b))
+
+softmax_cross_entropy_backward(dev: cuda.Device, logits: Tensor, targets: Labels) -> Result[Tensor, String]
+  dl = zeros(dev, logits.n_rows, logits.n_cols)?
+  match softmax_cross_entropy_backward_into(dev, logits, targets, dl)
+    Ok(_)
+      Ok(dl)
+    Err(e)
+      dl.free()
+      Err(e)
+
+accuracy(dev: cuda.Device, logits: Tensor, targets: Labels) -> Result[Float, String]
+  b = logits.n_rows
+  c = logits.n_cols
+  if targets.max_label >= c
+    return Err("cuda_tensor class index out of bounds")
+  if targets.count != b
+    return Err("cuda_tensor.accuracy shape mismatch")
+  corr = cuda.f32_zeros(dev, b)?
+  k = match cuda.compile_cuda_c(dev, "thea_t_acc", CU_ACCURACY)
+    Ok(kk)
+      kk
+    Err(e)
+      corr.free()
+      return Err(e)
+  match cuda.launch_1d(dev, k, b, [logits.buf.raw(), targets.buf.raw(), corr.raw()], [b, c])
+    Err(e)
+      corr.free()
+      return Err(e)
+    Ok(_)
+      unit
+  s_res = cuda.reduce_sum(dev, corr)
+  corr.free()
+  s = s_res?
+  Ok(s / Float(b))
+
+// --- Optimizers (SGD & Adam — 100% On-GPU) ---
+
+sgd_step(dev: cuda.Device, param: Tensor, grad: Tensor, lr: Float, weight_decay: Float = 0.0) -> Result[Unit, String]
+  n = param.numel()
+  if grad.numel() != n
+    return Err("cuda_tensor.sgd_step shape mismatch")
+  if not is_finite_f(lr) or lr < 0.0 or not is_finite_f(weight_decay) or weight_decay < 0.0
+    return Err("cuda_tensor.sgd_step requires finite lr >= 0 and weight_decay >= 0")
+  k = cuda.compile_cuda_c(dev, "thea_t_sgd", CU_SGD)?
+  cuda.launch_1d(dev, k, n, [param.buf.raw(), grad.buf.raw()], [n], [lr, weight_decay])
+
+adam_step(dev: cuda.Device, param: Tensor, grad: Tensor, state: AdamState, lr: Float, beta1: Float = 0.9, beta2: Float = 0.999, eps: Float = 0.00000001, weight_decay: Float = 0.0) -> Result[Unit, String]
+  n = param.numel()
+  if grad.numel() != n or state.m.length() != n
+    return Err("cuda_tensor.adam_step shape mismatch")
+  if state.step_cell == U64(0)
+    return Err("cuda_tensor.adam_step called with uninitialized/freed AdamState")
+  if not is_finite_f(lr) or lr < 0.0 or not is_finite_f(weight_decay) or weight_decay < 0.0 or not is_finite_f(beta1) or beta1 < 0.0 or beta1 >= 1.0 or not is_finite_f(beta2) or beta2 < 0.0 or beta2 >= 1.0 or not is_finite_f(eps) or eps <= 0.0
+    return Err("cuda_tensor.adam_step invalid optimizer hyperparameters")
+  step = c_load_i64(state.step_cell, 0) + 1
+  bc1 = 1.0 - pow(beta1, Float(step))
+  bc2 = 1.0 - pow(beta2, Float(step))
+  k = cuda.compile_cuda_c(dev, "thea_t_adam", CU_ADAM)?
+  cuda.launch_1d(dev, k, n, [param.buf.raw(), grad.buf.raw(), state.m.raw(), state.v.raw()], [n], [lr, beta1, beta2, eps, weight_decay, bc1, bc2])?
+  c_store_i64(state.step_cell, 0, step)
+  Ok(unit)
+
+linear_adam_step(dev: cuda.Device, layer: LinearLayer, lr: Float, weight_decay: Float = 0.0) -> Result[Unit, String]
+  adam_step(dev, layer.w, layer.dw, layer.opt_w, lr, 0.9, 0.999, 0.00000001, weight_decay)?
+  adam_step(dev, layer.b, layer.db, layer.opt_b, lr, 0.9, 0.999, 0.00000001, 0.0)

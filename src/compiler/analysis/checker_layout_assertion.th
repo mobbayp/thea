@@ -1,0 +1,144 @@
+// Assertions are erased. Layout queries become Int literals during checking,
+// before no_alloc checks, IR lowering, and target-specific code generation.
+from thea.compiler.analysis.checker_context import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import thea_layout_assertion_name
+from thea.language.program.syntax import *
+from thea.language.source_location import Diagnostic, Span
+
+type LayoutAssertionResult
+  NoLayoutAssertion()
+  LayoutAssertionChecked()
+  LayoutAssertionError(error: Diagnostic)
+
+layout_assertion_int(arg: CallArg) -> Int
+  match arg
+    PositionalArg(expression, _)
+      match expression
+        NumberExpr(value, _)
+          value
+        _
+          -1
+    _
+      -1
+
+layout_assertion_field(arg: CallArg) -> String
+  match arg
+    PositionalArg(expression, _)
+      match expression
+        StringExpr(value, _)
+          value
+        _
+          ""
+    _
+      ""
+
+// Keep assertions and queries on the same authority and payload path. A
+// generic declaration stores a marker, not usable offsets: resolve its fields
+// first, then calculate the exact layout used by native specialization.
+type LayoutInspection
+  InspectedPayload(display: String, size: Int, alignment: Int)
+  InspectedField(display: String, offset: Int, size: Int)
+  LayoutInspectionError(error: Diagnostic)
+
+inspect_layout_type(name: String, value_type: TypeNode, args: List[CallArg], span: Span, context: CheckContext) -> LayoutInspection
+  owner = nominal_type_name(value_type)
+  if owner == "" or type_has_variable(value_type) or not context_has_symbol(SYMBOL_TYPE_VARIANTS, owner, context)
+    return LayoutInspectionError(Diagnostic(name + " requires a concrete layout class name or a fully specialized layout alias", span))
+  if not context_can_access_opaque(owner, span, context)
+    return LayoutInspectionError(opaque_access_diagnostic(owner, "inspected", span, context))
+  if not context_can_access_private_member(owner, "@construct", span, context)
+    return LayoutInspectionError(private_member_diagnostic(owner, "@construct", "inspected", span, context))
+  variants = context_type_variant_names(owner, context)
+  if len(variants) != 1
+    return LayoutInspectionError(Diagnostic(name + " requires a unique layout class, not a multi-variant or abstract type", span))
+  entry = context_variant_for_type(head(variants), value_type, context)
+  display = context_opaque_display_name(owner, context)
+  if not entry.layout.enabled
+    return LayoutInspectionError(Diagnostic(name + " requires a concrete layout class; '" + display + "' has no native layout payload", span))
+  payload = if context_is_generic_type(owner, context) then context_variant_layout(entry, span, context) else LayoutOk(entry.layout)
+  match payload
+    LayoutError(error)
+      LayoutInspectionError(error)
+    LayoutOk(layout)
+      if name == "layout_assert" or name == "layout_size" or name == "layout_alignment"
+        return InspectedPayload(display, layout.size, layout.alignment)
+      field = layout_assertion_field(args[1])
+      if field == ""
+        return LayoutInspectionError(Diagnostic(name + " expects a field name string literal", span))
+      match field_lookup(field, entry.field_names, entry.field_types, 0)
+        FieldLookupMissing()
+          LayoutInspectionError(Diagnostic("layout class '" + display + "' has no field '" + field + "'", span))
+        FieldLookupFound(index, _)
+          if not context_can_access_private_member(owner, field, span, context)
+            return LayoutInspectionError(private_member_diagnostic(owner, field, "field", span, context))
+          InspectedField(display + "." + field, layout.offsets[index], layout.sizes[index])
+
+inspect_layout(name: String, args: List[CallArg], span: Span, context: CheckContext) -> LayoutInspection
+  match args[0]
+    PositionalArg(expression, _)
+      match expression
+        NameExpr(owner, owner_span)
+          match resolve_type_ref_node(NamedTypeRefNode(owner, [], [], owner_span), context)
+            TypeRefError(error)
+              LayoutInspectionError(error)
+            TypeRefOk(value_type)
+              inspect_layout_type(name, value_type, args, span, context)
+        _
+          LayoutInspectionError(Diagnostic(name + " expects a layout class name as its first argument, not a value", span))
+    _
+      LayoutInspectionError(Diagnostic(name + " expects positional arguments", span))
+
+check_layout_query(name: String, args: List[CallArg], span: Span, context: CheckContext) -> CheckedExprResult
+  field_query = name == "layout_offset" or name == "layout_field_size"
+  arity = if field_query then 2 else 1
+  if len(args) != arity
+    signature = if field_query then "(Type, \"field\")" else "(Type)"
+    return CheckedExprError(Diagnostic("expected " + name + signature, span))
+  match inspect_layout(name, args, span, context)
+    LayoutInspectionError(error)
+      CheckedExprError(error)
+    InspectedPayload(_, size, alignment)
+      CheckedExprOk(CheckedNumber(if name == "layout_size" then size else alignment, NumberType(), span), context)
+    InspectedField(_, offset, size)
+      CheckedExprOk(CheckedNumber(if name == "layout_offset" then offset else size, NumberType(), span), context)
+
+layout_assertion_check_call(name: String, args: List[CallArg], span: Span, context: CheckContext) -> LayoutAssertionResult
+  if len(args) != 3
+    shape = if name == "layout_assert" then "layout_assert(Type, size, alignment)" else "layout_assert_offset(Type, \"field\", offset)"
+    return LayoutAssertionError(Diagnostic("expected " + shape, span))
+  match inspect_layout(name, args, span, context)
+    LayoutInspectionError(error)
+      LayoutAssertionError(error)
+    InspectedPayload(display, actual_size, actual_alignment)
+      size = layout_assertion_int(args[1])
+      alignment = layout_assertion_int(args[2])
+      if size < 0 or alignment <= 0
+        return LayoutAssertionError(Diagnostic("layout_assert expects a nonnegative size and a positive alignment as integer literals", span))
+      if size != actual_size
+        return LayoutAssertionError(Diagnostic("layout size mismatch for '" + display + "': expected " + number_text(size) + " bytes, actual " + number_text(actual_size), span))
+      if alignment != actual_alignment
+        return LayoutAssertionError(Diagnostic("layout alignment mismatch for '" + display + "': expected " + number_text(alignment) + " bytes, actual " + number_text(actual_alignment), span))
+      LayoutAssertionChecked()
+    InspectedField(display, actual_offset, _)
+      offset = layout_assertion_int(args[2])
+      if offset < 0
+        return LayoutAssertionError(Diagnostic("layout_assert_offset expects a nonnegative integer offset literal", span))
+      if actual_offset != offset
+        return LayoutAssertionError(Diagnostic("layout offset mismatch for '" + display + "': expected " + number_text(offset) + " bytes, actual " + number_text(actual_offset), span))
+      LayoutAssertionChecked()
+
+check_layout_assertion(value: Expr, context: CheckContext) -> LayoutAssertionResult
+  match value
+    CallExpr(callee, args, span)
+      match callee
+        NameExpr(name, _)
+          if thea_layout_assertion_name(name)
+            layout_assertion_check_call(name, args, span, context)
+          else
+            NoLayoutAssertion()
+        _
+          NoLayoutAssertion()
+    _
+      NoLayoutAssertion()

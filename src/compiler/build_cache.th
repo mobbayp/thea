@@ -1,0 +1,177 @@
+from thea.compiler.analysis.incremental import recheck_closed_leaf
+from thea.compiler.parsing.ast_cache import ast_hash_128_hex, ast_cache_write_atomic
+from thea.compiler.parsing.source_inputs import SourceInput
+from bytes import ByteBuffer, byte_buffer, encode_u32_le
+
+// One checked manifest and output per request, replaced on edits.
+// Validate all graph inputs against their previous bytes (check) or
+// 128-bit content hashes (emission). Both files have checksum framing.
+
+BUILD_CACHE_MAGIC = "TBM06\n"
+BUILD_ARTIFACT_MAGIC = "TBA01\n"
+
+build_cache_read_u32(data: String, pos: Int) -> Int
+  byte_at(data, pos) | (byte_at(data, pos + 1) << 8) | (byte_at(data, pos + 2) << 16) | (byte_at(data, pos + 3) << 24)
+
+build_cache_pack(magic: String, payload: String, h: String) -> String
+  byte_buffer().append(magic).append(encode_u32_le(len(payload))).append(encode_u32_le(len(h))).append(h).append(payload).finish()
+
+build_cache_unpack(data: String, magic: String, required_hash: String) -> List[String]
+  dlen = len(data)
+  mlen = len(magic)
+  if dlen < mlen + 8 or data[:mlen] != magic
+    return []
+  payload_len = build_cache_read_u32(data, mlen)
+  hash_len = build_cache_read_u32(data, mlen + 4)
+  header_end = mlen + 8 + hash_len
+  if payload_len < 0 or hash_len < 34 or hash_len > 53 or header_end > dlen or header_end + payload_len != dlen
+    return []
+  expected_hash = data[mlen + 8:header_end]
+  if required_hash != "" and expected_hash != required_hash
+    return []
+  payload = data[header_end:dlen]
+  if ast_hash_128_hex(payload) != expected_hash
+    return []
+  [payload]
+
+build_cache_has_colon(text: String) -> Bool
+  n = len(text)
+  mut i = 0
+  while i < n
+    if byte_at(text, i) == 58
+      is_drive = i == 1 and n >= 3 and ((byte_at(text, 0) >= 65 and byte_at(text, 0) <= 90) or (byte_at(text, 0) >= 97 and byte_at(text, 0) <= 122)) and (byte_at(text, 2) == 47 or byte_at(text, 2) == 92)
+      if not is_drive
+        return true
+    i = i + 1
+  false
+
+build_cache_request_key(cache_key: String, mode: String, normalized_source: String, source_root: String, library_root: String, target_triple: String, optimization: String, function_symbols: String) -> String
+  sep = byte_text(0)
+  raw = cache_key + sep + mode + sep + normalized_source + sep + source_root + sep + library_root + sep + target_triple + sep + optimization + sep + function_symbols
+  ast_hash_128_hex(raw)
+
+class BuildCacheHitResult
+  hit: Bool
+  output_bytes: String
+  decision: String
+
+build_cache_try_hit(cache_dir: String, req_key: String, mode: String, resolved: List[SourceInput]) -> BuildCacheHitResult
+  if cache_dir == ""
+    return BuildCacheHitResult(false, "", "bypass.disabled")
+  mpath = cache_dir + "bld_m_" + req_key + ".bin"
+  mgot = host_read_file(mpath)
+  if len(mgot) != 1
+    return BuildCacheHitResult(false, "", "miss.manifest-unavailable")
+  munpacked = build_cache_unpack(head(mgot), BUILD_CACHE_MAGIC, "")
+  if len(munpacked) != 1
+    return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+  data = head(munpacked)
+  dlen = len(data)
+  if dlen < 8
+    return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+  art_len = build_cache_read_u32(data, 0)
+  mut pos = 4
+  if art_len < 34 or art_len > 53 or pos + art_len + 4 > dlen
+    return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+  art_key = data[pos:pos + art_len]
+  pos = pos + art_len
+  graph_count = build_cache_read_u32(data, pos)
+  pos += 4
+  if pos + 4 > dlen or graph_count != len(resolved)
+    return BuildCacheHitResult(false, "", "miss.graph-changed")
+  graph = list_compact(resolved)
+  dep_count = build_cache_read_u32(data, pos)
+  pos += 4
+  if dep_count < graph_count
+    return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+  mut rechecked = 0
+  mut i = 0
+  while i < dep_count
+    if pos + 4 > dlen
+      return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+    plen = build_cache_read_u32(data, pos)
+    pos = pos + 4
+    if pos + plen + 4 > dlen
+      return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+    dpath = data[pos:pos + plen]
+    pos = pos + plen
+    hlen = build_cache_read_u32(data, pos)
+    pos = pos + 4
+    if pos + hlen > dlen
+      return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+    saved = data[pos:pos + hlen]
+    pos = pos + hlen
+    if i < graph_count
+      // Import resolution runs first, including higher-priority files,
+      // package mounts and changes to the set of visible SDK modules.
+      item = graph[i]
+      if item.path != dpath or item.absent != (hlen == 0)
+        return BuildCacheHitResult(false, "", "miss.graph-changed")
+      if not item.absent
+        if mode == "check"
+          // The check manifest retains the last successful source, independent
+          // of the parse cache, which can already contain a broken edit.
+          if byte_at(saved, 0) != 1
+            return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+          previous = saved[1:]
+          if previous != item.contents
+            if not recheck_closed_leaf(item.path, previous, item.contents)
+              return BuildCacheHitResult(false, "", "miss.input-changed")
+            rechecked += 1
+        elif ast_hash_128_hex(item.contents) != saved
+          return BuildCacheHitResult(false, "", "miss.input-changed")
+    else
+      // Native adapters are discovered during lowering, after this lookup.
+      fgot = host_read_file(dpath)
+      if (len(fgot) == 1) != (hlen != 0)
+        return BuildCacheHitResult(false, "", "miss.input-changed")
+      if hlen != 0 and ast_hash_128_hex(head(fgot)) != saved
+        return BuildCacheHitResult(false, "", "miss.input-changed")
+    i = i + 1
+  if pos != dlen
+    return BuildCacheHitResult(false, "", "miss.manifest-invalid")
+  apath = cache_dir + "bld_a_" + req_key + ".bin"
+  agot = host_read_file(apath)
+  if len(agot) != 1
+    return BuildCacheHitResult(false, "", "miss.artifact-unavailable")
+  // Pin the payload digest to the manifest, even with concurrent writers.
+  aunpacked = build_cache_unpack(head(agot), BUILD_ARTIFACT_MAGIC, art_key)
+  if len(aunpacked) != 1
+    return BuildCacheHitResult(false, "", "miss.artifact-invalid")
+  apayload = head(aunpacked)
+  if mode == "check"
+    if apayload == "OK"
+      if rechecked > 0
+        // Commit only after all other files and the prior success marker match.
+        build_cache_store(cache_dir, req_key, mode, resolved, graph_count, "")
+        return BuildCacheHitResult(true, "", "rechecked.leaves=" + number_text(rechecked))
+      return BuildCacheHitResult(true, "", "hit")
+    else
+      return BuildCacheHitResult(false, "", "miss.artifact-invalid")
+  BuildCacheHitResult(true, apayload, "hit")
+
+build_cache_encode_deps(inputs: List[SourceInput], checking: Bool) -> String
+  flat = list_compact(inputs)
+  n = len(flat)
+  mut b = byte_buffer().append(encode_u32_le(n))
+  mut i = 0
+  while i < n
+    item = flat[i]
+    h = if item.absent then "" elif checking then byte_text(1) + item.contents else ast_hash_128_hex(item.contents)
+    b = b.append(encode_u32_le(len(item.path))).append(item.path).append(encode_u32_le(len(h))).append(h)
+    i = i + 1
+  b.finish()
+
+build_cache_store(cache_dir: String, req_key: String, mode: String, inputs: List[SourceInput], graph_count: Int, output_bytes: String) -> Unit
+  if cache_dir == ""
+    return unit
+  deps_bytes = build_cache_encode_deps(inputs, mode == "check")
+  apath = cache_dir + "bld_a_" + req_key + ".bin"
+  payload = if mode == "check" then "OK" else output_bytes
+  art_key = ast_hash_128_hex(payload)
+  artifact = build_cache_pack(BUILD_ARTIFACT_MAGIC, payload, art_key)
+  ast_cache_write_atomic(apath, artifact)
+  mbody = byte_buffer().append(encode_u32_le(len(art_key))).append(art_key).append(encode_u32_le(graph_count)).append(deps_bytes).finish()
+  mpath = cache_dir + "bld_m_" + req_key + ".bin"
+  ast_cache_write_atomic(mpath, build_cache_pack(BUILD_CACHE_MAGIC, mbody, ast_hash_128_hex(mbody)))
+  unit

@@ -1,0 +1,29 @@
+// Independent CPU-side typed-IR to Metal source driver for the emitter oracle.
+from thea.compiler.parsing.module_loader import *
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.checked_syntax import CheckError, CheckErrors, CheckOk
+from thea.compiler.ir.lower import lower_checked_program
+from thea.compiler.codegen.device.metal.compute import emit_metal_compute_kernel_with_optimization
+from thea.language.program.syntax import ProgramNode
+from thea.language.source_location import Span
+
+main(args: List[String]) -> Int
+  match load_program(args[0], args[2])
+    ModuleLoadError(error)
+      abort(error.message)
+    ModuleLoaded(statements, exports, loaded)
+      match typecheck_program_with_visibility(ProgramNode([], [], statements, []), module_visibility(loaded))
+        CheckError(error)
+          abort(error.span.location() + ": " + error.message)
+        CheckErrors(errors)
+          err = head(errors)
+          abort(err.span.location() + ": " + err.message)
+        CheckOk(checked)
+          ir = lower_checked_program(checked)
+          optimization = if len(args) >= 5 then args[4] else "speed"
+          source = emit_metal_compute_kernel_with_optimization(args[3], ir.statements, Span(args[0], 1, 1, 1, 1), optimization)
+          write_file(args[1], source)
+  0
+
+main(arguments())
+0

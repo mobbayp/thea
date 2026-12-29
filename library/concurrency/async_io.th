@@ -1,0 +1,1395 @@
+// Production multi-FD zero-busy-wait event-loop reactor and multiplexed non-blocking
+// TCP server built directly on `net.Poller` (`kqueue` on macOS, `epoll` on Linux,
+// `WSAPoll` on Windows) and `time.monotonic_ms()`.
+//
+// Features:
+//   - `Reactor`: wraps `net.Poller`, tracks registered fd interests in an O(1)
+//     open-addressed table with tombstone rehashing and bounded callback storage,
+//     maintains a monotonic deadline min-heap of timers (`TimerId`, `after_ms`,
+//     `at_ms`, `after_ms_reentrant`, `at_ms_reentrant`, `cancel_timer`) with
+//     overflow-safe saturating deadlines, O(1) lazy cancellation, amortized heap
+//     compaction so cancelled tombstones never bypass `max_timers`, re-entrancy-safe
+//     cancellation/closure/rescheduling, cooperative `CancelToken`, bounded fd/timer
+//     limits, exact next-timer timeout calculation (0% CPU while sleeping in
+//     kqueue/epoll/WSAPoll), and idempotent `close()`.
+//   - `Reactor.serve_tcp` / `Reactor.serve_tcp_with_hooks` / `AsyncTcpConn`:
+//     single-threaded multiplexed non-blocking TCP server supporting 32-128+
+//     concurrent connections with O(1) fd->connection lookup, pre-allocated
+//     per-connection `Array[U8]` read/write buffers, exact partial-write handling
+//     via `TcpStream.write_some` / `TcpStream.read_some`, hard backpressure caps,
+//     idle timeouts, clean peer EOF/HUP/RST handling, and graceful `CancelToken`
+//     shutdown.
+from option import Optional, Some, None, Result, Ok, Err
+from collections.heap import Heap, HeapItem, heap
+import net
+import time
+import strings
+
+public
+// I/O readiness event bitmasks (identical to `net.POLL_*`).
+EVENT_READ = net.POLL_READ
+EVENT_WRITE = net.POLL_WRITE
+EVENT_ERR = net.POLL_ERR
+EVENT_HUP = net.POLL_HUP
+
+// Default safety and backpressure limits.
+DEFAULT_MAX_FDS = 4096
+DEFAULT_MAX_TIMERS = 16384
+DEFAULT_MAX_EVENTS_PER_TICK = 128
+DEFAULT_MAX_CONNS = 256
+DEFAULT_MAX_READ_BUF = 65536
+DEFAULT_MAX_WRITE_BUF = 262144
+DEFAULT_IDLE_TIMEOUT_MS = 30000
+DEFAULT_READ_CHUNK_BYTES = 16384
+DEFAULT_WRITE_CHUNK_BYTES = 2048
+
+// Cooperative, shareable, thread-safe cancellation token backed by `AtomicI64`.
+// Copying a `CancelToken` shares the same underlying cancellation cell so timer
+// callbacks, connection handlers, and background threads can all trigger shutdown.
+class CancelToken
+  private flag: AtomicI64
+
+  cancel(self) -> Unit
+    atomic_store(self.flag, 1)
+    unit
+
+  is_cancelled(self) -> Bool
+    atomic_load(self.flag) != 0
+
+  reset(self) -> Unit
+    atomic_store(self.flag, 0)
+    unit
+
+cancel_token() -> CancelToken
+  CancelToken(atomic_i64(0))
+
+class TimerId
+  raw: Int
+
+  id(self) -> Int = self.raw
+
+class IoEvent
+  fd: Int
+  events: Int
+
+  is_readable(self) -> Bool = (self.events & EVENT_READ) != 0
+  is_writable(self) -> Bool = (self.events & EVENT_WRITE) != 0
+  is_error(self) -> Bool = (self.events & EVENT_ERR) != 0
+  is_hup(self) -> Bool = (self.events & EVENT_HUP) != 0
+
+class TickResult
+  events: List[IoEvent]
+  io_events: Int
+  timers_fired: Int
+  idle: Bool
+
+class ReactorConfig
+  max_fds: Int
+  max_timers: Int
+  max_events_per_tick: Int
+
+default_reactor_config() -> ReactorConfig
+  ReactorConfig(DEFAULT_MAX_FDS, DEFAULT_MAX_TIMERS, DEFAULT_MAX_EVENTS_PER_TICK)
+
+class TcpServerConfig
+  max_conns: Int
+  max_read_buf: Int
+  max_write_buf: Int
+  idle_timeout_ms: Int
+  read_chunk_bytes: Int
+  write_chunk_bytes: Int
+
+default_tcp_server_config() -> TcpServerConfig
+  TcpServerConfig(
+    DEFAULT_MAX_CONNS,
+    DEFAULT_MAX_READ_BUF,
+    DEFAULT_MAX_WRITE_BUF,
+    DEFAULT_IDLE_TIMEOUT_MS,
+    DEFAULT_READ_CHUNK_BYTES,
+    DEFAULT_WRITE_CHUNK_BYTES,
+  )
+
+class TcpServerStats
+  accepted: Int
+  closed: Int
+  active_at_exit: Int
+  idle_closed: Int
+  backpressure_closed: Int
+  bytes_read: Int
+  bytes_written: Int
+  ticks: Int
+
+private
+// ============================================================================
+// Internal O(1) Open-Addressed Tables, Min-Heap Timers & Ring Buffer Helpers
+// ============================================================================
+
+INT64_MAX = 9223372036854775807
+INT32_MAX = 2147483647
+
+FD_EMPTY = -1
+FD_TOMB = -2
+
+TSET_EMPTY = 0
+TSET_TOMB = -1
+
+// Shared mutable metadata slots inside `Reactor.meta: Array[Int]` so callbacks
+// and handle copies observe coherent counts, generations, and close state.
+RM_FD_COUNT = 0
+RM_TIMER_COUNT = 1
+RM_NEXT_TIMER_ID = 2
+RM_TSET_GEN = 3
+RM_DEFERRED_CANCEL_LEN = 4
+RM_CB_DIRTY = 5
+RM_META_LEN = 6
+
+CM_FLAGS = 0
+CM_READ_HEAD = 1
+CM_READ_TAIL = 2
+CM_WRITE_HEAD = 3
+CM_WRITE_TAIL = 4
+CM_BYTES_READ = 5
+CM_BYTES_WRITTEN = 6
+CM_LAST_ACTIVE = 7
+CM_REG_EVENTS = 8
+CM_REASON_LEN = 9
+CM_META_LEN = 10
+
+CF_PEER_EOF = 1
+CF_CLOSE_AFTER_WRITE = 2
+CF_FORCE_CLOSE = 4
+CF_CLOSED = 8
+CF_READ_PAUSED = 16
+
+REASON_BUF_CAP = 128
+
+SS_ACCEPTED = 0
+SS_CLOSED = 1
+SS_IDLE_CLOSED = 2
+SS_BP_CLOSED = 3
+SS_BYTES_READ = 4
+SS_BYTES_WRITTEN = 5
+SS_TICKS = 6
+SS_NEXT_CONN_ID = 7
+SS_ACTIVE_CONNS = 8
+SS_LISTENER_PAUSED = 9
+SS_STATS_LEN = 10
+
+TIMER_KIND_SIMPLE = 0
+TIMER_KIND_REENTRANT = 1
+
+// Overflow-safe saturating addition for nonnegative duration deltas.
+sat_add_int(base: Int, delta: Int) -> Int
+  if delta <= 0
+    base
+  elif base > INT64_MAX - delta
+    INT64_MAX
+  else
+    base + delta
+
+// Overflow-safe remaining milliseconds `max(0, deadline - now)`.
+safe_rem_ms(deadline: Int, now: Int) -> Int
+  if deadline <= now
+    0
+  elif now < 0 and deadline > INT64_MAX + now
+    INT64_MAX
+  else
+    deadline - now
+
+// Clamp poll wait timeout to `-1..INT32_MAX` for `net.Poller.wait` / `tick`.
+clamp_poll_wait(ms: Int) -> Int
+  if ms < 0
+    -1
+  elif ms > INT32_MAX
+    INT32_MAX
+  else
+    ms
+
+noop_timer_cb() -> Unit
+  unit
+
+noop_reentrant_cb(r: Reactor) -> Reactor
+  r
+
+class TimerEntry
+  id: Int
+  deadline_ms: Int
+  kind: Int
+  cb: () -> Unit
+  rcb: (Reactor) -> Reactor
+
+timer_entry_less(a: TimerEntry, b: TimerEntry) -> Bool
+  if a.deadline_ms != b.deadline_ms
+    a.deadline_ms < b.deadline_ms
+  else
+    a.id < b.id
+
+int_hash_slot(key: Int, mask: Int) -> Int
+  mut h = key ^ (key >> 16)
+  h = wrapping_mul(h, 2246822519)
+  h = h ^ (h >> 13)
+  h & mask
+
+tset_contains(keys: Array[Int], cap: Int, id: Int) -> Bool
+  if id <= 0
+    return false
+  mask = cap - 1
+  mut idx = int_hash_slot(id, mask)
+  mut probes = 0
+  while probes < cap
+    k = keys[idx]
+    if k == id
+      return true
+    if k == TSET_EMPTY
+      return false
+    idx = (idx + 1) & mask
+    probes = probes + 1
+  false
+
+tset_insert_raw(keys: Array[Int], cap: Int, id: Int) -> Int
+  mask = cap - 1
+  mut idx = int_hash_slot(id, mask)
+  mut first_tomb = -1
+  mut probes = 0
+  while probes < cap
+    k = keys[idx]
+    if k == id
+      return 0
+    if k == TSET_TOMB and first_tomb < 0
+      first_tomb = idx
+    elif k == TSET_EMPTY
+      target = if first_tomb >= 0 then first_tomb else idx
+      array_write(keys, target, id)
+      return if first_tomb >= 0 then 0 else 1
+    idx = (idx + 1) & mask
+    probes = probes + 1
+  if first_tomb >= 0
+    array_write(keys, first_tomb, id)
+  0
+
+tset_remove(keys: Array[Int], cap: Int, id: Int) -> Bool
+  if id <= 0
+    return false
+  mask = cap - 1
+  mut idx = int_hash_slot(id, mask)
+  mut probes = 0
+  while probes < cap
+    k = keys[idx]
+    if k == id
+      array_write(keys, idx, TSET_TOMB)
+      return true
+    if k == TSET_EMPTY
+      return false
+    idx = (idx + 1) & mask
+    probes = probes + 1
+  false
+
+fd_find_slot(keys: Array[Int], cap: Int, fd: Int) -> Int
+  if fd < 0
+    return -1
+  mask = cap - 1
+  mut idx = int_hash_slot(fd, mask)
+  mut probes = 0
+  while probes < cap
+    k = keys[idx]
+    if k == fd
+      return idx
+    if k == FD_EMPTY
+      return -1
+    idx = (idx + 1) & mask
+    probes = probes + 1
+  -1
+
+// O(1) fd -> connection index lookup table for `serve_tcp_with_hooks`.
+next_pow2_min64(n: Int) -> Int
+  mut c = 64
+  while c < n and c < 131072
+    c = c * 2
+  c
+
+conn_map_insert(keys: Array[Int], vals: Array[Int], cap: Int, fd: Int, idx_val: Int) -> Unit
+  mask = cap - 1
+  mut slot = int_hash_slot(fd, mask)
+  mut probes = 0
+  while probes < cap
+    k = keys[slot]
+    if k == FD_EMPTY or k == fd
+      array_write(keys, slot, fd)
+      array_write(vals, slot, idx_val)
+      return unit
+    slot = (slot + 1) & mask
+    probes = probes + 1
+  unit
+
+conn_map_lookup(keys: Array[Int], vals: Array[Int], cap: Int, fd: Int) -> Int
+  slot = fd_find_slot(keys, cap, fd)
+  if slot < 0 then -1 else vals[slot]
+
+u8_slice_to_string(buf: Array[U8], start: Int, count: Int) -> String
+  if count <= 0
+    return ""
+  tmp = array_filled(count, U8(0))
+  mut i = 0
+  while i < count
+    array_write(tmp, i, buf[start + i])
+    i = i + 1
+  byte_string(tmp)
+
+copy_string_to_u8(buf: Array[U8], dst_off: Int, s: String, count: Int) -> Unit
+  mut i = 0
+  while i < count
+    array_write(buf, dst_off + i, U8(byte_at(s, i)))
+    i = i + 1
+  unit
+
+compact_u8_window(buf: Array[U8], head_i: Int, tail_i: Int) -> Int
+  n = tail_i - head_i
+  if head_i > 0 and n > 0
+    mut i = 0
+    while i < n
+      array_write(buf, i, buf[head_i + i])
+      i = i + 1
+  n
+
+ascii_lower_str(s: String) -> String
+  n = len(s)
+  tmp = array_filled(n, U8(0))
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    lb = if b >= 65 and b <= 90 then b + 32 else b
+    array_write(tmp, i, U8(lb))
+    i = i + 1
+  byte_string(tmp)
+
+public
+// Per-connection non-blocking buffered TCP handle managed by `Reactor.serve_tcp`.
+// Backed by pre-allocated `Array[U8]` read/write buffers and `Array[Int]` state
+// cells so callbacks (`on_connect`, `on_data`, timer callbacks) mutate the
+// connection in place with zero copy overhead and hard backpressure enforcement.
+class AsyncTcpConn
+  private conn_id: Int
+  private stream: net.TcpStream
+  private max_read_buf: Int
+  private max_write_buf: Int
+  private meta: Array[Int]
+  private read_buf: Array[U8]
+  private write_buf: Array[U8]
+  private reason_buf: Array[U8]
+
+  id(self) -> Int = self.conn_id
+  fd(self) -> Int = self.stream.fd()
+  bytes_read(self) -> Int = self.meta[CM_BYTES_READ]
+  bytes_written(self) -> Int = self.meta[CM_BYTES_WRITTEN]
+  last_active_ms(self) -> Int = self.meta[CM_LAST_ACTIVE]
+
+  pending_read_bytes(self) -> Int
+    self.meta[CM_READ_TAIL] - self.meta[CM_READ_HEAD]
+
+  pending_write_bytes(self) -> Int
+    self.meta[CM_WRITE_TAIL] - self.meta[CM_WRITE_HEAD]
+
+  is_peer_eof(self) -> Bool
+    (self.meta[CM_FLAGS] & CF_PEER_EOF) != 0
+
+  is_closing(self) -> Bool
+    (self.meta[CM_FLAGS] & (CF_CLOSE_AFTER_WRITE | CF_FORCE_CLOSE | CF_CLOSED)) != 0
+
+  is_closed(self) -> Bool
+    (self.meta[CM_FLAGS] & CF_CLOSED) != 0
+
+  // Inspects the currently buffered unread bytes without consuming them.
+  read_buffer(self) -> String
+    h = self.meta[CM_READ_HEAD]
+    t = self.meta[CM_READ_TAIL]
+    u8_slice_to_string(self.read_buf, h, t - h)
+
+  // Consumes and returns all currently buffered unread bytes.
+  take_read_buffer(self) -> String
+    h = self.meta[CM_READ_HEAD]
+    t = self.meta[CM_READ_TAIL]
+    n = t - h
+    if n <= 0
+      return ""
+    out = u8_slice_to_string(self.read_buf, h, n)
+    array_write(self.meta, CM_READ_HEAD, 0)
+    array_write(self.meta, CM_READ_TAIL, 0)
+    array_write(self.meta, CM_FLAGS, self.meta[CM_FLAGS] & (~CF_READ_PAUSED))
+    out
+
+  // Consumes and returns up to `n` leading bytes from the unread buffer.
+  consume_read(self, n: Int) -> String
+    h = self.meta[CM_READ_HEAD]
+    t = self.meta[CM_READ_TAIL]
+    avail = t - h
+    if n <= 0 or avail <= 0
+      return ""
+    take = if n > avail then avail else n
+    out = u8_slice_to_string(self.read_buf, h, take)
+    if h + take >= t
+      array_write(self.meta, CM_READ_HEAD, 0)
+      array_write(self.meta, CM_READ_TAIL, 0)
+    else
+      array_write(self.meta, CM_READ_HEAD, h + take)
+    array_write(self.meta, CM_FLAGS, self.meta[CM_FLAGS] & (~CF_READ_PAUSED))
+    out
+
+  // Appends bytes to the bounded outbound write buffer, enforcing `max_write_buf`
+  // backpressure. Safe to call from `on_connect`, `on_data`, or timer callbacks.
+  queue_write(self, data: String) -> Result[Unit, String]
+    if self.is_closing()
+      return Err("async_io.AsyncTcpConn.queue_write: connection is closing")
+    dlen = len(data)
+    if dlen == 0
+      return Ok(unit)
+    mut h = self.meta[CM_WRITE_HEAD]
+    mut t = self.meta[CM_WRITE_TAIL]
+    pending = t - h
+    if dlen > self.max_write_buf - pending
+      return Err("async_io.AsyncTcpConn.queue_write: write buffer backpressure limit exceeded")
+    if t + dlen > self.max_write_buf
+      n = compact_u8_window(self.write_buf, h, t)
+      h = 0
+      t = n
+      array_write(self.meta, CM_WRITE_HEAD, 0)
+      array_write(self.meta, CM_WRITE_TAIL, n)
+    copy_string_to_u8(self.write_buf, t, data, dlen)
+    array_write(self.meta, CM_WRITE_TAIL, t + dlen)
+    Ok(unit)
+
+  // Graceful half-close: stops accepting new reads, drains all queued writes,
+  // and closes the socket once the outbound buffer is empty.
+  close_after_write(self) -> Unit
+    f = self.meta[CM_FLAGS]
+    if (f & CF_CLOSED) == 0
+      array_write(self.meta, CM_FLAGS, f | CF_CLOSE_AFTER_WRITE)
+      if self.meta[CM_REASON_LEN] == 0
+        conn_set_reason(self, "closed by server")
+    unit
+
+  // Marks the connection for immediate closure on the current/next reactor turn.
+  close_now(self, reason: String = "closed by server") -> Unit
+    f = self.meta[CM_FLAGS]
+    if (f & CF_CLOSED) == 0
+      array_write(self.meta, CM_FLAGS, f | CF_FORCE_CLOSE)
+      conn_set_reason(self, reason)
+    unit
+
+private
+conn_set_reason(conn: AsyncTcpConn, reason: String) -> Unit
+  n = len(reason)
+  take = if n > REASON_BUF_CAP then REASON_BUF_CAP else n
+  copy_string_to_u8(conn.reason_buf, 0, reason, take)
+  array_write(conn.meta, CM_REASON_LEN, take)
+  unit
+
+conn_get_reason(conn: AsyncTcpConn) -> String
+  u8_slice_to_string(conn.reason_buf, 0, conn.meta[CM_REASON_LEN])
+
+conn_desired_events(conn: AsyncTcpConn) -> Int
+  f = conn.meta[CM_FLAGS]
+  if (f & (CF_FORCE_CLOSE | CF_CLOSED)) != 0
+    return 0
+  mut want = 0
+  can_read = (f & (CF_PEER_EOF | CF_CLOSE_AFTER_WRITE)) == 0 and conn.pending_read_bytes() < conn.max_read_buf
+  if can_read
+    want = want | EVENT_READ
+  if conn.pending_write_bytes() > 0
+    want = want | EVENT_WRITE
+  want
+
+conn_new(cid: Int, stream: net.TcpStream, cfg: TcpServerConfig, now_ms: Int) -> AsyncTcpConn
+  meta = array_filled(CM_META_LEN, 0)
+  array_write(meta, CM_LAST_ACTIVE, now_ms)
+  array_write(meta, CM_REG_EVENTS, EVENT_READ)
+  AsyncTcpConn(
+    cid,
+    stream,
+    cfg.max_read_buf,
+    cfg.max_write_buf,
+    meta,
+    array_filled(cfg.max_read_buf, U8(0)),
+    array_filled(cfg.max_write_buf, U8(0)),
+    array_filled(REASON_BUF_CAP, U8(0)),
+  )
+
+conn_append_read(conn: AsyncTcpConn, chunk: String) -> Unit
+  clen = len(chunk)
+  if clen <= 0
+    return unit
+  mut h = conn.meta[CM_READ_HEAD]
+  mut t = conn.meta[CM_READ_TAIL]
+  if clen > conn.max_read_buf - (t - h)
+    return unit
+  if t + clen > conn.max_read_buf
+    n = compact_u8_window(conn.read_buf, h, t)
+    h = 0
+    t = n
+    array_write(conn.meta, CM_READ_HEAD, 0)
+    array_write(conn.meta, CM_READ_TAIL, n)
+  copy_string_to_u8(conn.read_buf, t, chunk, clen)
+  array_write(conn.meta, CM_READ_TAIL, t + clen)
+  unit
+
+// Flush pending write buffer via single-shot non-blocking `write_some` so partial
+// socket sends advance `CM_WRITE_HEAD` by the exact bytes accepted, EAGAIN never
+// duplicates or drops unsent bytes, and fatal EPIPE/ECONNRESET closes cleanly.
+// Returns `true` if a fatal socket write error occurred.
+conn_flush_writes(conn: AsyncTcpConn, write_chunk: Int, stats: Array[Int]) -> Bool
+  mut chunks_sent = 0
+  while chunks_sent < 8 and conn.pending_write_bytes() > 0
+    h = conn.meta[CM_WRITE_HEAD]
+    t = conn.meta[CM_WRITE_TAIL]
+    avail = t - h
+    n = if avail > write_chunk then write_chunk else avail
+    slice = u8_slice_to_string(conn.write_buf, h, n)
+    match conn.stream.write_some(slice)
+      Ok(written)
+        if written <= 0
+          return false
+        next_h = h + written
+        array_write(conn.meta, CM_BYTES_WRITTEN, conn.meta[CM_BYTES_WRITTEN] + written)
+        array_write(conn.meta, CM_LAST_ACTIVE, time.monotonic_ms())
+        array_write(stats, SS_BYTES_WRITTEN, stats[SS_BYTES_WRITTEN] + written)
+        if next_h >= t
+          array_write(conn.meta, CM_WRITE_HEAD, 0)
+          array_write(conn.meta, CM_WRITE_TAIL, 0)
+        else
+          array_write(conn.meta, CM_WRITE_HEAD, next_h)
+        if written < n
+          return false
+        chunks_sent = chunks_sent + 1
+      Err(e)
+        conn.close_now("write error: " + e)
+        return true
+  false
+
+noop_conn_hook(c: AsyncTcpConn) -> Unit
+  unit
+
+noop_close_hook(c: AsyncTcpConn, reason: String) -> Unit
+  unit
+
+public
+// Single-threaded, zero-busy-wait event-loop reactor backed by `net.Poller`.
+// Uses an O(1) open-addressed fd table, an O(log N) monotonic deadline min-heap
+// with O(1) lazy cancellation and amortized tombstone compaction, bounded
+// fd/timer limits, re-entrancy-safe `cancel_timer` / `close` / `after_ms_reentrant`,
+// a shareable `CancelToken`, and an atomic idempotent `close()` guard.
+class Reactor
+  private poller: net.Poller
+  private closed_flag: AtomicI64
+  private cancel: CancelToken
+  private max_fds: Int
+  private max_timers: Int
+  private max_events: Int
+  private meta: Array[Int]
+  private fd_cap: Int
+  private fd_used: Int
+  private fd_keys: Array[Int]
+  private fd_evs: Array[Int]
+  private fd_cb_idx: Array[Int]
+  private fd_cbs: List[(Int, Int) -> Unit]
+  private timers: Heap[TimerEntry]
+  private tset_gen: Int
+  private tset_cap: Int
+  private tset_used: Int
+  private tset_keys: Array[Int]
+  private deferred_cancels: Array[Int]
+
+  private drain_deferred_cancels(self) -> Unit
+    if self.is_closed() or self.tset_gen != self.meta[RM_TSET_GEN]
+      return unit
+    n = self.meta[RM_DEFERRED_CANCEL_LEN]
+    if n <= 0
+      return unit
+    array_write(self.meta, RM_DEFERRED_CANCEL_LEN, 0)
+    mut i = 0
+    while i < n
+      tid = self.deferred_cancels[i]
+      if tid > 0 and tset_remove(self.tset_keys, self.tset_cap, tid)
+        cur = self.meta[RM_TIMER_COUNT]
+        if cur > 0
+          array_write(self.meta, RM_TIMER_COUNT, cur - 1)
+      i = i + 1
+    unit
+
+  is_closed(self) -> Bool
+    atomic_load(self.closed_flag) != 0
+
+  fd_count(self) -> Int
+    if self.is_closed() then 0 else self.meta[RM_FD_COUNT]
+
+  pending_timers(self) -> Int
+    if self.is_closed()
+      return 0
+    self.drain_deferred_cancels()
+    self.meta[RM_TIMER_COUNT]
+
+  is_idle(self) -> Bool
+    self.fd_count() == 0 and self.pending_timers() == 0
+
+  cancel_token(self) -> CancelToken = self.cancel
+
+  set_cancel_token(mut self, tok: CancelToken) -> Unit
+    self.cancel = tok
+    unit
+
+  is_cancelled(self) -> Bool
+    self.cancel.is_cancelled()
+
+  has_fd(self, fd: Int) -> Bool
+    if self.is_closed() or fd < 0
+      return false
+    fd_find_slot(self.fd_keys, self.fd_cap, fd) >= 0
+
+  fd_events(self, fd: Int) -> Int
+    if self.is_closed() or fd < 0
+      return 0
+    slot = fd_find_slot(self.fd_keys, self.fd_cap, fd)
+    if slot < 0 then 0 else self.fd_evs[slot]
+
+  private rehash_fds(mut self, new_cap: Int) -> Unit
+    if self.meta[RM_CB_DIRTY] != 0
+      self.fd_cbs = list_compact(self.fd_cbs)
+      array_write(self.meta, RM_CB_DIRTY, 0)
+    new_keys = array_filled(new_cap, FD_EMPTY)
+    new_evs = array_filled(new_cap, 0)
+    new_cb_idx = array_filled(new_cap, -1)
+    mut new_cbs: List[(Int, Int) -> Unit] = buffer()
+    mut next_cb_i = 0
+    mask = new_cap - 1
+    mut used = 0
+    mut i = 0
+    while i < self.fd_cap
+      k = self.fd_keys[i]
+      if k >= 0
+        mut idx = int_hash_slot(k, mask)
+        while new_keys[idx] != FD_EMPTY
+          idx = (idx + 1) & mask
+        array_write(new_keys, idx, k)
+        array_write(new_evs, idx, self.fd_evs[i])
+        old_ci = self.fd_cb_idx[i]
+        if old_ci >= 0
+          new_cbs = buffer_push(new_cbs, self.fd_cbs[old_ci])
+          array_write(new_cb_idx, idx, next_cb_i)
+          next_cb_i = next_cb_i + 1
+        else
+          array_write(new_cb_idx, idx, -1)
+        used = used + 1
+      i = i + 1
+    self.fd_keys = new_keys
+    self.fd_evs = new_evs
+    self.fd_cb_idx = new_cb_idx
+    self.fd_cbs = list_compact(freeze(new_cbs))
+    self.fd_cap = new_cap
+    self.fd_used = used
+    array_write(self.meta, RM_CB_DIRTY, 0)
+    unit
+
+  private rehash_tset(mut self, new_cap: Int) -> Unit
+    self.drain_deferred_cancels()
+    new_keys = array_filled(new_cap, TSET_EMPTY)
+    mut used = 0
+    mut i = 0
+    while i < self.tset_cap
+      k = self.tset_keys[i]
+      if k > 0
+        used = used + tset_insert_raw(new_keys, new_cap, k)
+      i = i + 1
+    self.tset_keys = new_keys
+    self.tset_cap = new_cap
+    self.tset_used = used
+    next_gen = self.meta[RM_TSET_GEN] + 1
+    array_write(self.meta, RM_TSET_GEN, next_gen)
+    self.tset_gen = next_gen
+    unit
+
+  // Rebuilds the min-heap keeping only live timer IDs so cancelled tombstones
+  // buried beneath an earlier live timer can never accumulate unboundedly.
+  private compact_timers(mut self) -> Unit
+    self.drain_deferred_cancels()
+    empty_t: List[TimerEntry] = []
+    mut rebuilt = heap(empty_t, timer_entry_less)
+    mut cur = self.timers
+    mut keep_going = true
+    while keep_going
+      match cur.pop()
+        None()
+          keep_going = false
+        Some(item)
+          cur = item.rest
+          if tset_contains(self.tset_keys, self.tset_cap, item.value.id)
+            rebuilt = rebuilt.push(item.value)
+    self.timers = rebuilt
+    unit
+
+  private maybe_compact_timers(mut self) -> Unit
+    hlen = self.timers.length()
+    live = self.meta[RM_TIMER_COUNT]
+    if hlen > self.max_timers * 2 or (hlen >= 128 and hlen > live * 4)
+      self.compact_timers()
+    unit
+
+  private register_internal(mut self, fd: Int, events: Int, cb_idx: Int) -> Result[Unit, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.register: reactor is closed")
+    if fd < 0
+      return Err("async_io.Reactor.register: negative file descriptor")
+    want = events & (EVENT_READ | EVENT_WRITE)
+    if want == 0
+      return Err("async_io.Reactor.register: events must include EVENT_READ or EVENT_WRITE")
+
+    existing = fd_find_slot(self.fd_keys, self.fd_cap, fd)
+    cur_fds = self.meta[RM_FD_COUNT]
+    if existing < 0 and cur_fds >= self.max_fds
+      return Err("async_io.Reactor.register: max_fds limit exceeded")
+
+    self.poller.register(fd, want)?
+
+    if existing >= 0
+      array_write(self.fd_evs, existing, want)
+      array_write(self.fd_cb_idx, existing, cb_idx)
+      return Ok(unit)
+
+    if (self.fd_used + 1) * 10 >= self.fd_cap * 6
+      next_cap = if cur_fds * 2 >= self.fd_cap then self.fd_cap * 2 else self.fd_cap
+      self.rehash_fds(next_cap)
+
+    mask = self.fd_cap - 1
+    mut idx = int_hash_slot(fd, mask)
+    mut first_tomb = -1
+    mut probes = 0
+    while probes < self.fd_cap
+      k = self.fd_keys[idx]
+      if k == FD_TOMB and first_tomb < 0
+        first_tomb = idx
+      elif k == FD_EMPTY
+        target = if first_tomb >= 0 then first_tomb else idx
+        array_write(self.fd_keys, target, fd)
+        array_write(self.fd_evs, target, want)
+        array_write(self.fd_cb_idx, target, cb_idx)
+        if first_tomb < 0
+          self.fd_used = self.fd_used + 1
+        array_write(self.meta, RM_FD_COUNT, cur_fds + 1)
+        return Ok(unit)
+      idx = (idx + 1) & mask
+      probes = probes + 1
+    if first_tomb >= 0
+      array_write(self.fd_keys, first_tomb, fd)
+      array_write(self.fd_evs, first_tomb, want)
+      array_write(self.fd_cb_idx, first_tomb, cb_idx)
+      array_write(self.meta, RM_FD_COUNT, cur_fds + 1)
+      return Ok(unit)
+    Err("async_io.Reactor.register: internal fd table full")
+
+  // Registers (or updates) an fd interest mask; ready events are returned in `TickResult.events`.
+  register(mut self, fd: Int, events: Int) -> Result[Unit, String]
+    self.register_internal(fd, events, -1)
+
+  // Registers (or updates) an fd interest mask together with an I/O readiness callback
+  // invoked automatically during `tick()` and `run_until_idle()`.
+  register_callback(mut self, fd: Int, events: Int, handler: (Int, Int) -> Unit) -> Result[Unit, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.register_callback: reactor is closed")
+    self.register_internal(fd, events, -1)?
+    // Compact dead callbacks under sustained register_callback/unregister churn so
+    // `fd_cbs` memory and indexing stay strictly O(active_fds).
+    if len(self.fd_cbs) >= 64 and len(self.fd_cbs) > self.meta[RM_FD_COUNT] * 2
+      self.rehash_fds(self.fd_cap)
+    slot = fd_find_slot(self.fd_keys, self.fd_cap, fd)
+    if slot >= 0
+      cb_i = len(self.fd_cbs)
+      self.fd_cbs = self.fd_cbs + [handler]
+      array_write(self.meta, RM_CB_DIRTY, 1)
+      array_write(self.fd_cb_idx, slot, cb_i)
+    Ok(unit)
+
+  // Updates an already-registered fd's interest bitmask (`events == 0` pauses kernel
+  // notifications while keeping the registration entry intact).
+  modify(mut self, fd: Int, events: Int) -> Result[Unit, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.modify: reactor is closed")
+    if fd < 0
+      return Err("async_io.Reactor.modify: negative file descriptor")
+    slot = fd_find_slot(self.fd_keys, self.fd_cap, fd)
+    if slot < 0
+      return Err("async_io.Reactor.modify: file descriptor is not registered")
+    want = events & (EVENT_READ | EVENT_WRITE)
+    if self.fd_evs[slot] == want
+      return Ok(unit)
+    if want == 0
+      self.poller.unregister(fd)?
+    else
+      self.poller.register(fd, want)?
+    array_write(self.fd_evs, slot, want)
+    Ok(unit)
+
+  // Unregisters an fd from both the OS poller and the reactor table (idempotent if absent).
+  unregister(mut self, fd: Int) -> Result[Unit, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.unregister: reactor is closed")
+    if fd < 0
+      return Err("async_io.Reactor.unregister: negative file descriptor")
+    slot = fd_find_slot(self.fd_keys, self.fd_cap, fd)
+    if slot < 0
+      return Ok(unit)
+    _ = self.poller.unregister(fd)
+    array_write(self.fd_keys, slot, FD_TOMB)
+    array_write(self.fd_evs, slot, 0)
+    array_write(self.fd_cb_idx, slot, -1)
+    cur_fds = self.meta[RM_FD_COUNT]
+    if cur_fds > 0
+      array_write(self.meta, RM_FD_COUNT, cur_fds - 1)
+    Ok(unit)
+
+  private schedule_timer_internal(
+    mut self,
+    deadline_ms: Int,
+    kind: Int,
+    cb: () -> Unit,
+    rcb: (Reactor) -> Reactor
+  ) -> Result[TimerId, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.at_ms: reactor is closed")
+    self.drain_deferred_cancels()
+    self.maybe_compact_timers()
+    cur_timers = self.meta[RM_TIMER_COUNT]
+    if cur_timers >= self.max_timers
+      return Err("async_io.Reactor.at_ms: max_timers limit exceeded")
+    tid = self.meta[RM_NEXT_TIMER_ID]
+    if tid >= INT64_MAX
+      return Err("async_io.Reactor.at_ms: timer id space exhausted")
+    array_write(self.meta, RM_NEXT_TIMER_ID, tid + 1)
+    if (self.tset_used + 1) * 10 >= self.tset_cap * 6
+      next_cap = if cur_timers * 2 >= self.tset_cap then self.tset_cap * 2 else self.tset_cap
+      self.rehash_tset(next_cap)
+    inc = tset_insert_raw(self.tset_keys, self.tset_cap, tid)
+    self.tset_used = self.tset_used + inc
+    array_write(self.meta, RM_TIMER_COUNT, cur_timers + 1)
+    self.timers = self.timers.push(TimerEntry(tid, deadline_ms, kind, cb, rcb))
+    Ok(TimerId(tid))
+
+  // Schedules a one-shot timer firing at or after monotonic timestamp `deadline_ms`.
+  at_ms(mut self, deadline_ms: Int, callback: () -> Unit) -> Result[TimerId, String]
+    self.schedule_timer_internal(deadline_ms, TIMER_KIND_SIMPLE, callback, noop_reentrant_cb)
+
+  // Schedules a one-shot timer firing after `delay_ms` milliseconds on the monotonic clock.
+  // Negative delays clamp to 0; huge delays saturate at `INT64_MAX` (zero overflow).
+  after_ms(mut self, delay_ms: Int, callback: () -> Unit) -> Result[TimerId, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.after_ms: reactor is closed")
+    d = if delay_ms < 0 then 0 else delay_ms
+    self.at_ms(sat_add_int(time.monotonic_ms(), d), callback)
+
+  // Schedules a re-entrant timer whose callback receives the live `Reactor` and
+  // returns the updated `Reactor`, enabling safe mid-callback timer registration,
+  // cancellation, fd registration, or reactor closure.
+  at_ms_reentrant(mut self, deadline_ms: Int, callback: (Reactor) -> Reactor) -> Result[TimerId, String]
+    self.schedule_timer_internal(deadline_ms, TIMER_KIND_REENTRANT, noop_timer_cb, callback)
+
+  // Schedules a re-entrant timer firing after `delay_ms` milliseconds.
+  after_ms_reentrant(mut self, delay_ms: Int, callback: (Reactor) -> Reactor) -> Result[TimerId, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.after_ms_reentrant: reactor is closed")
+    d = if delay_ms < 0 then 0 else delay_ms
+    self.at_ms_reentrant(sat_add_int(time.monotonic_ms(), d), callback)
+
+  // Cancels a pending timer in O(1); returns `true` if the timer was still pending.
+  // Non-`mut` and re-entrancy safe: may be called directly from inside any timer,
+  // I/O, or `serve_tcp` callback closure without copying or desynchronizing `Reactor`.
+  cancel_timer(self, tid: TimerId) -> Bool
+    if self.is_closed() or tid.raw <= 0
+      return false
+    if self.tset_gen == self.meta[RM_TSET_GEN]
+      if tset_remove(self.tset_keys, self.tset_cap, tid.raw)
+        cur = self.meta[RM_TIMER_COUNT]
+        if cur > 0
+          array_write(self.meta, RM_TIMER_COUNT, cur - 1)
+        return true
+      return false
+    // Fallback when called via a closure captured prior to a `tset` rehash:
+    // queue into the shared deferred-cancel array drained before any timer fires.
+    dlen = self.meta[RM_DEFERRED_CANCEL_LEN]
+    mut i = 0
+    while i < dlen
+      if self.deferred_cancels[i] == tid.raw
+        return false
+      i = i + 1
+    if dlen < len(self.deferred_cancels)
+      array_write(self.deferred_cancels, dlen, tid.raw)
+      array_write(self.meta, RM_DEFERRED_CANCEL_LEN, dlen + 1)
+      return true
+    false
+
+  private prune_top_timers(mut self) -> Unit
+    self.drain_deferred_cancels()
+    self.maybe_compact_timers()
+    mut keep_going = true
+    while keep_going
+      match self.timers.peek()
+        None()
+          keep_going = false
+        Some(top)
+          if tset_contains(self.tset_keys, self.tset_cap, top.id)
+            keep_going = false
+          else
+            match self.timers.pop()
+              Some(item)
+                self.timers = item.rest
+              None()
+                keep_going = false
+    unit
+
+  // Returns exact milliseconds until the earliest live timer, 0 if already due,
+  // or -1 if no live timers are scheduled.
+  next_timer_wait_ms(mut self) -> Int
+    if self.is_closed()
+      return -1
+    self.drain_deferred_cancels()
+    if self.meta[RM_TIMER_COUNT] == 0
+      return -1
+    self.prune_top_timers()
+    match self.timers.peek()
+      None()
+        -1
+      Some(top)
+        safe_rem_ms(top.deadline_ms, time.monotonic_ms())
+
+  // Executes one zero-busy-wait event-loop turn:
+  //   1. Computes the exact OS sleep duration from `max_wait_ms` and the earliest
+  //      non-cancelled timer deadline.
+  //   2. Sleeps in `net.Poller.wait` (kqueue/epoll/WSAPoll) with 0% CPU until
+  //      either an fd becomes ready OR the earliest timer fires.
+  //   3. Invokes registered I/O callbacks and collects `IoEvent`s.
+  //   4. Fires all expired timers scheduled prior to this turn in strict
+  //      `(deadline_ms, id)` order (re-entrant 0ms timers fire on the next turn).
+  tick(mut self, max_wait_ms: Int = 1000) -> Result[TickResult, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.tick: reactor is closed")
+    if max_wait_ms < -1 or max_wait_ms > INT32_MAX
+      return Err("async_io.Reactor.tick: max_wait_ms must be in -1..2147483647")
+    self.drain_deferred_cancels()
+    if self.meta[RM_CB_DIRTY] != 0
+      self.fd_cbs = list_compact(self.fd_cbs)
+      array_write(self.meta, RM_CB_DIRTY, 0)
+    if self.is_cancelled()
+      return Ok(TickResult([], 0, 0, self.is_idle()))
+    if self.is_idle()
+      return Ok(TickResult([], 0, 0, true))
+
+    timer_wait = self.next_timer_wait_ms()
+    mut eff_wait = max_wait_ms
+    if timer_wait == 0
+      eff_wait = 0
+    elif timer_wait > 0
+      if max_wait_ms < 0 or timer_wait < max_wait_ms
+        eff_wait = timer_wait
+    elif self.meta[RM_FD_COUNT] == 0
+      return Ok(TickResult([], 0, 0, true))
+
+    eff_wait = clamp_poll_wait(eff_wait)
+
+    raw_events = self.poller.wait(eff_wait, self.max_events)?
+    mut ready_buf: List[IoEvent] = buffer()
+    mut io_count = 0
+    for ev in raw_events
+      if self.is_closed() or self.is_cancelled()
+        break
+      slot = fd_find_slot(self.fd_keys, self.fd_cap, ev.fd)
+      if slot >= 0
+        ready_buf = buffer_push(ready_buf, IoEvent(ev.fd, ev.events))
+        io_count = io_count + 1
+        cb_i = self.fd_cb_idx[slot]
+        if cb_i >= 0
+          cb = self.fd_cbs[cb_i]
+          cb(ev.fd, ev.events)
+
+    mut timers_fired = 0
+    if not self.is_closed() and not self.is_cancelled()
+      self.drain_deferred_cancels()
+      if self.meta[RM_TIMER_COUNT] > 0
+        fire_now = time.monotonic_ms()
+        cutoff_tid = self.meta[RM_NEXT_TIMER_ID]
+        mut deferred_new: List[TimerEntry] = buffer()
+        mut deferred_n = 0
+        mut draining = true
+        while draining
+          if self.is_closed() or self.is_cancelled()
+            draining = false
+          else
+            self.drain_deferred_cancels()
+            match self.timers.peek()
+              None()
+                draining = false
+              Some(top)
+                if top.deadline_ms > fire_now
+                  draining = false
+                else
+                  match self.timers.pop()
+                    None()
+                      draining = false
+                    Some(item)
+                      self.timers = item.rest
+                      entry = item.value
+                      if entry.id >= cutoff_tid
+                        if tset_contains(self.tset_keys, self.tset_cap, entry.id)
+                          deferred_new = buffer_push(deferred_new, entry)
+                          deferred_n = deferred_n + 1
+                      elif tset_remove(self.tset_keys, self.tset_cap, entry.id)
+                        cur_t = self.meta[RM_TIMER_COUNT]
+                        if cur_t > 0
+                          array_write(self.meta, RM_TIMER_COUNT, cur_t - 1)
+                        if entry.kind == TIMER_KIND_REENTRANT
+                          self = entry.rcb(self)
+                        else
+                          entry.cb()
+                        timers_fired = timers_fired + 1
+        if deferred_n > 0 and not self.is_closed()
+          for de in freeze(deferred_new)
+            self.timers = self.timers.push(de)
+
+    if self.is_closed()
+      empty_t: List[TimerEntry] = []
+      self.timers = heap(empty_t, timer_entry_less)
+
+    Ok(TickResult(list_compact(freeze(ready_buf)), io_count, timers_fired, self.is_idle()))
+
+  // Drives `tick()` until no fds and no timers remain, `CancelToken` is
+  // triggered, or `max_duration_ms` elapses (`max_duration_ms < 0` means no limit).
+  run_until_idle(mut self, max_duration_ms: Int = -1) -> Result[TickResult, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.run_until_idle: reactor is closed")
+    has_limit = max_duration_ms >= 0
+    deadline = if has_limit then sat_add_int(time.monotonic_ms(), max_duration_ms) else 0
+    mut total_io = 0
+    mut total_timers = 0
+    while not self.is_closed() and not self.is_cancelled() and not self.is_idle()
+      mut wait_budget = -1
+      if has_limit
+        rem = safe_rem_ms(deadline, time.monotonic_ms())
+        if rem <= 0
+          break
+        wait_budget = clamp_poll_wait(rem)
+      step = self.tick(wait_budget)?
+      total_io = total_io + step.io_events
+      total_timers = total_timers + step.timers_fired
+    Ok(TickResult([], total_io, total_timers, self.is_idle()))
+
+  // Idempotent close: atomically guards and closes the underlying OS `net.Poller`
+  // at most once, even across repeated calls, copied handles, or mid-callback closure.
+  close(self) -> Result[Unit, String]
+    if not atomic_cas(self.closed_flag, 0, 1)
+      return Ok(unit)
+    array_write(self.meta, RM_FD_COUNT, 0)
+    array_write(self.meta, RM_TIMER_COUNT, 0)
+    array_write(self.meta, RM_DEFERRED_CANCEL_LEN, 0)
+    self.poller.close()
+
+  // Single-threaded multiplexed non-blocking TCP server loop driven by this
+  // `Reactor`'s `net.Poller` + timer heap. Supports 32-128+ concurrent clients,
+  // O(1) fd->connection lookup, per-connection read/write buffers, exact partial
+  // non-blocking writes, backpressure caps, idle timeouts, clean peer EOF/HUP/RST
+  // handling, concurrent user timers, and graceful `CancelToken` shutdown.
+  serve_tcp_with_hooks(
+    mut self,
+    listener: net.TcpListener,
+    cfg: TcpServerConfig,
+    cancel: CancelToken,
+    on_connect: (AsyncTcpConn) -> Unit,
+    on_data: (AsyncTcpConn) -> Unit,
+    on_close: (AsyncTcpConn, String) -> Unit,
+    max_duration_ms: Int = -1
+  ) -> Result[TcpServerStats, String]
+    if self.is_closed()
+      return Err("async_io.Reactor.serve_tcp: reactor is closed")
+    if cfg.max_conns <= 0 or cfg.max_conns > 65535
+      return Err("async_io.Reactor.serve_tcp: max_conns must be in 1..65535")
+    if cfg.max_read_buf <= 0 or cfg.max_write_buf <= 0
+      return Err("async_io.Reactor.serve_tcp: buffer caps must be positive")
+    if cfg.read_chunk_bytes <= 0 or cfg.write_chunk_bytes <= 0
+      return Err("async_io.Reactor.serve_tcp: chunk sizes must be positive")
+    if cfg.idle_timeout_ms < 0
+      return Err("async_io.Reactor.serve_tcp: idle_timeout_ms must be nonnegative")
+
+    listener.set_nonblocking(true)?
+    lfd = listener.fd()
+    self.set_cancel_token(cancel)
+    self.register(lfd, EVENT_READ)?
+
+    mut conns: List[AsyncTcpConn] = []
+    mut cmap_cap = next_pow2_min64(cfg.max_conns * 2)
+    mut cmap_keys = array_filled(cmap_cap, FD_EMPTY)
+    mut cmap_vals = array_filled(cmap_cap, -1)
+    stats = array_filled(SS_STATS_LEN, 0)
+    array_write(stats, SS_NEXT_CONN_ID, 1)
+
+    has_limit = max_duration_ms >= 0
+    loop_deadline = if has_limit then sat_add_int(time.monotonic_ms(), max_duration_ms) else 0
+
+    mut loop_err = ""
+    while not self.is_closed() and not cancel.is_cancelled()
+      mut wait_budget = -1
+      if has_limit
+        rem = safe_rem_ms(loop_deadline, time.monotonic_ms())
+        if rem <= 0
+          break
+        wait_budget = rem
+      if cfg.idle_timeout_ms > 0 and stats[SS_ACTIVE_CONNS] > 0
+        now_i = time.monotonic_ms()
+        mut earliest = -1
+        for c in conns
+          elapsed_i = safe_rem_ms(now_i, c.meta[CM_LAST_ACTIVE])
+          clamped_i = if elapsed_i >= cfg.idle_timeout_ms then 0 else cfg.idle_timeout_ms - elapsed_i
+          if earliest < 0 or clamped_i < earliest
+            earliest = clamped_i
+        if earliest >= 0 and (wait_budget < 0 or earliest < wait_budget)
+          wait_budget = earliest
+
+      tick_res = match self.tick(clamp_poll_wait(wait_budget))
+        Ok(tr)
+          tr
+        Err(e)
+          loop_err = e
+          break
+
+      array_write(stats, SS_TICKS, stats[SS_TICKS] + 1)
+
+      for ev in tick_res.events
+        if self.is_closed() or cancel.is_cancelled()
+          break
+        if ev.fd == lfd
+          if (ev.events & EVENT_ERR) != 0
+            loop_err = "async_io.Reactor.serve_tcp: listener socket error"
+            break
+          mut accepted_now = 0
+          mut new_batch: List[AsyncTcpConn] = buffer()
+          base_idx = len(conns)
+          while accepted_now < 64 and stats[SS_ACTIVE_CONNS] < cfg.max_conns and not cancel.is_cancelled() and not self.is_closed()
+            match listener.accept(0)
+              Ok(stream)
+                _ = stream.set_nonblocking(true)
+                _ = stream.set_nodelay(true)
+                cid = stats[SS_NEXT_CONN_ID]
+                array_write(stats, SS_NEXT_CONN_ID, cid + 1)
+                conn = conn_new(cid, stream, cfg, time.monotonic_ms())
+                match self.register(stream.fd(), EVENT_READ)
+                  Ok(_)
+                    new_batch = buffer_push(new_batch, conn)
+                    conn_map_insert(cmap_keys, cmap_vals, cmap_cap, stream.fd(), base_idx + accepted_now)
+                    array_write(stats, SS_ACTIVE_CONNS, stats[SS_ACTIVE_CONNS] + 1)
+                    array_write(stats, SS_ACCEPTED, stats[SS_ACCEPTED] + 1)
+                    accepted_now = accepted_now + 1
+                    on_connect(conn)
+                    if (conn.meta[CM_FLAGS] & CF_FORCE_CLOSE) == 0 and conn.pending_write_bytes() > 0
+                      _ = conn_flush_writes(conn, cfg.write_chunk_bytes, stats)
+                  Err(_)
+                    _ = stream.close()
+                    break
+              Err(_)
+                break
+          if accepted_now > 0
+            conns = list_compact(conns + freeze(new_batch))
+          if stats[SS_ACTIVE_CONNS] >= cfg.max_conns and stats[SS_LISTENER_PAUSED] == 0 and not self.is_closed()
+            _ = self.modify(lfd, 0)
+            array_write(stats, SS_LISTENER_PAUSED, 1)
+        else
+          cidx = conn_map_lookup(cmap_keys, cmap_vals, cmap_cap, ev.fd)
+          if cidx >= 0 and cidx < len(conns)
+            conn = conns[cidx]
+            if not conn.is_closed()
+              if (ev.events & EVENT_ERR) != 0
+                conn.close_now("socket error")
+              else
+                // 1. Drain readable data first (even when EVENT_HUP is also set so
+                //    final bytes sent right before peer FIN are never lost).
+                mut read_any = false
+                if (ev.events & (EVENT_READ | EVENT_HUP)) != 0 and not conn.is_peer_eof() and not conn.is_closing()
+                  mut reads = 0
+                  while reads < 4 and not conn.is_peer_eof() and not conn.is_closing()
+                    room = conn.max_read_buf - conn.pending_read_bytes()
+                    if room <= 0
+                      array_write(conn.meta, CM_FLAGS, conn.meta[CM_FLAGS] | CF_READ_PAUSED)
+                      break
+                    want_n = if room > cfg.read_chunk_bytes then cfg.read_chunk_bytes else room
+                    match conn.stream.read_some(want_n)
+                      Ok(None())
+                        break
+                      Ok(Some(chunk))
+                        clen = len(chunk)
+                        if clen == 0
+                          array_write(conn.meta, CM_FLAGS, conn.meta[CM_FLAGS] | CF_PEER_EOF)
+                          break
+                        read_any = true
+                        conn_append_read(conn, chunk)
+                        array_write(conn.meta, CM_BYTES_READ, conn.meta[CM_BYTES_READ] + clen)
+                        array_write(conn.meta, CM_LAST_ACTIVE, time.monotonic_ms())
+                        array_write(stats, SS_BYTES_READ, stats[SS_BYTES_READ] + clen)
+                        on_data(conn)
+                        reads = reads + 1
+                      Err(e)
+                        conn.close_now("read error: " + e)
+                        break
+                  if (ev.events & EVENT_HUP) != 0 and not read_any and not conn.is_peer_eof() and not conn.is_closing() and (conn.meta[CM_FLAGS] & CF_READ_PAUSED) == 0
+                    array_write(conn.meta, CM_FLAGS, conn.meta[CM_FLAGS] | CF_PEER_EOF)
+
+                // 2. Flush outbound bytes on EVENT_WRITE or opportunistically after on_data.
+                if not conn.is_closed() and (conn.meta[CM_FLAGS] & CF_FORCE_CLOSE) == 0 and conn.pending_write_bytes() > 0
+                  _ = conn_flush_writes(conn, cfg.write_chunk_bytes, stats)
+
+      if len(loop_err) > 0
+        break
+
+      // Post-tick sweep: flush timer-queued writes, close finished/idle connections,
+      // and synchronize OS poller interests only when changed.
+      if stats[SS_ACTIVE_CONNS] > 0
+        now_s = time.monotonic_ms()
+        mut kept: List[AsyncTcpConn] = buffer()
+        mut any_closed = false
+        for conn in conns
+          mut should_close = false
+          mut close_reason = ""
+          // Flush writes that may have been queued by a timer callback during tick().
+          if not conn.is_closed() and (conn.meta[CM_FLAGS] & CF_FORCE_CLOSE) == 0 and conn.pending_write_bytes() > 0 and (conn.meta[CM_REG_EVENTS] & EVENT_WRITE) == 0
+            _ = conn_flush_writes(conn, cfg.write_chunk_bytes, stats)
+
+          f = conn.meta[CM_FLAGS]
+          if (f & CF_CLOSED) != 0
+            any_closed = true
+            continue
+          elif (f & CF_FORCE_CLOSE) != 0
+            should_close = true
+            close_reason = conn_get_reason(conn)
+            if strings.starts_with(ascii_lower_str(close_reason), "backpressure")
+              array_write(stats, SS_BP_CLOSED, stats[SS_BP_CLOSED] + 1)
+          elif ((f & (CF_CLOSE_AFTER_WRITE | CF_PEER_EOF)) != 0) and conn.pending_write_bytes() == 0
+            should_close = true
+            close_reason = if (f & CF_CLOSE_AFTER_WRITE) != 0 then conn_get_reason(conn) else "peer eof"
+          elif cfg.idle_timeout_ms > 0 and safe_rem_ms(now_s, conn.meta[CM_LAST_ACTIVE]) >= cfg.idle_timeout_ms
+            should_close = true
+            close_reason = "idle timeout"
+            array_write(stats, SS_IDLE_CLOSED, stats[SS_IDLE_CLOSED] + 1)
+
+          if should_close
+            array_write(conn.meta, CM_FLAGS, conn.meta[CM_FLAGS] | CF_CLOSED)
+            if not self.is_closed()
+              _ = self.unregister(conn.stream.fd())
+            _ = conn.stream.close()
+            array_write(stats, SS_ACTIVE_CONNS, stats[SS_ACTIVE_CONNS] - 1)
+            array_write(stats, SS_CLOSED, stats[SS_CLOSED] + 1)
+            any_closed = true
+            on_close(conn, if len(close_reason) > 0 then close_reason else "closed")
+          else
+            want = conn_desired_events(conn)
+            if want != conn.meta[CM_REG_EVENTS] and not self.is_closed()
+              _ = self.modify(conn.stream.fd(), want)
+              array_write(conn.meta, CM_REG_EVENTS, want)
+            kept = buffer_push(kept, conn)
+
+        if any_closed
+          conns = list_compact(freeze(kept))
+          // Rebuild clean tombstone-free O(1) fd -> conn index map.
+          cmap_keys = array_filled(cmap_cap, FD_EMPTY)
+          cmap_vals = array_filled(cmap_cap, -1)
+          mut ci = 0
+          cn = len(conns)
+          while ci < cn
+            conn_map_insert(cmap_keys, cmap_vals, cmap_cap, conns[ci].stream.fd(), ci)
+            ci = ci + 1
+          if stats[SS_LISTENER_PAUSED] != 0 and stats[SS_ACTIVE_CONNS] < cfg.max_conns and not self.is_closed() and not cancel.is_cancelled()
+            _ = self.modify(lfd, EVENT_READ)
+            array_write(stats, SS_LISTENER_PAUSED, 0)
+
+    active_at_exit = stats[SS_ACTIVE_CONNS]
+
+    // Graceful cleanup: unregister listener and close every remaining client socket (0 fd leaks).
+    if not self.is_closed()
+      _ = self.unregister(lfd)
+    for conn in conns
+      if not conn.is_closed()
+        array_write(conn.meta, CM_FLAGS, conn.meta[CM_FLAGS] | CF_CLOSED)
+        if not self.is_closed()
+          _ = self.unregister(conn.stream.fd())
+        _ = conn.stream.close()
+        array_write(stats, SS_ACTIVE_CONNS, stats[SS_ACTIVE_CONNS] - 1)
+        array_write(stats, SS_CLOSED, stats[SS_CLOSED] + 1)
+        on_close(conn, "shutdown")
+
+    if len(loop_err) > 0
+      return Err(loop_err)
+
+    Ok(TcpServerStats(
+      stats[SS_ACCEPTED],
+      stats[SS_CLOSED],
+      active_at_exit,
+      stats[SS_IDLE_CLOSED],
+      stats[SS_BP_CLOSED],
+      stats[SS_BYTES_READ],
+      stats[SS_BYTES_WRITTEN],
+      stats[SS_TICKS],
+    ))
+
+  serve_tcp(
+    mut self,
+    listener: net.TcpListener,
+    cfg: TcpServerConfig,
+    cancel: CancelToken,
+    on_data: (AsyncTcpConn) -> Unit,
+    max_duration_ms: Int = -1
+  ) -> Result[TcpServerStats, String]
+    self.serve_tcp_with_hooks(listener, cfg, cancel, noop_conn_hook, on_data, noop_close_hook, max_duration_ms)
+
+reactor_with_config(cfg: ReactorConfig) -> Result[Reactor, String]
+  if cfg.max_fds <= 0 or cfg.max_fds > 65536
+    return Err("async_io.reactor_with_config: max_fds must be in 1..65536")
+  if cfg.max_timers <= 0 or cfg.max_timers > 1048576
+    return Err("async_io.reactor_with_config: max_timers must be in 1..1048576")
+  if cfg.max_events_per_tick <= 0 or cfg.max_events_per_tick > 65536
+    return Err("async_io.reactor_with_config: max_events_per_tick must be in 1..65536")
+  poller = net.poller_new()?
+  init_fd_cap = 64
+  init_tset_cap = 64
+  def_cancel_cap = if cfg.max_timers < 64 then 64 elif cfg.max_timers > 4096 then 4096 else cfg.max_timers
+  meta = array_filled(RM_META_LEN, 0)
+  array_write(meta, RM_NEXT_TIMER_ID, 1)
+  array_write(meta, RM_TSET_GEN, 1)
+  empty_cbs: List[(Int, Int) -> Unit] = []
+  empty_timers: List[TimerEntry] = []
+  Ok(Reactor(
+    poller,
+    atomic_i64(0),
+    cancel_token(),
+    cfg.max_fds,
+    cfg.max_timers,
+    cfg.max_events_per_tick,
+    meta,
+    init_fd_cap,
+    0,
+    array_filled(init_fd_cap, FD_EMPTY),
+    array_filled(init_fd_cap, 0),
+    array_filled(init_fd_cap, -1),
+    empty_cbs,
+    heap(empty_timers, timer_entry_less),
+    1,
+    init_tset_cap,
+    0,
+    array_filled(init_tset_cap, TSET_EMPTY),
+    array_filled(def_cancel_cap, 0),
+  ))
+
+reactor_new() -> Result[Reactor, String]
+  reactor_with_config(default_reactor_config())
+
+// Standalone convenience helper that owns a temporary `Reactor` for `serve_tcp`
+// and guarantees idempotent reactor closure before returning.
+serve_tcp(
+  listener: net.TcpListener,
+  cfg: TcpServerConfig,
+  cancel: CancelToken,
+  on_data: (AsyncTcpConn) -> Unit,
+  max_duration_ms: Int = -1
+) -> Result[TcpServerStats, String]
+  mut r = reactor_new()?
+  res = r.serve_tcp(listener, cfg, cancel, on_data, max_duration_ms)
+  _ = r.close()
+  res

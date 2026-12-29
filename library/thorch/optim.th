@@ -1,0 +1,383 @@
+// Optimizers (SGD with momentum & weight decay, bias-corrected decoupled AdamW)
+// and learning rate schedules (step, cosine annealing, warmup + cosine).
+from thorch.tensor import Tensor, zeros_like, t_add, t_scale
+
+public
+// ============================================================================
+// SGD with Momentum & Weight Decay
+// ============================================================================
+
+class SGDState
+  lr: Float
+  momentum: Float
+  weight_decay: Float
+  velocities: List[Tensor]
+  step: Int
+
+class SGDStepResult
+  params: List[Tensor]
+  state: SGDState
+
+sgd_init(params: List[Tensor], lr: Float = 0.01, momentum: Float = 0.0, weight_decay: Float = 0.0) -> SGDState
+  mut vels: List[Tensor] = buffer()
+  for p in params
+    vels = buffer_push(vels, zeros_like(p))
+  SGDState(lr, momentum, weight_decay, list_compact(freeze(vels)), 0)
+
+sgd_step(state: SGDState, params: List[Tensor], grads: List[Tensor], lr_override: Float = -1.0) -> SGDStepResult
+  np = len(params)
+  if np != len(grads) or np != len(state.velocities)
+    abort("sgd_step parameter/grad/state count mismatch")
+  eff_lr = if lr_override >= 0.0 then lr_override else state.lr
+  mom = state.momentum
+  wd = state.weight_decay
+  first = state.step == 0
+  mut new_params: List[Tensor] = buffer()
+  mut new_vels: List[Tensor] = buffer()
+  mut i = 0
+  while i < np
+    p = params[i]
+    g = grads[i]
+    v = state.velocities[i]
+    n = p.numel
+    mut p_buf: List[Float] = buffer()
+    mut v_buf: List[Float] = buffer()
+    mut k = 0
+    while k < n
+      pv = p.data[k]
+      gv = g.data[k] + wd * pv
+      if mom > 0.0
+        vv = if first then gv else mom * v.data[k] + gv
+        v_buf = buffer_push(v_buf, vv)
+        p_buf = buffer_push(p_buf, pv - eff_lr * vv)
+      else
+        v_buf = buffer_push(v_buf, 0.0)
+        p_buf = buffer_push(p_buf, pv - eff_lr * gv)
+      k = k + 1
+    new_params = buffer_push(new_params, Tensor(Array(freeze(p_buf)), p.shape, n))
+    new_vels = buffer_push(new_vels, Tensor(Array(freeze(v_buf)), p.shape, n))
+    i = i + 1
+  np_list = list_compact(freeze(new_params))
+  nv_list = list_compact(freeze(new_vels))
+  SGDStepResult(np_list, SGDState(state.lr, mom, wd, nv_list, state.step + 1))
+
+// ============================================================================
+// Decoupled AdamW with Bias Correction and Optional Global Grad Clipping
+// ============================================================================
+
+class AdamWState
+  lr: Float
+  beta1: Float
+  beta2: Float
+  eps: Float
+  weight_decay: Float
+  max_grad_norm: Float
+  m: List[Tensor]
+  v: List[Tensor]
+  step: Int
+
+class AdamWStepResult
+  params: List[Tensor]
+  state: AdamWState
+
+adamw_init(params: List[Tensor], lr: Float = 0.001, beta1: Float = 0.9, beta2: Float = 0.999, eps: Float = 0.00000001, weight_decay: Float = 0.01, max_grad_norm: Float = 0.0) -> AdamWState
+  mut ms: List[Tensor] = buffer()
+  mut vs: List[Tensor] = buffer()
+  for p in params
+    ms = buffer_push(ms, zeros_like(p))
+    vs = buffer_push(vs, zeros_like(p))
+  AdamWState(lr, beta1, beta2, eps, weight_decay, max_grad_norm, list_compact(freeze(ms)), list_compact(freeze(vs)), 0)
+
+adamw_step(state: AdamWState, params: List[Tensor], grads: List[Tensor], lr_override: Float = -1.0) -> AdamWStepResult
+  np = len(params)
+  if np != len(grads) or np != len(state.m) or np != len(state.v)
+    abort("adamw_step parameter/grad/state count mismatch")
+  eff_lr = if lr_override >= 0.0 then lr_override else state.lr
+  mut g_scale = 1.0
+  if state.max_grad_norm > 0.0
+    mut ss = 0.0
+    mut gi = 0
+    while gi < np
+      g = grads[gi]
+      mut k = 0
+      while k < g.numel
+        gv = g.data[k]
+        ss = ss + gv * gv
+        k = k + 1
+      gi = gi + 1
+    gnorm = sqrt(ss)
+    if gnorm > state.max_grad_norm
+      g_scale = state.max_grad_norm / (gnorm + 0.000001)
+  next_step = state.step + 1
+  b1 = state.beta1
+  b2 = state.beta2
+  one_m_b1 = 1.0 - b1
+  one_m_b2 = 1.0 - b2
+  inv_bc1 = 1.0 / (1.0 - pow(b1, Float(next_step)))
+  inv_bc2 = 1.0 / (1.0 - pow(b2, Float(next_step)))
+  wd_decay = eff_lr * state.weight_decay
+  eps = state.eps
+  mut new_params: List[Tensor] = buffer()
+  mut new_m: List[Tensor] = buffer()
+  mut new_v: List[Tensor] = buffer()
+  mut i = 0
+  while i < np
+    p = params[i]
+    g = grads[i]
+    mt = state.m[i]
+    vt = state.v[i]
+    n = p.numel
+    mut p_buf: List[Float] = buffer()
+    mut m_buf: List[Float] = buffer()
+    mut v_buf: List[Float] = buffer()
+    mut k = 0
+    while k < n
+      gv = g.data[k] * g_scale
+      mi = b1 * mt.data[k] + one_m_b1 * gv
+      vi = b2 * vt.data[k] + one_m_b2 * gv * gv
+      m_hat = mi * inv_bc1
+      v_hat = vi * inv_bc2
+      pv = p.data[k]
+      p_next = pv - wd_decay * pv - eff_lr * m_hat / (sqrt(v_hat) + eps)
+      m_buf = buffer_push(m_buf, mi)
+      v_buf = buffer_push(v_buf, vi)
+      p_buf = buffer_push(p_buf, p_next)
+      k = k + 1
+    new_params = buffer_push(new_params, Tensor(Array(freeze(p_buf)), p.shape, n))
+    new_m = buffer_push(new_m, Tensor(Array(freeze(m_buf)), p.shape, n))
+    new_v = buffer_push(new_v, Tensor(Array(freeze(v_buf)), p.shape, n))
+    i = i + 1
+  AdamWStepResult(list_compact(freeze(new_params)), AdamWState(state.lr, b1, b2, eps, state.weight_decay, state.max_grad_norm, list_compact(freeze(new_m)), list_compact(freeze(new_v)), next_step))
+
+// ============================================================================
+// Learning Rate Schedules
+// ============================================================================
+
+lr_step(base_lr: Float, step: Int, step_size: Int, factor: Float = 0.1) -> Float
+  if step_size <= 0
+    abort("lr_step step_size must be positive")
+  if step <= 0
+    return base_lr
+  k = step / step_size
+  base_lr * pow(factor, Float(k))
+
+lr_cosine(base_lr: Float, step: Int, total_steps: Int, min_lr: Float = 0.0) -> Float
+  if total_steps <= 0
+    return min_lr
+  clamped = if step < 0 then 0 else if step > total_steps then total_steps else step
+  ratio = Float(clamped) / Float(total_steps)
+  min_lr + 0.5 * (base_lr - min_lr) * (1.0 + cos(3.141592653589793 * ratio))
+
+lr_warmup_cosine(base_lr: Float, step: Int, warmup_steps: Int, total_steps: Int, min_lr: Float = 0.0) -> Float
+  if step < 0
+    return 0.0
+  if warmup_steps > 0 and step < warmup_steps
+    return base_lr * (Float(step + 1) / Float(warmup_steps))
+  decay_steps = total_steps - warmup_steps
+  if decay_steps <= 0
+    return min_lr
+  lr_cosine(base_lr, step - warmup_steps, decay_steps, min_lr)
+
+lr_cosine_warmup(base_lr: Float, step: Int, warmup_steps: Int, total_steps: Int, min_lr: Float = 0.0) -> Float
+  lr_warmup_cosine(base_lr, step, warmup_steps, total_steps, min_lr)
+
+lr_one_cycle(max_lr: Float, step: Int, total_steps: Int, pct_start: Float = 0.3, div_factor: Float = 25.0, final_div_factor: Float = 10000.0) -> Float
+  if total_steps <= 1
+    return max_lr
+  clamped = if step < 0 then 0 else if step >= total_steps then total_steps - 1 else step
+  init_lr = max_lr / div_factor
+  min_lr = init_lr / final_div_factor
+  raw_up = trunc_to_int(pct_start * Float(total_steps))
+  up_steps = if raw_up < 1 then 1 else if raw_up >= total_steps then total_steps - 1 else raw_up
+  if clamped <= up_steps
+    ratio = Float(clamped) / Float(up_steps)
+    init_lr + 0.5 * (max_lr - init_lr) * (1.0 - cos(3.141592653589793 * ratio))
+  else
+    down_steps = (total_steps - 1) - up_steps
+    ratio = Float(clamped - up_steps) / Float(if down_steps > 0 then down_steps else 1)
+    min_lr + 0.5 * (max_lr - min_lr) * (1.0 + cos(3.141592653589793 * ratio))
+
+// ============================================================================
+// RMSprop (with optional momentum & L2 weight decay)
+// ============================================================================
+
+class RMSpropState
+  lr: Float
+  alpha: Float
+  eps: Float
+  weight_decay: Float
+  momentum: Float
+  sq_avg: List[Tensor]
+  mom_buf: List[Tensor]
+  step: Int
+
+class RMSpropStepResult
+  params: List[Tensor]
+  state: RMSpropState
+
+rmsprop_init(params: List[Tensor], lr: Float = 0.01, alpha: Float = 0.99, eps: Float = 0.00000001, weight_decay: Float = 0.0, momentum: Float = 0.0) -> RMSpropState
+  mut sqs: List[Tensor] = buffer()
+  mut mbs: List[Tensor] = buffer()
+  for p in params
+    sqs = buffer_push(sqs, zeros_like(p))
+    mbs = buffer_push(mbs, zeros_like(p))
+  RMSpropState(lr, alpha, eps, weight_decay, momentum, list_compact(freeze(sqs)), list_compact(freeze(mbs)), 0)
+
+rmsprop_step(state: RMSpropState, params: List[Tensor], grads: List[Tensor], lr_override: Float = -1.0) -> RMSpropStepResult
+  np = len(params)
+  if np != len(grads) or np != len(state.sq_avg) or np != len(state.mom_buf)
+    abort("rmsprop_step parameter/grad/state count mismatch")
+  eff_lr = if lr_override >= 0.0 then lr_override else state.lr
+  alpha = state.alpha
+  one_m_a = 1.0 - alpha
+  eps = state.eps
+  wd = state.weight_decay
+  mom = state.momentum
+  mut new_params: List[Tensor] = buffer()
+  mut new_sq: List[Tensor] = buffer()
+  mut new_mb: List[Tensor] = buffer()
+  mut i = 0
+  while i < np
+    p = params[i]
+    g = grads[i]
+    sq = state.sq_avg[i]
+    mb = state.mom_buf[i]
+    n = p.numel
+    mut p_buf: List[Float] = buffer()
+    mut s_buf: List[Float] = buffer()
+    mut m_buf: List[Float] = buffer()
+    mut k = 0
+    while k < n
+      pv = p.data[k]
+      gv = g.data[k] + wd * pv
+      v_next = alpha * sq.data[k] + one_m_a * gv * gv
+      step_dir = gv / (sqrt(v_next) + eps)
+      s_buf = buffer_push(s_buf, v_next)
+      if mom > 0.0
+        b_next = mom * mb.data[k] + step_dir
+        m_buf = buffer_push(m_buf, b_next)
+        p_buf = buffer_push(p_buf, pv - eff_lr * b_next)
+      else
+        m_buf = buffer_push(m_buf, 0.0)
+        p_buf = buffer_push(p_buf, pv - eff_lr * step_dir)
+      k = k + 1
+    new_params = buffer_push(new_params, Tensor(Array(freeze(p_buf)), p.shape, n))
+    new_sq = buffer_push(new_sq, Tensor(Array(freeze(s_buf)), p.shape, n))
+    new_mb = buffer_push(new_mb, Tensor(Array(freeze(m_buf)), p.shape, n))
+    i = i + 1
+  RMSpropStepResult(
+    list_compact(freeze(new_params)),
+    RMSpropState(state.lr, alpha, eps, wd, mom, list_compact(freeze(new_sq)), list_compact(freeze(new_mb)), state.step + 1)
+  )
+
+// ============================================================================
+// Standard Adam (coupled L2 weight decay + bias correction + optional clipping)
+// ============================================================================
+
+class AdamState
+  lr: Float
+  beta1: Float
+  beta2: Float
+  eps: Float
+  weight_decay: Float
+  max_grad_norm: Float
+  m: List[Tensor]
+  v: List[Tensor]
+  step: Int
+
+class AdamStepResult
+  params: List[Tensor]
+  state: AdamState
+
+adam_init(params: List[Tensor], lr: Float = 0.001, beta1: Float = 0.9, beta2: Float = 0.999, eps: Float = 0.00000001, weight_decay: Float = 0.0, max_grad_norm: Float = 0.0) -> AdamState
+  mut ms: List[Tensor] = buffer()
+  mut vs: List[Tensor] = buffer()
+  for p in params
+    ms = buffer_push(ms, zeros_like(p))
+    vs = buffer_push(vs, zeros_like(p))
+  AdamState(lr, beta1, beta2, eps, weight_decay, max_grad_norm, list_compact(freeze(ms)), list_compact(freeze(vs)), 0)
+
+adam_step(state: AdamState, params: List[Tensor], grads: List[Tensor], lr_override: Float = -1.0) -> AdamStepResult
+  np = len(params)
+  if np != len(grads) or np != len(state.m) or np != len(state.v)
+    abort("adam_step parameter/grad/state count mismatch")
+  eff_lr = if lr_override >= 0.0 then lr_override else state.lr
+  mut g_scale = 1.0
+  if state.max_grad_norm > 0.0
+    mut ss = 0.0
+    mut gi = 0
+    while gi < np
+      g = grads[gi]
+      mut k = 0
+      while k < g.numel
+        gv = g.data[k]
+        ss = ss + gv * gv
+        k = k + 1
+      gi = gi + 1
+    gnorm = sqrt(ss)
+    if gnorm > state.max_grad_norm
+      g_scale = state.max_grad_norm / (gnorm + 0.000001)
+  next_step = state.step + 1
+  b1 = state.beta1
+  b2 = state.beta2
+  one_m_b1 = 1.0 - b1
+  one_m_b2 = 1.0 - b2
+  inv_bc1 = 1.0 / (1.0 - pow(b1, Float(next_step)))
+  inv_bc2 = 1.0 / (1.0 - pow(b2, Float(next_step)))
+  wd = state.weight_decay
+  eps = state.eps
+  mut new_params: List[Tensor] = buffer()
+  mut new_m: List[Tensor] = buffer()
+  mut new_v: List[Tensor] = buffer()
+  mut i = 0
+  while i < np
+    p = params[i]
+    g = grads[i]
+    mt = state.m[i]
+    vt = state.v[i]
+    n = p.numel
+    mut p_buf: List[Float] = buffer()
+    mut m_buf: List[Float] = buffer()
+    mut v_buf: List[Float] = buffer()
+    mut k = 0
+    while k < n
+      pv = p.data[k]
+      gv = g.data[k] * g_scale + wd * pv
+      mi = b1 * mt.data[k] + one_m_b1 * gv
+      vi = b2 * vt.data[k] + one_m_b2 * gv * gv
+      m_hat = mi * inv_bc1
+      v_hat = vi * inv_bc2
+      p_next = pv - eff_lr * m_hat / (sqrt(v_hat) + eps)
+      m_buf = buffer_push(m_buf, mi)
+      v_buf = buffer_push(v_buf, vi)
+      p_buf = buffer_push(p_buf, p_next)
+      k = k + 1
+    new_params = buffer_push(new_params, Tensor(Array(freeze(p_buf)), p.shape, n))
+    new_m = buffer_push(new_m, Tensor(Array(freeze(m_buf)), p.shape, n))
+    new_v = buffer_push(new_v, Tensor(Array(freeze(v_buf)), p.shape, n))
+    i = i + 1
+  AdamStepResult(
+    list_compact(freeze(new_params)),
+    AdamState(state.lr, b1, b2, eps, wd, state.max_grad_norm, list_compact(freeze(new_m)), list_compact(freeze(new_v)), next_step)
+  )
+
+// ============================================================================
+// Micro-Batch Gradient Accumulation Helpers
+// ============================================================================
+
+accum_grads(g1: List[Tensor], g2: List[Tensor]) -> List[Tensor]
+  n = len(g1)
+  if n != len(g2)
+    abort("accum_grads length mismatch")
+  mut out: List[Tensor] = buffer()
+  mut i = 0
+  while i < n
+    out = buffer_push(out, t_add(g1[i], g2[i]))
+    i = i + 1
+  list_compact(freeze(out))
+
+scale_grads(gs: List[Tensor], s: Float) -> List[Tensor]
+  mut out: List[Tensor] = buffer()
+  for g in gs
+    out = buffer_push(out, t_scale(g, s))
+  list_compact(freeze(out))

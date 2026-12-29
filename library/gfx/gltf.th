@@ -1,0 +1,1583 @@
+// Pure-Thea glTF 2.0 (.gltf + .glb) loader and binary .glb serializer.
+// Supports:
+//   - .glb binary containers (magic 0x46546C67, version 2, JSON + BIN chunks)
+//   - .gltf JSON with base64 data: URI buffers and external .bin files
+//   - POSITION, NORMAL (auto-computed when absent), TEXCOORD_0, TANGENT (analytical generation when absent)
+//   - UNSIGNED_BYTE (5121), UNSIGNED_SHORT (5123), UNSIGNED_INT (5125) indices and non-indexed triangles
+//   - Full node transform hierarchy (TRS translation/rotation/scale AND 4x4 column-major matrix)
+//   - PBR metallic-roughness material factors, emissive, normalScale, and texture/image references
+//   - Spec-compliant pure-Thea .glb binary serializer for round-trip asset creation & verification
+
+import io
+import json
+from bytes import ByteBuffer, byte_buffer, encode_u32_le
+from option import Result, Ok, Err, Optional, Some, None
+from strings import split, starts_with
+from gfx.math3d import Vec3, Vec4, Mat4, Quat, vec3, vec3_zero, vec3_one, vec3_sub, vec3_cross, vec3_normalize, vec3_length, vec3_length_sq, mat4_identity, mat4_from_array, mat4_mul, mat4_trs, mat4_to_array, quat_identity, quat_normalize
+from gfx.mesh import Mesh, VERTEX_STRIDE, mesh_from_vertices, mesh_bounds, mesh_recompute_normals, mesh_compute_tangents
+from gfx.anim3d import AnimInterp, ANIM_STEP, ANIM_LINEAR, ANIM_CUBICSPLINE, AnimPath, ANIM_TRANSLATION, ANIM_ROTATION, ANIM_SCALE, AnimChannel, AnimClip, AnimNode, AnimPlayer, anim_channel, anim_clip, anim_node, anim_node_matrix, anim_player_evaluate
+
+private
+GLB_MAGIC = 1179937895        // 0x46546C67 "glTF"
+GLB_CHUNK_JSON = 1313821514   // 0x4E4F534A "JSON"
+GLB_CHUNK_BIN = 5130562       // 0x004E4942 "BIN\0"
+
+GLTF_COMP_BYTE = 5120
+GLTF_COMP_UBYTE = 5121
+GLTF_COMP_SHORT = 5122
+GLTF_COMP_USHORT = 5123
+GLTF_COMP_UINT = 5125
+GLTF_COMP_FLOAT = 5126
+
+public
+class GltfMaterial
+  name: String
+  base_color: Vec4
+  metallic: Float
+  roughness: Float
+  emissive: Vec3
+  normal_scale: Float
+  double_sided: Bool
+  alpha_mode: String
+  base_color_texture: Int
+  normal_texture: Int
+  metallic_roughness_texture: Int
+  emissive_texture: Int
+  occlusion_texture: Int
+
+gltf_default_material() -> GltfMaterial
+  GltfMaterial("default", Vec4(1.0, 1.0, 1.0, 1.0), 1.0, 1.0, Vec3(0.0, 0.0, 0.0), 1.0, false, "OPAQUE", -1, -1, -1, -1, -1)
+
+class GltfTextureRef
+  image_index: Int
+  uri: String
+  mime_type: String
+  buffer_view: Int
+
+class GltfPrimitive
+  mesh: Mesh
+  tangents: Array[Float]
+  material_index: Int
+
+class GltfNodeInstance
+  name: String
+  mesh_index: Int
+  primitive_index: Int
+  world_transform: Mat4
+  primitive: GltfPrimitive
+  node_index: Int
+
+class GltfAsset
+  instances: List[GltfNodeInstance]
+  materials: List[GltfMaterial]
+  textures: List[GltfTextureRef]
+  node_count: Int
+  mesh_count: Int
+  nodes: List[AnimNode]
+  animations: List[AnimClip]
+
+gltf_evaluate_instances(asset: GltfAsset, world_transforms: List[Mat4]) -> List[GltfNodeInstance]
+  n_mats = len(world_transforms)
+  mut out_rev: List[GltfNodeInstance] = []
+  for inst in asset.instances
+    wm = if inst.node_index >= 0 and inst.node_index < n_mats then world_transforms[inst.node_index] else inst.world_transform
+    out_rev = [GltfNodeInstance(inst.name, inst.mesh_index, inst.primitive_index, wm, inst.primitive, inst.node_index)] + out_rev
+  list_compact(list_reverse(out_rev))
+
+gltf_animate_instances(asset: GltfAsset, player: AnimPlayer) -> List[GltfNodeInstance]
+  gltf_evaluate_instances(asset, anim_player_evaluate(player, asset.nodes))
+
+class GltfExportNode
+  name: String
+  mesh: Mesh
+  transform: Mat4
+  material: GltfMaterial
+  include_tangents: Bool
+  use_u32_indices: Bool
+
+gltf_export_node(name: String, mesh: Mesh, transform: Mat4, material: GltfMaterial, include_tangents: Bool = false, use_u32_indices: Bool = false) -> GltfExportNode
+  GltfExportNode(name, mesh, transform, material, include_tangents, use_u32_indices)
+
+private
+// --- Little-endian binary primitives & IEEE-754 binary32 ---
+
+read_u16_le(buf: String, off: Int) -> Int
+  byte_at(buf, off) | (byte_at(buf, off + 1) << 8)
+
+read_u32_le(buf: String, off: Int) -> Int
+  byte_at(buf, off) | (byte_at(buf, off + 1) << 8) | (byte_at(buf, off + 2) << 16) | (byte_at(buf, off + 3) << 24)
+
+encode_u16_le(v: Int) -> String
+  byte_text(v & 255) + byte_text((v >> 8) & 255)
+
+public
+unpack_f32_le(buf: String, off: Int) -> Float
+  u = read_u32_le(buf, off)
+  sign = (u >> 31) & 1
+  exp_bits = (u >> 23) & 255
+  frac = u & 8388607
+  if exp_bits == 0
+    if frac == 0
+      0.0
+    else
+      v = Float(frac) * pow(2.0, -149.0)
+      if sign != 0 then 0.0 - v else v
+  elif exp_bits == 255
+    0.0
+  else
+    v = (1.0 + Float(frac) / 8388608.0) * pow(2.0, Float(exp_bits - 127))
+    if sign != 0 then 0.0 - v else v
+
+pack_f32_le(val: Float) -> String
+  if val != val
+    encode_u32_le(2143289344) // 0x7FC00000 quiet NaN
+  elif val - val != 0.0
+    encode_u32_le(if val < 0.0 then 4286578688 else 2139095040) // 0xFF800000 / 0x7F800000 +/-Inf
+  elif val == 0.0
+    encode_u32_le(0)
+  else
+    sign_bit = if val < 0.0 then 1 else 0
+    av = if val < 0.0 then 0.0 - val else val
+    mut e = 0
+    mut m = av
+    while m >= 65536.0 and e < 128
+      m = m * 0.0000152587890625
+      e = e + 16
+    while m >= 2.0 and e < 128
+      m = m * 0.5
+      e = e + 1
+    while m < 0.0000152587890625 and e > -126
+      m = m * 65536.0
+      e = e - 16
+    while m < 1.0 and e > -126
+      m = m * 2.0
+      e = e - 1
+    mut exp_biased = e + 127
+    mut frac = 0
+    if exp_biased <= 0
+      exp_biased = 0
+      frac = floor_to_int(av * pow(2.0, 149.0) + 0.5)
+      if frac >= 8388608
+        exp_biased = 1
+        frac = 0
+    elif exp_biased >= 255
+      exp_biased = 254
+      frac = 8388607
+    else
+      frac = floor_to_int((m - 1.0) * 8388608.0 + 0.5)
+      if frac >= 8388608
+        frac = 0
+        exp_biased = exp_biased + 1
+        if exp_biased >= 255
+          exp_biased = 254
+          frac = 8388607
+    bits = (sign_bit << 31) | (exp_biased << 23) | (frac & 8388607)
+    encode_u32_le(bits)
+
+private
+// --- Pure-Thea Base64 decoder for data: URIs ---
+
+b64_val(c: Int) -> Int
+  if c >= 65 and c <= 90
+    c - 65
+  elif c >= 97 and c <= 122
+    c - 97 + 26
+  elif c >= 48 and c <= 57
+    c - 48 + 52
+  elif c == 43
+    62
+  elif c == 47
+    63
+  else
+    -1
+
+public
+base64_decode(s: String) -> Result[String, String]
+  mut out = byte_buffer()
+  n = len(s)
+  mut i = 0
+  mut acc = 0
+  mut bits = 0
+  mut non_ws = 0
+  mut pad_count = 0
+  while i < n
+    c = byte_at(s, i)
+    if c == 32 or c == 10 or c == 13 or c == 9
+      i = i + 1
+    elif c == 61
+      pad_count = pad_count + 1
+      if pad_count > 2
+        return Err("glTF base64: invalid padding at byte " + number_text(i))
+      non_ws = non_ws + 1
+      i = i + 1
+    else
+      if pad_count > 0
+        return Err("glTF base64: data character after '=' padding at byte " + number_text(i))
+      v = b64_val(c)
+      if v < 0
+        return Err("glTF base64: invalid character at byte " + number_text(i))
+      non_ws = non_ws + 1
+      acc = (acc << 6) | v
+      bits = bits + 6
+      if bits >= 8
+        bits = bits - 8
+        out = out.append_byte((acc >> bits) & 255)
+      i = i + 1
+  if non_ws % 4 != 0
+    return Err("glTF base64: non-whitespace length must be a multiple of 4")
+  Ok(out.finish())
+
+private
+// --- JSON field helpers ---
+
+json_int(v: json.JsonValue, default_val: Int) -> Int
+  match v
+    json.JsonNumber(lex)
+      floor_to_int(parse_float(lex) + 0.0)
+    _
+      default_val
+
+json_float(v: json.JsonValue, default_val: Float) -> Float
+  match v
+    json.JsonNumber(lex)
+      parse_float(lex)
+    _
+      default_val
+
+json_bool(v: json.JsonValue, default_val: Bool) -> Bool
+  match v
+    json.JsonBool(b)
+      b
+    _
+      default_val
+
+json_str(v: json.JsonValue, default_val: String) -> String
+  match v
+    json.JsonString(s)
+      s
+    _
+      default_val
+
+json_list(v: json.JsonValue) -> List[json.JsonValue]
+  match v
+    json.JsonArray(items)
+      items
+    _
+      []
+
+field_int(obj: json.JsonValue, key: String, default_val: Int) -> Int
+  match json.get(obj, key)
+    Some(v)
+      json_int(v, default_val)
+    None()
+      default_val
+
+field_float(obj: json.JsonValue, key: String, default_val: Float) -> Float
+  match json.get(obj, key)
+    Some(v)
+      json_float(v, default_val)
+    None()
+      default_val
+
+field_bool(obj: json.JsonValue, key: String, default_val: Bool) -> Bool
+  match json.get(obj, key)
+    Some(v)
+      json_bool(v, default_val)
+    None()
+      default_val
+
+field_str(obj: json.JsonValue, key: String, default_val: String) -> String
+  match json.get(obj, key)
+    Some(v)
+      json_str(v, default_val)
+    None()
+      default_val
+
+field_list(obj: json.JsonValue, key: String) -> List[json.JsonValue]
+  match json.get(obj, key)
+    Some(v)
+      json_list(v)
+    None()
+      []
+
+field_float_array(obj: json.JsonValue, key: String) -> List[Float]
+  items = field_list(obj, key)
+  mut rev: List[Float] = []
+  for it in items
+    rev = [json_float(it, 0.0)] + rev
+  list_compact(list_reverse(rev))
+
+field_tex_index(obj: json.JsonValue, key: String) -> Int
+  match json.get(obj, key)
+    Some(tex_obj)
+      field_int(tex_obj, "index", -1)
+    None()
+      -1
+
+// --- Internal bufferView & accessor descriptors ---
+
+class GltfBufferView
+  buffer: Int
+  byte_offset: Int
+  byte_length: Int
+  byte_stride: Int
+
+class GltfAccessor
+  buffer_view: Int
+  byte_offset: Int
+  component_type: Int
+  count: Int
+  type_name: String
+
+accessor_num_components(t: String) -> Int
+  if t == "SCALAR"
+    1
+  elif t == "VEC2"
+    2
+  elif t == "VEC3"
+    3
+  elif t == "VEC4"
+    4
+  elif t == "MAT4"
+    16
+  else
+    0
+
+component_byte_size(ct: Int) -> Int
+  if ct == GLTF_COMP_BYTE or ct == GLTF_COMP_UBYTE
+    1
+  elif ct == GLTF_COMP_SHORT or ct == GLTF_COMP_USHORT
+    2
+  elif ct == GLTF_COMP_UINT or ct == GLTF_COMP_FLOAT
+    4
+  else
+    0
+
+read_accessor_floats(buffers: List[String], views: List[GltfBufferView], accessors: List[GltfAccessor], acc_idx: Int) -> Result[Array[Float], String]
+  if acc_idx < 0 or acc_idx >= len(accessors)
+    return Err("glTF accessor index out of range: " + number_text(acc_idx))
+  acc = accessors[acc_idx]
+  if acc.component_type != GLTF_COMP_FLOAT
+    return Err("glTF float accessor requires componentType 5126 (FLOAT)")
+  ncomp = accessor_num_components(acc.type_name)
+  if ncomp <= 0
+    return Err("glTF unsupported accessor type: " + acc.type_name)
+  if acc.buffer_view < 0 or acc.buffer_view >= len(views)
+    return Err("glTF accessor bufferView out of range")
+  bv = views[acc.buffer_view]
+  if bv.buffer < 0 or bv.buffer >= len(buffers)
+    return Err("glTF bufferView buffer index out of range")
+  raw = buffers[bv.buffer]
+  elem_bytes = ncomp * 4
+  stride = if bv.byte_stride > 0 then bv.byte_stride else elem_bytes
+  base_off = bv.byte_offset + acc.byte_offset
+  if acc.count < 0
+    return Err("glTF float accessor count must be non-negative")
+  if acc.count > 0
+    last_end = base_off + (acc.count - 1) * stride + elem_bytes
+    if base_off < 0 or last_end > len(raw)
+      return Err("glTF float accessor exceeds buffer bounds")
+  mut rev: List[Float] = []
+  mut i = 0
+  while i < acc.count
+    row_off = base_off + i * stride
+    mut c = 0
+    while c < ncomp
+      rev = [unpack_f32_le(raw, row_off + c * 4)] + rev
+      c = c + 1
+    i = i + 1
+  Ok(Array(list_reverse(rev)))
+
+read_accessor_indices(buffers: List[String], views: List[GltfBufferView], accessors: List[GltfAccessor], acc_idx: Int) -> Result[Array[Int], String]
+  if acc_idx < 0 or acc_idx >= len(accessors)
+    return Err("glTF index accessor out of range: " + number_text(acc_idx))
+  acc = accessors[acc_idx]
+  if acc.type_name != "SCALAR"
+    return Err("glTF index accessor must be SCALAR")
+  csize = component_byte_size(acc.component_type)
+  if csize != 1 and csize != 2 and csize != 4
+    return Err("glTF unsupported index componentType: " + number_text(acc.component_type))
+  if acc.buffer_view < 0 or acc.buffer_view >= len(views)
+    return Err("glTF index accessor bufferView out of range")
+  bv = views[acc.buffer_view]
+  if bv.buffer < 0 or bv.buffer >= len(buffers)
+    return Err("glTF index bufferView buffer index out of range")
+  raw = buffers[bv.buffer]
+  stride = if bv.byte_stride > 0 then bv.byte_stride else csize
+  base_off = bv.byte_offset + acc.byte_offset
+  if acc.count < 0
+    return Err("glTF index accessor count must be non-negative")
+  if acc.count > 0
+    last_end = base_off + (acc.count - 1) * stride + csize
+    if base_off < 0 or last_end > len(raw)
+      return Err("glTF index accessor exceeds buffer bounds")
+  mut rev: List[Int] = []
+  mut i = 0
+  while i < acc.count
+    off = base_off + i * stride
+    idx_v = if acc.component_type == GLTF_COMP_UBYTE then byte_at(raw, off) elif acc.component_type == GLTF_COMP_USHORT then read_u16_le(raw, off) else read_u32_le(raw, off)
+    rev = [idx_v] + rev
+    i = i + 1
+  Ok(Array(list_reverse(rev)))
+
+// --- Buffer URI resolution ---
+
+find_comma(s: String) -> Int
+  n = len(s)
+  mut i = 0
+  while i < n
+    if byte_at(s, i) == 44
+      return i
+    i = i + 1
+  -1
+
+dirname_of(path: String) -> String
+  n = len(path)
+  mut i = n - 1
+  while i >= 0
+    if byte_at(path, i) == 47
+      return path[:i]
+    i = i - 1
+  ""
+
+resolve_buffer_uri(uri: String, base_dir: String) -> Result[String, String]
+  if starts_with(uri, "data:")
+    comma = find_comma(uri)
+    if comma < 0
+      Err("glTF malformed data: URI (missing comma)")
+    else
+      meta = uri[5:comma]
+      if len(meta) < 7 or meta[len(meta) - 7:] != ";base64"
+        Err("glTF data: URI must use ;base64 encoding")
+      else
+        base64_decode(uri[comma + 1:])
+  else
+    full_path = if base_dir == "" then uri else base_dir + "/" + uri
+    match io.read(full_path)
+      io.FileRead(content)
+        Ok(content)
+      io.ReadError(p, msg)
+        Err("glTF failed to read buffer file '" + p + "': " + msg)
+
+// --- Node transform extraction ---
+
+parse_node_local_matrix(node_obj: json.JsonValue) -> Mat4
+  mat_vals = field_float_array(node_obj, "matrix")
+  if len(mat_vals) == 16
+    mat4_from_array(Array(mat_vals))
+  else
+    t_vals = field_float_array(node_obj, "translation")
+    r_vals = field_float_array(node_obj, "rotation")
+    s_vals = field_float_array(node_obj, "scale")
+    tr = if len(t_vals) == 3 then Vec3(t_vals[0], t_vals[1], t_vals[2]) else vec3_zero()
+    rot = if len(r_vals) == 4 then Quat(r_vals[0], r_vals[1], r_vals[2], r_vals[3]) else quat_identity()
+    sc = if len(s_vals) == 3 then Vec3(s_vals[0], s_vals[1], s_vals[2]) else Vec3(1.0, 1.0, 1.0)
+    mat4_trs(tr, rot, sc)
+
+// --- Core glTF JSON + buffers parser ---
+
+parse_gltf_core(root: json.JsonValue, bin_chunk: String, has_bin: Bool, base_dir: String) -> Result[GltfAsset, String]
+  // 1. Resolve buffers
+  buf_items = field_list(root, "buffers")
+  mut bufs_rev: List[String] = []
+  mut bi = 0
+  for b_obj in buf_items
+    uri = field_str(b_obj, "uri", "")
+    if uri == ""
+      if bi == 0 and has_bin
+        bufs_rev = [bin_chunk] + bufs_rev
+      else
+        return Err("glTF buffer " + number_text(bi) + " missing uri and no BIN chunk")
+    else
+      match resolve_buffer_uri(uri, base_dir)
+        Err(e)
+          return Err(e)
+        Ok(data)
+          bufs_rev = [data] + bufs_rev
+    bi = bi + 1
+  buffers = list_compact(list_reverse(bufs_rev))
+
+  // 2. BufferViews
+  mut views_rev: List[GltfBufferView] = []
+  for bv_obj in field_list(root, "bufferViews")
+    bv = GltfBufferView(
+      field_int(bv_obj, "buffer", 0),
+      field_int(bv_obj, "byteOffset", 0),
+      field_int(bv_obj, "byteLength", 0),
+      field_int(bv_obj, "byteStride", 0)
+    )
+    views_rev = [bv] + views_rev
+  views = list_compact(list_reverse(views_rev))
+
+  // 3. Accessors
+  mut accs_rev: List[GltfAccessor] = []
+  for acc_obj in field_list(root, "accessors")
+    acc = GltfAccessor(
+      field_int(acc_obj, "bufferView", -1),
+      field_int(acc_obj, "byteOffset", 0),
+      field_int(acc_obj, "componentType", 0),
+      field_int(acc_obj, "count", 0),
+      field_str(acc_obj, "type", "")
+    )
+    accs_rev = [acc] + accs_rev
+  accessors = list_compact(list_reverse(accs_rev))
+
+  // 4. Images & Textures
+  img_items = list_compact(field_list(root, "images"))
+  mut tex_rev: List[GltfTextureRef] = []
+  for t_obj in field_list(root, "textures")
+    img_idx = field_int(t_obj, "source", -1)
+    if img_idx >= 0 and img_idx < len(img_items)
+      im = img_items[img_idx]
+      tex_rev = [GltfTextureRef(img_idx, field_str(im, "uri", ""), field_str(im, "mimeType", ""), field_int(im, "bufferView", -1))] + tex_rev
+    else
+      tex_rev = [GltfTextureRef(img_idx, "", "", -1)] + tex_rev
+  textures = list_compact(list_reverse(tex_rev))
+
+  // 5. PBR Materials
+  mut mats_rev: List[GltfMaterial] = []
+  for m_obj in field_list(root, "materials")
+    mname = field_str(m_obj, "name", "")
+    mut bc = Vec4(1.0, 1.0, 1.0, 1.0)
+    mut met = 1.0
+    mut rgh = 1.0
+    mut bc_tex = -1
+    mut mr_tex = -1
+    match json.get(m_obj, "pbrMetallicRoughness")
+      Some(pbr_obj)
+        bcf = field_float_array(pbr_obj, "baseColorFactor")
+        if len(bcf) == 4
+          bc = Vec4(bcf[0], bcf[1], bcf[2], bcf[3])
+        met = field_float(pbr_obj, "metallicFactor", 1.0)
+        rgh = field_float(pbr_obj, "roughnessFactor", 1.0)
+        bc_tex = field_tex_index(pbr_obj, "baseColorTexture")
+        mr_tex = field_tex_index(pbr_obj, "metallicRoughnessTexture")
+      None()
+        unit
+    ef = field_float_array(m_obj, "emissiveFactor")
+    em = if len(ef) == 3 then Vec3(ef[0], ef[1], ef[2]) else vec3_zero()
+    mut n_tex = -1
+    mut n_scale = 1.0
+    match json.get(m_obj, "normalTexture")
+      Some(nt_obj)
+        n_tex = field_int(nt_obj, "index", -1)
+        n_scale = field_float(nt_obj, "scale", 1.0)
+      None()
+        unit
+    em_tex = field_tex_index(m_obj, "emissiveTexture")
+    occ_tex = field_tex_index(m_obj, "occlusionTexture")
+    ds = field_bool(m_obj, "doubleSided", false)
+    am = field_str(m_obj, "alphaMode", "OPAQUE")
+    mats_rev = [GltfMaterial(mname, bc, met, rgh, em, n_scale, ds, am, bc_tex, n_tex, mr_tex, em_tex, occ_tex)] + mats_rev
+  materials = list_compact(list_reverse(mats_rev))
+
+  // 6. Meshes & Primitives
+  mut meshes_rev: List[List[GltfPrimitive]] = []
+  for mesh_obj in field_list(root, "meshes")
+    mut prims_rev: List[GltfPrimitive] = []
+    for prim_obj in field_list(mesh_obj, "primitives")
+      mode = field_int(prim_obj, "mode", 4)
+      if mode != 4
+        return Err("glTF primitive mode " + number_text(mode) + " unsupported (only TRIANGLES=4)")
+      match json.get(prim_obj, "attributes")
+        None()
+          return Err("glTF primitive missing attributes")
+        Some(attrs)
+          pos_acc = field_int(attrs, "POSITION", -1)
+          if pos_acc < 0
+            return Err("glTF primitive missing POSITION attribute")
+          if pos_acc >= len(accessors) or accessors[pos_acc].type_name != "VEC3"
+            return Err("glTF POSITION accessor must be VEC3")
+          match read_accessor_floats(buffers, views, accessors, pos_acc)
+            Err(e)
+              return Err(e)
+            Ok(pos_arr)
+              vcount = len(pos_arr) / 3
+              norm_acc = field_int(attrs, "NORMAL", -1)
+              mut has_norms = false
+              mut norm_arr = array_filled(0, 0.0)
+              if norm_acc >= 0
+                if norm_acc >= len(accessors) or accessors[norm_acc].type_name != "VEC3"
+                  return Err("glTF NORMAL accessor must be VEC3")
+                match read_accessor_floats(buffers, views, accessors, norm_acc)
+                  Err(e)
+                    return Err(e)
+                  Ok(na)
+                    if len(na) != vcount * 3
+                      return Err("glTF NORMAL vertex count mismatch")
+                    has_norms = true
+                    norm_arr = na
+              uv_acc = field_int(attrs, "TEXCOORD_0", -1)
+              mut has_uvs = false
+              mut uv_arr = array_filled(0, 0.0)
+              if uv_acc >= 0
+                if uv_acc >= len(accessors) or accessors[uv_acc].type_name != "VEC2"
+                  return Err("glTF TEXCOORD_0 accessor must be VEC2")
+                match read_accessor_floats(buffers, views, accessors, uv_acc)
+                  Err(e)
+                    return Err(e)
+                  Ok(ua)
+                    if len(ua) != vcount * 2
+                      return Err("glTF TEXCOORD_0 vertex count mismatch")
+                    has_uvs = true
+                    uv_arr = ua
+              tan_acc = field_int(attrs, "TANGENT", -1)
+              mut has_tans = false
+              mut tan_arr = array_filled(0, 0.0)
+              if tan_acc >= 0
+                if tan_acc >= len(accessors) or accessors[tan_acc].type_name != "VEC4"
+                  return Err("glTF TANGENT accessor must be VEC4")
+                match read_accessor_floats(buffers, views, accessors, tan_acc)
+                  Err(e)
+                    return Err(e)
+                  Ok(ta)
+                    if len(ta) != vcount * 4
+                      return Err("glTF TANGENT vertex count mismatch")
+                    has_tans = true
+                    tan_arr = ta
+
+              idx_acc = field_int(prim_obj, "indices", -1)
+              mut indices = array_filled(0, 0)
+              if idx_acc >= 0
+                match read_accessor_indices(buffers, views, accessors, idx_acc)
+                  Err(e)
+                    return Err(e)
+                  Ok(ia)
+                    indices = ia
+              else
+                mut seq_rev: List[Int] = []
+                mut k = 0
+                while k < vcount
+                  seq_rev = [k] + seq_rev
+                  k = k + 1
+                indices = Array(list_reverse(seq_rev))
+
+              if len(indices) % 3 != 0
+                return Err("glTF triangle primitive index count not divisible by 3")
+
+              // Expand indexed vertices into interleaved 8-float Mesh + 4-float tangents
+              mut v_rev: List[Float] = []
+              mut t_rev: List[Float] = []
+              mut ii = 0
+              n_idx = len(indices)
+              while ii < n_idx
+                vi = indices[ii]
+                if vi < 0 or vi >= vcount
+                  return Err("glTF index out of vertex bounds")
+                pb = vi * 3
+                px = pos_arr[pb]
+                py = pos_arr[pb + 1]
+                pz = pos_arr[pb + 2]
+                nx = if has_norms then norm_arr[pb] else 0.0
+                ny = if has_norms then norm_arr[pb + 1] else 1.0
+                nz = if has_norms then norm_arr[pb + 2] else 0.0
+                u = if has_uvs then uv_arr[vi * 2] else 0.0
+                vv = if has_uvs then uv_arr[vi * 2 + 1] else 0.0
+                v_rev = [vv, u, nz, ny, nx, pz, py, px] + v_rev
+                if has_tans
+                  tb = vi * 4
+                  t_rev = [tan_arr[tb + 3], tan_arr[tb + 2], tan_arr[tb + 1], tan_arr[tb]] + t_rev
+                ii = ii + 1
+
+              raw_mesh = mesh_from_vertices(Array(list_reverse(v_rev)))
+              final_mesh = if has_norms then raw_mesh else mesh_recompute_normals(raw_mesh)
+              final_tans = if has_tans then Array(list_reverse(t_rev)) else mesh_compute_tangents(final_mesh)
+              mat_idx = field_int(prim_obj, "material", -1)
+              prims_rev = [GltfPrimitive(final_mesh, final_tans, mat_idx)] + prims_rev
+    meshes_rev = [list_compact(list_reverse(prims_rev))] + meshes_rev
+  meshes = list_compact(list_reverse(meshes_rev))
+
+  // 7. Node transform hierarchy traversal
+  nodes = list_compact(field_list(root, "nodes"))
+  scenes = list_compact(field_list(root, "scenes"))
+  default_scene = field_int(root, "scene", 0)
+
+  has_scene_roots = len(scenes) > 0 and default_scene >= 0 and default_scene < len(scenes)
+  mut root_indices_rev: List[Int] = []
+  if has_scene_roots
+    for n_val in field_list(scenes[default_scene], "nodes")
+      root_indices_rev = [json_int(n_val, -1)] + root_indices_rev
+  else
+    // Fallback: treat only nodes without parents as roots
+    mut has_parent = array_filled(len(nodes), false)
+    for n_obj in nodes
+      for ch_val in field_list(n_obj, "children")
+        ci = json_int(ch_val, -1)
+        if ci >= 0 and ci < len(nodes)
+          has_parent[ci] = true
+    mut ni = 0
+    while ni < len(nodes)
+      if not has_parent[ni]
+        root_indices_rev = [ni] + root_indices_rev
+      ni = ni + 1
+  root_indices = list_reverse(root_indices_rev)
+  if not has_scene_roots and len(nodes) > 0 and len(root_indices) == 0
+    return Err("glTF node hierarchy contains a cycle")
+
+  // Iterative DFS stack for node hierarchy with explicit cycle detection
+  mut stack_nodes: List[Int] = []
+  mut stack_mats: List[Mat4] = []
+  for r_idx in list_reverse(root_indices)
+    if r_idx >= 0 and r_idx < len(nodes)
+      stack_nodes = [r_idx] + stack_nodes
+      stack_mats = [mat4_identity()] + stack_mats
+
+  mut node_state = array_filled(len(nodes), 0)
+  mut inst_rev: List[GltfNodeInstance] = []
+  while len(stack_nodes) > 0
+    n_idx = head(stack_nodes)
+    parent_m = head(stack_mats)
+    stack_nodes = tail(stack_nodes)
+    stack_mats = tail(stack_mats)
+    if n_idx < 0
+      exit_idx = (0 - n_idx) - 1
+      if exit_idx >= 0 and exit_idx < len(nodes)
+        node_state[exit_idx] = 2
+    elif n_idx < len(nodes)
+      if node_state[n_idx] == 1
+        return Err("glTF node hierarchy contains a cycle")
+      node_state[n_idx] = 1
+      n_obj = nodes[n_idx]
+      local_m = parse_node_local_matrix(n_obj)
+      world_m = mat4_mul(parent_m, local_m)
+      m_idx = field_int(n_obj, "mesh", -1)
+      n_name = field_str(n_obj, "name", "node_" + number_text(n_idx))
+      if m_idx >= 0 and m_idx < len(meshes)
+        prims = meshes[m_idx]
+        mut pi = 0
+        for pr in prims
+          inst_rev = [GltfNodeInstance(n_name, m_idx, pi, world_m, pr, n_idx)] + inst_rev
+          pi = pi + 1
+      stack_nodes = [(0 - n_idx) - 1] + stack_nodes
+      stack_mats = [mat4_identity()] + stack_mats
+      children = field_list(n_obj, "children")
+      for ch_val in list_reverse(children)
+        ci = json_int(ch_val, -1)
+        if ci >= 0 and ci < len(nodes)
+          stack_nodes = [ci] + stack_nodes
+          stack_mats = [world_m] + stack_mats
+
+  if not has_scene_roots
+    mut ui = 0
+    while ui < len(nodes)
+      if node_state[ui] == 0
+        return Err("glTF node hierarchy contains a cycle")
+      ui = ui + 1
+
+  // 8. Build AnimNode rest-pose hierarchy (parent pointers + TRS / local matrix)
+  mut parent_of = array_filled(len(nodes), -1)
+  mut p_ni = 0
+  while p_ni < len(nodes)
+    for ch_val in field_list(nodes[p_ni], "children")
+      ci = json_int(ch_val, -1)
+      if ci >= 0 and ci < len(nodes)
+        parent_of[ci] = p_ni
+    p_ni = p_ni + 1
+
+  mut anim_nodes_rev: List[AnimNode] = []
+  mut a_ni = 0
+  while a_ni < len(nodes)
+    n_obj = nodes[a_ni]
+    n_name = field_str(n_obj, "name", "node_" + number_text(a_ni))
+    mat_vals = field_float_array(n_obj, "matrix")
+    if len(mat_vals) == 16
+      anim_nodes_rev = [anim_node_matrix(n_name, parent_of[a_ni], mat4_from_array(Array(mat_vals)))] + anim_nodes_rev
+    else
+      t_vals = field_float_array(n_obj, "translation")
+      r_vals = field_float_array(n_obj, "rotation")
+      s_vals = field_float_array(n_obj, "scale")
+      tr = if len(t_vals) == 3 then Vec3(t_vals[0], t_vals[1], t_vals[2]) else vec3_zero()
+      rot = if len(r_vals) == 4 then Quat(r_vals[0], r_vals[1], r_vals[2], r_vals[3]) else quat_identity()
+      sc = if len(s_vals) == 3 then Vec3(s_vals[0], s_vals[1], s_vals[2]) else vec3_one()
+      anim_nodes_rev = [anim_node(n_name, parent_of[a_ni], tr, rot, sc)] + anim_nodes_rev
+    a_ni = a_ni + 1
+  anim_nodes = list_compact(list_reverse(anim_nodes_rev))
+
+  // 9. Parse glTF 2.0 animations (samplers + channels)
+  mut clips_rev: List[AnimClip] = []
+  mut anim_i = 0
+  for anim_obj in field_list(root, "animations")
+    anim_name = field_str(anim_obj, "name", "anim_" + number_text(anim_i))
+    samp_objs = list_compact(field_list(anim_obj, "samplers"))
+    mut samp_inputs_rev: List[Int] = []
+    mut samp_interps_rev: List[AnimInterp] = []
+    mut samp_outputs_rev: List[Int] = []
+    for s_obj in samp_objs
+      in_acc = field_int(s_obj, "input", -1)
+      out_acc = field_int(s_obj, "output", -1)
+      interp_str = field_str(s_obj, "interpolation", "LINEAR")
+      interp_mode = if interp_str == "LINEAR" then ANIM_LINEAR elif interp_str == "STEP" then ANIM_STEP elif interp_str == "CUBICSPLINE" then ANIM_CUBICSPLINE else -1
+      if interp_mode < 0
+        return Err("glTF unsupported animation interpolation: " + interp_str)
+      samp_inputs_rev = [in_acc] + samp_inputs_rev
+      samp_interps_rev = [interp_mode] + samp_interps_rev
+      samp_outputs_rev = [out_acc] + samp_outputs_rev
+    samp_inputs = list_compact(list_reverse(samp_inputs_rev))
+    samp_interps = list_compact(list_reverse(samp_interps_rev))
+    samp_outputs = list_compact(list_reverse(samp_outputs_rev))
+
+    mut chs_rev: List[AnimChannel] = []
+    for ch_obj in field_list(anim_obj, "channels")
+      samp_idx = field_int(ch_obj, "sampler", -1)
+      if samp_idx < 0 or samp_idx >= len(samp_objs)
+        return Err("glTF animation channel sampler index out of range")
+      match json.get(ch_obj, "target")
+        None()
+          unit
+        Some(t_obj)
+          t_node = field_int(t_obj, "node", -1)
+          if t_node >= 0
+            if t_node >= len(nodes)
+              return Err("glTF animation channel target node out of range")
+            t_path = field_str(t_obj, "path", "")
+            if t_path == "translation" or t_path == "rotation" or t_path == "scale"
+              in_acc = samp_inputs[samp_idx]
+              out_acc = samp_outputs[samp_idx]
+              interp_m = samp_interps[samp_idx]
+              if in_acc < 0 or in_acc >= len(accessors) or accessors[in_acc].type_name != "SCALAR"
+                return Err("glTF animation sampler input accessor must be SCALAR")
+              exp_type = if t_path == "rotation" then "VEC4" else "VEC3"
+              if out_acc < 0 or out_acc >= len(accessors) or accessors[out_acc].type_name != exp_type
+                return Err("glTF animation sampler output accessor must be " + exp_type)
+              match read_accessor_floats(buffers, views, accessors, in_acc)
+                Err(e)
+                  return Err(e)
+                Ok(times_arr)
+                  match read_accessor_floats(buffers, views, accessors, out_acc)
+                    Err(e)
+                      return Err(e)
+                    Ok(vals_arr)
+                      ncomp = if t_path == "rotation" then 4 else 3
+                      mult = if interp_m == ANIM_CUBICSPLINE then 3 else 1
+                      if len(vals_arr) != len(times_arr) * ncomp * mult
+                        return Err("glTF animation sampler output length mismatch")
+                      ap = if t_path == "translation" then ANIM_TRANSLATION elif t_path == "rotation" then ANIM_ROTATION else ANIM_SCALE
+                      chs_rev = [anim_channel(t_node, ap, interp_m, times_arr, vals_arr)] + chs_rev
+    clips_rev = [anim_clip(anim_name, list_compact(list_reverse(chs_rev)))] + clips_rev
+    anim_i = anim_i + 1
+
+  Ok(GltfAsset(list_compact(list_reverse(inst_rev)), materials, textures, len(nodes), len(meshes), anim_nodes, list_compact(list_reverse(clips_rev))))
+
+public
+// --- Public entry points: parse_glb, parse_gltf, load_gltf_file ---
+
+parse_glb(data: String) -> Result[GltfAsset, String]
+  total = len(data)
+  if total < 20
+    return Err("GLB too short (< 20 bytes)")
+  magic = read_u32_le(data, 0)
+  if magic != GLB_MAGIC
+    return Err("GLB invalid magic (expected 0x46546C67 'glTF')")
+  version = read_u32_le(data, 4)
+  if version != 2
+    return Err("GLB unsupported version: " + number_text(version))
+  declared_len = read_u32_le(data, 8)
+  if declared_len > total or declared_len < 20
+    return Err("GLB declared length out of bounds")
+
+  mut off = 12
+  mut json_chunk = ""
+  mut has_json = false
+  mut bin_chunk = ""
+  mut has_bin = false
+
+  while off + 8 <= declared_len
+    clen = read_u32_le(data, off)
+    ctype = read_u32_le(data, off + 4)
+    cstart = off + 8
+    cend = cstart + clen
+    if cend > declared_len
+      return Err("GLB chunk exceeds declared container length")
+    if ctype == GLB_CHUNK_JSON
+      json_chunk = data[cstart:cend]
+      has_json = true
+    elif ctype == GLB_CHUNK_BIN
+      bin_chunk = data[cstart:cend]
+      has_bin = true
+    off = cend
+
+  if not has_json
+    return Err("GLB missing required JSON chunk")
+  match json.parse(json_chunk)
+    Err(je)
+      Err("GLB JSON parse error: " + je.message)
+    Ok(root)
+      parse_gltf_core(root, bin_chunk, has_bin, "")
+
+parse_gltf(json_text: String, base_dir: String = "") -> Result[GltfAsset, String]
+  match json.parse(json_text)
+    Err(je)
+      Err("glTF JSON parse error: " + je.message)
+    Ok(root)
+      parse_gltf_core(root, "", false, base_dir)
+
+load_gltf_file(path: String) -> Result[GltfAsset, String]
+  match io.read(path)
+    io.ReadError(p, msg)
+      Err("glTF failed to read file '" + p + "': " + msg)
+    io.FileRead(raw)
+      if len(raw) >= 4 and read_u32_le(raw, 0) == GLB_MAGIC
+        parse_glb(raw)
+      else
+        parse_gltf(raw, dirname_of(path))
+
+private
+// --- Pure-Thea glTF 2.0 Binary (.glb) Serializer ---
+
+json_num(v: Float) -> json.JsonValue
+  match json.from_float(v)
+    Ok(jv)
+      jv
+    Err(_)
+      json.JsonNumber("0")
+
+public
+encode_glb(nodes: List[GltfExportNode]) -> String
+  mut bin_buf = byte_buffer()
+  mut bin_off = 0
+  mut views_rev: List[json.JsonValue] = []
+  mut accs_rev: List[json.JsonValue] = []
+  mut mats_rev: List[json.JsonValue] = []
+  mut meshes_rev: List[json.JsonValue] = []
+  mut nodes_rev: List[json.JsonValue] = []
+  mut scene_nodes_rev: List[json.JsonValue] = []
+  mut bv_idx = 0
+  mut acc_idx = 0
+  mut node_idx = 0
+
+  for item in nodes
+    m = item.mesh
+    vc = m.vertex_count
+    // 1. Pack POSITION (VEC3 float)
+    pos_start = bin_off
+    mut pos_bytes = byte_buffer()
+    mut i = 0
+    while i < vc
+      b = i * VERTEX_STRIDE
+      pos_bytes = pos_bytes.append(pack_f32_le(m.vertices[b])).append(pack_f32_le(m.vertices[b + 1])).append(pack_f32_le(m.vertices[b + 2]))
+      i = i + 1
+    pos_s = pos_bytes.finish()
+    bin_buf = bin_buf.append(pos_s)
+    bin_off = bin_off + len(pos_s)
+    pos_bv = bv_idx
+    bv_idx = bv_idx + 1
+    views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(pos_start)), json.JsonField("byteLength", json.from_int(len(pos_s)))])] + views_rev
+    bounds = mesh_bounds(m)
+    pos_acc = acc_idx
+    acc_idx = acc_idx + 1
+    accs_rev = [json.JsonObject([
+      json.JsonField("bufferView", json.from_int(pos_bv)),
+      json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+      json.JsonField("count", json.from_int(vc)),
+      json.JsonField("type", json.JsonString("VEC3")),
+      json.JsonField("min", json.JsonArray([json_num(bounds.min_pt.x), json_num(bounds.min_pt.y), json_num(bounds.min_pt.z)])),
+      json.JsonField("max", json.JsonArray([json_num(bounds.max_pt.x), json_num(bounds.max_pt.y), json_num(bounds.max_pt.z)]))
+    ])] + accs_rev
+
+    // 2. Pack NORMAL (VEC3 float)
+    norm_start = bin_off
+    mut norm_bytes = byte_buffer()
+    mut ni = 0
+    while ni < vc
+      b = ni * VERTEX_STRIDE
+      norm_bytes = norm_bytes.append(pack_f32_le(m.vertices[b + 3])).append(pack_f32_le(m.vertices[b + 4])).append(pack_f32_le(m.vertices[b + 5]))
+      ni = ni + 1
+    norm_s = norm_bytes.finish()
+    bin_buf = bin_buf.append(norm_s)
+    bin_off = bin_off + len(norm_s)
+    norm_bv = bv_idx
+    bv_idx = bv_idx + 1
+    views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(norm_start)), json.JsonField("byteLength", json.from_int(len(norm_s)))])] + views_rev
+    norm_acc = acc_idx
+    acc_idx = acc_idx + 1
+    accs_rev = [json.JsonObject([
+      json.JsonField("bufferView", json.from_int(norm_bv)),
+      json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+      json.JsonField("count", json.from_int(vc)),
+      json.JsonField("type", json.JsonString("VEC3"))
+    ])] + accs_rev
+
+    // 3. Pack TEXCOORD_0 (VEC2 float)
+    uv_start = bin_off
+    mut uv_bytes = byte_buffer()
+    mut ui = 0
+    while ui < vc
+      b = ui * VERTEX_STRIDE
+      uv_bytes = uv_bytes.append(pack_f32_le(m.vertices[b + 6])).append(pack_f32_le(m.vertices[b + 7]))
+      ui = ui + 1
+    uv_s = uv_bytes.finish()
+    bin_buf = bin_buf.append(uv_s)
+    bin_off = bin_off + len(uv_s)
+    uv_bv = bv_idx
+    bv_idx = bv_idx + 1
+    views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(uv_start)), json.JsonField("byteLength", json.from_int(len(uv_s)))])] + views_rev
+    uv_acc = acc_idx
+    acc_idx = acc_idx + 1
+    accs_rev = [json.JsonObject([
+      json.JsonField("bufferView", json.from_int(uv_bv)),
+      json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+      json.JsonField("count", json.from_int(vc)),
+      json.JsonField("type", json.JsonString("VEC2"))
+    ])] + accs_rev
+
+    // 4. Optional TANGENT (VEC4 float)
+    mut attr_fields: List[json.JsonField] = [
+      json.JsonField("POSITION", json.from_int(pos_acc)),
+      json.JsonField("NORMAL", json.from_int(norm_acc)),
+      json.JsonField("TEXCOORD_0", json.from_int(uv_acc))
+    ]
+    if item.include_tangents
+      tans = mesh_compute_tangents(m)
+      tan_start = bin_off
+      mut tan_bytes = byte_buffer()
+      mut ti = 0
+      while ti < vc * 4
+        tan_bytes = tan_bytes.append(pack_f32_le(tans[ti]))
+        ti = ti + 1
+      tan_s = tan_bytes.finish()
+      bin_buf = bin_buf.append(tan_s)
+      bin_off = bin_off + len(tan_s)
+      tan_bv = bv_idx
+      bv_idx = bv_idx + 1
+      views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(tan_start)), json.JsonField("byteLength", json.from_int(len(tan_s)))])] + views_rev
+      tan_acc = acc_idx
+      acc_idx = acc_idx + 1
+      accs_rev = [json.JsonObject([
+        json.JsonField("bufferView", json.from_int(tan_bv)),
+        json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+        json.JsonField("count", json.from_int(vc)),
+        json.JsonField("type", json.JsonString("VEC4"))
+      ])] + accs_rev
+      attr_fields = attr_fields + [json.JsonField("TANGENT", json.from_int(tan_acc))]
+
+    // 5. Indices (uint16 or uint32, padded to 4-byte boundary)
+    idx_start = bin_off
+    use_u32 = item.use_u32_indices or vc > 65535
+    mut idx_bytes = byte_buffer()
+    mut ii = 0
+    while ii < vc
+      if use_u32
+        idx_bytes = idx_bytes.append(encode_u32_le(ii))
+      else
+        idx_bytes = idx_bytes.append(encode_u16_le(ii))
+      ii = ii + 1
+    idx_raw = idx_bytes.finish()
+    idx_len = len(idx_raw)
+    pad_len = (4 - (idx_len % 4)) % 4
+    bin_buf = bin_buf.append(idx_raw)
+    mut pi = 0
+    while pi < pad_len
+      bin_buf = bin_buf.append_byte(0)
+      pi = pi + 1
+    bin_off = bin_off + idx_len + pad_len
+    idx_bv = bv_idx
+    bv_idx = bv_idx + 1
+    views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(idx_start)), json.JsonField("byteLength", json.from_int(idx_len))])] + views_rev
+    idx_acc = acc_idx
+    acc_idx = acc_idx + 1
+    accs_rev = [json.JsonObject([
+      json.JsonField("bufferView", json.from_int(idx_bv)),
+      json.JsonField("componentType", json.from_int(if use_u32 then GLTF_COMP_UINT else GLTF_COMP_USHORT)),
+      json.JsonField("count", json.from_int(vc)),
+      json.JsonField("type", json.JsonString("SCALAR"))
+    ])] + accs_rev
+
+    // 6. Material
+    mat = item.material
+    mats_rev = [json.JsonObject([
+      json.JsonField("name", json.JsonString(mat.name)),
+      json.JsonField("pbrMetallicRoughness", json.JsonObject([
+        json.JsonField("baseColorFactor", json.JsonArray([json_num(mat.base_color.x), json_num(mat.base_color.y), json_num(mat.base_color.z), json_num(mat.base_color.w)])),
+        json.JsonField("metallicFactor", json_num(mat.metallic)),
+        json.JsonField("roughnessFactor", json_num(mat.roughness))
+      ])),
+      json.JsonField("emissiveFactor", json.JsonArray([json_num(mat.emissive.x), json_num(mat.emissive.y), json_num(mat.emissive.z)])),
+      json.JsonField("doubleSided", json.JsonBool(mat.double_sided))
+    ])] + mats_rev
+
+    // 7. Mesh & Node
+    meshes_rev = [json.JsonObject([
+      json.JsonField("name", json.JsonString(item.name)),
+      json.JsonField("primitives", json.JsonArray([
+        json.JsonObject([
+          json.JsonField("attributes", json.JsonObject(attr_fields)),
+          json.JsonField("indices", json.from_int(idx_acc)),
+          json.JsonField("material", json.from_int(node_idx)),
+          json.JsonField("mode", json.from_int(4))
+        ])
+      ]))
+    ])] + meshes_rev
+
+    m_arr = mat4_to_array(item.transform)
+    mut mj_rev: List[json.JsonValue] = []
+    mut mi = 0
+    while mi < 16
+      mj_rev = [json_num(m_arr[mi])] + mj_rev
+      mi = mi + 1
+    nodes_rev = [json.JsonObject([
+      json.JsonField("name", json.JsonString(item.name)),
+      json.JsonField("mesh", json.from_int(node_idx)),
+      json.JsonField("matrix", json.JsonArray(list_reverse(mj_rev)))
+    ])] + nodes_rev
+    scene_nodes_rev = [json.from_int(node_idx)] + scene_nodes_rev
+    node_idx = node_idx + 1
+
+  bin_data = bin_buf.finish()
+  bin_pad = (4 - (len(bin_data) % 4)) % 4
+  mut bin_padded_buf = byte_buffer().append(bin_data)
+  mut bp = 0
+  while bp < bin_pad
+    bin_padded_buf = bin_padded_buf.append_byte(0)
+    bp = bp + 1
+  bin_padded = bin_padded_buf.finish()
+
+  root_obj = json.JsonObject([
+    json.JsonField("asset", json.JsonObject([
+      json.JsonField("version", json.JsonString("2.0")),
+      json.JsonField("generator", json.JsonString("Thea gfx.gltf"))
+    ])),
+    json.JsonField("scene", json.from_int(0)),
+    json.JsonField("scenes", json.JsonArray([
+      json.JsonObject([json.JsonField("nodes", json.JsonArray(list_reverse(scene_nodes_rev)))])
+    ])),
+    json.JsonField("nodes", json.JsonArray(list_reverse(nodes_rev))),
+    json.JsonField("meshes", json.JsonArray(list_reverse(meshes_rev))),
+    json.JsonField("materials", json.JsonArray(list_reverse(mats_rev))),
+    json.JsonField("accessors", json.JsonArray(list_reverse(accs_rev))),
+    json.JsonField("bufferViews", json.JsonArray(list_reverse(views_rev))),
+    json.JsonField("buffers", json.JsonArray([
+      json.JsonObject([json.JsonField("byteLength", json.from_int(len(bin_data)))])
+    ]))
+  ])
+
+  mut json_raw = ""
+  match json.stringify(root_obj)
+    Ok(s)
+      json_raw = s
+    Err(e)
+      abort("encode_glb JSON stringify failed: " + e.message)
+
+  json_pad = (4 - (len(json_raw) % 4)) % 4
+  mut json_padded_buf = byte_buffer().append(json_raw)
+  mut jp = 0
+  while jp < json_pad
+    json_padded_buf = json_padded_buf.append_byte(32)
+    jp = jp + 1
+  json_padded = json_padded_buf.finish()
+
+  total_len = 12 + 8 + len(json_padded) + 8 + len(bin_padded)
+  mut out = byte_buffer().append(encode_u32_le(GLB_MAGIC)).append(encode_u32_le(2)).append(encode_u32_le(total_len))
+  out = out.append(encode_u32_le(len(json_padded))).append(encode_u32_le(GLB_CHUNK_JSON)).append(json_padded)
+  out = out.append(encode_u32_le(len(bin_padded))).append(encode_u32_le(GLB_CHUNK_BIN)).append(bin_padded)
+  out.finish()
+
+encode_glb_mesh(mesh: Mesh, material: GltfMaterial, transform: Mat4 = mat4_identity()) -> String
+  encode_glb([gltf_export_node("mesh", mesh, transform, material, false, false)])
+
+private
+class TrsDecomp
+  t: Vec3
+  r: Quat
+  s: Vec3
+
+mat4_decompose_trs(m: Mat4) -> TrsDecomp
+  tr = Vec3(m.m12, m.m13, m.m14)
+  c0 = Vec3(m.m0, m.m1, m.m2)
+  c1 = Vec3(m.m4, m.m5, m.m6)
+  c2 = Vec3(m.m8, m.m9, m.m10)
+  sx = vec3_length(c0)
+  sy = vec3_length(c1)
+  sz = vec3_length(c2)
+  u0 = if sx > 1.0e-12 then Vec3(c0.x / sx, c0.y / sx, c0.z / sx) else Vec3(1.0, 0.0, 0.0)
+  u1 = if sy > 1.0e-12 then Vec3(c1.x / sy, c1.y / sy, c1.z / sy) else Vec3(0.0, 1.0, 0.0)
+  u2 = if sz > 1.0e-12 then Vec3(c2.x / sz, c2.y / sz, c2.z / sz) else Vec3(0.0, 0.0, 1.0)
+  r00 = u0.x
+  r10 = u0.y
+  r20 = u0.z
+  r01 = u1.x
+  r11 = u1.y
+  r21 = u1.z
+  r02 = u2.x
+  r12 = u2.y
+  r22 = u2.z
+  trace = r00 + r11 + r22
+  mut q = quat_identity()
+  if trace > 0.0
+    s = sqrt(trace + 1.0) * 2.0
+    q = Quat((r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s)
+  elif r00 > r11 and r00 > r22
+    s = sqrt(1.0 + r00 - r11 - r22) * 2.0
+    q = Quat(0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s)
+  elif r11 > r22
+    s = sqrt(1.0 + r11 - r00 - r22) * 2.0
+    q = Quat((r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s)
+  else
+    s = sqrt(1.0 + r22 - r00 - r11) * 2.0
+    q = Quat((r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s)
+  TrsDecomp(tr, quat_normalize(q), Vec3(sx, sy, sz))
+
+public
+encode_glb_animated(nodes: List[GltfExportNode], clips: List[AnimClip], parents: List[Int] = []) -> String
+  n_nodes = len(nodes)
+  mut is_anim_node = array_filled(n_nodes, false)
+  for clip in clips
+    for ch in clip.channels
+      if ch.target_node >= 0 and ch.target_node < n_nodes
+        is_anim_node[ch.target_node] = true
+
+  mut parent_of = array_filled(n_nodes, -1)
+  if len(parents) == n_nodes
+    mut pi_0 = 0
+    while pi_0 < n_nodes
+      parent_of[pi_0] = parents[pi_0]
+      pi_0 = pi_0 + 1
+
+  mut bin_buf = byte_buffer()
+  mut bin_off = 0
+  mut views_rev: List[json.JsonValue] = []
+  mut accs_rev: List[json.JsonValue] = []
+  mut mats_rev: List[json.JsonValue] = []
+  mut meshes_rev: List[json.JsonValue] = []
+  mut nodes_rev: List[json.JsonValue] = []
+  mut scene_nodes_rev: List[json.JsonValue] = []
+  mut bv_idx = 0
+  mut acc_idx = 0
+  mut mesh_idx = 0
+  mut mat_idx = 0
+  mut node_idx = 0
+
+  for item in nodes
+    m = item.mesh
+    vc = m.vertex_count
+    mut node_fields: List[json.JsonField] = [json.JsonField("name", json.JsonString(item.name))]
+
+    if vc > 0
+      // 1. POSITION
+      pos_start = bin_off
+      mut pos_bytes = byte_buffer()
+      mut i = 0
+      while i < vc
+        b = i * VERTEX_STRIDE
+        pos_bytes = pos_bytes.append(pack_f32_le(m.vertices[b])).append(pack_f32_le(m.vertices[b + 1])).append(pack_f32_le(m.vertices[b + 2]))
+        i = i + 1
+      pos_s = pos_bytes.finish()
+      bin_buf = bin_buf.append(pos_s)
+      bin_off = bin_off + len(pos_s)
+      pos_bv = bv_idx
+      bv_idx = bv_idx + 1
+      views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(pos_start)), json.JsonField("byteLength", json.from_int(len(pos_s)))])] + views_rev
+      bounds = mesh_bounds(m)
+      pos_acc = acc_idx
+      acc_idx = acc_idx + 1
+      accs_rev = [json.JsonObject([
+        json.JsonField("bufferView", json.from_int(pos_bv)),
+        json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+        json.JsonField("count", json.from_int(vc)),
+        json.JsonField("type", json.JsonString("VEC3")),
+        json.JsonField("min", json.JsonArray([json_num(bounds.min_pt.x), json_num(bounds.min_pt.y), json_num(bounds.min_pt.z)])),
+        json.JsonField("max", json.JsonArray([json_num(bounds.max_pt.x), json_num(bounds.max_pt.y), json_num(bounds.max_pt.z)]))
+      ])] + accs_rev
+
+      // 2. NORMAL
+      norm_start = bin_off
+      mut norm_bytes = byte_buffer()
+      mut ni = 0
+      while ni < vc
+        b = ni * VERTEX_STRIDE
+        norm_bytes = norm_bytes.append(pack_f32_le(m.vertices[b + 3])).append(pack_f32_le(m.vertices[b + 4])).append(pack_f32_le(m.vertices[b + 5]))
+        ni = ni + 1
+      norm_s = norm_bytes.finish()
+      bin_buf = bin_buf.append(norm_s)
+      bin_off = bin_off + len(norm_s)
+      norm_bv = bv_idx
+      bv_idx = bv_idx + 1
+      views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(norm_start)), json.JsonField("byteLength", json.from_int(len(norm_s)))])] + views_rev
+      norm_acc = acc_idx
+      acc_idx = acc_idx + 1
+      accs_rev = [json.JsonObject([
+        json.JsonField("bufferView", json.from_int(norm_bv)),
+        json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+        json.JsonField("count", json.from_int(vc)),
+        json.JsonField("type", json.JsonString("VEC3"))
+      ])] + accs_rev
+
+      // 3. TEXCOORD_0
+      uv_start = bin_off
+      mut uv_bytes = byte_buffer()
+      mut ui = 0
+      while ui < vc
+        b = ui * VERTEX_STRIDE
+        uv_bytes = uv_bytes.append(pack_f32_le(m.vertices[b + 6])).append(pack_f32_le(m.vertices[b + 7]))
+        ui = ui + 1
+      uv_s = uv_bytes.finish()
+      bin_buf = bin_buf.append(uv_s)
+      bin_off = bin_off + len(uv_s)
+      uv_bv = bv_idx
+      bv_idx = bv_idx + 1
+      views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(uv_start)), json.JsonField("byteLength", json.from_int(len(uv_s)))])] + views_rev
+      uv_acc = acc_idx
+      acc_idx = acc_idx + 1
+      accs_rev = [json.JsonObject([
+        json.JsonField("bufferView", json.from_int(uv_bv)),
+        json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+        json.JsonField("count", json.from_int(vc)),
+        json.JsonField("type", json.JsonString("VEC2"))
+      ])] + accs_rev
+
+      mut attr_fields: List[json.JsonField] = [
+        json.JsonField("POSITION", json.from_int(pos_acc)),
+        json.JsonField("NORMAL", json.from_int(norm_acc)),
+        json.JsonField("TEXCOORD_0", json.from_int(uv_acc))
+      ]
+      if item.include_tangents
+        tans = mesh_compute_tangents(m)
+        tan_start = bin_off
+        mut tan_bytes = byte_buffer()
+        mut ti = 0
+        while ti < vc * 4
+          tan_bytes = tan_bytes.append(pack_f32_le(tans[ti]))
+          ti = ti + 1
+        tan_s = tan_bytes.finish()
+        bin_buf = bin_buf.append(tan_s)
+        bin_off = bin_off + len(tan_s)
+        tan_bv = bv_idx
+        bv_idx = bv_idx + 1
+        views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(tan_start)), json.JsonField("byteLength", json.from_int(len(tan_s)))])] + views_rev
+        tan_acc = acc_idx
+        acc_idx = acc_idx + 1
+        accs_rev = [json.JsonObject([
+          json.JsonField("bufferView", json.from_int(tan_bv)),
+          json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+          json.JsonField("count", json.from_int(vc)),
+          json.JsonField("type", json.JsonString("VEC4"))
+        ])] + accs_rev
+        attr_fields = attr_fields + [json.JsonField("TANGENT", json.from_int(tan_acc))]
+
+      // Indices
+      idx_start = bin_off
+      use_u32 = item.use_u32_indices or vc > 65535
+      mut idx_bytes = byte_buffer()
+      mut ii = 0
+      while ii < vc
+        if use_u32
+          idx_bytes = idx_bytes.append(encode_u32_le(ii))
+        else
+          idx_bytes = idx_bytes.append(encode_u16_le(ii))
+        ii = ii + 1
+      idx_raw = idx_bytes.finish()
+      idx_len = len(idx_raw)
+      pad_len = (4 - (idx_len % 4)) % 4
+      bin_buf = bin_buf.append(idx_raw)
+      mut pi = 0
+      while pi < pad_len
+        bin_buf = bin_buf.append_byte(0)
+        pi = pi + 1
+      bin_off = bin_off + idx_len + pad_len
+      idx_bv = bv_idx
+      bv_idx = bv_idx + 1
+      views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(idx_start)), json.JsonField("byteLength", json.from_int(idx_len))])] + views_rev
+      idx_acc = acc_idx
+      acc_idx = acc_idx + 1
+      accs_rev = [json.JsonObject([
+        json.JsonField("bufferView", json.from_int(idx_bv)),
+        json.JsonField("componentType", json.from_int(if use_u32 then GLTF_COMP_UINT else GLTF_COMP_USHORT)),
+        json.JsonField("count", json.from_int(vc)),
+        json.JsonField("type", json.JsonString("SCALAR"))
+      ])] + accs_rev
+
+      mat = item.material
+      mats_rev = [json.JsonObject([
+        json.JsonField("name", json.JsonString(mat.name)),
+        json.JsonField("pbrMetallicRoughness", json.JsonObject([
+          json.JsonField("baseColorFactor", json.JsonArray([json_num(mat.base_color.x), json_num(mat.base_color.y), json_num(mat.base_color.z), json_num(mat.base_color.w)])),
+          json.JsonField("metallicFactor", json_num(mat.metallic)),
+          json.JsonField("roughnessFactor", json_num(mat.roughness))
+        ])),
+        json.JsonField("emissiveFactor", json.JsonArray([json_num(mat.emissive.x), json_num(mat.emissive.y), json_num(mat.emissive.z)])),
+        json.JsonField("doubleSided", json.JsonBool(mat.double_sided))
+      ])] + mats_rev
+
+      meshes_rev = [json.JsonObject([
+        json.JsonField("name", json.JsonString(item.name)),
+        json.JsonField("primitives", json.JsonArray([
+          json.JsonObject([
+            json.JsonField("attributes", json.JsonObject(attr_fields)),
+            json.JsonField("indices", json.from_int(idx_acc)),
+            json.JsonField("material", json.from_int(mat_idx)),
+            json.JsonField("mode", json.from_int(4))
+          ])
+        ]))
+      ])] + meshes_rev
+      node_fields = node_fields + [json.JsonField("mesh", json.from_int(mesh_idx))]
+      mesh_idx = mesh_idx + 1
+      mat_idx = mat_idx + 1
+
+    // Children list for hierarchy
+    mut ch_rev: List[json.JsonValue] = []
+    mut ci = 0
+    while ci < n_nodes
+      if parent_of[ci] == node_idx
+        ch_rev = [json.from_int(ci)] + ch_rev
+      ci = ci + 1
+    if len(ch_rev) > 0
+      node_fields = node_fields + [json.JsonField("children", json.JsonArray(list_reverse(ch_rev)))]
+
+    // Animated nodes use TRS (never matrix) per glTF 2.0 specification
+    if is_anim_node[node_idx]
+      dec = mat4_decompose_trs(item.transform)
+      node_fields = node_fields + [
+        json.JsonField("translation", json.JsonArray([json_num(dec.t.x), json_num(dec.t.y), json_num(dec.t.z)])),
+        json.JsonField("rotation", json.JsonArray([json_num(dec.r.x), json_num(dec.r.y), json_num(dec.r.z), json_num(dec.r.w)])),
+        json.JsonField("scale", json.JsonArray([json_num(dec.s.x), json_num(dec.s.y), json_num(dec.s.z)]))
+      ]
+    else
+      m_arr = mat4_to_array(item.transform)
+      mut mj_rev: List[json.JsonValue] = []
+      mut mi = 0
+      while mi < 16
+        mj_rev = [json_num(m_arr[mi])] + mj_rev
+        mi = mi + 1
+      node_fields = node_fields + [json.JsonField("matrix", json.JsonArray(list_reverse(mj_rev)))]
+
+    nodes_rev = [json.JsonObject(node_fields)] + nodes_rev
+    if parent_of[node_idx] < 0
+      scene_nodes_rev = [json.from_int(node_idx)] + scene_nodes_rev
+    node_idx = node_idx + 1
+
+  // Pack animations into binary buffer + JSON samplers/channels
+  mut anims_rev: List[json.JsonValue] = []
+  for clip in clips
+    mut samplers_rev: List[json.JsonValue] = []
+    mut channels_rev: List[json.JsonValue] = []
+    mut samp_idx = 0
+    for ch in clip.channels
+      k = len(ch.times)
+      if k > 0
+        // Pack input timestamps (SCALAR FLOAT)
+        t_start = bin_off
+        mut t_bytes = byte_buffer()
+        mut t_min = ch.times[0]
+        mut t_max = ch.times[0]
+        mut ki = 0
+        while ki < k
+          tv = ch.times[ki]
+          if tv < t_min
+            t_min = tv
+          if tv > t_max
+            t_max = tv
+          t_bytes = t_bytes.append(pack_f32_le(tv))
+          ki = ki + 1
+        t_s = t_bytes.finish()
+        bin_buf = bin_buf.append(t_s)
+        bin_off = bin_off + len(t_s)
+        t_bv = bv_idx
+        bv_idx = bv_idx + 1
+        views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(t_start)), json.JsonField("byteLength", json.from_int(len(t_s)))])] + views_rev
+        t_acc = acc_idx
+        acc_idx = acc_idx + 1
+        accs_rev = [json.JsonObject([
+          json.JsonField("bufferView", json.from_int(t_bv)),
+          json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+          json.JsonField("count", json.from_int(k)),
+          json.JsonField("type", json.JsonString("SCALAR")),
+          json.JsonField("min", json.JsonArray([json_num(t_min)])),
+          json.JsonField("max", json.JsonArray([json_num(t_max)]))
+        ])] + accs_rev
+
+        // Pack output values (VEC3 or VEC4 FLOAT)
+        v_start = bin_off
+        mut v_bytes = byte_buffer()
+        n_vals = len(ch.values)
+        mut vi = 0
+        while vi < n_vals
+          v_bytes = v_bytes.append(pack_f32_le(ch.values[vi]))
+          vi = vi + 1
+        v_s = v_bytes.finish()
+        bin_buf = bin_buf.append(v_s)
+        bin_off = bin_off + len(v_s)
+        v_bv = bv_idx
+        bv_idx = bv_idx + 1
+        views_rev = [json.JsonObject([json.JsonField("buffer", json.from_int(0)), json.JsonField("byteOffset", json.from_int(v_start)), json.JsonField("byteLength", json.from_int(len(v_s)))])] + views_rev
+        ncomp = if ch.path == ANIM_ROTATION then 4 else 3
+        v_count = n_vals / ncomp
+        v_type = if ch.path == ANIM_ROTATION then "VEC4" else "VEC3"
+        v_acc = acc_idx
+        acc_idx = acc_idx + 1
+        accs_rev = [json.JsonObject([
+          json.JsonField("bufferView", json.from_int(v_bv)),
+          json.JsonField("componentType", json.from_int(GLTF_COMP_FLOAT)),
+          json.JsonField("count", json.from_int(v_count)),
+          json.JsonField("type", json.JsonString(v_type))
+        ])] + accs_rev
+
+        interp_name = if ch.interp == ANIM_STEP then "STEP" elif ch.interp == ANIM_CUBICSPLINE then "CUBICSPLINE" else "LINEAR"
+        path_name = if ch.path == ANIM_ROTATION then "rotation" elif ch.path == ANIM_SCALE then "scale" else "translation"
+        samplers_rev = [json.JsonObject([
+          json.JsonField("input", json.from_int(t_acc)),
+          json.JsonField("interpolation", json.JsonString(interp_name)),
+          json.JsonField("output", json.from_int(v_acc))
+        ])] + samplers_rev
+        channels_rev = [json.JsonObject([
+          json.JsonField("sampler", json.from_int(samp_idx)),
+          json.JsonField("target", json.JsonObject([
+            json.JsonField("node", json.from_int(ch.target_node)),
+            json.JsonField("path", json.JsonString(path_name))
+          ]))
+        ])] + channels_rev
+        samp_idx = samp_idx + 1
+    anims_rev = [json.JsonObject([
+      json.JsonField("name", json.JsonString(clip.name)),
+      json.JsonField("samplers", json.JsonArray(list_reverse(samplers_rev))),
+      json.JsonField("channels", json.JsonArray(list_reverse(channels_rev)))
+    ])] + anims_rev
+
+  bin_data = bin_buf.finish()
+  bin_pad = (4 - (len(bin_data) % 4)) % 4
+  mut bin_padded_buf = byte_buffer().append(bin_data)
+  mut bp = 0
+  while bp < bin_pad
+    bin_padded_buf = bin_padded_buf.append_byte(0)
+    bp = bp + 1
+  bin_padded = bin_padded_buf.finish()
+
+  mut root_fields: List[json.JsonField] = [
+    json.JsonField("asset", json.JsonObject([
+      json.JsonField("version", json.JsonString("2.0")),
+      json.JsonField("generator", json.JsonString("Thea gfx.gltf"))
+    ])),
+    json.JsonField("scene", json.from_int(0)),
+    json.JsonField("scenes", json.JsonArray([
+      json.JsonObject([json.JsonField("nodes", json.JsonArray(list_reverse(scene_nodes_rev)))])
+    ])),
+    json.JsonField("nodes", json.JsonArray(list_reverse(nodes_rev))),
+    json.JsonField("meshes", json.JsonArray(list_reverse(meshes_rev))),
+    json.JsonField("materials", json.JsonArray(list_reverse(mats_rev))),
+    json.JsonField("accessors", json.JsonArray(list_reverse(accs_rev))),
+    json.JsonField("bufferViews", json.JsonArray(list_reverse(views_rev))),
+    json.JsonField("buffers", json.JsonArray([
+      json.JsonObject([json.JsonField("byteLength", json.from_int(len(bin_data)))])
+    ]))
+  ]
+  if len(anims_rev) > 0
+    root_fields = root_fields + [json.JsonField("animations", json.JsonArray(list_reverse(anims_rev)))]
+
+  mut json_raw = ""
+  match json.stringify(json.JsonObject(root_fields))
+    Ok(s)
+      json_raw = s
+    Err(e)
+      abort("encode_glb_animated JSON stringify failed: " + e.message)
+
+  json_pad = (4 - (len(json_raw) % 4)) % 4
+  mut json_padded_buf = byte_buffer().append(json_raw)
+  mut jp = 0
+  while jp < json_pad
+    json_padded_buf = json_padded_buf.append_byte(32)
+    jp = jp + 1
+  json_padded = json_padded_buf.finish()
+
+  total_len = 12 + 8 + len(json_padded) + 8 + len(bin_padded)
+  mut out = byte_buffer().append(encode_u32_le(GLB_MAGIC)).append(encode_u32_le(2)).append(encode_u32_le(total_len))
+  out = out.append(encode_u32_le(len(json_padded))).append(encode_u32_le(GLB_CHUNK_JSON)).append(json_padded)
+  out = out.append(encode_u32_le(len(bin_padded))).append(encode_u32_le(GLB_CHUNK_BIN)).append(bin_padded)
+  out.finish()

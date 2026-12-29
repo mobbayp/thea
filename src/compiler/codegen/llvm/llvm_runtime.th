@@ -1,0 +1,1461 @@
+// Module pre-scan (strings, variant tags, functions, globals, ADTs, C FFI),
+// core IR emitter state & type/slot helpers, fully-attributed runtime/intrinsic
+// declarations, inlineable safe div/rem helpers, and TBAA / branch-weight metadata.
+from bytes import byte_buffer, join_reversed_list
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.c_abi_scan import c_abi_scan, CAbiPrototype
+from thea.compiler.codegen.float_bits import native_float_bits
+from thea.compiler.codegen.llvm.llvm_debug import *
+from thea.compiler.codegen.llvm.llvm_loop_opt import *
+from thea.compiler.codegen.llvm.llvm_types import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.builtins import *
+from thea.language.program.exact_width import *
+from thea.language.source_location import Span
+
+class LlvmStrEntry
+  text: String
+  id: Int
+
+class LlvmVariantTag
+  key: String
+  tag: Int
+
+class LlvmFuncSig
+  name: String
+  params: List[String]
+  param_types: List[TypeNode]
+  ret_type: TypeNode
+
+class LlvmGlobalInfo
+  name: String
+  value_type: TypeNode
+  ll_ty: String
+  thread_slot: Int
+
+class LlvmTypeDef
+  name: String
+  variants: List[IrVariant]
+
+class LlvmModuleInfo
+  triple: String
+  state: TypeState
+  strings: List[LlvmStrEntry]
+  str_idx: LlvmIdxTrie
+  tags: List[LlvmVariantTag]
+  tag_idx: LlvmIdxTrie
+  funcs: List[LlvmFuncSig]
+  func_idx: LlvmIdxTrie
+  globals: List[LlvmGlobalInfo]
+  glob_idx: LlvmIdxTrie
+  type_defs: List[LlvmTypeDef]
+  type_idx: LlvmIdxTrie
+  value_structs: List[LlvmValueStructInfo]
+  vs_idx: LlvmIdxTrie
+  value_enums: List[LlvmValueEnumInfo]
+  ve_idx: LlvmIdxTrie
+  c_protos: List[CAbiPrototype]
+  rewind_idx: LlvmIdxTrie
+  thread_slots: Int
+  include_main: Bool
+
+llvm_variant_key(type_name: String, name: String) -> String
+  type_name + "::" + name
+
+llvm_find_string_id_in(text: String, mod: LlvmModuleInfo) -> Int
+  llvm_idx_lookup(text, mod.str_idx)
+
+llvm_find_variant_tag_in(key: String, mod: LlvmModuleInfo) -> Int
+  llvm_idx_lookup(key, mod.tag_idx)
+
+llvm_lookup_func_in(name: String, mod: LlvmModuleInfo) -> List[LlvmFuncSig]
+  idx = llvm_idx_lookup(name, mod.func_idx)
+  if idx >= 0 then [mod.funcs[idx]] else []
+
+llvm_has_global_in(name: String, mod: LlvmModuleInfo) -> Bool
+  llvm_idx_lookup(name, mod.glob_idx) >= 0
+
+llvm_lookup_global_in(name: String, mod: LlvmModuleInfo) -> List[LlvmGlobalInfo]
+  idx = llvm_idx_lookup(name, mod.glob_idx)
+  if idx >= 0 then [mod.globals[idx]] else []
+
+llvm_lookup_type_def_in(name: String, mod: LlvmModuleInfo) -> List[LlvmTypeDef]
+  idx = llvm_idx_lookup(name, mod.type_idx)
+  if idx >= 0 then [mod.type_defs[idx]] else []
+
+llvm_lookup_value_struct_in(name: String, mod: LlvmModuleInfo) -> List[LlvmValueStructInfo]
+  idx = llvm_idx_lookup(name, mod.vs_idx)
+  if idx >= 0 then [mod.value_structs[idx]] else []
+
+llvm_lookup_value_enum_in(name: String, mod: LlvmModuleInfo) -> List[LlvmValueEnumInfo]
+  idx = llvm_idx_lookup(name, mod.ve_idx)
+  if idx >= 0 then [mod.value_enums[idx]] else []
+
+llvm_lookup_value_enum_variant(ve: LlvmValueEnumInfo, ctor_name: String) -> List[LlvmValueEnumVariant]
+  for v in ve.variants
+    if v.name == ctor_name
+      return [v]
+  []
+
+// --- Core Per-Function Emitter State (Shared Across llvm_ffi, llvm_builtins, emit_llvm) ---
+
+class LlvmLocal
+  name: String
+  slot: String
+  ll_ty: String
+  value_type: TypeNode
+  is_ssa: Bool
+
+type LlvmLocalTrie
+  LlvmLocalEmpty()
+  LlvmLocalNode(entries: List[LlvmLocal], c0: LlvmLocalTrie, c1: LlvmLocalTrie, c2: LlvmLocalTrie, c3: LlvmLocalTrie, c4: LlvmLocalTrie, c5: LlvmLocalTrie, c6: LlvmLocalTrie, c7: LlvmLocalTrie)
+
+ll_local_find_entry(name: String, entries: List[LlvmLocal]) -> List[LlvmLocal]
+  for e in entries
+    if e.name == name
+      return [e]
+  []
+
+ll_local_has_entry(name: String, entries: List[LlvmLocal]) -> Bool
+  for e in entries
+    if e.name == name
+      return true
+  false
+
+ll_local_replace_entry(loc: LlvmLocal, entries: List[LlvmLocal]) -> List[LlvmLocal]
+  mut out_rev: List[LlvmLocal] = []
+  for e in entries
+    if e.name == loc.name
+      out_rev = [loc] + out_rev
+    else
+      out_rev = [e] + out_rev
+  list_reverse(out_rev)
+
+ll_local_lookup_at(h: Int, depth: Int, name: String, trie: LlvmLocalTrie) -> List[LlvmLocal]
+  match trie
+    LlvmLocalEmpty()
+      []
+    LlvmLocalNode(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      hit = ll_local_find_entry(name, entries)
+      if len(hit) > 0 or depth <= 0
+        hit
+      else
+        slot = h & 7
+        nh = h >> 3
+        nd = depth - 1
+        if slot == 0
+          ll_local_lookup_at(nh, nd, name, c0)
+        elif slot == 1
+          ll_local_lookup_at(nh, nd, name, c1)
+        elif slot == 2
+          ll_local_lookup_at(nh, nd, name, c2)
+        elif slot == 3
+          ll_local_lookup_at(nh, nd, name, c3)
+        elif slot == 4
+          ll_local_lookup_at(nh, nd, name, c4)
+        elif slot == 5
+          ll_local_lookup_at(nh, nd, name, c5)
+        elif slot == 6
+          ll_local_lookup_at(nh, nd, name, c6)
+        else
+          ll_local_lookup_at(nh, nd, name, c7)
+
+ll_local_put_at(h: Int, depth: Int, loc: LlvmLocal, trie: LlvmLocalTrie) -> LlvmLocalTrie
+  match trie
+    LlvmLocalEmpty()
+      LlvmLocalNode([loc], LlvmLocalEmpty(), LlvmLocalEmpty(), LlvmLocalEmpty(), LlvmLocalEmpty(), LlvmLocalEmpty(), LlvmLocalEmpty(), LlvmLocalEmpty(), LlvmLocalEmpty())
+    LlvmLocalNode(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if ll_local_has_entry(loc.name, entries)
+        LlvmLocalNode(ll_local_replace_entry(loc, entries), c0, c1, c2, c3, c4, c5, c6, c7)
+      elif depth <= 0 or len(entries) < 4
+        LlvmLocalNode([loc] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        slot = h & 7
+        nh = h >> 3
+        nd = depth - 1
+        if slot == 0
+          LlvmLocalNode(entries, ll_local_put_at(nh, nd, loc, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif slot == 1
+          LlvmLocalNode(entries, c0, ll_local_put_at(nh, nd, loc, c1), c2, c3, c4, c5, c6, c7)
+        elif slot == 2
+          LlvmLocalNode(entries, c0, c1, ll_local_put_at(nh, nd, loc, c2), c3, c4, c5, c6, c7)
+        elif slot == 3
+          LlvmLocalNode(entries, c0, c1, c2, ll_local_put_at(nh, nd, loc, c3), c4, c5, c6, c7)
+        elif slot == 4
+          LlvmLocalNode(entries, c0, c1, c2, c3, ll_local_put_at(nh, nd, loc, c4), c5, c6, c7)
+        elif slot == 5
+          LlvmLocalNode(entries, c0, c1, c2, c3, c4, ll_local_put_at(nh, nd, loc, c5), c6, c7)
+        elif slot == 6
+          LlvmLocalNode(entries, c0, c1, c2, c3, c4, c5, ll_local_put_at(nh, nd, loc, c6), c7)
+        else
+          LlvmLocalNode(entries, c0, c1, c2, c3, c4, c5, c6, ll_local_put_at(nh, nd, loc, c7))
+
+ll_local_put(loc: LlvmLocal, locals: LlvmLocalTrie) -> LlvmLocalTrie
+  ll_local_put_at(llvm_str_hash(loc.name), 8, loc, locals)
+
+class LlvmLoopTarget
+  cond_label: String
+  end_label: String
+
+class LlvmThunkDef
+  name: String
+  code: String
+
+class LlvmFnState
+  mod: LlvmModuleInfo
+  allocas_rev: List[String]
+  code_rev: List[String]
+  next_id: Int
+  cur_label: String
+  locals: LlvmLocalTrie
+  assigned_idx: LlvmIdxTrie
+  loops: List[LlvmLoopTarget]
+  ret_ty: String
+  ret_type: TypeNode
+  ret_slot: String
+  ret_label: String
+  is_script: Bool
+  block_depth: Int
+  terminated: Bool
+  thunks_rev: List[LlvmThunkDef]
+  thunk_idx: LlvmIdxTrie
+  dbg: LlvmDebugState
+  cur_sp_id: Int
+  cur_dbg_file: String
+  cur_dbg_loc: Int
+  fast_facts: LlvmFastLoopFacts
+  zero_inited: LlvmIdxTrie
+  has_vector_prefix: Bool
+
+ll_collect_local_kinds_trie(trie: LlvmLocalTrie, state: TypeState, mut_i64s: LlvmIdxTrie, all_i64s: LlvmIdxTrie, arrs: LlvmIdxTrie) -> (LlvmIdxTrie, LlvmIdxTrie, LlvmIdxTrie)
+  match trie
+    LlvmLocalEmpty()
+      (mut_i64s, all_i64s, arrs)
+    LlvmLocalNode(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      mut m64 = mut_i64s
+      mut a64 = all_i64s
+      mut ar = arrs
+      for e in entries
+        if e.ll_ty == "i64" and prune_type(e.value_type, state) == NumberType()
+          a64 = llvm_idx_put(e.name, 1, a64)
+          if not e.is_ssa
+            m64 = llvm_idx_put(e.name, 1, m64)
+        elif llvm_is_array_type(e.value_type, state)
+          ar = llvm_idx_put(e.name, 1, ar)
+      r0 = ll_collect_local_kinds_trie(c0, state, m64, a64, ar)
+      r1 = ll_collect_local_kinds_trie(c1, state, r0.0, r0.1, r0.2)
+      r2 = ll_collect_local_kinds_trie(c2, state, r1.0, r1.1, r1.2)
+      r3 = ll_collect_local_kinds_trie(c3, state, r2.0, r2.1, r2.2)
+      r4 = ll_collect_local_kinds_trie(c4, state, r3.0, r3.1, r3.2)
+      r5 = ll_collect_local_kinds_trie(c5, state, r4.0, r4.1, r4.2)
+      r6 = ll_collect_local_kinds_trie(c6, state, r5.0, r5.1, r5.2)
+      ll_collect_local_kinds_trie(c7, state, r6.0, r6.1, r6.2)
+
+class LlvmExprRes
+  val: String
+  ll_ty: String
+  st: LlvmFnState
+
+class LlvmExprListRes
+  vals: List[String]
+  tys: List[String]
+  st: LlvmFnState
+
+ll_emit_raw(st: LlvmFnState, text: String) -> LlvmFnState
+  st.with(code_rev = [text] + st.code_rev)
+
+ll_emit(st: LlvmFnState, line: String) -> LlvmFnState
+  if st.cur_dbg_loc >= 0
+    n = len(line)
+    if n > 0 and byte_at(line, n - 1) == 10
+      tagged = line[:n - 1] + ", !dbg !" + number_text(st.cur_dbg_loc) + "\n"
+      return st.with(code_rev = [tagged] + st.code_rev)
+  st.with(code_rev = [line] + st.code_rev)
+
+ll_emit_label(st: LlvmFnState, label: String) -> LlvmFnState
+  st.with(code_rev = [label + ":\n"] + st.code_rev, cur_label = label)
+
+ll_emit_alloca(st: LlvmFnState, line: String) -> LlvmFnState
+  st.with(allocas_rev = [line] + st.allocas_rev)
+
+ll_set_span(st: LlvmFnState, sp: Span) -> LlvmFnState
+  if (not st.dbg.emit_lines) or st.cur_sp_id < 0 or sp.start_line <= 0
+    return st
+  if sp.path != "" and st.cur_dbg_file != "" and sp.path != st.cur_dbg_file
+    return st
+  res = ll_dbg_location(st.cur_sp_id, sp, st.dbg)
+  st.with(dbg = res.1, cur_dbg_loc = res.0)
+
+ll_is_assigned(name: String, st: LlvmFnState) -> Bool
+  llvm_idx_lookup(name, st.assigned_idx) >= 0
+
+ll_join_rev(chunks_rev: List[String]) -> String
+  join_reversed_list(chunks_rev)
+
+ll_is_direct_slot_ty(ll_ty: String) -> Bool
+  ll_ty == "i64" or ll_ty == "ptr" or ll_ty == "double"
+
+ll_has_thunk(name: String, st: LlvmFnState) -> Bool
+  llvm_idx_lookup(name, st.thunk_idx) >= 0
+
+ll_add_thunk(st: LlvmFnState, name: String, code: String) -> LlvmFnState
+  if ll_has_thunk(name, st)
+    st
+  else
+    st.with(thunks_rev = [LlvmThunkDef(name, code)] + st.thunks_rev, thunk_idx = llvm_idx_put(name, 1, st.thunk_idx))
+
+ll_lookup_local(name: String, locals: LlvmLocalTrie) -> List[LlvmLocal]
+  ll_local_lookup_at(llvm_str_hash(name), 8, name, locals)
+
+ll_ty_of(vt: TypeNode, mod: LlvmModuleInfo) -> String
+  resolved = prune_type(vt, mod.state)
+  match resolved
+    NominalType(name)
+      if name == "Unit"
+        "i64"
+      else
+        vs = llvm_lookup_value_struct_in(name, mod)
+        if len(vs) > 0
+          head(vs).ll_name
+        else
+          ve = llvm_lookup_value_enum_in(name, mod)
+          if len(ve) > 0 then head(ve).ll_name else "ptr"
+    _
+      llvm_type_of_all(resolved, mod.state, [], [])
+
+ll_sizeof(ll_ty: String, st: LlvmFnState) -> LlvmExprRes
+  id_s = number_text(st.next_id)
+  s1 = st.with(next_id = st.next_id + 1)
+  gp = "%szp_" + id_s
+  sz = "%sz_" + id_s
+  s2 = ll_emit(s1, "  " + gp + " = getelementptr " + ll_ty + ", ptr null, i64 1\n")
+  s3 = ll_emit(s2, "  " + sz + " = ptrtoint ptr " + gp + " to i64\n")
+  LlvmExprRes(sz, "i64", s3)
+
+ll_alloc_slot(st: LlvmFnState, ll_ty: String) -> (String, LlvmFnState)
+  id = st.next_id
+  slot = "%slot_" + number_text(id)
+  s1 = st.with(next_id = id + 1)
+  s2 = ll_emit_alloca(s1, "  " + slot + " = alloca " + ll_ty + "\n")
+  (slot, s2)
+
+// --- Type Coercion & 64-bit Slot Packing ---
+
+ll_pack_slot(val: String, ll_ty: String, st: LlvmFnState) -> LlvmExprRes
+  if ll_ty == "i64"
+    LlvmExprRes(val, "i64", st)
+  elif ll_ty == "double"
+    reg = "%pk" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = bitcast double " + val + " to i64\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif ll_ty == "float"
+    r1 = "%pk" + number_text(st.next_id)
+    r2 = "%pk" + number_text(st.next_id + 1)
+    s1 = st.with(next_id = st.next_id + 2)
+    s2 = ll_emit(s1, "  " + r1 + " = bitcast float " + val + " to i32\n")
+    s3 = ll_emit(s2, "  " + r2 + " = zext i32 " + r1 + " to i64\n")
+    LlvmExprRes(r2, "i64", s3)
+  elif ll_ty == "ptr"
+    reg = "%pk" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = ptrtoint ptr " + val + " to i64\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif llvm_is_aggregate_or_vec(ll_ty)
+    sz = ll_sizeof(ll_ty, st)
+    id_s = number_text(sz.st.next_id)
+    s1 = sz.st.with(next_id = sz.st.next_id + 1)
+    bx = "%pk_bx_" + id_s
+    pi = "%pk_pi_" + id_s
+    s2 = ll_emit(s1, "  " + bx + " = call ptr @thea_ll_alloc(i64 " + sz.val + ")\n")
+    // The TLAB guarantees 16 bytes even for vectors with a larger ABI alignment.
+    s3 = ll_emit(s2, "  store " + ll_ty + " " + val + ", ptr " + bx + ", align 16\n")
+    s4 = ll_emit(s3, "  " + pi + " = ptrtoint ptr " + bx + " to i64\n")
+    LlvmExprRes(pi, "i64", s4)
+  else
+    reg = "%pk" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = zext " + ll_ty + " " + val + " to i64\n")
+    LlvmExprRes(reg, "i64", s1)
+
+ll_unpack_slot(slot_val: String, target_ty: String, st: LlvmFnState) -> LlvmExprRes
+  if target_ty == "i64"
+    LlvmExprRes(slot_val, "i64", st)
+  elif target_ty == "double"
+    reg = "%up" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = bitcast i64 " + slot_val + " to double\n")
+    LlvmExprRes(reg, "double", s1)
+  elif target_ty == "float"
+    r1 = "%up" + number_text(st.next_id)
+    r2 = "%up" + number_text(st.next_id + 1)
+    s1 = st.with(next_id = st.next_id + 2)
+    s2 = ll_emit(s1, "  " + r1 + " = trunc i64 " + slot_val + " to i32\n")
+    s3 = ll_emit(s2, "  " + r2 + " = bitcast i32 " + r1 + " to float\n")
+    LlvmExprRes(r2, "float", s3)
+  elif target_ty == "ptr"
+    reg = "%up" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = inttoptr i64 " + slot_val + " to ptr\n")
+    LlvmExprRes(reg, "ptr", s1)
+  elif llvm_is_aggregate_or_vec(target_ty)
+    id_s = number_text(st.next_id)
+    s1 = st.with(next_id = st.next_id + 1)
+    bx = "%up_bx_" + id_s
+    lv = "%up_lv_" + id_s
+    s2 = ll_emit(s1, "  " + bx + " = inttoptr i64 " + slot_val + " to ptr\n")
+    s3 = ll_emit(s2, "  " + lv + " = load " + target_ty + ", ptr " + bx + ", align 16\n")
+    LlvmExprRes(lv, target_ty, s3)
+  else
+    reg = "%up" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = trunc i64 " + slot_val + " to " + target_ty + "\n")
+    LlvmExprRes(reg, target_ty, s1)
+
+ll_coerce(val: String, from_ty: String, to_ty: String, is_unsigned: Bool, st: LlvmFnState) -> LlvmExprRes
+  if from_ty == to_ty
+    return LlvmExprRes(val, to_ty, st)
+  fb = llvm_int_bits(from_ty)
+  tb = llvm_int_bits(to_ty)
+  if fb > 0 and tb > 0
+    reg = "%t" + number_text(st.next_id)
+    s1 = st.with(next_id = st.next_id + 1)
+    op = if fb < tb
+      if is_unsigned or from_ty == "i1" then "zext" else "sext"
+    else
+      "trunc"
+    s2 = ll_emit(s1, "  " + reg + " = " + op + " " + from_ty + " " + val + " to " + to_ty + "\n")
+    return LlvmExprRes(reg, to_ty, s2)
+  if from_ty == "ptr" and to_ty == "i64"
+    reg = "%t" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = ptrtoint ptr " + val + " to i64\n")
+    return LlvmExprRes(reg, "i64", s1)
+  if from_ty == "i64" and to_ty == "ptr"
+    reg = "%t" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = inttoptr i64 " + val + " to ptr\n")
+    return LlvmExprRes(reg, "ptr", s1)
+  if from_ty == "double" and to_ty == "float"
+    reg = "%t" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = fptrunc double " + val + " to float\n")
+    return LlvmExprRes(reg, "float", s1)
+  if from_ty == "float" and to_ty == "double"
+    reg = "%t" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = fpext float " + val + " to double\n")
+    return LlvmExprRes(reg, "double", s1)
+  if to_ty == "i64"
+    return ll_pack_slot(val, from_ty, st)
+  if from_ty == "i64"
+    return ll_unpack_slot(val, to_ty, st)
+  LlvmExprRes(llvm_zero_value(to_ty), to_ty, st)
+
+// --- Builtin Classification & Static Zero Detection ---
+
+ll_is_inline_math_intrinsic(name: String) -> Bool
+  name == "sqrt" or name == "abs_float" or name == "floor" or name == "ceil" or name == "trunc" or name == "round"
+
+ll_inline_math_llvm_name(name: String) -> String
+  if name == "abs_float" then "fabs" else name
+
+ll_is_array_ctor_name(name: String) -> Bool
+  name == "Array" or name == THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME or name == THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME or thea_packed_array_constructor_runtime(name)
+
+ll_is_array_filled_name(name: String) -> Bool
+  name == "array_filled" or name == THEA_U8_ARRAY_FILLED_RUNTIME or name == THEA_SCALAR_ARRAY_FILLED_RUNTIME or thea_packed_array_filled_runtime(name)
+
+ll_is_known_builtin(name: String) -> Bool
+  if thea_typed_storage_name(name)
+    return true
+  name == "@llvm_fn_attr" or thea_engine_builtin_name(name) or thea_bit_cast_name(name) or thea_math_name(name) or thea_numeric_conversion_name(name) or thea_array_builtin_name(name) or ll_is_array_ctor_name(name) or ll_is_array_filled_name(name) or thea_static_bytes_builtin_name(name) or thea_bare_metal_name(name) or name == "print" or name == "len" or name == "head" or name == "tail" or name == "arguments" or name == "read_file" or name == "write_file" or name == "host_read_file" or name == "host_read_file_bounded" or name == "host_read_file_range" or name == "host_write_file" or name == "host_process_wait" or name == "host_process_start" or name == "host_process_status" or name == "host_windows_paths" or name == "host_memory_control" or name == "scalar_count" or name == "scalars" or name == "c_callback" or name == "c_thread_entry" or name == "list_compact" or name == "list_reverse" or name == "parse_number" or name == "parse_float" or name == "number_text" or name == "float_text" or name == "byte_code" or name == "byte_at" or name == "byte_text" or name == "abort" or name == "exit" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul" or name == "buffer" or name == "buffer_push" or name == "buffer_len" or name == "freeze"
+
+ll_is_static_zero_expr(expr: IrExpr) -> Bool
+  match expr
+    IrNumber(n, _, _)
+      n == 0
+    IrBool(flag, _, _)
+      flag == 0
+    IrFloat(txt, _, _)
+      // Check exact IEEE-754 bit pattern (+0.0 only, never -0.0!)
+      native_float_bits(txt) == 0
+    IrCall(callee, cargs, _, _)
+      if len(cargs) == 1
+        match callee
+          IrName(cname, _, _)
+            if cname == "F32" or cname == "Float" or cname == "Int" or exact_width_kind(cname) >= 0 or cname == "f32x4_splat" or cname == "f32x8_splat" or cname == "f64x4_splat" or cname == "i32x4_splat"
+              ll_is_static_zero_expr(cargs[0])
+            else
+              false
+          _
+            false
+      else
+        false
+    _
+      false
+
+// --- Pre-scan Strings & Variant Tags (O(N) via LlvmIdxTrie) ---
+
+class LlvmScanAcc
+  strings_rev: List[LlvmStrEntry]
+  str_count: Int
+  str_idx: LlvmIdxTrie
+  tags_rev: List[LlvmVariantTag]
+  tag_count: Int
+  tag_idx: LlvmIdxTrie
+
+llvm_scan_add_string(text: String, acc: LlvmScanAcc) -> LlvmScanAcc
+  if llvm_idx_lookup(text, acc.str_idx) >= 0
+    acc
+  else
+    id = acc.str_count
+    acc.with(strings_rev = [LlvmStrEntry(text, id)] + acc.strings_rev, str_count = id + 1, str_idx = llvm_idx_put(text, id, acc.str_idx))
+
+llvm_scan_add_tag(type_name: String, name: String, acc: LlvmScanAcc) -> LlvmScanAcc
+  k = llvm_variant_key(type_name, name)
+  if llvm_idx_lookup(k, acc.tag_idx) >= 0
+    acc
+  else
+    tid = acc.tag_count + 1
+    acc.with(tags_rev = [LlvmVariantTag(k, tid)] + acc.tags_rev, tag_count = tid, tag_idx = llvm_idx_put(k, tid, acc.tag_idx))
+
+llvm_scan_optional(opt: IrOptionalExpr, acc: LlvmScanAcc) -> LlvmScanAcc
+  match opt
+    NoIrExpr()
+      acc
+    SomeIrExpr(v)
+      llvm_scan_expr(v, acc)
+
+llvm_scan_expr(expr: IrExpr, acc: LlvmScanAcc) -> LlvmScanAcc
+  match expr
+    IrString(text, _, _)
+      llvm_scan_add_string(text, acc)
+    IrConstructor(type_name, name, _, _, _, _)
+      llvm_scan_add_tag(type_name, name, acc)
+    IrUnary(_, right, _, _)
+      llvm_scan_expr(right, acc)
+    IrBinary(_, left, right, _, _)
+      llvm_scan_expr(right, llvm_scan_expr(left, acc))
+    IrCall(callee, args, _, _)
+      mut cur = llvm_scan_expr(callee, acc)
+      callee_name = match callee
+        IrName(n, _, _)
+          n
+        _
+          ""
+      skip_c_ffi = thea_c_ffi_name(callee_name)
+      skip_c_ind = thea_c_indirect_name(callee_name)
+      skip_c_cb = callee_name == "c_callback"
+      mut idx = 0
+      for a in args
+        skip = (skip_c_ffi and idx < 2) or (skip_c_ind and idx == 1) or (skip_c_cb and idx < 2)
+        if not skip
+          cur = llvm_scan_expr(a, cur)
+        idx = idx + 1
+      cur
+    IrList(elems, _, _)
+      mut cur = acc
+      for e in elems
+        cur = llvm_scan_expr(e, cur)
+      cur
+    IrRecordBuild(base, type_name, name, _, values, _, _, _)
+      mut cur = llvm_scan_optional(base, llvm_scan_add_tag(type_name, name, acc))
+      for nv in values
+        cur = llvm_scan_expr(nv.value, cur)
+      cur
+    IrFieldAccess(target, _, _, _, _, _)
+      llvm_scan_expr(target, acc)
+    IrIndex(_, target, index, _, _)
+      llvm_scan_expr(index, llvm_scan_expr(target, acc))
+    IrSlice(_, target, s, e, _, _)
+      llvm_scan_optional(e, llvm_scan_optional(s, llvm_scan_expr(target, acc)))
+    IrConditional(c, y, n, _, _)
+      llvm_scan_expr(n, llvm_scan_expr(y, llvm_scan_expr(c, acc)))
+    IrBlockExpr(body, _, _)
+      llvm_scan_stmts(body, acc)
+    _
+      acc
+
+llvm_scan_stmts(stmts: List[IrStmt], acc: LlvmScanAcc) -> LlvmScanAcc
+  mut cur = acc
+  for st in stmts
+    match st
+      IrBind(_, val, _, _)
+        cur = llvm_scan_expr(val, cur)
+        unit
+      IrAssign(_, val, _, _)
+        cur = llvm_scan_expr(val, cur)
+        unit
+      IrExprStmt(val, _, _)
+        cur = llvm_scan_expr(val, cur)
+        unit
+      IrFunction(_, _, body, _, _, _)
+        cur = llvm_scan_stmts(body, cur)
+        unit
+      IrIf(cond, body, alt, _, _)
+        cur = llvm_scan_stmts(alt, llvm_scan_stmts(body, llvm_scan_expr(cond, cur)))
+        unit
+      IrType(tname, variants, _, _, _)
+        for v in variants
+          cur = llvm_scan_add_tag(tname, v.name, cur)
+        unit
+      IrMatch(target, arms, _, _)
+        cur = llvm_scan_expr(target, cur)
+        for arm in arms
+          cur = llvm_scan_add_tag(arm.variant.type_name, arm.variant.name, cur)
+          cur = llvm_scan_stmts(arm.body, cur)
+        unit
+      IrWhile(cond, body, _, _)
+        cur = llvm_scan_stmts(body, llvm_scan_expr(cond, cur))
+        unit
+      IrReturn(val, _, _)
+        cur = llvm_scan_expr(val, cur)
+        unit
+      _
+        unit
+  cur
+
+llvm_is_value_struct_field_ok(ft: TypeNode, state: TypeState, known: List[LlvmValueStructInfo]) -> Bool
+  match prune_type(ft, state)
+    NumberType()
+      true
+    FloatType()
+      true
+    F32Type()
+      true
+    BoolType()
+      true
+    FixedIntType(_)
+      true
+    SimdType(_)
+      true
+    ArrayType(_)
+      true
+    NominalType(n)
+      n == "Unit" or is_builtin_handle_nominal(n) or len(llvm_lookup_value_struct(n, known)) > 0
+    _
+      false
+
+llvm_is_phase_b_vstruct_candidate(td: LlvmTypeDef) -> Bool
+  if td.name == "<closure>" or td.name == "Unit" or td.name == "Never" or len(td.variants) != 1
+    return false
+  nfields = len(head(td.variants).fields)
+  is_tuple = len(td.name) >= 7 and td.name[:7] == "@tuple:"
+  (is_tuple and nfields >= 1 and nfields <= 4) or nfields == 1
+
+llvm_is_ptr_or_scalar_field_ok(ft: TypeNode, state: TypeState, known: List[LlvmValueStructInfo], known_ve: List[LlvmValueEnumInfo], phase_b_names: LlvmIdxTrie) -> Bool
+  match prune_type(ft, state)
+    NumberType()
+      true
+    FloatType()
+      true
+    F32Type()
+      true
+    BoolType()
+      true
+    FixedIntType(_)
+      true
+    SimdType(_)
+      true
+    StringType()
+      true
+    ListType(_)
+      true
+    ArrayType(_)
+      true
+    FunctionType(_, _)
+      true
+    AppliedNominalType(_, _)
+      true
+    NominalType(n)
+      if n == "Unit" or is_builtin_handle_nominal(n) or len(llvm_lookup_value_struct(n, known)) > 0 or len(llvm_lookup_value_enum(n, known_ve)) > 0
+        true
+      else
+        // Allow heap-allocated nominal pointers, never forward-reference another Phase B unboxed candidate
+        llvm_idx_lookup(n, phase_b_names) < 0
+    _
+      false
+
+llvm_flatten_vstruct_leaves(vs: LlvmValueStructInfo, state: TypeState, known_vs: List[LlvmValueStructInfo], known_ve: List[LlvmValueEnumInfo], depth: Int) -> (Bool, List[String])
+  if depth > 4
+    return (false, [])
+  mut out: List[String] = []
+  for ft in vs.field_types
+    sub = llvm_flatten_enum_field_leaves(ft, state, known_vs, known_ve, LlvmIdxEmpty(), LlvmIdxEmpty(), depth + 1)
+    if not sub.0
+      return (false, [])
+    out = out + sub.1
+    if len(out) > 6
+      return (false, [])
+  (true, out)
+
+llvm_flatten_enum_field_leaves(ft: TypeNode, state: TypeState, known_vs: List[LlvmValueStructInfo], known_ve: List[LlvmValueEnumInfo], phase_b_names: LlvmIdxTrie, pending_enums: LlvmIdxTrie, depth: Int) -> (Bool, List[String])
+  if depth > 4
+    return (false, [])
+  match prune_type(ft, state)
+    NumberType()
+      (true, ["i64"])
+    FloatType()
+      (true, ["double"])
+    F32Type()
+      (true, ["float"])
+    BoolType()
+      (true, ["i1"])
+    FixedIntType(k)
+      (true, [llvm_fixed_type_str(k)])
+    StringType()
+      (true, ["ptr"])
+    ListType(_)
+      (true, ["ptr"])
+    ArrayType(_)
+      (true, ["ptr"])
+    FunctionType(_, _)
+      (true, ["ptr"])
+    AppliedNominalType(_, _)
+      (true, ["ptr"])
+    NominalType(n)
+      if n == "Unit"
+        (true, [])
+      elif is_builtin_handle_nominal(n)
+        (true, ["ptr"])
+      else
+        vs = llvm_lookup_value_struct(n, known_vs)
+        if len(vs) > 0
+          llvm_flatten_vstruct_leaves(head(vs), state, known_vs, known_ve, depth)
+        else
+          ve = llvm_lookup_value_enum(n, known_ve)
+          if len(ve) > 0
+            leaves = ["i64"] + head(ve).slot_ll_tys
+            if len(leaves) <= 6 then (true, leaves) else (false, [])
+          elif llvm_idx_lookup(n, phase_b_names) >= 0 or llvm_idx_lookup(n, pending_enums) >= 0
+            (false, [])
+          else
+            (true, ["ptr"])
+    _
+      (false, [])
+
+llvm_int_list_contains(xs: List[Int], target: Int) -> Bool
+  for x in xs
+    if x == target
+      return true
+  false
+
+llvm_try_build_value_enum(td: LlvmTypeDef, state: TypeState, known_vs: List[LlvmValueStructInfo], known_ve: List[LlvmValueEnumInfo], phase_b_names: LlvmIdxTrie, pending_enums: LlvmIdxTrie) -> List[LlvmValueEnumInfo]
+  mut slot_tys: List[String] = []
+  mut vinfos: List[LlvmValueEnumVariant] = []
+  mut vi = 0
+  for v in td.variants
+    mut used: List[Int] = []
+    mut starts: List[Int] = []
+    mut counts: List[Int] = []
+    mut fslots: List[Int] = []
+    mut ftypes: List[TypeNode] = []
+    for fld in v.fields
+      rt = prune_type(fld.value_type, state)
+      fl = llvm_flatten_enum_field_leaves(rt, state, known_vs, known_ve, phase_b_names, pending_enums, 0)
+      if not fl.0
+        return []
+      starts = starts + [len(fslots)]
+      counts = counts + [len(fl.1)]
+      ftypes = ftypes + [rt]
+      for lty in fl.1
+        mut found = -1
+        mut si = 0
+        while si < len(slot_tys) and found < 0
+          if slot_tys[si] == lty and not llvm_int_list_contains(used, si)
+            found = si
+          si = si + 1
+        if found >= 0
+          used = [found] + used
+          fslots = fslots + [1 + found]
+        else
+          sidx = len(slot_tys)
+          if sidx >= 6
+            return []
+          slot_tys = slot_tys + [lty]
+          used = [sidx] + used
+          fslots = fslots + [1 + sidx]
+    vinfos = vinfos + [LlvmValueEnumVariant(v.name, vi, starts, counts, fslots, ftypes)]
+    vi = vi + 1
+  [LlvmValueEnumInfo(td.name, "%enum." + llvm_mangle(td.name), slot_tys, vinfos)]
+
+llvm_enum_can_reach(cur_name: String, target_name: String, type_defs: List[LlvmTypeDef], type_idx: LlvmIdxTrie, pending: LlvmIdxTrie, state: TypeState, visited: LlvmIdxTrie) -> Bool
+  if llvm_idx_lookup(cur_name, visited) >= 0
+    return false
+  next_vis = llvm_idx_put(cur_name, 1, visited)
+  idx = llvm_idx_lookup(cur_name, type_idx)
+  if idx < 0
+    return false
+  td = type_defs[idx]
+  for v in td.variants
+    for fld in v.fields
+      match prune_type(fld.value_type, state)
+        NominalType(n)
+          if n == target_name
+            return true
+          elif llvm_idx_lookup(n, pending) >= 0 and llvm_enum_can_reach(n, target_name, type_defs, type_idx, pending, state, next_vis)
+            return true
+          unit
+        _
+          unit
+  false
+
+llvm_rebuild_pending_trie(cands: List[LlvmTypeDef], known_ve: List[LlvmValueEnumInfo], rejected: LlvmIdxTrie) -> LlvmIdxTrie
+  mut out = LlvmIdxEmpty()
+  for td in cands
+    if len(llvm_lookup_value_enum(td.name, known_ve)) == 0 and llvm_idx_lookup(td.name, rejected) < 0
+      out = llvm_idx_put(td.name, 1, out)
+  out
+
+llvm_discover_value_types(type_defs: List[LlvmTypeDef], type_idx: LlvmIdxTrie, state: TypeState, blocked: LlvmIdxTrie) -> (List[LlvmValueStructInfo], List[LlvmValueEnumInfo])
+  mut known: List[LlvmValueStructInfo] = []
+  mut changed = true
+  // Phase A: fixed-point discovery of pure scalar/SIMD/Array value structs (1..16 fields)
+  while changed
+    changed = false
+    for td in type_defs
+      if td.name != "<closure>" and td.name != "Unit" and td.name != "Never" and llvm_idx_lookup(td.name, blocked) < 0 and len(td.variants) == 1 and len(llvm_lookup_value_struct(td.name, known)) == 0
+        v = head(td.variants)
+        nfields = len(v.fields)
+        if nfields >= 1 and nfields <= 16
+          mut all_ok = true
+          for fld in v.fields
+            if not llvm_is_value_struct_field_ok(fld.value_type, state, known)
+              all_ok = false
+          if all_ok
+            mut fnames: List[String] = []
+            mut ftypes: List[TypeNode] = []
+            mut fltys: List[String] = []
+            for fld in v.fields
+              rt = prune_type(fld.value_type, state)
+              fnames = fnames + [fld.name]
+              ftypes = ftypes + [rt]
+              fltys = fltys + [llvm_type_of_in(rt, state, known)]
+            ll_name = "%struct." + llvm_mangle(td.name)
+            known = known + [LlvmValueStructInfo(td.name, ll_name, fnames, ftypes, fltys)]
+            changed = true
+  // Collect Phase B 1-variant struct candidate names (never forward-referenced by value enums)
+  mut phase_b_names = LlvmIdxEmpty()
+  for td in type_defs
+    if llvm_idx_lookup(td.name, blocked) < 0 and len(llvm_lookup_value_struct(td.name, known)) == 0 and llvm_is_phase_b_vstruct_candidate(td)
+      phase_b_names = llvm_idx_put(td.name, 1, phase_b_names)
+  // Phase E: fixed-point discovery of flat unboxed multi-variant value enums (e.g. Result, Optional)
+  mut enum_cands: List[LlvmTypeDef] = []
+  for td in type_defs
+    if td.name != "<closure>" and td.name != "Unit" and td.name != "Never" and llvm_idx_lookup(td.name, blocked) < 0 and len(td.variants) >= 2 and len(td.variants) <= 16
+      mut ok_arity = true
+      for v in td.variants
+        if len(v.fields) > 4
+          ok_arity = false
+      if ok_arity
+        enum_cands = enum_cands + [td]
+  mut known_ve: List[LlvmValueEnumInfo] = []
+  mut rejected_ve = LlvmIdxEmpty()
+  mut outer_changed = true
+  while outer_changed
+    outer_changed = false
+    mut inner_changed = true
+    while inner_changed
+      inner_changed = false
+      pending = llvm_rebuild_pending_trie(enum_cands, known_ve, rejected_ve)
+      for td in enum_cands
+        if llvm_idx_lookup(td.name, pending) >= 0
+          built = llvm_try_build_value_enum(td, state, known, known_ve, phase_b_names, pending)
+          if len(built) > 0
+            known_ve = known_ve + built
+            inner_changed = true
+    // Reject any remaining candidate that is self-recursive or permanently un-flattenable
+    pending_after = llvm_rebuild_pending_trie(enum_cands, known_ve, rejected_ve)
+    for td in enum_cands
+      if llvm_idx_lookup(td.name, pending_after) >= 0
+        is_rec = llvm_enum_can_reach(td.name, td.name, type_defs, type_idx, pending_after, state, LlvmIdxEmpty())
+        can_never_fit = len(llvm_try_build_value_enum(td, state, known, known_ve, phase_b_names, LlvmIdxEmpty())) == 0
+        if is_rec or can_never_fit
+          rejected_ve = llvm_idx_put(td.name, 1, rejected_ve)
+          outer_changed = true
+  // Phase B: unbox small @tuple: return structs (1..4 fields) & 1-field wrapper structs (e.g. ByteBuffer)
+  for td in type_defs
+    if llvm_idx_lookup(td.name, phase_b_names) >= 0 and len(llvm_lookup_value_struct(td.name, known)) == 0
+      v = head(td.variants)
+      mut all_ok = true
+      for fld in v.fields
+        if not llvm_is_ptr_or_scalar_field_ok(fld.value_type, state, known, known_ve, phase_b_names)
+          all_ok = false
+      if all_ok
+        mut fnames: List[String] = []
+        mut ftypes: List[TypeNode] = []
+        mut fltys: List[String] = []
+        for fld in v.fields
+          rt = prune_type(fld.value_type, state)
+          fnames = fnames + [fld.name]
+          ftypes = ftypes + [rt]
+          fltys = fltys + [llvm_type_of_all(rt, state, known, known_ve)]
+        ll_name = "%struct." + llvm_mangle(td.name)
+        known = known + [LlvmValueStructInfo(td.name, ll_name, fnames, ftypes, fltys)]
+  (known, known_ve)
+
+llvm_emit_value_enum_defs(venums: List[LlvmValueEnumInfo]) -> String
+  mut sb = byte_buffer()
+  for ve in venums
+    sb = sb.append(ve.ll_name).append(" = type { i64")
+    for st in ve.slot_ll_tys
+      sb = sb.append(", ").append(st)
+    sb = sb.append(" }\n")
+  sb.finish()
+
+llvm_emit_value_struct_defs(vstructs: List[LlvmValueStructInfo]) -> String
+  mut sb = byte_buffer()
+  for vs in vstructs
+    sb = sb.append(vs.ll_name).append(" = type { ")
+    mut i = 0
+    for ft in vs.field_ll_tys
+      if i > 0
+        sb = sb.append(", ")
+      sb = sb.append(ft)
+      i = i + 1
+    sb = sb.append(" }\n")
+  sb.finish()
+
+llvm_mark_export_blocked(vt: TypeNode, state: TypeState, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match prune_type(vt, state)
+    NominalType(n)
+      if n != "Unit" and llvm_idx_lookup(n, acc) < 0 then llvm_idx_put(n, 1, acc) else acc
+    _
+      acc
+
+// Storage recycling is a hint, never a lifetime proof. Only the runtime's
+// checked rewind can move dead blocks into the free list. Recognize the C
+// binding and one direct caller, independent of declaration order.
+ll_calls_rewind(expr: IrExpr, known: LlvmIdxTrie) -> Bool
+  match expr
+    IrCall(IrName(name, _, _), args, _, _)
+      if llvm_idx_lookup(name, known) >= 0
+        return true
+      if thea_c_ffi_name(name) and len(args) >= 2
+        match args[0]
+          IrString(symbol, _, _)
+            symbol == "thea_ll_tlab_rewind"
+          _
+            false
+      else
+        false
+    _
+      false
+
+ll_block_rewinds(body: List[IrStmt], known: LlvmIdxTrie) -> Bool
+  for st in body
+    hit = match st
+      IrBind(_, e, _, _)
+        ll_calls_rewind(e, known)
+      IrAssign(_, e, _, _)
+        ll_calls_rewind(e, known)
+      IrExprStmt(e, _, _)
+        ll_calls_rewind(e, known)
+      IrReturn(e, _, _)
+        ll_calls_rewind(e, known)
+      _
+        false
+    if hit
+      return true
+  false
+
+ll_rewind_index(stmts: List[IrStmt], protos: List[CAbiPrototype]) -> LlvmIdxTrie
+  mut found = false
+  for proto in protos
+    if proto.symbol == "thea_ll_tlab_rewind"
+      found = true
+  mut index = LlvmIdxEmpty()
+  if not found
+    return index
+  mut pass_id = 0
+  while pass_id < 2
+    known = index
+    for st in stmts
+      match st
+        IrFunction(name, _, body, _, _, _)
+          if llvm_idx_lookup(name, known) < 0 and ll_block_rewinds(body, known)
+            index = llvm_idx_put(name, 1, index)
+          unit
+        _
+          unit
+    pass_id += 1
+  index
+
+llvm_scan_module(program: IrProgram, triple: String, exports: List[LlvmExportSpec], include_main: Bool) -> LlvmModuleInfo
+  state = program.state
+  stmts = program.statements
+  mut funcs_rev: List[LlvmFuncSig] = []
+  mut func_idx = LlvmIdxEmpty()
+  mut func_count = 0
+  mut type_defs_rev: List[LlvmTypeDef] = []
+  mut type_idx = LlvmIdxEmpty()
+  mut type_count = 0
+  for st in stmts
+    match st
+      IrFunction(name, params, _, vt, _, _)
+        resolved = prune_type(vt, state)
+        sig = match resolved
+          FunctionType(ptypes, rtype)
+            LlvmFuncSig(name, params, ptypes, rtype)
+          _
+            LlvmFuncSig(name, params, [], resolved)
+        funcs_rev = [sig] + funcs_rev
+        func_idx = llvm_idx_put(name, func_count, func_idx)
+        func_count = func_count + 1
+        unit
+      IrType(name, variants, _, _, _)
+        type_defs_rev = [LlvmTypeDef(name, variants)] + type_defs_rev
+        type_idx = llvm_idx_put(name, type_count, type_idx)
+        type_count = type_count + 1
+        unit
+      _
+        unit
+  funcs = list_compact(list_reverse(funcs_rev))
+  type_defs = list_compact(list_reverse(type_defs_rev))
+  mut blocked = LlvmIdxEmpty()
+  for ex in exports
+    fi = llvm_idx_lookup(ex.thea_name, func_idx)
+    if fi >= 0
+      fsig = funcs[fi]
+      blocked = llvm_mark_export_blocked(fsig.ret_type, state, blocked)
+      for pt in fsig.param_types
+        blocked = llvm_mark_export_blocked(pt, state, blocked)
+  discovered = llvm_discover_value_types(type_defs, type_idx, state, blocked)
+  value_structs = list_compact(discovered.0)
+  value_enums = list_compact(discovered.1)
+  mut vs_idx = LlvmIdxEmpty()
+  mut vi = 0
+  for vs in value_structs
+    vs_idx = llvm_idx_put(vs.name, vi, vs_idx)
+    vi = vi + 1
+  mut ve_idx = LlvmIdxEmpty()
+  mut vei = 0
+  for ve in value_enums
+    ve_idx = llvm_idx_put(ve.name, vei, ve_idx)
+    vei = vei + 1
+  mut globals_rev: List[LlvmGlobalInfo] = []
+  mut glob_idx = LlvmIdxEmpty()
+  mut glob_count = 0
+  // A negative count keeps ordinary programs on the direct symbol path.
+  c_scan = c_abi_scan(stmts)
+  mut thread_slots = -1
+  for proto in c_scan.prototypes
+    if proto.symbol == "thea_thread_register_entry"
+      thread_slots = 0
+  for st in stmts
+    match st
+      IrBind(name, _, vt, _)
+        if name != "_" and llvm_idx_lookup(name, glob_idx) < 0
+          rt = prune_type(vt, state)
+          ty = llvm_type_of_all(rt, state, value_structs, value_enums)
+          mut slot = -1
+          if thread_slots >= 0 and (llvm_int_bits(ty) > 0 or ty == "float" or ty == "double")
+            slot = thread_slots
+            thread_slots = thread_slots + 1
+          globals_rev = [LlvmGlobalInfo(name, rt, ty, slot)] + globals_rev
+          glob_idx = llvm_idx_put(name, glob_count, glob_idx)
+          glob_count = glob_count + 1
+        unit
+      _
+        unit
+  globals = list_compact(list_reverse(globals_rev))
+  acc = llvm_scan_stmts(stmts, LlvmScanAcc([], 0, LlvmIdxEmpty(), [], 0, LlvmIdxEmpty()))
+  strings = list_compact(list_reverse(acc.strings_rev))
+  tags = list_compact(list_reverse(acc.tags_rev))
+  LlvmModuleInfo(triple, state, strings, acc.str_idx, tags, acc.tag_idx, funcs, func_idx, globals, glob_idx, type_defs, type_idx, value_structs, vs_idx, value_enums, ve_idx, c_scan.prototypes, ll_rewind_index(stmts, c_scan.prototypes), thread_slots, include_main)
+
+// --- Module Preamble Emission ---
+
+llvm_emit_string_constants(strings: List[LlvmStrEntry]) -> String
+  mut sb = byte_buffer()
+  for entry in strings
+    id_s = number_text(entry.id)
+    arr_len = number_text(len(entry.text) + 1)
+    str_len = number_text(len(entry.text))
+    sb = sb.append("@.str.b.").append(id_s)
+    sb = sb.append(" = private unnamed_addr constant [").append(arr_len).append(" x i8] ")
+    sb = sb.append(llvm_escape_cstr(entry.text)).append(", align 1\n")
+    sb = sb.append("@.str.").append(id_s)
+    sb = sb.append(" = private constant { i64, ptr } { i64 ").append(str_len)
+    sb = sb.append(", ptr @.str.b.").append(id_s).append(" }, align 8\n")
+  sb.finish()
+
+llvm_emit_c_ffi_decls(protos: List[CAbiPrototype]) -> String
+  mut sb = byte_buffer()
+  mut seen: List[String] = []
+  for proto in protos
+    is_ll_rt = len(proto.symbol) >= 8 and proto.symbol[:8] == "thea_ll_"
+    if (not is_ll_rt) and (not thea_builtin_list_contains(proto.symbol, seen))
+      seen = [proto.symbol] + seen
+      ret_ty = llvm_c_ffi_ret_type(proto.result)
+      flat = thea_c_ffi_flat_signature(proto.signature)
+      is_va = thea_c_varargs_name(proto.result)
+      fixed_n = if is_va then thea_c_ffi_fixed_count(proto.signature, 0) else len(flat)
+      mut params = byte_buffer()
+      mut i = 0
+      while i < fixed_n
+        if i > 0
+          params = params.append(", ")
+        params = params.append(llvm_c_ffi_arg_type(flat[i:i + 1]))
+        i = i + 1
+      if is_va
+        if fixed_n > 0
+          params = params.append(", ")
+        params = params.append("...")
+      sb = sb.append("declare ").append(ret_ty).append(" @").append(proto.symbol)
+      sb = sb.append("(").append(params.finish()).append(")\n")
+  sb.finish()
+
+ll_trap_inst(err_sym: String, include_main: Bool) -> String
+  if include_main then "  call void @thea_ll_abort_cstr(ptr " + err_sym + ")\n" else "  call void @llvm.trap()\n"
+
+llvm_emit_safe_div_helper(kind: Int, is_rem: Bool, include_main: Bool) -> String
+  ty = if kind < 0 then "i64" else llvm_fixed_type_str(kind)
+  bits = llvm_int_bits(ty)
+  is_unsigned = exact_width_is_unsigned(kind)
+  name = if kind < 0 then "Int" else exact_width_name(kind)
+  kind_tag = (if is_unsigned then "u" else "s") + (if is_rem then "rem" else "div")
+  fn_name = "@thea_ll_" + kind_tag + "_" + (if kind < 0 then "int" else ty)
+  op = if is_unsigned
+    if is_rem then "urem" else "udiv"
+  else
+    if is_rem then "srem" else "sdiv"
+  min_val = if bits == 8 then "-128" elif bits == 16 then "-32768" elif bits == 32 then "-2147483648" else "-9223372036854775808"
+  mut sb = byte_buffer()
+  zero = "@.ll.err." + kind_tag + "0." + name
+  overflow = "@.ll.err.divovf." + name
+  if include_main
+    sb = sb.append(llvm_err_const(zero, name + (if is_rem then " remainder by zero" else " division by zero")))
+    if not is_unsigned and not is_rem
+      sb = sb.append(llvm_err_const(overflow, name + " division overflow"))
+  sb = sb.append("define internal fastcc ").append(ty).append(" ").append(fn_name).append("(").append(ty).append(" %a, ").append(ty).append(" %b) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n")
+  sb = sb.append("  %z = icmp eq ").append(ty).append(" %b, 0\n")
+  sb = sb.append("  br i1 %z, label %trap_z, label %chk").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("trap_z:\n")
+  sb = sb.append(ll_trap_inst(zero, include_main))
+  sb = sb.append("  unreachable\n")
+  sb = sb.append("chk:\n")
+  if is_unsigned
+    sb = sb.append("  %r = ").append(op).append(" ").append(ty).append(" %a, %b\n")
+    sb = sb.append("  ret ").append(ty).append(" %r\n")
+  else
+    sb = sb.append("  %is_min = icmp eq ").append(ty).append(" %a, ").append(min_val).append("\n")
+    sb = sb.append("  %is_m1 = icmp eq ").append(ty).append(" %b, -1\n")
+    sb = sb.append("  %ovf = and i1 %is_min, %is_m1\n")
+    sb = sb.append("  br i1 %ovf, label %on_ovf, label %ok").append(LL_PROF_TRAP_TRUE).append("\n")
+    sb = sb.append("on_ovf:\n")
+    if is_rem
+      sb = sb.append("  ret ").append(ty).append(" 0\n")
+    else
+      sb = sb.append(ll_trap_inst(overflow, include_main))
+      sb = sb.append("  unreachable\n")
+    sb = sb.append("ok:\n")
+    sb = sb.append("  %r = ").append(op).append(" ").append(ty).append(" %a, %b\n")
+    sb = sb.append("  ret ").append(ty).append(" %r\n")
+  sb = sb.append("}\n")
+  sb.finish()
+
+// Keep the overflow test and trap together even when the result is unused.
+llvm_checked_int_helper(op: String, include_main: Bool) -> String
+  intrinsic = "@llvm.s" + op + ".with.overflow.i64"
+  mut sb = byte_buffer()
+  sb = sb.append("declare { i64, i1 } " + intrinsic + "(i64, i64)\n")
+  sb = sb.append("define internal fastcc i64 @thea_ll_checked_" + op + "(i64 %a, i64 %b) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %pair = call { i64, i1 } " + intrinsic + "(i64 %a, i64 %b)\n")
+  sb = sb.append("  %overflow = extractvalue { i64, i1 } %pair, 1\n")
+  sb = sb.append("  br i1 %overflow, label %trap, label %ok" + LL_PROF_TRAP_TRUE + "\n")
+  // Pure C library objects can be linked without the Thea runtime.
+  trap = if include_main then "@thea_ll_abort_cstr(ptr @.ll.err.intovf)" else "@llvm.trap()"
+  sb = sb.append("trap:\n  call void " + trap + "\n  unreachable\n")
+  sb.append("ok:\n  %value = extractvalue { i64, i1 } %pair, 0\n  ret i64 %value\n}\n").finish()
+
+llvm_err_const(sym: String, msg: String) -> String
+  sym + " = private unnamed_addr constant [" + number_text(len(msg) + 1) + " x i8] " + llvm_escape_cstr(msg) + ", align 1\n"
+
+// Keep the guard and the conversion in one helper so unused conversions
+// still trap. A pure C library must remain linkable without the runtime.
+llvm_checked_cast(name: String, src: String, dst: String, bounds: String, result: String, message: String, include_main: Bool) -> String
+  err = "@.ll.err.cast." + name
+  trap = if include_main then "@thea_ll_abort_cstr(ptr " + err + ")" else "@llvm.trap()"
+  mut sb = byte_buffer()
+  if include_main
+    sb = sb.append(llvm_err_const(err, message))
+  sb = sb.append("define internal fastcc " + dst + " @thea_ll_cast_" + name + "(" + src + " %v) alwaysinline nounwind uwtable {\nentry:\n")
+  sb = sb.append(bounds).append("  br i1 %valid, label %ok, label %trap" + LL_PROF_TRAP_FALSE + "\n")
+  sb = sb.append("trap:\n  call void " + trap + "\n  unreachable\nok:\n")
+  sb.append(result).append("}\n").finish()
+
+llvm_checked_fixed_cast(kind: Int, include_main: Bool) -> String
+  // U64(Int) and Int(U64) have the same valid bit patterns, [0, 2^63).
+  if kind < 0 or kind == EXACT_U64
+    name = if kind < 0 then "Int" else "U64"
+    message = if kind < 0 then "Int() cannot represent this U64 value" else "U64() needs an Int from 0 through 9223372036854775807"
+    return llvm_checked_cast(name, "i64", "i64", "  %valid = icmp sge i64 %v, 0\n", "  ret i64 %v\n", message, include_main)
+  name = exact_width_name(kind)
+  ty = llvm_fixed_type_str(kind)
+  lo = number_text(exact_width_minimum(kind))
+  hi = number_text(exact_width_maximum(kind))
+  bounds = "  %lo = icmp sge i64 %v, " + lo + "\n  %hi = icmp sle i64 %v, " + hi + "\n  %valid = and i1 %lo, %hi\n"
+  result = "  %r = trunc i64 %v to " + ty + "\n  ret " + ty + " %r\n"
+  llvm_checked_cast(name, "i64", ty, bounds, result, name + "() needs an Int from " + lo + " through " + hi, include_main)
+
+llvm_checked_float_cast(ty: String, include_main: Bool) -> String
+  // Ordered comparisons exclude NaN. Both powers of two are exact in
+  // binary32 and binary64. fptosi outside [-2^63, 2^63) produces poison.
+  bounds = "  %lo = fcmp oge " + ty + " %v, 0xC3E0000000000000\n  %hi = fcmp olt " + ty + " %v, 0x43E0000000000000\n  %valid = and i1 %lo, %hi\n"
+  result = "  %r = fptosi " + ty + " %v to i64\n  ret i64 %r\n"
+  llvm_checked_cast(ty, ty, "i64", bounds, result, "Float value is outside Int range", include_main)
+
+llvm_runtime_declarations(include_main: Bool) -> String
+  mut sb = byte_buffer()
+  // Internal diagnostic strings for traps
+  sb = sb.append(llvm_err_const("@.ll.err.intovf", "Int overflow"))
+  sb = sb.append(llvm_err_const("@.ll.err.oob", "index out of bounds"))
+  sb = sb.append(llvm_err_const("@.ll.err.match", "non-exhaustive match"))
+  sb = sb.append(llvm_err_const("@.ll.err.nullfn", "c_call_indirect requires non-null function ptr"))
+  sb = sb.append(llvm_err_const("@.ll.err.nullmem", "foreign memory access on null pointer"))
+  sb = sb.append(llvm_err_const("@.ll.err.head", "head() needs a non-empty list"))
+  sb = sb.append(llvm_err_const("@.ll.err.lane", "SIMD lane index out of bounds"))
+  sb = sb.append(llvm_err_const("@.ll.err.bcode", "byte_code() needs a one-byte string"))
+  sb = sb.append("\n")
+
+  // LLVM hardware math, vector, and memory intrinsics (strict IEEE-754, zero libm call overhead!)
+  sb = sb.append("declare double @llvm.sqrt.f64(double) nounwind\n")
+  sb = sb.append("declare float @llvm.sqrt.f32(float) nounwind\n")
+  sb = sb.append("declare <4 x float> @llvm.sqrt.v4f32(<4 x float>) nounwind\n")
+  sb = sb.append("declare <8 x float> @llvm.sqrt.v8f32(<8 x float>) nounwind\n")
+  sb = sb.append("declare <4 x double> @llvm.sqrt.v4f64(<4 x double>) nounwind\n")
+  sb = sb.append("declare double @llvm.fabs.f64(double) nounwind\n")
+  sb = sb.append("declare float @llvm.fabs.f32(float) nounwind\n")
+  sb = sb.append("declare <4 x float> @llvm.fabs.v4f32(<4 x float>) nounwind\n")
+  sb = sb.append("declare <8 x float> @llvm.fabs.v8f32(<8 x float>) nounwind\n")
+  sb = sb.append("declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind\n")
+  sb = sb.append("declare <4 x i32> @llvm.abs.v4i32(<4 x i32>, i1) nounwind\n")
+  sb = sb.append("declare <4 x i32> @llvm.smin.v4i32(<4 x i32>, <4 x i32>) nounwind\n")
+  sb = sb.append("declare <4 x i32> @llvm.smax.v4i32(<4 x i32>, <4 x i32>) nounwind\n")
+  sb = sb.append("declare double @llvm.floor.f64(double) nounwind\n")
+  sb = sb.append("declare float @llvm.floor.f32(float) nounwind\n")
+  sb = sb.append("declare double @llvm.ceil.f64(double) nounwind\n")
+  sb = sb.append("declare float @llvm.ceil.f32(float) nounwind\n")
+  sb = sb.append("declare double @llvm.trunc.f64(double) nounwind\n")
+  sb = sb.append("declare float @llvm.trunc.f32(float) nounwind\n")
+  sb = sb.append("declare double @llvm.round.f64(double) nounwind\n")
+  sb = sb.append("declare float @llvm.round.f32(float) nounwind\n")
+  sb = sb.append("declare double @llvm.copysign.f64(double, double) nounwind\n")
+  sb = sb.append("declare float @llvm.copysign.f32(float, float) nounwind\n")
+  sb = sb.append("declare double @llvm.fma.f64(double, double, double) nounwind\n")
+  sb = sb.append("declare float @llvm.fma.f32(float, float, float) nounwind\n")
+  sb = sb.append("declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>) nounwind\n")
+  sb = sb.append("declare <8 x float> @llvm.fma.v8f32(<8 x float>, <8 x float>, <8 x float>) nounwind\n")
+  sb = sb.append("declare <4 x double> @llvm.fma.v4f64(<4 x double>, <4 x double>, <4 x double>) nounwind\n")
+  sb = sb.append("declare void @llvm.assume(i1) nounwind\n")
+  sb = sb.append("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg) nounwind\n\n")
+
+  // Thin runtime C helpers (thea_llvm_runtime.c) with precise optimizer attributes
+  // Older Apple Clang accepts nocapture. LLVM 23 upgrades it to captures(none).
+  sb = sb.append("declare void @thea_ll_abort_cstr(ptr) cold noreturn nounwind\n")
+  sb = sb.append("declare void @thea_ll_abort(ptr) cold noreturn nounwind\n")
+  sb = sb.append("declare void @thea_ll_exit(i64) cold noreturn nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull ptr @thea_ll_alloc(i64) nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull dereferenceable(16) ptr @thea_ll_alloc_obj(i64, i64) nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull dereferenceable(16) ptr @thea_ll_clone_obj(ptr readonly nocapture, i64, i64) nounwind\n")
+  sb = sb.append("declare void @thea_ll_set_args(i32, ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_arguments() nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_i64(i64) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_u64(i64) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_f64(double) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_f32(float) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_bool(i32) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_str(ptr) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_unit() nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_f32x4(ptr) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_f32x8(ptr) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_f64x4(ptr) nounwind\n")
+  sb = sb.append("declare void @thea_ll_print_i32x4(ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_heap_alloc_count() nounwind\n")
+  sb = sb.append("declare void @thea_ll_heap_alloc_count_reset() nounwind\n")
+  sb = sb.append("declare void @thea_ll_instruction_barrier() nounwind\n")
+  sb = sb.append("declare void @thea_ll_cpu_relax() nounwind\n")
+  sb = sb.append("declare void @thea_ll_array_reuse_begin() nounwind\n")
+  sb = sb.append("declare void @thea_ll_array_reuse_end() nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_tlab_mark() nounwind\n")
+  sb = sb.append("declare void @thea_ll_tlab_rewind(i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_tlab_stats_bytes() nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_tlab_slab_count() nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_worker_enter() nounwind\n")
+  sb = sb.append("declare void @thea_ll_worker_leave(i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_thread_register(ptr, ptr, i64) nounwind\n")
+  sb = sb.append("declare ptr @thea_ll_thread_global(ptr, i64) nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull ptr @thea_ll_atomic_new(i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_pool_hardware_threads() nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_pool_create(i64) nounwind\n")
+  sb = sb.append("declare void @thea_ll_pool_destroy(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_pool_default() nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_pool_size(ptr) nounwind\n")
+  sb = sb.append("declare void @thea_ll_pool_parallel_for(ptr, i64, i64, i64, ptr, ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_pool_reduce_i64(ptr, i64, i64, i64, ptr, ptr) nounwind\n")
+  sb = sb.append("declare double @thea_ll_pool_reduce_f64(ptr, i64, i64, i64, ptr, ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_pool_reduce_u64_xor(ptr, i64, i64, i64, ptr, ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull dereferenceable(16) ptr @thea_ll_str_from_bytes(ptr readonly nocapture, i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull dereferenceable(16) ptr @thea_ll_str_concat(ptr readonly, ptr readonly) nounwind\n")
+  sb = sb.append("declare noundef nonnull dereferenceable(16) ptr @thea_ll_str_concat3(ptr readonly, ptr readonly, ptr readonly) nounwind\n")
+  sb = sb.append("declare noundef nonnull dereferenceable(16) ptr @thea_ll_str_concat4(ptr readonly, ptr readonly, ptr readonly, ptr readonly) nounwind\n")
+  sb = sb.append("declare noundef nonnull dereferenceable(16) ptr @thea_ll_str_concat_n(ptr readonly, i64) nounwind\n")
+  sb = sb.append("declare i32 @thea_ll_str_eq(ptr readonly nocapture, ptr readonly nocapture) nounwind willreturn memory(read)\n")
+  sb = sb.append("declare i32 @thea_ll_str_cmp(ptr readonly nocapture, ptr readonly nocapture) nounwind willreturn memory(read)\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_str_index(ptr, i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_str_slice(ptr, i32, i64, i32, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_str_byte_at(ptr readonly nocapture, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_str_byte_code(ptr readonly nocapture) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_byte_text(i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_number_text(i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_float_text_f64(double) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_float_text_f32(float) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_parse_number(ptr) nounwind\n")
+  sb = sb.append("declare double @thea_ll_parse_float(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_c_str(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull dereferenceable(16) ptr @thea_ll_list_new(i64) nounwind\n")
+  sb = sb.append("declare ptr @thea_ll_list_data(ptr) nounwind\n")
+  sb = sb.append("declare ptr @thea_ll_list_compact(ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_list_head(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_list_concat(ptr, ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_list_slice(ptr, i32, i64, i32, i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_list_tail(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_list_reverse(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_list_push(ptr, i64) nounwind\n")
+  sb = sb.append("declare noalias nonnull ptr @thea_ll_typed_storage_new(i64, i64) nounwind\n")
+  sb = sb.append("declare noalias nonnull ptr @thea_ll_typed_storage_copy(ptr) nounwind\n")
+  sb = sb.append("declare void @thea_ll_typed_storage_write(ptr, i64, i64) nounwind\n")
+  sb = sb.append("declare void @thea_ll_typed_storage_clear(ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_scalar_count(ptr readonly nocapture) nounwind willreturn memory(read)\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_scalars(ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_last_array_payload_bytes() nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull dereferenceable(24) ptr @thea_ll_array_alloc(i64, i32, i32) nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull dereferenceable(24) ptr @thea_ll_array_alloc_overwrite(i64, i32, i32) nounwind\n")
+  sb = sb.append("declare noalias ptr @thea_ll_array_alloc_zero_data(i64, i32) nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull ptr @thea_ll_array_from_list(ptr, i32, i32) nounwind\n")
+  sb = sb.append("declare noalias noundef nonnull ptr @thea_ll_array_from_list_boxed(ptr, i32, i32) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_byte_string(ptr) nounwind\n")
+  sb = sb.append("declare i32 @thea_ll_array_eq(ptr readonly nocapture, ptr readonly nocapture) nounwind willreturn memory(read)\n")
+  sb = sb.append("declare noalias noundef nonnull dereferenceable(24) ptr @thea_ll_array_matmul(ptr readonly nocapture, i64, i64, ptr readonly nocapture, i64) nounwind\n")
+  sb = sb.append("declare noalias nonnull ptr @thea_ll_host_accelerate_matmul(ptr readonly nocapture, i64, i64, ptr readonly nocapture, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_pow_i64(i64, i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_read_file(ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_write_file(ptr, ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_host_write_file(ptr, ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_host_read_file(ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_host_read_file_bounded(ptr, i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_host_read_file_range(ptr, i64, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_host_process_wait(ptr, ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_host_process_start(ptr, ptr) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_host_process_status(i64, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_host_memory_control(i64, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_c_alloc_zero(i64) nounwind\n")
+  sb = sb.append("declare void @thea_ll_c_free(i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_c_cell() nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_c_copy_bytes_from(i64, i64) nounwind\n")
+  sb = sb.append("declare i64 @thea_ll_c_copy_bytes_to(i64, ptr) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_c_copy_string(i64, i64) nounwind\n")
+  sb = sb.append("declare noundef nonnull ptr @thea_ll_c_copy_floats(i64, i64) nounwind\n\n")
+
+  // Pure transcendental libm wrappers
+  unaries = ["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "ln", "log2", "log10", "log1p", "cbrt", "erf", "erfc", "gamma", "ln_gamma"]
+  for op in unaries
+    sb = sb.append("declare double @thea_ll_math_").append(op).append("_f64(double) nounwind willreturn memory(none)\n")
+    sb = sb.append("declare float @thea_ll_math_").append(op).append("_f32(float) nounwind willreturn memory(none)\n")
+  binaries = ["atan2", "hypot", "pow", "fmod", "remainder"]
+  for op in binaries
+    sb = sb.append("declare double @thea_ll_math_").append(op).append("_f64(double, double) nounwind willreturn memory(none)\n")
+    sb = sb.append("declare float @thea_ll_math_").append(op).append("_f32(float, float) nounwind willreturn memory(none)\n")
+  sb = sb.append("\n")
+
+  if not include_main
+    sb = sb.append("declare void @llvm.trap() cold noreturn nounwind\n")
+  for op in ["add", "sub", "mul"]
+    sb = sb.append(llvm_checked_int_helper(op, include_main))
+
+  sb = sb.append(llvm_checked_float_cast("float", include_main))
+  sb = sb.append(llvm_checked_float_cast("double", include_main))
+  // Int and I64 share a representation but have distinct diagnostics.
+  for kind in [-1, EXACT_U8, EXACT_U16, EXACT_U32, EXACT_U64, EXACT_I8, EXACT_I16, EXACT_I32, EXACT_I64]
+    sb = sb.append(llvm_emit_safe_div_helper(kind, false, include_main))
+    sb = sb.append(llvm_emit_safe_div_helper(kind, true, include_main))
+    if kind != EXACT_I64
+      sb = sb.append(llvm_checked_fixed_cast(kind, include_main))
+    if kind >= 0 and include_main
+      name = exact_width_name(kind)
+      sb = sb.append(llvm_err_const("@.ll.err.shift." + name, name + " shift count must be between 0 and " + number_text(exact_width_bits(kind) - 1)))
+  // Compact alwaysinline fast-path helpers for string equality & flat-list access
+  sb = sb.append("define internal fastcc i1 @thea_ll_str_eq_inline(ptr %a, ptr %b) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %same = icmp eq ptr %a, %b\n  br i1 %same, label %rt, label %cl\n")
+  sb = sb.append("cl:\n  %la = load i64, ptr %a, align 8").append(LL_MD_INVARIANT_LEN).append("\n")
+  sb = sb.append("  %lb = load i64, ptr %b, align 8").append(LL_MD_INVARIANT_LEN).append("\n")
+  sb = sb.append("  %le = icmp eq i64 %la, %lb\n  br i1 %le, label %cz, label %rf\n")
+  sb = sb.append("cz:\n  %z = icmp eq i64 %la, 0\n  br i1 %z, label %rt, label %cb0\n")
+  sb = sb.append("cb0:\n  %dpa = getelementptr inbounds i8, ptr %a, i64 8\n  %da = load ptr, ptr %dpa, align 8").append(LL_MD_INVARIANT_PTR).append("\n")
+  sb = sb.append("  %dpb = getelementptr inbounds i8, ptr %b, i64 8\n  %db = load ptr, ptr %dpb, align 8").append(LL_MD_INVARIANT_PTR).append("\n")
+  sb = sb.append("  %b0a = load i8, ptr %da, align 1").append(LL_MD_STR_DATA).append("\n")
+  sb = sb.append("  %b0b = load i8, ptr %db, align 1").append(LL_MD_STR_DATA).append("\n")
+  sb = sb.append("  %be = icmp eq i8 %b0a, %b0b\n  br i1 %be, label %c1, label %rf\n")
+  sb = sb.append("c1:\n  %o = icmp eq i64 %la, 1\n  br i1 %o, label %rt, label %slow\n")
+  sb = sb.append("slow:\n  %c = call i32 @thea_ll_str_eq(ptr %a, ptr %b)\n  %r = icmp ne i32 %c, 0\n  ret i1 %r\n")
+  sb = sb.append("rt:\n  ret i1 true\nrf:\n  ret i1 false\n}\n")
+
+  sb = sb.append("define internal fastcc ptr @thea_ll_list_data_fast(ptr %l) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %pp = getelementptr inbounds i8, ptr %l, i64 8\n")
+  sb = sb.append("  %it = load ptr, ptr %pp, align 8").append(LL_MD_LIST_PTR).append("\n")
+  sb = sb.append("  %rp = icmp eq ptr %it, null\n  br i1 %rp, label %slow, label %fast").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("fast:\n  ret ptr %it\nslow:\n  %fl = call ptr @thea_ll_list_data(ptr %l)\n  ret ptr %fl\n}\n")
+
+  sb = sb.append("define internal fastcc i64 @thea_ll_list_head_i64(ptr %l) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %ln = load i64, ptr %l, align 8").append(LL_MD_INVARIANT_LEN).append("\n")
+  sb = sb.append("  %em = icmp eq i64 %ln, 0\n  br i1 %em, label %trap, label %ok").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("trap:\n").append(ll_trap_inst("@.ll.err.head", include_main)).append("  unreachable\n")
+  sb = sb.append("ok:\n  %pp = getelementptr inbounds i8, ptr %l, i64 8\n  %it = load ptr, ptr %pp, align 8").append(LL_MD_LIST_PTR).append("\n")
+  sb = sb.append("  %rp = icmp eq ptr %it, null\n  br i1 %rp, label %slow, label %fast").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("fast:\n  %v = load i64, ptr %it, align 8").append(LL_MD_LIST_DATA).append("\n  ret i64 %v\n")
+  sb = sb.append("slow:\n  %sv = call i64 @thea_ll_list_head(ptr %l)\n  ret i64 %sv\n}\n")
+
+  sb = sb.append("define internal fastcc ptr @thea_ll_list_head_ptr(ptr %l) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %ln = load i64, ptr %l, align 8").append(LL_MD_INVARIANT_LEN).append("\n")
+  sb = sb.append("  %em = icmp eq i64 %ln, 0\n  br i1 %em, label %trap, label %ok").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("trap:\n").append(ll_trap_inst("@.ll.err.head", include_main)).append("  unreachable\n")
+  sb = sb.append("ok:\n  %pp = getelementptr inbounds i8, ptr %l, i64 8\n  %it = load ptr, ptr %pp, align 8").append(LL_MD_LIST_PTR).append("\n")
+  sb = sb.append("  %rp = icmp eq ptr %it, null\n  br i1 %rp, label %slow, label %fast").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("fast:\n  %v = load ptr, ptr %it, align 8").append(LL_MD_LIST_DATA).append("\n  ret ptr %v\n")
+  sb = sb.append("slow:\n  %sv = call i64 @thea_ll_list_head(ptr %l)\n  %sp = inttoptr i64 %sv to ptr\n  ret ptr %sp\n}\n")
+
+  sb = sb.append("define internal fastcc i64 @thea_ll_list_idx_i64(ptr %l, i64 %idx) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %ln = load i64, ptr %l, align 8").append(LL_MD_INVARIANT_LEN).append("\n")
+  sb = sb.append("  %ng = icmp slt i64 %idx, 0\n  %ad = add i64 %idx, %ln\n  %ps = select i1 %ng, i64 %ad, i64 %idx\n")
+  sb = sb.append("  %ob = icmp uge i64 %ps, %ln\n  br i1 %ob, label %trap, label %ok").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("trap:\n").append(ll_trap_inst("@.ll.err.oob", include_main)).append("  unreachable\n")
+  sb = sb.append("ok:\n  %dt = call fastcc ptr @thea_ll_list_data_fast(ptr %l)\n")
+  sb = sb.append("  %ep = getelementptr inbounds i64, ptr %dt, i64 %ps\n  %v = load i64, ptr %ep, align 8").append(LL_MD_LIST_DATA).append("\n  ret i64 %v\n}\n")
+
+  sb = sb.append("define internal fastcc ptr @thea_ll_list_idx_ptr(ptr %l, i64 %idx) alwaysinline nounwind uwtable {\n")
+  sb = sb.append("entry:\n  %ln = load i64, ptr %l, align 8").append(LL_MD_INVARIANT_LEN).append("\n")
+  sb = sb.append("  %ng = icmp slt i64 %idx, 0\n  %ad = add i64 %idx, %ln\n  %ps = select i1 %ng, i64 %ad, i64 %idx\n")
+  sb = sb.append("  %ob = icmp uge i64 %ps, %ln\n  br i1 %ob, label %trap, label %ok").append(LL_PROF_TRAP_TRUE).append("\n")
+  sb = sb.append("trap:\n").append(ll_trap_inst("@.ll.err.oob", include_main)).append("  unreachable\n")
+  sb = sb.append("ok:\n  %dt = call fastcc ptr @thea_ll_list_data_fast(ptr %l)\n")
+  sb = sb.append("  %ep = getelementptr inbounds i64, ptr %dt, i64 %ps\n  %v = load ptr, ptr %ep, align 8").append(LL_MD_LIST_DATA).append("\n  ret ptr %v\n}\n")
+  sb.finish()
+
+llvm_emit_metadata_defs() -> String
+  mut sb = byte_buffer()
+  sb = sb.append("; Optimization Metadata (invariant.load, non-negative range, branch weights, TBAA)\n")
+  sb = sb.append("!0 = !{}\n")
+  sb = sb.append("!1 = !{i64 0, i64 9223372036854775807}\n")
+  sb = sb.append("!2 = !{!\"branch_weights\", i32 1, i32 2000}\n")
+  sb = sb.append("!3 = !{!\"branch_weights\", i32 2000, i32 1}\n")
+  sb = sb.append("!10 = !{!\"Thea TBAA\"}\n")
+  sb = sb.append("!11 = !{!\"hdr_len\", !10, i64 0}\n")
+  sb = sb.append("!12 = !{!\"hdr_ptr\", !10, i64 0}\n")
+  sb = sb.append("!13 = !{!\"obj_tag\", !10, i64 0}\n")
+  sb = sb.append("!14 = !{!\"obj_field\", !10, i64 0}\n")
+  sb = sb.append("!15 = !{!\"arr_data\", !10, i64 0}\n")
+  sb = sb.append("!16 = !{!\"list_data\", !10, i64 0}\n")
+  sb = sb.append("!17 = !{!\"str_data\", !10, i64 0}\n")
+  sb = sb.append("!18 = !{!11, !11, i64 0}\n")
+  sb = sb.append("!19 = !{!12, !12, i64 0}\n")
+  sb = sb.append("!20 = !{!13, !13, i64 0}\n")
+  sb = sb.append("!21 = !{!14, !14, i64 0}\n")
+  sb = sb.append("!22 = !{!15, !15, i64 0}\n")
+  sb = sb.append("!23 = !{!16, !16, i64 0}\n")
+  sb = sb.append("!24 = !{!17, !17, i64 0}\n")
+  sb = sb.append("!30 = distinct !{!30, !31}\n")
+  sb = sb.append("!31 = !{!\"llvm.loop.interleave.count\", i32 2}\n")
+  sb.finish()

@@ -1,0 +1,183 @@
+// Tseitin encoding of Boolean transition systems. Only SAT variable IDs cross
+// the solver boundary; model expressions and native pointers never do.
+from model import Model, Expr, Constant, Variable, Negate, Binary
+
+export Formula, LassoFormula, encode_model, encode_liveness
+
+class Formula
+  variables: Int
+  clauses: List[List[Int]]
+
+class LassoFormula
+  formula: Formula
+  loop_selectors: List[Int]
+
+class Encoded
+  literal: Int
+  formula: Formula
+
+add_clause(formula: Formula, clause: List[Int]) -> Formula
+  Formula(formula.variables, [clause] + formula.clauses)
+
+gate(formula: Formula, operation: String, left: Int, right: Int) -> Encoded
+  fresh = formula.variables + 1
+  allocated = Formula(fresh, formula.clauses)
+  if operation == "&"
+    first = add_clause(allocated, [-fresh, left])
+    second = add_clause(first, [-fresh, right])
+    Encoded(fresh, add_clause(second, [fresh, -left, -right]))
+  elif operation == "|" or operation == "->"
+    a = if operation == "->" then -left else left
+    first = add_clause(allocated, [fresh, -a])
+    second = add_clause(first, [fresh, -right])
+    Encoded(fresh, add_clause(second, [-fresh, a, right]))
+  else
+    first = add_clause(allocated, [-left, -right, -fresh])
+    second = add_clause(first, [left, right, -fresh])
+    third = add_clause(second, [left, -right, fresh])
+    fourth = add_clause(third, [-left, right, fresh])
+    Encoded(if operation == "==" then -fresh else fresh, fourth)
+
+encode_expr(expression: Expr, frame: Int, width: Int, formula: Formula) -> Encoded
+  match expression
+    Constant(value)
+      fresh = formula.variables + 1
+      allocated = Formula(fresh, formula.clauses)
+      Encoded(fresh, add_clause(allocated, [if value then fresh else -fresh]))
+    Variable(index)
+      Encoded(frame * width + index + 1, formula)
+    Negate(value)
+      encoded = encode_expr(value, frame, width, formula)
+      Encoded(-encoded.literal, encoded.formula)
+    Binary(operation, left, right)
+      a = encode_expr(left, frame, width, formula)
+      b = encode_expr(right, frame, width, a.formula)
+      gate(b.formula, operation, a.literal, b.literal)
+
+encode_initial(model: Model, formula: Formula) -> Formula
+  mut output = formula
+  mut index = 0
+  for value in model.initial
+    if value != -1
+      literal = index + 1
+      output = add_clause(output, [if value == 1 then literal else -literal])
+    index = index + 1
+  output
+
+encode_frame(model: Model, frame: Int, depth: Int, formula: Formula) -> Formula
+  width = len(model.names)
+  mut output = formula
+  for assumption in model.assumptions
+    encoded = encode_expr(assumption, frame, width, output)
+    output = add_clause(encoded.formula, [encoded.literal])
+  if frame < depth
+    mut index = 0
+    for transition in model.transitions
+      encoded = encode_expr(transition, frame, width, output)
+      next_atom = (frame + 1) * width + index + 1
+      first = add_clause(encoded.formula, [-next_atom, encoded.literal])
+      output = add_clause(first, [next_atom, -encoded.literal])
+      index = index + 1
+  output
+
+encode_model(model: Model, depth: Int, induction: Bool) -> Formula
+  width = len(model.names)
+  mut formula = Formula((depth + 1) * width, [])
+  mut frame = 0
+  while frame <= depth
+    if frame == 0 and not induction
+      formula = encode_initial(model, formula)
+    formula = encode_frame(model, frame, depth, formula)
+    if induction and frame < depth
+      for property in model.properties
+        encoded = encode_expr(property, frame, width, formula)
+        formula = add_clause(encoded.formula, [encoded.literal])
+    if frame == depth
+      mut bad = []
+      for property in model.properties
+        encoded = encode_expr(property, frame, width, formula)
+        formula = encoded.formula
+        bad = [-encoded.literal] + bad
+      formula = add_clause(formula, bad)
+    frame = frame + 1
+  formula
+
+// A lasso repeats frames loop..depth, including those frames' input choices.
+// Only the final next-state values must equal the selected frame's state.
+// Justice is GF fair; a response is G(trigger -> F goal), with F including now.
+encode_liveness(model: Model, depth: Int, response_index: Int) -> LassoFormula
+  if depth < 0 or response_index < 0 or response_index >= len(model.responses)
+    abort("invalid liveness depth or response index")
+  width = len(model.names)
+  mut formula = encode_initial(model, Formula((depth + 1) * width, []))
+  mut frame = 0
+  while frame <= depth
+    formula = encode_frame(model, frame, depth, formula)
+    frame = frame + 1
+  response = model.responses[response_index]
+  false_value = encode_expr(Constant(false), 0, width, formula)
+  mut pending = false_value.literal
+  formula = false_value.formula
+  mut goals = []
+  frame = 0
+  while frame <= depth
+    trigger = encode_expr(response.trigger, frame, width, formula)
+    goal = encode_expr(response.goal, frame, width, trigger.formula)
+    activated = gate(goal.formula, "|", pending, trigger.literal)
+    retained = gate(activated.formula, "&", activated.literal, -goal.literal)
+    pending = retained.literal
+    formula = retained.formula
+    goals = goals + [goal.literal]
+    frame = frame + 1
+  // An unanswered trigger exists at the end of the finite prefix. An earlier
+  // goal must not erase a later trigger; a same-frame goal does discharge it.
+  formula = add_clause(formula, [pending])
+  true_value = encode_expr(Constant(true), 0, width, formula)
+  mut suffix = true_value.literal
+  formula = true_value.formula
+  mut no_goal_suffix = []
+  frame = depth
+  while frame >= 0
+    joined = gate(formula, "&", -goals[frame], suffix)
+    suffix = joined.literal
+    formula = joined.formula
+    no_goal_suffix = [suffix] + no_goal_suffix
+    frame = frame - 1
+  mut fair_suffixes = []
+  for fair in model.fairness
+    mut fair_suffix = false_value.literal
+    mut visits = []
+    frame = depth
+    while frame >= 0
+      value = encode_expr(fair, frame, width, formula)
+      joined = gate(value.formula, "|", value.literal, fair_suffix)
+      fair_suffix = joined.literal
+      formula = joined.formula
+      visits = [fair_suffix] + visits
+      frame = frame - 1
+    fair_suffixes = [list_compact(visits)] + fair_suffixes
+  mut closing_values = []
+  for transition in model.transitions
+    encoded = encode_expr(transition, depth, width, formula)
+    formula = encoded.formula
+    closing_values = closing_values + [encoded.literal]
+  mut loop_selectors = []
+  frame = 0
+  while frame <= depth
+    fresh = formula.variables + 1
+    formula = Formula(fresh, formula.clauses)
+    loop_selectors = loop_selectors + [fresh]
+    formula = add_clause(formula, [-fresh, no_goal_suffix[frame]])
+    for visits in fair_suffixes
+      formula = add_clause(formula, [-fresh, visits[frame]])
+    mut index = 0
+    for value in closing_values
+      loop_state = frame * width + index + 1
+      first = add_clause(formula, [-fresh, -value, loop_state])
+      formula = add_clause(first, [-fresh, value, -loop_state])
+      index = index + 1
+    frame = frame + 1
+  // At least one closing edge suffices. Multiple true selectors only strengthen
+  // the same witness, so pairwise exclusion would add quadratic clauses needlessly.
+  formula = add_clause(formula, loop_selectors)
+  LassoFormula(formula, list_compact(loop_selectors))

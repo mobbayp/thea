@@ -1,0 +1,60 @@
+from collections.byte_ring import BYTE_RING_HEADER_BYTES, BYTE_RING_MAX_BYTES, BYTE_RING_EMPTY, BYTE_RING_FULL, BYTE_RING_INVALID
+from collections.byte_ring import byte_ring_init, byte_ring_push, byte_ring_pop, byte_ring_peek, byte_ring_length, byte_ring_capacity
+
+exercise(ring: U64, cap: Int) -> Unit
+  size = BYTE_RING_HEADER_BYTES + U64(cap)
+  volatile_write_u8(ring - U64(1), U8(37))
+  volatile_write_u8(ring + size, U8(91))
+  if not byte_ring_init(ring, size) or byte_ring_capacity(ring, size) != cap
+    abort("capacity")
+  if byte_ring_pop(ring, size) != BYTE_RING_EMPTY or byte_ring_peek(ring, size) != BYTE_RING_EMPTY
+    abort("empty ring")
+  // Alternate full and almost full, advancing the oldest position by one.
+  // The next byte has a known place in the original sequence even after wrap.
+  for i in 0..cap
+    if byte_ring_push(ring, size, U8(i % 256)) != 0
+      abort("initial fill")
+  for i in 0..4096
+    if byte_ring_length(ring, size) != cap or byte_ring_push(ring, size, U8(255)) != BYTE_RING_FULL
+      abort("full ring")
+    if byte_ring_peek(ring, size) != i % 256 or byte_ring_pop(ring, size) != i % 256
+      abort("wrong byte")
+    if byte_ring_length(ring, size) != cap - 1 or byte_ring_push(ring, size, U8((cap + i) % 256)) != 0
+      abort("refill")
+  for i in 0..cap
+    if byte_ring_pop(ring, size) != i % 256
+      abort("drain")
+  if byte_ring_length(ring, size) != 0 or byte_ring_pop(ring, size) != BYTE_RING_EMPTY
+    abort("drained ring")
+  if byte_ring_push(ring, size + U64(1), U8(0)) != BYTE_RING_INVALID
+    abort("wrong allocation size")
+  // Damage each header field in turn. Operations must reject the ring.
+  for i in 0..4
+    if not byte_ring_init(ring, size)
+      abort("reinitialize")
+    volatile_write_u64(ring + U64(i * 8), ~U64(0))
+    if byte_ring_push(ring, size, U8(1)) != BYTE_RING_INVALID or byte_ring_pop(ring, size) != BYTE_RING_INVALID
+      abort("corrupt header")
+    if byte_ring_peek(ring, size) != BYTE_RING_INVALID or byte_ring_capacity(ring, size) != BYTE_RING_INVALID or byte_ring_length(ring, size) != BYTE_RING_INVALID
+      abort("corrupt query")
+    if volatile_read_u64(ring + U64(i * 8)) != ~U64(0)
+      abort("corrupt header mutated")
+  if volatile_read_u8(ring - U64(1)) != U8(37) or volatile_read_u8(ring + size) != U8(91)
+    abort("ring guard")
+  unit
+
+main() -> Unit
+  raw = c_call_ptr("calloc", "uu", U64(1), U64(512))
+  if raw == U64(0)
+    abort("allocation")
+  ring = raw + U64(8)
+  if byte_ring_init(U64(0), U64(48)) or byte_ring_init(ring + U64(1), U64(48))
+    abort("address")
+  if byte_ring_init(ring, BYTE_RING_HEADER_BYTES) or byte_ring_init(ring, BYTE_RING_MAX_BYTES + U64(1)) or byte_ring_init(~U64(31), U64(48))
+    abort("invalid span")
+  for cap in [1, 2, 3, 7, 16, 255, 256, 257]
+    exercise(ring, cap)
+  c_call_void("free", "p", raw)
+  print("PASS byte ring wrap, full, empty, corrupt headers and guard bytes")
+
+main()

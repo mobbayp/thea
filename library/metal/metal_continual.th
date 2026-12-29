@@ -1,0 +1,1033 @@
+// Pure-Thea Apple Silicon Metal Continual-Intelligence Primitives (`import metal.metal_continual`).
+// Built explicitly on top of `import metal` and `import metal.metal_tensor` (explicit vendor GPU boundary).
+// Mirrors `library/cuda/cuda_continual.th` with an identical Language v2 ergonomic API (`mut self`, `defer`, `Result`)
+// and leverages `metal.begin_batch(dev)` / `metal.end_batch(dev)` for multi-kernel steps!
+import metal
+import metal.metal_tensor as mt
+from option import Result, Ok, Err
+
+private
+
+OK_UNIT: Result[Unit, String] = Ok(unit)
+MAX_TENSOR_ELEMS = 1073741824
+F32_MAX_FINITE = 3.4028234663852886e+38
+F32_MIN_POS = 1.401298464324817e-45
+SPLITK_MAX_B = 32
+SPLITK_MAX_SPLITS = 256
+SPLITK_MIN_SCAN = 2048
+
+checked_mul_elems(a: Int, b: Int, ctx: String) -> Result[Int, String]
+  if a <= 0 or b <= 0
+    return Err(ctx + ": dimensions must be positive")
+  if a > MAX_TENSOR_ELEMS / b
+    return Err(ctx + ": shape product overflows safe tensor element limit")
+  Ok(a * b)
+
+is_valid_norm_reset_params(shrink_alpha: Float, target_norm: Float) -> Bool
+  (shrink_alpha >= 0.0 and shrink_alpha <= 1.0) and (target_norm >= F32_MIN_POS and target_norm <= F32_MAX_FINITE)
+
+free_tensor_if(cond: Bool, t: mt.Tensor) -> Unit
+  if cond
+    t.free()
+  unit
+
+free_f32_if(cond: Bool, b: metal.MetalF32) -> Unit
+  if cond
+    b.free()
+  unit
+
+free_u32_if(cond: Bool, b: metal.MetalU32) -> Unit
+  if cond
+    b.free()
+  unit
+
+free_kernel_if(cond: Bool, k: metal.Kernel) -> Unit
+  if cond
+    k.free()
+  unit
+
+end_batch_if(cond: Bool, dev: metal.Device) -> Unit
+  if cond
+    match metal.end_batch_unit(dev)
+      Ok(_)
+        unit
+      Err(_)
+        unit
+  unit
+
+// --- Fused Apple Silicon MSL Kernels (compiled once per Device & cached in thea_metal_runtime.m) ---
+
+MSL_HDR = "#include <metal_stdlib>\nusing namespace metal;\nstruct TheaMetalParams { long ints[32]; float floats[32]; ulong int_count; ulong float_count; ulong buf_lens[16]; };\n"
+
+MSL_ZERO_F32 = MSL_HDR + "kernel void thea_mtl_cont_zero_f32(device float *dst [[buffer(0)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) dst[gid] = 0.0f;\n}\n"
+
+MSL_ZERO_U32 = MSL_HDR + "kernel void thea_mtl_cont_zero_u32(device uint *dst [[buffer(0)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  if ((long)gid < p.ints[0]) dst[gid] = 0u;\n}\n"
+
+// P4 Hypersphere Vault: 1-shot GPU batch/single upsert with overflow-safe scaled L2 unit-sphere normalization,
+// finiteness rejection (NaN/Inf/zero clears slot!), and exact atomic distinct occupied counter!
+MSL_VAULT_UPSERT = MSL_HDR + "kernel void thea_mtl_cont_vault_upsert(device const float *keys_in [[buffer(0)]], device const float *vals_in [[buffer(1)]], device float *vault_keys [[buffer(2)]], device float *vault_vals [[buffer(3)]], device uint *occupied [[buffer(4)]], device atomic_uint *occ_counter [[buffer(5)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  long start_slot = p.ints[0]; long count = p.ints[1]; long key_dim = p.ints[2]; long val_dim = p.ints[3];\n  long m = (long)tgid;\n  if (m >= count) return;\n  long slot = start_slot + m;\n  threadgroup float smem[256];\n  threadgroup int bad_smem[256];\n  device const float *kin = keys_in + m * key_dim;\n  device const float *vin = vals_in + m * val_dim;\n  device float *kout = vault_keys + slot * key_dim;\n  device float *vout = vault_vals + slot * val_dim;\n  float lmax = 0.0f;\n  int lbad = 0;\n  for (long d = (long)tid; d < key_dim; d += 256L) {\n    float v = kin[d];\n    if (!isfinite(v)) { lbad = 1; }\n    else { float av = fabs(v); if (av > lmax) lmax = av; }\n  }\n  smem[tid] = lmax;\n  bad_smem[tid] = lbad;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) {\n      if (smem[tid + s] > smem[tid]) smem[tid] = smem[tid + s];\n      bad_smem[tid] |= bad_smem[tid + s];\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float max_abs = smem[0];\n  int bad = bad_smem[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float ss = 0.0f;\n  if (bad == 0 && max_abs > 0.0f) {\n    for (long d = (long)tid; d < key_dim; d += 256L) {\n      float sv = precise::divide(kin[d], max_abs);\n      ss = fma(sv, sv, ss);\n    }\n  }\n  smem[tid] = ss;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float scaled_norm = precise::sqrt(smem[0]);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int valid = (bad == 0 && max_abs > 0.0f && isfinite(scaled_norm) && scaled_norm > 0.0f && (max_abs > 1e-12f || (max_abs * scaled_norm) > 1e-12f)) ? 1 : 0;\n  if (valid != 0) {\n    for (long d = (long)tid; d < key_dim; d += 256L) kout[d] = precise::divide(precise::divide(kin[d], max_abs), scaled_norm);\n    for (long v = (long)tid; v < val_dim; v += 256L) vout[v] = vin[v];\n    if (tid == 0u) {\n      uint prev = occupied[slot];\n      occupied[slot] = 1u;\n      if (prev == 0u) atomic_fetch_add_explicit(occ_counter, 1u, memory_order_relaxed);\n    }\n  } else {\n    for (long d = (long)tid; d < key_dim; d += 256L) kout[d] = 0.0f;\n    for (long v = (long)tid; v < val_dim; v += 256L) vout[v] = 0.0f;\n    if (tid == 0u) {\n      uint prev = occupied[slot];\n      occupied[slot] = 0u;\n      if (prev != 0u) atomic_fetch_sub_explicit(occ_counter, 1u, memory_order_relaxed);\n    }\n  }\n}\n"
+
+// P4 Hypersphere Vault: Fused batched top-2 cosine similarity + overflow-safe scaled query norm + NaN-proof OOD abstention gate
+MSL_VAULT_QUERY = MSL_HDR + "static inline void merge_top2(thread float &v1, thread int &i1, thread float &v2, thread int &i2, float cv, int ci) {\n  if (ci < 0 || !isfinite(cv)) return;\n  if (cv > v1 || (cv == v1 && (i1 < 0 || ci < i1))) {\n    v2 = v1; i2 = i1; v1 = cv; i1 = ci;\n  } else if (cv > v2 || (cv == v2 && (i2 < 0 || ci < i2))) {\n    v2 = cv; i2 = ci;\n  }\n}\nstatic inline float simd_reduce_max(float v, uint sg, uint lane, threadgroup float *s8) {\n  v = simd_max(v);\n  if (lane == 0u) s8[sg] = v;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float r = s8[0];\n  for (uint k = 1u; k < 8u; ++k) if (s8[k] > r) r = s8[k];\n  return r;\n}\nstatic inline int simd_reduce_or(int v, uint sg, uint lane, threadgroup int *s8) {\n  v = simd_or(v);\n  if (lane == 0u) s8[sg] = v;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  return s8[0] | s8[1] | s8[2] | s8[3] | s8[4] | s8[5] | s8[6] | s8[7];\n}\nstatic inline float simd_reduce_sum(float v, uint sg, uint lane, threadgroup float *s8) {\n  v = simd_sum(v);\n  if (lane == 0u) s8[sg] = v;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  return ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));\n}\nstatic inline void scan_slots_top2(device const float *vault_keys, device const uint *occupied, device const float *qb, threadgroup const float *q_smem, long s_begin, long s_end, long key_dim, float q_max, float q_snorm, uint tid, uint sg, uint lane, thread float &lv1, thread int &li1, thread float &lv2, thread int &li2, thread int &locc) {\n  if (key_dim == 128L && (((ulong)vault_keys & 15UL) == 0UL)) {\n    uint grp = tid >> 3;\n    uint sl = tid & 7u;\n    threadgroup const float4 *q4 = (threadgroup const float4 *)q_smem;\n    float4 qa = q4[sl]; float4 qb4 = q4[sl + 8u]; float4 qc = q4[sl + 16u]; float4 qd = q4[sl + 24u];\n    for (long slot = s_begin + (long)grp; slot < s_end; slot += 32L) {\n      if (occupied[slot] != 0u) {\n        device const float4 *k4 = (device const float4 *)(vault_keys + slot * 128L);\n        float4 ka = k4[sl]; float4 kb = k4[sl + 8u]; float4 kc = k4[sl + 16u]; float4 kd = k4[sl + 24u];\n        float p0 = fma(qa.x, ka.x, fma(qa.y, ka.y, fma(qa.z, ka.z, qa.w * ka.w)));\n        float p1 = fma(qb4.x, kb.x, fma(qb4.y, kb.y, fma(qb4.z, kb.z, qb4.w * kb.w)));\n        float p2 = fma(qc.x, kc.x, fma(qc.y, kc.y, fma(qc.z, kc.z, qc.w * kc.w)));\n        float p3 = fma(qd.x, kd.x, fma(qd.y, kd.y, fma(qd.z, kd.z, qd.w * kd.w)));\n        float dot = (p0 + p1) + (p2 + p3);\n        dot += simd_shuffle_down(dot, 4u);\n        dot += simd_shuffle_down(dot, 2u);\n        dot += simd_shuffle_down(dot, 1u);\n        if (sl == 0u && isfinite(dot)) {\n          if (dot > 1.0f) dot = 1.0f;\n          if (dot < -1.0f) dot = -1.0f;\n          locc += 1;\n          merge_top2(lv1, li1, lv2, li2, dot, (int)slot);\n        }\n      }\n    }\n  } else if (key_dim <= 256L && ((key_dim & 3L) == 0L) && (((ulong)vault_keys & 15UL) == 0UL)) {\n    long d4_lim = key_dim >> 2;\n    threadgroup const float4 *q4 = (threadgroup const float4 *)q_smem;\n    for (long slot = s_begin + (long)sg; slot < s_end; slot += 8L) {\n      if (occupied[slot] != 0u) {\n        device const float4 *k4 = (device const float4 *)(vault_keys + slot * key_dim);\n        float partial = 0.0f;\n        for (long d4 = (long)lane; d4 < d4_lim; d4 += 32L) {\n          float4 kv = k4[d4]; float4 qv = q4[d4];\n          partial = fma(qv.x, kv.x, partial); partial = fma(qv.y, kv.y, partial);\n          partial = fma(qv.z, kv.z, partial); partial = fma(qv.w, kv.w, partial);\n        }\n        float dot = simd_sum(partial);\n        if (lane == 0u && isfinite(dot)) {\n          if (dot > 1.0f) dot = 1.0f;\n          if (dot < -1.0f) dot = -1.0f;\n          locc += 1;\n          merge_top2(lv1, li1, lv2, li2, dot, (int)slot);\n        }\n      }\n    }\n  } else {\n    for (long slot = s_begin + (long)sg; slot < s_end; slot += 8L) {\n      if (occupied[slot] != 0u) {\n        device const float *ks = vault_keys + slot * key_dim;\n        float partial = 0.0f;\n        if (key_dim <= 256L) {\n          for (long d = (long)lane; d < key_dim; d += 32L) partial = fma(q_smem[d], ks[d], partial);\n        } else {\n          for (long d = (long)lane; d < key_dim; d += 32L) partial = fma(precise::divide(precise::divide(qb[d], q_max), q_snorm), ks[d], partial);\n        }\n        float dot = simd_sum(partial);\n        if (lane == 0u && isfinite(dot)) {\n          if (dot > 1.0f) dot = 1.0f;\n          if (dot < -1.0f) dot = -1.0f;\n          locc += 1;\n          merge_top2(lv1, li1, lv2, li2, dot, (int)slot);\n        }\n      }\n    }\n  }\n}\nkernel void thea_mtl_cont_vault_query(device const float *queries [[buffer(0)]], device const float *vault_keys [[buffer(1)]], device const float *vault_vals [[buffer(2)]], device const uint *occupied [[buffer(3)]], device float *out_vals [[buffer(4)]], device float *out_best_idx [[buffer(5)]], device float *out_best_cos [[buffer(6)]], device float *out_margin [[buffer(7)]], device float *out_abstained [[buffer(8)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long batch = p.ints[0]; long scan_limit = p.ints[1]; long key_dim = p.ints[2]; long val_dim = p.ints[3];\n  long b = (long)tgid;\n  if (b >= batch) return;\n  alignas(16) threadgroup float q_smem[256];\n  threadgroup float s_v1[256];\n  threadgroup int   s_i1[256];\n  threadgroup float s_v2[256];\n  threadgroup int   s_i2[256];\n  threadgroup int   s_occ[256];\n  threadgroup int   g_bidx;\n  threadgroup int   g_abst;\n  device const float *qb = queries + b * key_dim;\n  float q_lmax = 0.0f;\n  int q_lbad = 0;\n  for (long d = (long)tid; d < key_dim; d += 256L) {\n    float v = qb[d];\n    if (!isfinite(v)) { q_lbad = 1; }\n    else { float av = fabs(v); if (av > q_lmax) q_lmax = av; }\n  }\n  float q_max = simd_reduce_max(q_lmax, sg, lane, s_v1);\n  int q_bad = simd_reduce_or(q_lbad, sg, lane, s_occ);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float qss = 0.0f;\n  if (q_bad == 0 && q_max > 0.0f) {\n    for (long d = (long)tid; d < key_dim; d += 256L) {\n      float sv = precise::divide(qb[d], q_max);\n      qss = fma(sv, sv, qss);\n    }\n  }\n  float q_snorm = precise::sqrt(simd_reduce_sum(qss, sg, lane, s_v1));\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int q_valid = (q_bad == 0 && q_max > 0.0f && isfinite(q_snorm) && q_snorm > 0.0f && (q_max > 1e-12f || (q_max * q_snorm) > 1e-12f)) ? 1 : 0;\n  if (key_dim <= 256L) {\n    if (q_valid != 0) {\n      for (long d = (long)tid; d < key_dim; d += 256L) q_smem[d] = precise::divide(precise::divide(qb[d], q_max), q_snorm);\n    } else {\n      for (long d = (long)tid; d < key_dim; d += 256L) q_smem[d] = 0.0f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float lv1 = -2.0f, lv2 = -2.0f;\n  int li1 = -1, li2 = -1, locc = 0;\n  if (q_valid != 0) {\n    scan_slots_top2(vault_keys, occupied, qb, q_smem, 0L, scan_limit, key_dim, q_max, q_snorm, tid, sg, lane, lv1, li1, lv2, li2, locc);\n  }\n  for (uint off = 16u; off > 0u; off >>= 1) {\n    float ov1 = simd_shuffle_down(lv1, off); int oi1 = simd_shuffle_down(li1, off);\n    float ov2 = simd_shuffle_down(lv2, off); int oi2 = simd_shuffle_down(li2, off);\n    int oocc = simd_shuffle_down(locc, off);\n    if (lane < off) {\n      merge_top2(lv1, li1, lv2, li2, ov1, oi1);\n      merge_top2(lv1, li1, lv2, li2, ov2, oi2);\n      locc += oocc;\n    }\n  }\n  if (lane == 0u) { s_v1[sg] = lv1; s_i1[sg] = li1; s_v2[sg] = lv2; s_i2[sg] = li2; s_occ[sg] = locc; }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (tid == 0u) {\n    float rv1 = s_v1[0], rv2 = s_v2[0];\n    int ri1 = s_i1[0], ri2 = s_i2[0], rocc = s_occ[0];\n    for (uint k = 1u; k < 8u; ++k) {\n      merge_top2(rv1, ri1, rv2, ri2, s_v1[k], s_i1[k]);\n      merge_top2(rv1, ri1, rv2, ri2, s_v2[k], s_i2[k]);\n      rocc += s_occ[k];\n    }\n    s_v1[0] = rv1; s_i1[0] = ri1; s_v2[0] = rv2; s_i2[0] = ri2; s_occ[0] = rocc;\n    int bidx = (q_valid != 0 && rocc > 0 && s_i1[0] >= 0 && isfinite(s_v1[0])) ? s_i1[0] : -1;\n    float bcos = (bidx >= 0) ? s_v1[0] : 0.0f;\n    int has_second = (bidx >= 0 && rocc > 1 && s_i2[0] >= 0 && isfinite(s_v2[0])) ? 1 : 0;\n    float scos = (has_second != 0) ? s_v2[0] : -1.0f;\n    float marg = (bidx >= 0) ? ((has_second != 0) ? (bcos - scos) : (bcos + 1.0f)) : 0.0f;\n    float mc = p.floats[0];\n    float mm = p.floats[1];\n    int abst = (q_valid == 0 || bidx < 0 || !isfinite(bcos) || bcos < mc || (has_second != 0 && marg < mm)) ? 1 : 0;\n    g_bidx = bidx;\n    g_abst = abst;\n    out_best_idx[b] = (float)bidx;\n    out_best_cos[b] = bcos;\n    out_margin[b] = marg;\n    out_abstained[b] = (float)abst;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int best_s = g_bidx;\n  int is_abst = g_abst;\n  device float *ov = out_vals + b * val_dim;\n  if (is_abst == 0 && best_s >= 0) {\n    device const float *vv = vault_vals + (long)best_s * val_dim;\n    for (long v = (long)tid; v < val_dim; v += 256L) ov[v] = vv[v];\n  } else {\n    for (long v = (long)tid; v < val_dim; v += 256L) ov[v] = 0.0f;\n  }\n}\n"
+
+// P4 Hypersphere Vault: 2-Stage Split-K parallel small-batch query (Stage 1: parallel chunk top-2; Stage 2: bit-exact reduction + readout)
+MSL_VAULT_QUERY_SK1 = MSL_HDR + "static inline void merge_top2(thread float &v1, thread int &i1, thread float &v2, thread int &i2, float cv, int ci) {\n  if (ci < 0 || !isfinite(cv)) return;\n  if (cv > v1 || (cv == v1 && (i1 < 0 || ci < i1))) {\n    v2 = v1; i2 = i1; v1 = cv; i1 = ci;\n  } else if (cv > v2 || (cv == v2 && (i2 < 0 || ci < i2))) {\n    v2 = cv; i2 = ci;\n  }\n}\nstatic inline float simd_reduce_max(float v, uint sg, uint lane, threadgroup float *s8) {\n  v = simd_max(v);\n  if (lane == 0u) s8[sg] = v;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float r = s8[0];\n  for (uint k = 1u; k < 8u; ++k) if (s8[k] > r) r = s8[k];\n  return r;\n}\nstatic inline int simd_reduce_or(int v, uint sg, uint lane, threadgroup int *s8) {\n  v = simd_or(v);\n  if (lane == 0u) s8[sg] = v;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  return s8[0] | s8[1] | s8[2] | s8[3] | s8[4] | s8[5] | s8[6] | s8[7];\n}\nstatic inline float simd_reduce_sum(float v, uint sg, uint lane, threadgroup float *s8) {\n  v = simd_sum(v);\n  if (lane == 0u) s8[sg] = v;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  return ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));\n}\nstatic inline void scan_slots_top2(device const float *vault_keys, device const uint *occupied, device const float *qb, threadgroup const float *q_smem, long s_begin, long s_end, long key_dim, float q_max, float q_snorm, uint tid, uint sg, uint lane, thread float &lv1, thread int &li1, thread float &lv2, thread int &li2, thread int &locc) {\n  if (key_dim == 128L && (((ulong)vault_keys & 15UL) == 0UL)) {\n    uint grp = tid >> 3;\n    uint sl = tid & 7u;\n    threadgroup const float4 *q4 = (threadgroup const float4 *)q_smem;\n    float4 qa = q4[sl]; float4 qb4 = q4[sl + 8u]; float4 qc = q4[sl + 16u]; float4 qd = q4[sl + 24u];\n    for (long slot = s_begin + (long)grp; slot < s_end; slot += 32L) {\n      if (occupied[slot] != 0u) {\n        device const float4 *k4 = (device const float4 *)(vault_keys + slot * 128L);\n        float4 ka = k4[sl]; float4 kb = k4[sl + 8u]; float4 kc = k4[sl + 16u]; float4 kd = k4[sl + 24u];\n        float p0 = fma(qa.x, ka.x, fma(qa.y, ka.y, fma(qa.z, ka.z, qa.w * ka.w)));\n        float p1 = fma(qb4.x, kb.x, fma(qb4.y, kb.y, fma(qb4.z, kb.z, qb4.w * kb.w)));\n        float p2 = fma(qc.x, kc.x, fma(qc.y, kc.y, fma(qc.z, kc.z, qc.w * kc.w)));\n        float p3 = fma(qd.x, kd.x, fma(qd.y, kd.y, fma(qd.z, kd.z, qd.w * kd.w)));\n        float dot = (p0 + p1) + (p2 + p3);\n        dot += simd_shuffle_down(dot, 4u);\n        dot += simd_shuffle_down(dot, 2u);\n        dot += simd_shuffle_down(dot, 1u);\n        if (sl == 0u && isfinite(dot)) {\n          if (dot > 1.0f) dot = 1.0f;\n          if (dot < -1.0f) dot = -1.0f;\n          locc += 1;\n          merge_top2(lv1, li1, lv2, li2, dot, (int)slot);\n        }\n      }\n    }\n  } else if (key_dim <= 256L && ((key_dim & 3L) == 0L) && (((ulong)vault_keys & 15UL) == 0UL)) {\n    long d4_lim = key_dim >> 2;\n    threadgroup const float4 *q4 = (threadgroup const float4 *)q_smem;\n    for (long slot = s_begin + (long)sg; slot < s_end; slot += 8L) {\n      if (occupied[slot] != 0u) {\n        device const float4 *k4 = (device const float4 *)(vault_keys + slot * key_dim);\n        float partial = 0.0f;\n        for (long d4 = (long)lane; d4 < d4_lim; d4 += 32L) {\n          float4 kv = k4[d4]; float4 qv = q4[d4];\n          partial = fma(qv.x, kv.x, partial); partial = fma(qv.y, kv.y, partial);\n          partial = fma(qv.z, kv.z, partial); partial = fma(qv.w, kv.w, partial);\n        }\n        float dot = simd_sum(partial);\n        if (lane == 0u && isfinite(dot)) {\n          if (dot > 1.0f) dot = 1.0f;\n          if (dot < -1.0f) dot = -1.0f;\n          locc += 1;\n          merge_top2(lv1, li1, lv2, li2, dot, (int)slot);\n        }\n      }\n    }\n  } else {\n    for (long slot = s_begin + (long)sg; slot < s_end; slot += 8L) {\n      if (occupied[slot] != 0u) {\n        device const float *ks = vault_keys + slot * key_dim;\n        float partial = 0.0f;\n        if (key_dim <= 256L) {\n          for (long d = (long)lane; d < key_dim; d += 32L) partial = fma(q_smem[d], ks[d], partial);\n        } else {\n          for (long d = (long)lane; d < key_dim; d += 32L) partial = fma(precise::divide(precise::divide(qb[d], q_max), q_snorm), ks[d], partial);\n        }\n        float dot = simd_sum(partial);\n        if (lane == 0u && isfinite(dot)) {\n          if (dot > 1.0f) dot = 1.0f;\n          if (dot < -1.0f) dot = -1.0f;\n          locc += 1;\n          merge_top2(lv1, li1, lv2, li2, dot, (int)slot);\n        }\n      }\n    }\n  }\n}\nkernel void thea_mtl_cont_vault_query_sk1(device const float *queries [[buffer(0)]], device const float *vault_keys [[buffer(1)]], device const uint *occupied [[buffer(2)]], device float *sk_f [[buffer(3)]], device uint *sk_i [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long batch = p.ints[0]; long scan_limit = p.ints[1]; long key_dim = p.ints[2]; long n_splits = p.ints[3];\n  long sp = (long)tgid.x;\n  long b = (long)tgid.y;\n  if (sp >= n_splits || b >= batch) return;\n  alignas(16) threadgroup float q_smem[256];\n  threadgroup float s_v1[256];\n  threadgroup int   s_i1[256];\n  threadgroup float s_v2[256];\n  threadgroup int   s_i2[256];\n  threadgroup int   s_occ[256];\n  device const float *qb = queries + b * key_dim;\n  float q_lmax = 0.0f;\n  int q_lbad = 0;\n  for (long d = (long)tid; d < key_dim; d += 256L) {\n    float v = qb[d];\n    if (!isfinite(v)) { q_lbad = 1; }\n    else { float av = fabs(v); if (av > q_lmax) q_lmax = av; }\n  }\n  float q_max = simd_reduce_max(q_lmax, sg, lane, s_v1);\n  int q_bad = simd_reduce_or(q_lbad, sg, lane, s_occ);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float qss = 0.0f;\n  if (q_bad == 0 && q_max > 0.0f) {\n    for (long d = (long)tid; d < key_dim; d += 256L) {\n      float sv = precise::divide(qb[d], q_max);\n      qss = fma(sv, sv, qss);\n    }\n  }\n  float q_snorm = precise::sqrt(simd_reduce_sum(qss, sg, lane, s_v1));\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int q_valid = (q_bad == 0 && q_max > 0.0f && isfinite(q_snorm) && q_snorm > 0.0f && (q_max > 1e-12f || (q_max * q_snorm) > 1e-12f)) ? 1 : 0;\n  if (key_dim <= 256L) {\n    if (q_valid != 0) {\n      for (long d = (long)tid; d < key_dim; d += 256L) q_smem[d] = precise::divide(precise::divide(qb[d], q_max), q_snorm);\n    } else {\n      for (long d = (long)tid; d < key_dim; d += 256L) q_smem[d] = 0.0f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  long chunk = (scan_limit + n_splits - 1L) / n_splits;\n  long s_begin = sp * chunk;\n  long s_end = s_begin + chunk;\n  if (s_end > scan_limit) s_end = scan_limit;\n  float lv1 = -2.0f, lv2 = -2.0f;\n  int li1 = -1, li2 = -1, locc = 0;\n  if (q_valid != 0) {\n    scan_slots_top2(vault_keys, occupied, qb, q_smem, s_begin, s_end, key_dim, q_max, q_snorm, tid, sg, lane, lv1, li1, lv2, li2, locc);\n  }\n  for (uint off = 16u; off > 0u; off >>= 1) {\n    float ov1 = simd_shuffle_down(lv1, off); int oi1 = simd_shuffle_down(li1, off);\n    float ov2 = simd_shuffle_down(lv2, off); int oi2 = simd_shuffle_down(li2, off);\n    int oocc = simd_shuffle_down(locc, off);\n    if (lane < off) {\n      merge_top2(lv1, li1, lv2, li2, ov1, oi1);\n      merge_top2(lv1, li1, lv2, li2, ov2, oi2);\n      locc += oocc;\n    }\n  }\n  if (lane == 0u) { s_v1[sg] = lv1; s_i1[sg] = li1; s_v2[sg] = lv2; s_i2[sg] = li2; s_occ[sg] = locc; }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (tid == 0u) {\n    float rv1 = s_v1[0], rv2 = s_v2[0];\n    int ri1 = s_i1[0], ri2 = s_i2[0], rocc = s_occ[0];\n    for (uint k = 1u; k < 8u; ++k) {\n      merge_top2(rv1, ri1, rv2, ri2, s_v1[k], s_i1[k]);\n      merge_top2(rv1, ri1, rv2, ri2, s_v2[k], s_i2[k]);\n      rocc += s_occ[k];\n    }\n    s_v1[0] = rv1; s_i1[0] = ri1; s_v2[0] = rv2; s_i2[0] = ri2; s_occ[0] = rocc;\n    long entry = b * n_splits + sp;\n    sk_f[entry * 2L + 0L] = s_v1[0];\n    sk_f[entry * 2L + 1L] = s_v2[0];\n    sk_i[entry * 4L + 0L] = (uint)s_i1[0];\n    sk_i[entry * 4L + 1L] = (uint)s_i2[0];\n    sk_i[entry * 4L + 2L] = (uint)s_occ[0];\n    sk_i[entry * 4L + 3L] = (uint)q_valid;\n  }\n}\n"
+
+MSL_VAULT_QUERY_SK2 = MSL_HDR + "static inline void merge_top2(thread float &v1, thread int &i1, thread float &v2, thread int &i2, float cv, int ci) {\n  if (ci < 0 || !isfinite(cv)) return;\n  if (cv > v1 || (cv == v1 && (i1 < 0 || ci < i1))) {\n    v2 = v1; i2 = i1; v1 = cv; i1 = ci;\n  } else if (cv > v2 || (cv == v2 && (i2 < 0 || ci < i2))) {\n    v2 = cv; i2 = ci;\n  }\n}\nkernel void thea_mtl_cont_vault_query_sk2(device const float *sk_f [[buffer(0)]], device const uint *sk_i [[buffer(1)]], device const float *vault_vals [[buffer(2)]], device float *out_vals [[buffer(3)]], device float *out_best_idx [[buffer(4)]], device float *out_best_cos [[buffer(5)]], device float *out_margin [[buffer(6)]], device float *out_abstained [[buffer(7)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  long batch = p.ints[0]; long n_splits = p.ints[1]; long val_dim = p.ints[2];\n  long b = (long)tgid;\n  if (b >= batch) return;\n  threadgroup float s_v1[256];\n  threadgroup int s_i1[256];\n  threadgroup float s_v2[256];\n  threadgroup int s_i2[256];\n  threadgroup int s_occ[256];\n  threadgroup int g_bidx;\n  threadgroup int g_abst;\n  float lv1 = -2.0f, lv2 = -2.0f;\n  int li1 = -1, li2 = -1, locc = 0;\n  for (long s = (long)tid; s < n_splits; s += 256L) {\n    long entry = b * n_splits + s;\n    merge_top2(lv1, li1, lv2, li2, sk_f[entry * 2L + 0L], (int)sk_i[entry * 4L + 0L]);\n    merge_top2(lv1, li1, lv2, li2, sk_f[entry * 2L + 1L], (int)sk_i[entry * 4L + 1L]);\n    locc += (int)sk_i[entry * 4L + 2L];\n  }\n  s_v1[tid] = lv1; s_i1[tid] = li1; s_v2[tid] = lv2; s_i2[tid] = li2; s_occ[tid] = locc;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint stride = 128u; stride > 0u; stride >>= 1) {\n    if (tid < stride) {\n      float a_v1 = s_v1[tid], a_v2 = s_v2[tid];\n      int a_i1 = s_i1[tid], a_i2 = s_i2[tid];\n      merge_top2(a_v1, a_i1, a_v2, a_i2, s_v1[tid + stride], s_i1[tid + stride]);\n      merge_top2(a_v1, a_i1, a_v2, a_i2, s_v2[tid + stride], s_i2[tid + stride]);\n      s_v1[tid] = a_v1; s_i1[tid] = a_i1; s_v2[tid] = a_v2; s_i2[tid] = a_i2;\n      s_occ[tid] += s_occ[tid + stride];\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  if (tid == 0u) {\n    int q_valid = (n_splits > 0L) ? (int)sk_i[(b * n_splits) * 4L + 3L] : 0;\n    int occ = s_occ[0];\n    int bidx = (q_valid != 0 && occ > 0 && s_i1[0] >= 0 && isfinite(s_v1[0])) ? s_i1[0] : -1;\n    float bcos = (bidx >= 0) ? s_v1[0] : 0.0f;\n    int has_second = (bidx >= 0 && occ > 1 && s_i2[0] >= 0 && isfinite(s_v2[0])) ? 1 : 0;\n    float scos = (has_second != 0) ? s_v2[0] : -1.0f;\n    float marg = (bidx >= 0) ? ((has_second != 0) ? (bcos - scos) : (bcos + 1.0f)) : 0.0f;\n    float mc = p.floats[0];\n    float mm = p.floats[1];\n    int abst = (q_valid == 0 || bidx < 0 || !isfinite(bcos) || bcos < mc || (has_second != 0 && marg < mm)) ? 1 : 0;\n    g_bidx = bidx;\n    g_abst = abst;\n    out_best_idx[b] = (float)bidx;\n    out_best_cos[b] = bcos;\n    out_margin[b] = marg;\n    out_abstained[b] = (float)abst;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int best_s = g_bidx;\n  int is_abst = g_abst;\n  device float *ov = out_vals + b * val_dim;\n  if (is_abst == 0 && best_s >= 0) {\n    device const float *vv = vault_vals + (long)best_s * val_dim;\n    for (long v = (long)tid; v < val_dim; v += 256L) ov[v] = vv[v];\n  } else {\n    for (long v = (long)tid; v < val_dim; v += 256L) ov[v] = 0.0f;\n  }\n}\n"
+
+// Online Fast-Weight Delta-Rule Linear Attention Step:
+//   S_t = decay * S_{t-1} + beta * (v_t - S_{t-1} k_t) k_t^T
+//   y_t = S_t q_t
+MSL_DELTANET_SEQ = MSL_HDR + "kernel void thea_mtl_cont_deltanet_seq(\n  device float *state [[buffer(0)]],\n  device const float *k_buf [[buffer(1)]],\n  device const float *v_buf [[buffer(2)]],\n  device const float *q_buf [[buffer(3)]],\n  device float *y_buf [[buffer(4)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint2 tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]],\n  uint sg [[simdgroup_index_in_threadgroup]],\n  uint lane [[thread_index_in_simdgroup]]) {\n  long bh_cnt = p.ints[0]; long key_dim = p.ints[1]; long val_dim = p.ints[2]; long seq_len = p.ints[3];\n  long r = (long)tgid.x;\n  long bh = (long)tgid.y;\n  if (r >= val_dim || bh >= bh_cnt) return;\n  float decay = p.floats[0];\n  float beta = p.floats[1];\n  threadgroup float s_row_tg[256];\n  threadgroup float s_red[4];\n  device float *s_row = state + (bh * val_dim + r) * key_dim;\n  for (long c = (long)tid; c < key_dim && c < 256L; c += 128L) s_row_tg[c] = s_row[c];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (long t = 0L; t < seq_len; ++t) {\n    long tok_row = t * bh_cnt + bh;\n    device const float *k_row = k_buf + tok_row * key_dim;\n    device const float *q_row = q_buf + tok_row * key_dim;\n    float pred_acc = 0.0f;\n    for (long c = (long)tid; c < key_dim; c += 128L) {\n      float sv = (c < 256L) ? s_row_tg[c] : s_row[c];\n      pred_acc = fma(sv, k_row[c], pred_acc);\n    }\n    pred_acc = simd_sum(pred_acc);\n    if (lane == 0u) s_red[sg] = pred_acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float pred = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float err = beta * (v_buf[tok_row * val_dim + r] - pred);\n    float y_acc = 0.0f;\n    for (long c = (long)tid; c < key_dim; c += 128L) {\n      float sv = (c < 256L) ? s_row_tg[c] : s_row[c];\n      float sn = fma(decay, sv, err * k_row[c]);\n      if (c < 256L) s_row_tg[c] = sn; else s_row[c] = sn;\n      y_acc = fma(sn, q_row[c], y_acc);\n    }\n    y_acc = simd_sum(y_acc);\n    if (lane == 0u) s_red[sg] = y_acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (tid == 0u) y_buf[tok_row * val_dim + r] = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  for (long c = (long)tid; c < key_dim && c < 256L; c += 128L) s_row[c] = s_row_tg[c];\n}\n"
+MSL_DELTANET_STEP = MSL_HDR + "kernel void thea_mtl_cont_deltanet_step(device float *state [[buffer(0)]], device const float *k_buf [[buffer(1)]], device const float *v_buf [[buffer(2)]], device const float *q_buf [[buffer(3)]], device float *y_buf [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  long bh_cnt = p.ints[0]; long key_dim = p.ints[1]; long val_dim = p.ints[2]; long step_idx = p.ints[3];\n  long r = (long)tgid.x;\n  long bh = (long)tgid.y;\n  if (r >= val_dim || bh >= bh_cnt) return;\n  threadgroup float smem[128];\n  long tok_row = step_idx * bh_cnt + bh;\n  device const float *k_row = k_buf + tok_row * key_dim;\n  device const float *q_row = q_buf + tok_row * key_dim;\n  device float *s_row = state + (bh * val_dim + r) * key_dim;\n  float pred_acc = 0.0f;\n  for (long c = (long)tid; c < key_dim; c += 128L) {\n    pred_acc = fma(s_row[c], k_row[c], pred_acc);\n  }\n  smem[tid] = pred_acc;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 64u; s > 0u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float pred = smem[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float decay = p.floats[0];\n  float beta = p.floats[1];\n  float err = beta * (v_buf[tok_row * val_dim + r] - pred);\n  float y_acc = 0.0f;\n  for (long c = (long)tid; c < key_dim; c += 128L) {\n    float sn = fma(decay, s_row[c], err * k_row[c]);\n    s_row[c] = sn;\n    y_acc = fma(sn, q_row[c], y_acc);\n  }\n  smem[tid] = y_acc;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 64u; s > 0u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  if (tid == 0u) y_buf[tok_row * val_dim + r] = smem[0];\n}\n"
+
+// Gauntlet AL NormReset Plasticity Preservation Kernel (scaled max-abs L2 norm + non-finite row guard, alias-safe!):
+//   w_mix = (1 - alpha) * weight + alpha * anchor
+//   weight[r, :] = (finite && ||w_mix[r, :]||_2 > 1e-12) ? (target_norm * (w_mix[r, :] / max_abs) / ||w_mix/max_abs||_2) : 0.0
+MSL_NORM_RESET = MSL_HDR + "kernel void thea_mtl_cont_norm_reset(device float *weight [[buffer(0)]], device const float *anchor [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row = (long)tgid;\n  if (row >= rows) return;\n  threadgroup float smem[256];\n  threadgroup int bad_smem[256];\n  float alpha = p.floats[0];\n  float one_m_a = 1.0f - alpha;\n  float tnorm = p.floats[1];\n  device float *wr = weight + row * cols;\n  device const float *ar = anchor + row * cols;\n  float lmax = 0.0f;\n  int lbad = 0;\n  for (long c = (long)tid; c < cols; c += 256L) {\n    float v = fma(one_m_a, wr[c], alpha * ar[c]);\n    if (!isfinite(v)) { lbad = 1; }\n    else { float mv = fabs(v); if (mv > lmax) lmax = mv; }\n  }\n  smem[tid] = lmax;\n  bad_smem[tid] = lbad;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) {\n      if (smem[tid + s] > smem[tid]) smem[tid] = smem[tid + s];\n      bad_smem[tid] |= bad_smem[tid + s];\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float max_abs = smem[0];\n  int bad = bad_smem[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float ss = 0.0f;\n  if (bad == 0 && max_abs > 0.0f) {\n    for (long c = (long)tid; c < cols; c += 256L) {\n      float v = fma(one_m_a, wr[c], alpha * ar[c]);\n      float sv = precise::divide(v, max_abs);\n      ss = fma(sv, sv, ss);\n    }\n  }\n  smem[tid] = ss;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float scaled_norm = precise::sqrt(smem[0]);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int valid = (bad == 0 && max_abs > 0.0f && isfinite(scaled_norm) && scaled_norm > 0.0f && (max_abs > 1e-12f || (max_abs * scaled_norm) > 1e-12f)) ? 1 : 0;\n  if (valid != 0) {\n    float inv_s = precise::divide(tnorm, scaled_norm);\n    for (long c = (long)tid; c < cols; c += 256L) {\n      float v = fma(one_m_a, wr[c], alpha * ar[c]);\n      wr[c] = precise::divide(v, max_abs) * inv_s;\n    }\n  } else {\n    for (long c = (long)tid; c < cols; c += 256L) {\n      wr[c] = 0.0f;\n    }\n  }\n}\n"
+
+// --- 4. HierArtSparseCortex MSL Kernels (Level-1 ART Macro-Column Router + Level-2 Local ~1% k-WTA; static TG SRAM <= 9.03 KiB!) ---
+
+MSL_HIER_INIT_WENC = MSL_HDR + "static inline float hier_hash_f32(uint seed, uint row, uint d) {\n  uint h = seed ^ (row * 0x9e3779b1u) ^ (d * 0x85ebca77u) ^ 0x27d4eb2du;\n  h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;\n  uint h2 = (h ^ 0xa5a5a5a5u) * 0x2c1b3c6du;\n  h2 ^= h2 >> 15; h2 *= 0x297a2d39u; h2 ^= h2 >> 15;\n  float u1 = (float)(h & 0xFFFFFFu) * 0x1p-23f - 1.0f;\n  float u2 = (float)(h2 & 0xFFFFFFu) * 0x1p-23f - 1.0f;\n  return 0.5f * (u1 + u2);\n}\nkernel void thea_mtl_cont_hier_init_wenc(device float *w_enc [[buffer(0)]], device const float *unused_b1 [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  long n_total = p.ints[0];\n  ulong packed = (ulong)p.ints[1];\n  long d_in = (long)(packed >> 32);\n  uint seed = (uint)(packed & 0xFFFFFFFFUL);\n  long row = (long)tgid;\n  if (row >= n_total || d_in <= 0L || d_in > 512L) return;\n  threadgroup float smem[256];\n  float v0 = ((long)tid < d_in) ? hier_hash_f32(seed, (uint)row, tid) : 0.0f;\n  float v1 = ((long)tid + 256L < d_in) ? hier_hash_f32(seed, (uint)row, tid + 256u) : 0.0f;\n  smem[tid] = fma(v0, v0, v1 * v1);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float norm = precise::sqrt(smem[0]);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  device float *wr = w_enc + row * d_in;\n  if (isfinite(norm) && norm > 1e-12f) {\n    if ((long)tid < d_in) wr[tid] = precise::divide(v0, norm);\n    if ((long)tid + 256L < d_in) wr[tid + 256L] = precise::divide(v1, norm);\n  } else {\n    long fallback = row % d_in;\n    if ((long)tid < d_in) wr[tid] = ((long)tid == fallback) ? 1.0f : 0.0f;\n    if ((long)tid + 256L < d_in) wr[tid + 256L] = (((long)tid + 256L) == fallback) ? 1.0f : 0.0f;\n  }\n}\n"
+
+MSL_HIER_STEP = MSL_HDR + "kernel void thea_mtl_cont_hier_step(device const float *x [[buffer(0)]], device const float *target [[buffer(1)]], device float *m_proto [[buffer(2)]], device float *w_enc [[buffer(3)]], device float *w_out [[buffer(4)]], device uint *counters [[buffer(5)]], device float *out_pred [[buffer(6)]], device float *out_cols [[buffer(7)]], device float *out_active_cnt [[buffer(8)]], constant TheaMetalParams &p [[buffer(16)]], uint tid [[thread_index_in_threadgroup]]) {\n  long batch = p.ints[0];\n  ulong p_io = (ulong)p.ints[1];\n  ulong p_nc = (ulong)p.ints[2];\n  long d_in = (long)(p_io >> 32);\n  long d_out = (long)(p_io & 0xFFFFFFFFUL);\n  long n_cols = (long)(p_nc >> 32);\n  long col_width = (long)(p_nc & 0xFFFFFFFFUL);\n  long k_active = p.ints[3];\n  float vig = p.floats[0];\n  float lr = p.floats[1];\n  if (batch <= 0L || d_in <= 0L || d_in > 512L || d_out <= 0L || n_cols <= 0L || n_cols > 256L || col_width <= 0L || col_width > 512L || k_active <= 0L || k_active > col_width || k_active > 256L) return;\n  threadgroup float x_hat[512];\n  threadgroup float scores[512];\n  threadgroup float red_v[256];\n  threadgroup int red_i[256];\n  threadgroup int win_idx[256];\n  threadgroup float win_val[256];\n  threadgroup float win_prot[256];\n  threadgroup int g_col;\n  threadgroup int g_tbad;\n  threadgroup float g_norm2;\n  threadgroup uint g_fc;\n  for (long b = 0L; b < batch; ++b) {\n    device const float *xb = x + b * d_in;\n    float lmax = 0.0f;\n    int lbad = 0;\n    for (long d = (long)tid; d < d_in; d += 256L) {\n      float v = xb[d];\n      if (!isfinite(v)) { lbad = 1; }\n      else { float av = fabs(v); if (av > lmax) lmax = av; }\n    }\n    red_v[tid] = lmax;\n    red_i[tid] = lbad;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) {\n        if (red_v[tid + s] > red_v[tid]) red_v[tid] = red_v[tid + s];\n        red_i[tid] |= red_i[tid + s];\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    float x_max = red_v[0];\n    int x_bad = red_i[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float xss = 0.0f;\n    if (x_bad == 0 && x_max > 0.0f) {\n      for (long d = (long)tid; d < d_in; d += 256L) {\n        float sv = precise::divide(xb[d], x_max);\n        xss = fma(sv, sv, xss);\n      }\n    }\n    red_v[tid] = xss;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) red_v[tid] += red_v[tid + s];\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    float x_snorm = precise::sqrt(red_v[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    int x_valid = (x_bad == 0 && x_max > 0.0f && isfinite(x_snorm) && x_snorm > 0.0f && (x_max > 1e-12f || (x_max * x_snorm) > 1e-12f)) ? 1 : 0;\n    if (x_valid == 0) {\n      for (long o = (long)tid; o < d_out; o += 256L) out_pred[b * d_out + o] = 0.0f;\n      if (tid == 0u) { out_cols[b] = -1.0f; out_active_cnt[b] = 0.0f; }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      continue;\n    }\n    for (long d = (long)tid; d < d_in; d += 256L) x_hat[d] = precise::divide(precise::divide(xb[d], x_max), x_snorm);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    long n_act = (long)counters[0];\n    if (n_act > n_cols) n_act = n_cols;\n    float lbc = -2.0f;\n    int lbi = -1;\n    for (long c = (long)tid; c < n_act; c += 256L) {\n      device const float *mp = m_proto + c * d_in;\n      float dot = 0.0f;\n      for (long d = 0L; d < d_in; ++d) dot = fma(mp[d], x_hat[d], dot);\n      if (isfinite(dot)) {\n        if (dot > 1.0f) dot = 1.0f;\n        if (dot < -1.0f) dot = -1.0f;\n        if (dot > lbc || (dot == lbc && (lbi < 0 || (int)c < lbi))) { lbc = dot; lbi = (int)c; }\n      }\n    }\n    red_v[tid] = lbc;\n    red_i[tid] = lbi;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) {\n        float rv = red_v[tid + s]; int ri = red_i[tid + s];\n        if (ri >= 0 && (red_i[tid] < 0 || rv > red_v[tid] || (rv == red_v[tid] && ri < red_i[tid]))) {\n          red_v[tid] = rv; red_i[tid] = ri;\n        }\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) {\n      int best_c = red_i[0];\n      float best_cos = red_v[0];\n      int wc = 0;\n      if (best_c >= 0 && isfinite(best_cos) && best_cos >= vig) {\n        wc = best_c;\n      } else if (n_act < n_cols) {\n        wc = (int)n_act;\n        counters[0] = (uint)(n_act + 1L);\n      } else {\n        wc = (best_c >= 0) ? best_c : 0;\n      }\n      g_col = wc;\n      uint cur_fc = counters[1L + (long)wc];\n      g_fc = cur_fc;\n      counters[1L + (long)wc] = cur_fc + 1u;\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    int win_col = g_col;\n    uint fc = g_fc;\n    device float *mp = m_proto + (long)win_col * d_in;\n    if (fc == 0u) {\n      for (long d = (long)tid; d < d_in; d += 256L) mp[d] = x_hat[d];\n    } else {\n      float plr = precise::divide(0.25f, fma(0.40f, (float)fc, 1.0f));\n      float w0 = 0.0f, w1 = 0.0f;\n      if ((long)tid < d_in) w0 = fma(plr, x_hat[tid] - mp[tid], mp[tid]);\n      if ((long)tid + 256L < d_in) w1 = fma(plr, x_hat[tid + 256L] - mp[tid + 256L], mp[tid + 256L]);\n      red_v[tid] = fma(w0, w0, w1 * w1);\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      for (uint s = 128u; s > 0u; s >>= 1) {\n        if (tid < s) red_v[tid] += red_v[tid + s];\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n      }\n      float wn = precise::sqrt(red_v[0]);\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      if (isfinite(wn) && wn > 1e-12f) {\n        if ((long)tid < d_in) mp[tid] = precise::divide(w0, wn);\n        if ((long)tid + 256L < d_in) mp[tid + 256L] = precise::divide(w1, wn);\n      }\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    float rdot = 0.0f;\n    for (long d = (long)tid; d < d_in; d += 256L) rdot = fma(x_hat[d], mp[d], rdot);\n    red_v[tid] = rdot;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) red_v[tid] += red_v[tid + s];\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    float c_proj = red_v[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (isfinite(c_proj) && c_proj > 0.0f) {\n      if (c_proj > 1.0f) c_proj = 1.0f;\n      float sub_c = 0.80f * c_proj;\n      float r0 = 0.0f, r1 = 0.0f;\n      if ((long)tid < d_in) r0 = fma(-sub_c, mp[tid], x_hat[tid]);\n      if ((long)tid + 256L < d_in) r1 = fma(-sub_c, mp[tid + 256L], x_hat[tid + 256L]);\n      red_v[tid] = fma(r0, r0, r1 * r1);\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      for (uint s = 128u; s > 0u; s >>= 1) {\n        if (tid < s) red_v[tid] += red_v[tid + s];\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n      }\n      float rn = precise::sqrt(red_v[0]);\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      if (isfinite(rn) && rn > 1e-12f) {\n        if ((long)tid < d_in) x_hat[tid] = precise::divide(r0, rn);\n        if ((long)tid + 256L < d_in) x_hat[tid + 256L] = precise::divide(r1, rn);\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    long base_n = (long)win_col * col_width;\n    for (long j = (long)tid; j < col_width; j += 256L) {\n      device const float *we = w_enc + (base_n + j) * d_in;\n      float dot = 0.0f;\n      for (long d = 0L; d < d_in; ++d) dot = fma(we[d], x_hat[d], dot);\n      scores[j] = isfinite(dot) ? dot : -1e30f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (long k = 0L; k < k_active; ++k) {\n      float lv = -2e30f;\n      int li = -1;\n      for (long j = (long)tid; j < col_width; j += 256L) {\n        float v = scores[j];\n        if (v > lv || (v == lv && (li < 0 || (int)j < li))) { lv = v; li = (int)j; }\n      }\n      red_v[tid] = lv;\n      red_i[tid] = li;\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      for (uint s = 128u; s > 0u; s >>= 1) {\n        if (tid < s) {\n          float rv = red_v[tid + s]; int ri = red_i[tid + s];\n          if (ri >= 0 && (red_i[tid] < 0 || rv > red_v[tid] || (rv == red_v[tid] && ri < red_i[tid]))) {\n            red_v[tid] = rv; red_i[tid] = ri;\n          }\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n      }\n      if (tid == 0u) {\n        int pj = red_i[0];\n        float pv = red_v[0];\n        if (pj < 0) { pj = (int)k; pv = 0.0f; }\n        win_idx[k] = pj;\n        win_val[k] = (pv > 0.05f) ? pv : 0.05f;\n        scores[pj] = -3e30f;\n        uint nfc = counters[1L + n_cols + base_n + (long)pj];\n        win_prot[k] = precise::divide(1.0f, fma(0.02f, (float)nfc, 1.0f));\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    int ltbad = 0;\n    for (long o = (long)tid; o < d_out; o += 256L) {\n      if (!isfinite(target[b * d_out + o])) ltbad = 1;\n    }\n    red_i[tid] = ltbad;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) red_i[tid] |= red_i[tid + s];\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) {\n      g_tbad = red_i[0];\n      float n2 = 1e-6f;\n      for (long k = 0L; k < k_active; ++k) n2 = fma(win_val[k], win_val[k], n2);\n      g_norm2 = n2;\n      out_cols[b] = (float)win_col;\n      out_active_cnt[b] = (float)k_active;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float n2 = g_norm2;\n    int tbad = g_tbad;\n    for (long o = (long)tid; o < d_out; o += 256L) {\n      float y = 0.0f;\n      for (long k = 0L; k < k_active; ++k) {\n        long nid = base_n + (long)win_idx[k];\n        y = fma(w_out[nid * d_out + o], win_val[k], y);\n      }\n      out_pred[b * d_out + o] = y;\n      if (tbad == 0 && lr > 0.0f) {\n        float err_s = precise::divide(lr * (target[b * d_out + o] - y), n2);\n        for (long k = 0L; k < k_active; ++k) {\n          long woff = (base_n + (long)win_idx[k]) * d_out + o;\n          w_out[woff] = fma(err_s * win_prot[k], win_val[k], w_out[woff]);\n        }\n      }\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    if (lr > 0.0f) {\n      for (long k = 0L; k < k_active; ++k) {\n        long nid = base_n + (long)win_idx[k];\n        uint nfc = counters[1L + n_cols + nid];\n        float hlr = precise::divide(0.04f * lr, fma(0.25f, (float)nfc, 1.0f));\n        if (hlr > 0.15f) hlr = 0.15f;\n        device float *we = w_enc + nid * d_in;\n        float w0 = 0.0f, w1 = 0.0f;\n        if ((long)tid < d_in) w0 = fma(hlr, x_hat[tid] - we[tid], we[tid]);\n        if ((long)tid + 256L < d_in) w1 = fma(hlr, x_hat[tid + 256L] - we[tid + 256L], we[tid + 256L]);\n        red_v[tid] = fma(w0, w0, w1 * w1);\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        for (uint s = 128u; s > 0u; s >>= 1) {\n          if (tid < s) red_v[tid] += red_v[tid + s];\n          threadgroup_barrier(mem_flags::mem_threadgroup);\n        }\n        float wn = precise::sqrt(red_v[0]);\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        if (isfinite(wn) && wn > 1e-12f) {\n          if ((long)tid < d_in) we[tid] = precise::divide(w0, wn);\n          if ((long)tid + 256L < d_in) we[tid + 256L] = precise::divide(w1, wn);\n        }\n      }\n    }\n    for (long k = (long)tid; k < k_active; k += 256L) {\n      counters[1L + n_cols + base_n + (long)win_idx[k]] += 1u;\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n  }\n}\n"
+
+MSL_HIER_PREDICT = MSL_HDR + "kernel void thea_mtl_cont_hier_predict(device const float *x [[buffer(0)]], device const float *m_proto [[buffer(1)]], device const float *w_enc [[buffer(2)]], device const float *w_out [[buffer(3)]], device const uint *counters [[buffer(4)]], device float *out_pred [[buffer(5)]], device float *out_cols [[buffer(6)]], device float *out_active_cnt [[buffer(7)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n  long batch = p.ints[0];\n  long b = (long)tgid;\n  if (b >= batch) return;\n  ulong p_io = (ulong)p.ints[1];\n  ulong p_nc = (ulong)p.ints[2];\n  long d_in = (long)(p_io >> 32);\n  long d_out = (long)(p_io & 0xFFFFFFFFUL);\n  long n_cols = (long)(p_nc >> 32);\n  long col_width = (long)(p_nc & 0xFFFFFFFFUL);\n  long k_active = p.ints[3];\n  if (d_in <= 0L || d_in > 512L || d_out <= 0L || n_cols <= 0L || n_cols > 256L || col_width <= 0L || col_width > 512L || k_active <= 0L || k_active > col_width || k_active > 256L) return;\n  threadgroup float x_hat[512];\n  threadgroup float scores[512];\n  threadgroup float red_v[256];\n  threadgroup int red_i[256];\n  threadgroup int win_idx[256];\n  threadgroup float win_val[256];\n  threadgroup int g_col;\n  device const float *xb = x + b * d_in;\n  float lmax = 0.0f;\n  int lbad = 0;\n  for (long d = (long)tid; d < d_in; d += 256L) {\n    float v = xb[d];\n    if (!isfinite(v)) { lbad = 1; }\n    else { float av = fabs(v); if (av > lmax) lmax = av; }\n  }\n  red_v[tid] = lmax;\n  red_i[tid] = lbad;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) {\n      if (red_v[tid + s] > red_v[tid]) red_v[tid] = red_v[tid + s];\n      red_i[tid] |= red_i[tid + s];\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float x_max = red_v[0];\n  int x_bad = red_i[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float xss = 0.0f;\n  if (x_bad == 0 && x_max > 0.0f) {\n    for (long d = (long)tid; d < d_in; d += 256L) {\n      float sv = precise::divide(xb[d], x_max);\n      xss = fma(sv, sv, xss);\n    }\n  }\n  red_v[tid] = xss;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) red_v[tid] += red_v[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float x_snorm = precise::sqrt(red_v[0]);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  int x_valid = (x_bad == 0 && x_max > 0.0f && isfinite(x_snorm) && x_snorm > 0.0f && (x_max > 1e-12f || (x_max * x_snorm) > 1e-12f)) ? 1 : 0;\n  if (x_valid == 0) {\n    for (long o = (long)tid; o < d_out; o += 256L) out_pred[b * d_out + o] = 0.0f;\n    if (tid == 0u) { out_cols[b] = -1.0f; out_active_cnt[b] = 0.0f; }\n    return;\n  }\n  for (long d = (long)tid; d < d_in; d += 256L) x_hat[d] = precise::divide(precise::divide(xb[d], x_max), x_snorm);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  long n_act = (long)counters[0];\n  if (n_act > n_cols) n_act = n_cols;\n  float lbc = -2.0f;\n  int lbi = -1;\n  for (long c = (long)tid; c < n_act; c += 256L) {\n    device const float *mp = m_proto + c * d_in;\n    float dot = 0.0f;\n    for (long d = 0L; d < d_in; ++d) dot = fma(mp[d], x_hat[d], dot);\n    if (isfinite(dot)) {\n      if (dot > 1.0f) dot = 1.0f;\n      if (dot < -1.0f) dot = -1.0f;\n      if (dot > lbc || (dot == lbc && (lbi < 0 || (int)c < lbi))) { lbc = dot; lbi = (int)c; }\n    }\n  }\n  red_v[tid] = lbc;\n  red_i[tid] = lbi;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) {\n      float rv = red_v[tid + s]; int ri = red_i[tid + s];\n      if (ri >= 0 && (red_i[tid] < 0 || rv > red_v[tid] || (rv == red_v[tid] && ri < red_i[tid]))) {\n        red_v[tid] = rv; red_i[tid] = ri;\n      }\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  if (tid == 0u) {\n    int best_c = red_i[0];\n    g_col = (best_c >= 0) ? best_c : 0;\n    out_cols[b] = (float)g_col;\n    out_active_cnt[b] = (float)k_active;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  device const float *mp_p = m_proto + (long)g_col * d_in;\n  float rdot = 0.0f;\n  for (long d = (long)tid; d < d_in; d += 256L) rdot = fma(x_hat[d], mp_p[d], rdot);\n  red_v[tid] = rdot;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) red_v[tid] += red_v[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  float c_proj = red_v[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (isfinite(c_proj) && c_proj > 0.0f) {\n    if (c_proj > 1.0f) c_proj = 1.0f;\n    float sub_c = 0.80f * c_proj;\n    float r0 = 0.0f, r1 = 0.0f;\n    if ((long)tid < d_in) r0 = fma(-sub_c, mp_p[tid], x_hat[tid]);\n    if ((long)tid + 256L < d_in) r1 = fma(-sub_c, mp_p[tid + 256L], x_hat[tid + 256L]);\n    red_v[tid] = fma(r0, r0, r1 * r1);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) red_v[tid] += red_v[tid + s];\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    float rn = precise::sqrt(red_v[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (isfinite(rn) && rn > 1e-12f) {\n      if ((long)tid < d_in) x_hat[tid] = precise::divide(r0, rn);\n      if ((long)tid + 256L < d_in) x_hat[tid + 256L] = precise::divide(r1, rn);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  long base_n = (long)g_col * col_width;\n  for (long j = (long)tid; j < col_width; j += 256L) {\n    device const float *we = w_enc + (base_n + j) * d_in;\n    float dot = 0.0f;\n    for (long d = 0L; d < d_in; ++d) dot = fma(we[d], x_hat[d], dot);\n    scores[j] = isfinite(dot) ? dot : -1e30f;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (long k = 0L; k < k_active; ++k) {\n    float lv = -2e30f;\n    int li = -1;\n    for (long j = (long)tid; j < col_width; j += 256L) {\n      float v = scores[j];\n      if (v > lv || (v == lv && (li < 0 || (int)j < li))) { lv = v; li = (int)j; }\n    }\n    red_v[tid] = lv;\n    red_i[tid] = li;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) {\n        float rv = red_v[tid + s]; int ri = red_i[tid + s];\n        if (ri >= 0 && (red_i[tid] < 0 || rv > red_v[tid] || (rv == red_v[tid] && ri < red_i[tid]))) {\n          red_v[tid] = rv; red_i[tid] = ri;\n        }\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) {\n      int pj = red_i[0];\n      float pv = red_v[0];\n      if (pj < 0) { pj = (int)k; pv = 0.0f; }\n      win_idx[k] = pj;\n      win_val[k] = (pv > 0.05f) ? pv : 0.05f;\n      scores[pj] = -3e30f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  for (long o = (long)tid; o < d_out; o += 256L) {\n    float y = 0.0f;\n    for (long k = 0L; k < k_active; ++k) {\n      long nid = base_n + (long)win_idx[k];\n      y = fma(w_out[nid * d_out + o], win_val[k], y);\n    }\n    out_pred[b * d_out + o] = y;\n  }\n}\n"
+
+public
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+// Live Apple Silicon Metal heap query delegated to metal.vram_info(dev).
+vram_info(dev: metal.Device) -> Result[VramInfo, String]
+  info = metal.vram_info(dev)?
+  Ok(VramInfo(info.free_bytes, info.total_bytes, info.used_bytes))
+
+batch_begin(dev: metal.Device) -> Result[Int, String]
+  metal.begin_batch(dev)
+
+batch_end(dev: metal.Device) -> Result[Int, String]
+  metal.end_batch(dev)
+
+batch_depth(dev: metal.Device) -> Int
+  metal.batch_depth(dev)
+
+// --- 1. P4HypersphereVault (D=128 unit-sphere keys + 1-shot GPU upsert + fused top-2 margin OOD gate) ---
+
+class VaultQueryResult
+  best_idx: Int
+  best_cos: Float
+  margin: Float
+  abstained: Bool
+
+class VaultQueryBatch
+  best_idx: Array[Int]
+  best_cos: Array[Float]
+  margin: Array[Float]
+  abstained: Array[Bool]
+
+class P4HypersphereVault
+  dev: metal.Device
+  cap: Int
+  key_dim: Int
+  val_dim: Int
+  min_cos: Float
+  min_margin: Float
+  scan_limit: Int
+  keys: mt.Tensor
+  vals: mt.Tensor
+  occupied: metal.MetalU32
+  occ_counter: metal.MetalU32
+  sk_f: metal.MetalF32
+  sk_i: metal.MetalU32
+  k_upsert: metal.Kernel
+  k_query: metal.Kernel
+  k_query_sk1: metal.Kernel
+  k_query_sk2: metal.Kernel
+  k_zero_u32: metal.Kernel
+
+  capacity(self) -> Int = self.cap
+  count(self) -> Int = self.occ_counter.get_host(0)
+
+  clear(mut self) -> Result[Unit, String]
+    metal.launch_1d_1buf_1i(self.dev, self.k_zero_u32, self.cap, self.occupied.raw(), self.cap)?
+    metal.launch_1d_1buf_1i(self.dev, self.k_zero_u32, 1, self.occ_counter.raw(), 1)?
+    self.scan_limit = 0
+    OK_UNIT
+
+  upsert_fact(mut self, slot: Int, key: mt.Tensor, val: mt.Tensor) -> Result[Unit, String]
+    if slot < 0 or slot >= self.cap
+      return Err("metal_continual.P4HypersphereVault.upsert_fact slot out of bounds")
+    if key.rows() != 1 or key.cols() != self.key_dim or val.rows() != 1 or val.cols() != self.val_dim
+      return Err("metal_continual.P4HypersphereVault.upsert_fact shape mismatch")
+    metal.launch_groups_6buf_4i(self.dev, self.k_upsert, 1, 1, 1, 256, 1, 1, key.gpu_buf().raw(), val.gpu_buf().raw(), self.keys.gpu_buf().raw(), self.vals.gpu_buf().raw(), self.occupied.raw(), self.occ_counter.raw(), slot, 1, self.key_dim, self.val_dim, 0)?
+    if slot + 1 > self.scan_limit
+      self.scan_limit = slot + 1
+    OK_UNIT
+
+  upsert_batch(mut self, start_slot: Int, keys_in: mt.Tensor, vals_in: mt.Tensor) -> Result[Unit, String]
+    cnt = keys_in.rows()
+    if cnt <= 0 or start_slot < 0 or start_slot > self.cap or cnt > self.cap - start_slot
+      return Err("metal_continual.P4HypersphereVault.upsert_batch slot range invalid")
+    if keys_in.cols() != self.key_dim or vals_in.rows() != cnt or vals_in.cols() != self.val_dim
+      return Err("metal_continual.P4HypersphereVault.upsert_batch shape mismatch")
+    metal.launch_groups_6buf_4i(self.dev, self.k_upsert, cnt, 1, 1, 256, 1, 1, keys_in.gpu_buf().raw(), vals_in.gpu_buf().raw(), self.keys.gpu_buf().raw(), self.vals.gpu_buf().raw(), self.occupied.raw(), self.occ_counter.raw(), start_slot, cnt, self.key_dim, self.val_dim, 0)?
+    end_slot = start_slot + cnt
+    if end_slot > self.scan_limit
+      self.scan_limit = end_slot
+    OK_UNIT
+
+  query_vault_1stage_into(self, queries: mt.Tensor, out_vals: mt.Tensor, out_best_idx: mt.Tensor, out_best_cos: mt.Tensor, out_margin: mt.Tensor, out_abstained: mt.Tensor) -> Result[Unit, String]
+    b = queries.rows()
+    if b <= 0 or queries.cols() != self.key_dim or out_vals.rows() != b or out_vals.cols() != self.val_dim
+      return Err("metal_continual.P4HypersphereVault.query_vault_into shape mismatch")
+    if out_best_idx.numel() != b or out_best_cos.numel() != b or out_margin.numel() != b or out_abstained.numel() != b
+      return Err("metal_continual.P4HypersphereVault.query_vault_into output metadata shape mismatch")
+    metal.launch_groups_9buf_4i_2f(self.dev, self.k_query, b, 1, 1, 256, 1, 1, queries.gpu_buf().raw(), self.keys.gpu_buf().raw(), self.vals.gpu_buf().raw(), self.occupied.raw(), out_vals.gpu_buf().raw(), out_best_idx.gpu_buf().raw(), out_best_cos.gpu_buf().raw(), out_margin.gpu_buf().raw(), out_abstained.gpu_buf().raw(), b, self.scan_limit, self.key_dim, self.val_dim, self.min_cos, self.min_margin, 0)
+
+  query_vault_into(self, queries: mt.Tensor, out_vals: mt.Tensor, out_best_idx: mt.Tensor, out_best_cos: mt.Tensor, out_margin: mt.Tensor, out_abstained: mt.Tensor) -> Result[Unit, String]
+    b = queries.rows()
+    if b <= 0 or queries.cols() != self.key_dim or out_vals.rows() != b or out_vals.cols() != self.val_dim
+      return Err("metal_continual.P4HypersphereVault.query_vault_into shape mismatch")
+    if out_best_idx.numel() != b or out_best_cos.numel() != b or out_margin.numel() != b or out_abstained.numel() != b
+      return Err("metal_continual.P4HypersphereVault.query_vault_into output metadata shape mismatch")
+    if b <= SPLITK_MAX_B and self.scan_limit >= SPLITK_MIN_SCAN
+      max_useful = self.scan_limit / 256
+      target = SPLITK_MAX_SPLITS / b
+      n_splits = if target < max_useful then target else max_useful
+      if n_splits >= 2
+        mut batch_closed = false
+        metal.begin_batch_unit(self.dev)?
+        defer end_batch_if(not batch_closed, self.dev)
+        match metal.launch_groups_5buf_4i(self.dev, self.k_query_sk1, n_splits, b, 1, 256, 1, 1, queries.gpu_buf().raw(), self.keys.gpu_buf().raw(), self.occupied.raw(), self.sk_f.raw(), self.sk_i.raw(), b, self.scan_limit, self.key_dim, n_splits, 0)
+          Ok(_)
+            unit
+          Err(e)
+            return Err(e)
+        match metal.launch_groups_8buf_4i_2f(self.dev, self.k_query_sk2, b, 1, 1, 256, 1, 1, self.sk_f.raw(), self.sk_i.raw(), self.vals.gpu_buf().raw(), out_vals.gpu_buf().raw(), out_best_idx.gpu_buf().raw(), out_best_cos.gpu_buf().raw(), out_margin.gpu_buf().raw(), out_abstained.gpu_buf().raw(), b, n_splits, self.val_dim, 0, self.min_cos, self.min_margin, 0)
+          Ok(_)
+            unit
+          Err(e)
+            return Err(e)
+        batch_closed = true
+        return metal.end_batch_unit(self.dev)
+    metal.launch_groups_9buf_4i_2f(self.dev, self.k_query, b, 1, 1, 256, 1, 1, queries.gpu_buf().raw(), self.keys.gpu_buf().raw(), self.vals.gpu_buf().raw(), self.occupied.raw(), out_vals.gpu_buf().raw(), out_best_idx.gpu_buf().raw(), out_best_cos.gpu_buf().raw(), out_margin.gpu_buf().raw(), out_abstained.gpu_buf().raw(), b, self.scan_limit, self.key_dim, self.val_dim, self.min_cos, self.min_margin, 0)
+
+  query_vault(self, queries: mt.Tensor, out_vals: mt.Tensor) -> Result[VaultQueryBatch, String]
+    b = queries.rows()
+    if b <= 0 or queries.cols() != self.key_dim or out_vals.rows() != b or out_vals.cols() != self.val_dim
+      return Err("metal_continual.P4HypersphereVault.query_vault shape mismatch")
+    b_idx = mt.zeros(self.dev, b, 1)?
+    defer b_idx.free()
+    b_cos = match mt.zeros(self.dev, b, 1)
+      Ok(t)
+        t
+      Err(e)
+        return Err(e)
+    defer b_cos.free()
+    b_marg = match mt.zeros(self.dev, b, 1)
+      Ok(t)
+        t
+      Err(e)
+        return Err(e)
+    defer b_marg.free()
+    b_abst = match mt.zeros(self.dev, b, 1)
+      Ok(t)
+        t
+      Err(e)
+        return Err(e)
+    defer b_abst.free()
+    match self.query_vault_into(queries, out_vals, b_idx, b_cos, b_marg, b_abst)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    idx_f = match b_idx.to_array()
+      Ok(a)
+        a
+      Err(e)
+        return Err(e)
+    cos_a = match b_cos.to_array()
+      Ok(a)
+        a
+      Err(e)
+        return Err(e)
+    marg_a = match b_marg.to_array()
+      Ok(a)
+        a
+      Err(e)
+        return Err(e)
+    abst_f = match b_abst.to_array()
+      Ok(a)
+        a
+      Err(e)
+        return Err(e)
+    mut idxs = array_filled(b, -1)
+    mut absts = array_filled(b, true)
+    mut i = 0
+    while i < b
+      array_write(idxs, i, round_to_int(idx_f[i]))
+      array_write(absts, i, abst_f[i] > 0.5)
+      i = i + 1
+    Ok(VaultQueryBatch(idxs, cos_a, marg_a, absts))
+
+  query_one(self, query: mt.Tensor, out_val: mt.Tensor) -> Result[VaultQueryResult, String]
+    if query.rows() != 1 or query.cols() != self.key_dim or out_val.rows() != 1 or out_val.cols() != self.val_dim
+      return Err("metal_continual.P4HypersphereVault.query_one shape mismatch")
+    res = self.query_vault(query, out_val)?
+    Ok(VaultQueryResult(res.best_idx[0], res.best_cos[0], res.margin[0], res.abstained[0]))
+
+  free(self) -> Unit
+    self.keys.free()
+    self.vals.free()
+    self.occupied.free()
+    self.occ_counter.free()
+    self.sk_f.free()
+    self.sk_i.free()
+    self.k_upsert.free()
+    self.k_query.free()
+    self.k_query_sk1.free()
+    self.k_query_sk2.free()
+    self.k_zero_u32.free()
+
+p4_hypersphere_vault(dev: metal.Device, capacity: Int, key_dim: Int = 128, val_dim: Int = 64, min_cos: Float = 0.55, min_margin: Float = 0.08) -> Result[P4HypersphereVault, String]
+  if capacity <= 0 or capacity > 16777216 or key_dim <= 0 or val_dim <= 0
+    return Err("metal_continual.p4_hypersphere_vault requires 1 <= capacity <= 16777216 and positive key_dim/val_dim")
+  _ = checked_mul_elems(capacity, key_dim, "metal_continual.p4_hypersphere_vault")?
+  _ = checked_mul_elems(capacity, val_dim, "metal_continual.p4_hypersphere_vault")?
+  if not (min_cos >= -1.0 and min_cos <= 1.0) or not (min_margin >= 0.0)
+    return Err("metal_continual.p4_hypersphere_vault requires finite min_cos in [-1, 1] and min_margin >= 0")
+  mut keep = false
+  k_up = metal.compile_kernel(dev, "thea_mtl_cont_vault_upsert", MSL_VAULT_UPSERT)?
+  defer free_kernel_if(not keep, k_up)
+  k_q = match metal.compile_kernel(dev, "thea_mtl_cont_vault_query", MSL_VAULT_QUERY)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_q)
+  k_sk1 = match metal.compile_kernel(dev, "thea_mtl_cont_vault_query_sk1", MSL_VAULT_QUERY_SK1)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_sk1)
+  k_sk2 = match metal.compile_kernel(dev, "thea_mtl_cont_vault_query_sk2", MSL_VAULT_QUERY_SK2)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_sk2)
+  k_z = match metal.compile_kernel(dev, "thea_mtl_cont_zero_u32", MSL_ZERO_U32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_z)
+  keys = match mt.zeros(dev, capacity, key_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, keys)
+  vals = match mt.zeros(dev, capacity, val_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, vals)
+  occ = match metal.u32_zeros(dev, capacity)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, occ)
+  occ_cnt = match metal.u32_zeros(dev, 1)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, occ_cnt)
+  sk_f = match metal.f32_zeros(dev, SPLITK_MAX_B * SPLITK_MAX_SPLITS * 2)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, sk_f)
+  sk_i = match metal.u32_zeros(dev, SPLITK_MAX_B * SPLITK_MAX_SPLITS * 4)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sk_i)
+  keep = true
+  Ok(P4HypersphereVault(dev, capacity, key_dim, val_dim, min_cos, min_margin, 0, keys, vals, occ, occ_cnt, sk_f, sk_i, k_up, k_q, k_sk1, k_sk2, k_z))
+
+// --- 2. DeltaNetLayer (Online Fast-Weight Delta-Rule Linear Attention Step; batched Metal CB for sequences!) ---
+
+class DeltaNetLayer
+  dev: metal.Device
+  bh: Int
+  key_dim: Int
+  val_dim: Int
+  state: mt.Tensor
+  k_step: metal.Kernel
+  k_seq: metal.Kernel
+  k_zero: metal.Kernel
+
+  reset_state(self) -> Result[Unit, String]
+    n = self.state.numel()
+    metal.launch_1d_1buf_1i(self.dev, self.k_zero, n, self.state.gpu_buf().raw(), n)
+
+  step_into(self, k: mt.Tensor, v: mt.Tensor, q: mt.Tensor, y_out: mt.Tensor, decay: Float, beta: Float) -> Result[Unit, String]
+    if k.rows() != self.bh or k.cols() != self.key_dim or v.rows() != self.bh or v.cols() != self.val_dim or q.rows() != self.bh or q.cols() != self.key_dim or y_out.rows() != self.bh or y_out.cols() != self.val_dim
+      return Err("metal_continual.DeltaNetLayer.step_into shape mismatch")
+    if not (decay >= 0.0 and decay <= 1.0) or not (beta >= 0.0)
+      return Err("metal_continual.DeltaNetLayer.step_into requires finite decay in [0, 1] and beta >= 0")
+    metal.launch_groups_5buf_4i_2f(self.dev, self.k_step, self.val_dim, self.bh, 1, 128, 1, 1, self.state.gpu_buf().raw(), k.gpu_buf().raw(), v.gpu_buf().raw(), q.gpu_buf().raw(), y_out.gpu_buf().raw(), self.bh, self.key_dim, self.val_dim, 0, decay, beta, 0)
+
+  // Encodes all `seq_len` DeltaNet recurrent steps into ONE single Metal command buffer!
+  forward_seq_into(self, k_seq: mt.Tensor, v_seq: mt.Tensor, q_seq: mt.Tensor, y_seq: mt.Tensor, seq_len: Int, decay: Float, beta: Float) -> Result[Unit, String]
+    if seq_len <= 0
+      return Err("metal_continual.DeltaNetLayer.forward_seq_into requires positive seq_len")
+    rows = checked_mul_elems(seq_len, self.bh, "metal_continual.DeltaNetLayer.forward_seq_into")?
+    if k_seq.rows() != rows or k_seq.cols() != self.key_dim or v_seq.rows() != rows or v_seq.cols() != self.val_dim or q_seq.rows() != rows or q_seq.cols() != self.key_dim or y_seq.rows() != rows or y_seq.cols() != self.val_dim
+      return Err("metal_continual.DeltaNetLayer.forward_seq_into shape mismatch")
+    if not (decay >= 0.0 and decay <= 1.0) or not (beta >= 0.0)
+      return Err("metal_continual.DeltaNetLayer.forward_seq_into requires finite decay in [0, 1] and beta >= 0")
+    if self.key_dim <= 256
+      return metal.launch_groups_5buf_4i_2f(self.dev, self.k_seq, self.val_dim, self.bh, 1, 128, 1, 1, self.state.gpu_buf().raw(), k_seq.gpu_buf().raw(), v_seq.gpu_buf().raw(), q_seq.gpu_buf().raw(), y_seq.gpu_buf().raw(), self.bh, self.key_dim, self.val_dim, seq_len, decay, beta, 0)
+    mut batch_closed = false
+    metal.begin_batch_unit(self.dev)?
+    defer end_batch_if(not batch_closed, self.dev)
+    mut t = 0
+    while t < seq_len
+      match metal.launch_groups_5buf_4i_2f(self.dev, self.k_step, self.val_dim, self.bh, 1, 128, 1, 1, self.state.gpu_buf().raw(), k_seq.gpu_buf().raw(), v_seq.gpu_buf().raw(), q_seq.gpu_buf().raw(), y_seq.gpu_buf().raw(), self.bh, self.key_dim, self.val_dim, t, decay, beta, 0)
+        Ok(_)
+          unit
+        Err(e)
+          return Err(e)
+      t = t + 1
+    batch_closed = true
+    metal.end_batch_unit(self.dev)
+
+  free(self) -> Unit
+    self.state.free()
+    self.k_step.free()
+    self.k_seq.free()
+    self.k_zero.free()
+
+deltanet_layer(dev: metal.Device, bh: Int, key_dim: Int, val_dim: Int) -> Result[DeltaNetLayer, String]
+  if bh <= 0 or key_dim <= 0 or val_dim <= 0
+    return Err("metal_continual.deltanet_layer requires positive bh, key_dim, and val_dim")
+  st_rows = checked_mul_elems(bh, val_dim, "metal_continual.deltanet_layer")?
+  _ = checked_mul_elems(st_rows, key_dim, "metal_continual.deltanet_layer")?
+  mut keep = false
+  ks = metal.compile_kernel(dev, "thea_mtl_cont_deltanet_step", MSL_DELTANET_STEP)?
+  defer free_kernel_if(not keep, ks)
+  kseq = match metal.compile_kernel(dev, "thea_mtl_cont_deltanet_seq", MSL_DELTANET_SEQ)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kseq)
+  kz = match metal.compile_kernel(dev, "thea_mtl_cont_zero_f32", MSL_ZERO_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kz)
+  st = match mt.zeros(dev, st_rows, key_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, st)
+  keep = true
+  Ok(DeltaNetLayer(dev, bh, key_dim, val_dim, st, ks, kseq, kz))
+
+// --- 3. NormReset Plasticity Preservation (Gauntlet AL shrink-and-renormalize, zero NaN/Inf!) ---
+
+norm_reset_step_into(dev: metal.Device, weight: mt.Tensor, anchor: mt.Tensor, shrink_alpha: Float, target_norm: Float = 1.0) -> Result[Unit, String]
+  rows = weight.rows()
+  cols = weight.cols()
+  if rows <= 0 or cols <= 0 or anchor.rows() != rows or anchor.cols() != cols
+    return Err("metal_continual.norm_reset_step_into shape mismatch")
+  if not is_valid_norm_reset_params(shrink_alpha, target_norm)
+    return Err("metal_continual.norm_reset_step_into requires finite shrink_alpha in [0, 1] and positive F32-finite target_norm")
+  metal.launch_groups_msl_2buf_2i_2f(dev, "thea_mtl_cont_norm_reset", MSL_NORM_RESET, rows, 1, 1, 256, 1, 1, weight.gpu_buf().raw(), anchor.gpu_buf().raw(), rows, cols, shrink_alpha, target_norm, 0)
+
+class NormReset
+  dev: metal.Device
+  shrink_alpha: Float
+  target_norm: Float
+  k_nr: metal.Kernel
+
+  apply_into(self, weight: mt.Tensor, anchor: mt.Tensor) -> Result[Unit, String]
+    rows = weight.rows()
+    cols = weight.cols()
+    if rows <= 0 or cols <= 0 or anchor.rows() != rows or anchor.cols() != cols
+      return Err("metal_continual.NormReset.apply_into shape mismatch")
+    metal.launch_groups_2buf_2i_2f(self.dev, self.k_nr, rows, 1, 1, 256, 1, 1, weight.gpu_buf().raw(), anchor.gpu_buf().raw(), rows, cols, self.shrink_alpha, self.target_norm, 0)
+
+  // Encodes all multi-layer NormReset kernels into ONE single Metal command buffer!
+  apply_batch(self, weights: List[mt.Tensor], anchors: List[mt.Tensor]) -> Result[Unit, String]
+    n = len(weights)
+    if n == 0 or n != len(anchors)
+      return Err("metal_continual.NormReset.apply_batch requires non-empty equal-length lists")
+    mut idx = 0
+    while idx < n
+      w = weights[idx]
+      a = anchors[idx]
+      if w.rows() <= 0 or w.cols() <= 0 or a.rows() != w.rows() or a.cols() != w.cols()
+        return Err("metal_continual.NormReset.apply_batch shape mismatch at index " + number_text(idx))
+      idx = idx + 1
+    mut batch_closed = false
+    metal.begin_batch_unit(self.dev)?
+    defer end_batch_if(not batch_closed, self.dev)
+    mut i = 0
+    while i < n
+      match self.apply_into(weights[i], anchors[i])
+        Ok(_)
+          unit
+        Err(e)
+          return Err(e)
+      i = i + 1
+    batch_closed = true
+    metal.end_batch_unit(self.dev)
+
+  free(self) -> Unit
+    self.k_nr.free()
+
+norm_reset(dev: metal.Device, shrink_alpha: Float, target_norm: Float = 1.0) -> Result[NormReset, String]
+  if not is_valid_norm_reset_params(shrink_alpha, target_norm)
+    return Err("metal_continual.norm_reset requires finite shrink_alpha in [0, 1] and positive F32-finite target_norm")
+  kn = metal.compile_kernel(dev, "thea_mtl_cont_norm_reset", MSL_NORM_RESET)?
+  Ok(NormReset(dev, shrink_alpha, target_norm, kn))
+
+// --- 4. HierArtSparseCortex (Level-1 ART Macro-Column Router + Level-2 Local ~1% k-WTA + Sparse Hebbian/Delta Update) ---
+
+class HierArtSparseCortex
+  dev: metal.Device
+  d_in: Int
+  d_out: Int
+  n_cols: Int
+  col_width: Int
+  k_active: Int
+  vigilance: Float
+  lr: Float
+  seed_u32: Int
+  pack_io: Int
+  pack_nc: Int
+  m_proto: mt.Tensor
+  w_enc: mt.Tensor
+  w_out: mt.Tensor
+  counters: metal.MetalU32
+  k_init: metal.Kernel
+  k_step: metal.Kernel
+  k_predict: metal.Kernel
+  k_zero_f32: metal.Kernel
+  k_zero_u32: metal.Kernel
+
+  input_dim(self) -> Int = self.d_in
+  output_dim(self) -> Int = self.d_out
+  num_columns(self) -> Int = self.n_cols
+  column_width(self) -> Int = self.col_width
+  active_k(self) -> Int = self.k_active
+  total_neurons(self) -> Int = self.n_cols * self.col_width
+  active_columns(self) -> Int = self.counters.get_host(0)
+
+  reset(self) -> Result[Unit, String]
+    n_total = self.n_cols * self.col_width
+    pack_init = self.d_in * 4294967296 + self.seed_u32
+    mut batch_closed = false
+    metal.begin_batch_unit(self.dev)?
+    defer end_batch_if(not batch_closed, self.dev)
+    match metal.launch_1d_1buf_1i(self.dev, self.k_zero_f32, self.m_proto.numel(), self.m_proto.gpu_buf().raw(), self.m_proto.numel())
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    match metal.launch_1d_1buf_1i(self.dev, self.k_zero_f32, self.w_out.numel(), self.w_out.gpu_buf().raw(), self.w_out.numel())
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    match metal.launch_1d_1buf_1i(self.dev, self.k_zero_u32, self.counters.length(), self.counters.raw(), self.counters.length())
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    match metal.launch_groups_2buf_2i_2f(self.dev, self.k_init, n_total, 1, 1, 256, 1, 1, self.w_enc.gpu_buf().raw(), self.m_proto.gpu_buf().raw(), n_total, pack_init, 0.0, 0.0, 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    batch_closed = true
+    metal.end_batch_unit(self.dev)
+
+  step_batch(self, x: mt.Tensor, target: mt.Tensor, out_pred: mt.Tensor, out_cols: mt.Tensor, out_active_cnt: mt.Tensor) -> Result[Unit, String]
+    b = x.rows()
+    if b <= 0 or x.cols() != self.d_in or target.rows() != b or target.cols() != self.d_out
+      return Err("metal_continual.HierArtSparseCortex.step_batch shape mismatch")
+    if out_pred.rows() != b or out_pred.cols() != self.d_out or out_cols.numel() != b or out_active_cnt.numel() != b
+      return Err("metal_continual.HierArtSparseCortex.step_batch output shape mismatch")
+    metal.launch_groups_9buf_4i_2f(self.dev, self.k_step, 1, 1, 1, 256, 1, 1, x.gpu_buf().raw(), target.gpu_buf().raw(), self.m_proto.gpu_buf().raw(), self.w_enc.gpu_buf().raw(), self.w_out.gpu_buf().raw(), self.counters.raw(), out_pred.gpu_buf().raw(), out_cols.gpu_buf().raw(), out_active_cnt.gpu_buf().raw(), b, self.pack_io, self.pack_nc, self.k_active, self.vigilance, self.lr, 0)
+
+  predict_batch(self, x: mt.Tensor, out_pred: mt.Tensor, out_cols: mt.Tensor, out_active_cnt: mt.Tensor) -> Result[Unit, String]
+    b = x.rows()
+    if b <= 0 or x.cols() != self.d_in or out_pred.rows() != b or out_pred.cols() != self.d_out or out_cols.numel() != b or out_active_cnt.numel() != b
+      return Err("metal_continual.HierArtSparseCortex.predict_batch shape mismatch")
+    metal.launch_groups_8buf_4i_2f(self.dev, self.k_predict, b, 1, 1, 256, 1, 1, x.gpu_buf().raw(), self.m_proto.gpu_buf().raw(), self.w_enc.gpu_buf().raw(), self.w_out.gpu_buf().raw(), self.counters.raw(), out_pred.gpu_buf().raw(), out_cols.gpu_buf().raw(), out_active_cnt.gpu_buf().raw(), b, self.pack_io, self.pack_nc, self.k_active, self.vigilance, 0.0, 0)
+
+  free(self) -> Unit
+    self.m_proto.free()
+    self.w_enc.free()
+    self.w_out.free()
+    self.counters.free()
+    self.k_init.free()
+    self.k_step.free()
+    self.k_predict.free()
+    self.k_zero_f32.free()
+    self.k_zero_u32.free()
+
+hier_art_cortex(dev: metal.Device, d_in: Int, n_cols: Int, col_width: Int, k_active: Int, vigilance: Float = 0.65, lr: Float = 0.25, d_out: Int = 0, seed: Int = 42) -> Result[HierArtSparseCortex, String]
+  if d_in <= 0 or d_in > 512
+    return Err("metal_continual.hier_art_cortex requires 1 <= d_in <= 512")
+  if d_out < 0 or d_out > 65535
+    return Err("metal_continual.hier_art_cortex requires 0 <= d_out <= 65535")
+  out_dim = if d_out == 0 then d_in else d_out
+  if n_cols <= 0 or n_cols > 256
+    return Err("metal_continual.hier_art_cortex requires 1 <= n_cols <= 256")
+  if col_width <= 0 or col_width > 512
+    return Err("metal_continual.hier_art_cortex requires 1 <= col_width <= 512")
+  if k_active <= 0 or k_active > col_width or k_active > 256
+    return Err("metal_continual.hier_art_cortex requires 1 <= k_active <= min(col_width, 256)")
+  if not (vigilance > -1.0 and vigilance <= 1.0)
+    return Err("metal_continual.hier_art_cortex requires finite vigilance in (-1, 1]")
+  if not (lr >= 0.0 and lr <= F32_MAX_FINITE)
+    return Err("metal_continual.hier_art_cortex requires finite F32 lr >= 0")
+  n_total = checked_mul_elems(n_cols, col_width, "metal_continual.hier_art_cortex")?
+  _ = checked_mul_elems(n_total, d_in, "metal_continual.hier_art_cortex")?
+  _ = checked_mul_elems(n_total, out_dim, "metal_continual.hier_art_cortex")?
+  _ = checked_mul_elems(n_cols, d_in, "metal_continual.hier_art_cortex")?
+  seed_u32 = ((seed % 2147483647) + 2147483647) % 2147483647
+  pack_io = d_in * 4294967296 + out_dim
+  pack_nc = n_cols * 4294967296 + col_width
+  pack_init = d_in * 4294967296 + seed_u32
+  mut keep = false
+  k_init = metal.compile_kernel(dev, "thea_mtl_cont_hier_init_wenc", MSL_HIER_INIT_WENC)?
+  defer free_kernel_if(not keep, k_init)
+  k_step = match metal.compile_kernel(dev, "thea_mtl_cont_hier_step", MSL_HIER_STEP)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_step)
+  k_pred = match metal.compile_kernel(dev, "thea_mtl_cont_hier_predict", MSL_HIER_PREDICT)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_pred)
+  k_zf = match metal.compile_kernel(dev, "thea_mtl_cont_zero_f32", MSL_ZERO_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_zf)
+  k_zu = match metal.compile_kernel(dev, "thea_mtl_cont_zero_u32", MSL_ZERO_U32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_zu)
+  m_proto = match mt.zeros(dev, n_cols, d_in)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, m_proto)
+  w_enc = match mt.zeros(dev, n_total, d_in)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, w_enc)
+  w_out = match mt.zeros(dev, n_total, out_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, w_out)
+  counters = match metal.u32_zeros(dev, 1 + n_cols + n_total)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, counters)
+  match metal.launch_groups_2buf_2i_2f(dev, k_init, n_total, 1, 1, 256, 1, 1, w_enc.gpu_buf().raw(), m_proto.gpu_buf().raw(), n_total, pack_init, 0.0, 0.0, 0)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  keep = true
+  Ok(HierArtSparseCortex(dev, d_in, out_dim, n_cols, col_width, k_active, vigilance, lr, seed_u32, pack_io, pack_nc, m_proto, w_enc, w_out, counters, k_init, k_step, k_pred, k_zf, k_zu))
+
+// --- 5. ComplexLruDendritic (Complex Diagonal LRU + Exact O(1) Local Eligibility Traces) ---
+
+MSL_LRU_STEP = MSL_HDR + "kernel void thea_mtl_cont_lru_step(\n  device const float *x [[buffer(0)]],\n  device const float *params [[buffer(1)]],\n  device float *state [[buffer(2)]],\n  device float *y_out [[buffer(3)]],\n  device const float *dummy [[buffer(4)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]]) {\n  (void)dummy;\n  long B = p.ints[0]; long N = p.ints[1]; long D_in = p.ints[2]; long pack = p.ints[3];\n  long D_out = pack & 65535L;\n  long upd_traces = (pack >> 16) & 1L;\n  long b = (long)tgid;\n  if (b >= B) return;\n  threadgroup float sx[256];\n  threadgroup float s_zr[256];\n  threadgroup float s_zi[256];\n  for (long d = (long)tid; d < D_in && d < 256L; d += 256L) sx[d] = x[b * D_in + d];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  long off_Br = 0L;\n  long off_Bi = N * D_in;\n  long off_nu = 2L * N * D_in;\n  long off_th = off_nu + N;\n  long off_Wr = off_th + N;\n  long off_Wi = off_Wr + D_out * N;\n  long off_bo = off_Wi + D_out * N;\n  long BN = B * N;\n  long off_zr = 0L;\n  long off_zi = BN;\n  long off_enur = 2L * BN;\n  long off_enui = 3L * BN;\n  long off_ethr = 4L * BN;\n  long off_ethi = 5L * BN;\n  long off_Er = 6L * BN;\n  long off_Ei = off_Er + BN * D_in;\n  for (long i = (long)tid; i < N; i += 256L) {\n    float nui = params[off_nu + i];\n    if (nui < -12.0f) nui = -12.0f;\n    if (nui > 4.0f) nui = 4.0f;\n    float kappa = -exp(nui);\n    float r = exp(kappa);\n    float one_m_r2 = 1.0f - r * r;\n    float gamma = sqrt(one_m_r2 > 1e-8f ? one_m_r2 : 1e-8f);\n    float dgamma_dnu = (one_m_r2 > 1e-8f) ? (-r * r * kappa / gamma) : 0.0f;\n    float th = params[off_th + i];\n    float cos_th = cos(th);\n    float sin_th = sin(th);\n    float lam_r = r * cos_th;\n    float lam_i = r * sin_th;\n    float ur = 0.0f;\n    float ui = 0.0f;\n    device const float *Bri = params + off_Br + i * D_in;\n    device const float *Bii = params + off_Bi + i * D_in;\n    for (long d = 0L; d < D_in; ++d) {\n      float xv = (d < 256L) ? sx[d] : x[b * D_in + d];\n      ur = fma(Bri[d], xv, ur);\n      ui = fma(Bii[d], xv, ui);\n    }\n    long bi = b * N + i;\n    float zpr = state[off_zr + bi];\n    float zpi = state[off_zi + bi];\n    float rot_r = lam_r * zpr - lam_i * zpi;\n    float rot_i = lam_i * zpr + lam_r * zpi;\n    float znr = rot_r + gamma * ur;\n    float zni = rot_i + gamma * ui;\n    state[off_zr + bi] = znr;\n    state[off_zi + bi] = zni;\n    if (i < 256L) { s_zr[i] = znr; s_zi[i] = zni; }\n    if (upd_traces != 0L) {\n      float enr = state[off_enur + bi];\n      float eni = state[off_enui + bi];\n      state[off_enur + bi] = (lam_r * enr - lam_i * eni) + kappa * rot_r + dgamma_dnu * ur;\n      state[off_enui + bi] = (lam_i * enr + lam_r * eni) + kappa * rot_i + dgamma_dnu * ui;\n      float etr = state[off_ethr + bi];\n      float eti = state[off_ethi + bi];\n      state[off_ethr + bi] = (lam_r * etr - lam_i * eti) - rot_i;\n      state[off_ethi + bi] = (lam_i * etr + lam_r * eti) + rot_r;\n      device float *Erp = state + off_Er + bi * D_in;\n      device float *Eip = state + off_Ei + bi * D_in;\n      for (long d = 0L; d < D_in; ++d) {\n        float xv = (d < 256L) ? sx[d] : x[b * D_in + d];\n        float er = Erp[d];\n        float ei = Eip[d];\n        Erp[d] = (lam_r * er - lam_i * ei) + gamma * xv;\n        Eip[d] = (lam_i * er + lam_r * ei);\n      }\n    }\n  }\n  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n  for (long o = (long)tid; o < D_out; o += 256L) {\n    float acc = params[off_bo + o];\n    device const float *Wro = params + off_Wr + o * N;\n    device const float *Wio = params + off_Wi + o * N;\n    for (long i = 0L; i < N; ++i) {\n      float zr = (i < 256L) ? s_zr[i] : state[off_zr + b * N + i];\n      float zi = (i < 256L) ? s_zi[i] : state[off_zi + b * N + i];\n      acc = fma(Wro[i], zr, acc);\n      acc = fma(Wio[i], zi, acc);\n    }\n    y_out[b * D_out + o] = acc;\n  }\n}\n"
+MSL_LRU_LEARN = MSL_HDR + "kernel void thea_mtl_cont_lru_learn(\n  device const float *target [[buffer(0)]],\n  device float *params [[buffer(1)]],\n  device const float *state [[buffer(2)]],\n  device const float *y_pred [[buffer(3)]],\n  device const float *dummy [[buffer(4)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]]) {\n  (void)dummy; (void)tgid;\n  long B = p.ints[0]; long N = p.ints[1]; long D_in = p.ints[2]; long pack = p.ints[3];\n  long D_out = pack & 65535L;\n  long upd_osc = (pack >> 16) & 1L;\n  float lr = p.floats[0];\n  float gclip = p.floats[1];\n  float inv_b = (B > 0L) ? (1.0f / (float)B) : 0.0f;\n  long off_Br = 0L;\n  long off_Bi = N * D_in;\n  long off_nu = 2L * N * D_in;\n  long off_th = off_nu + N;\n  long off_Wr = off_th + N;\n  long off_Wi = off_Wr + D_out * N;\n  long off_bo = off_Wi + D_out * N;\n  long BN = B * N;\n  long off_zr = 0L;\n  long off_zi = BN;\n  long off_enur = 2L * BN;\n  long off_enui = 3L * BN;\n  long off_ethr = 4L * BN;\n  long off_ethi = 5L * BN;\n  long off_Er = 6L * BN;\n  long off_Ei = off_Er + BN * D_in;\n  // Snapshot readout weights used for g_z BEFORE updating W_out\n  for (long i = (long)tid; i < N; i += 256L) {\n    float gnu = 0.0f;\n    float gth = 0.0f;\n    if (upd_osc != 0L) {\n      for (long b = 0L; b < B; ++b) {\n        float gzr = 0.0f;\n        float gzi = 0.0f;\n        for (long o = 0L; o < D_out; ++o) {\n          float eo = y_pred[b * D_out + o] - target[b * D_out + o];\n          gzr = fma(eo, params[off_Wr + o * N + i], gzr);\n          gzi = fma(eo, params[off_Wi + o * N + i], gzi);\n        }\n        long bi = b * N + i;\n        gnu = fma(gzr, state[off_enur + bi], fma(gzi, state[off_enui + bi], gnu));\n        gth = fma(gzr, state[off_ethr + bi], fma(gzi, state[off_ethi + bi], gth));\n      }\n      gnu *= inv_b; gth *= inv_b;\n      if (gnu > gclip) gnu = gclip;\n      if (gnu < -gclip) gnu = -gclip;\n      if (gth > gclip) gth = gclip;\n      if (gth < -gclip) gth = -gclip;\n      for (long d = 0L; d < D_in; ++d) {\n        float gbr = 0.0f;\n        float gbi = 0.0f;\n        for (long b = 0L; b < B; ++b) {\n          float gzr = 0.0f;\n          float gzi = 0.0f;\n          for (long o = 0L; o < D_out; ++o) {\n            float eo = y_pred[b * D_out + o] - target[b * D_out + o];\n            gzr = fma(eo, params[off_Wr + o * N + i], gzr);\n            gzi = fma(eo, params[off_Wi + o * N + i], gzi);\n          }\n          long idx = (b * N + i) * D_in + d;\n          float er = state[off_Er + idx];\n          float ei = state[off_Ei + idx];\n          gbr = fma(gzr, er, fma(gzi, ei, gbr));\n          gbi = fma(-gzr, ei, fma(gzi, er, gbi));\n        }\n        gbr *= inv_b; gbi *= inv_b;\n        if (gbr > gclip) gbr = gclip;\n        if (gbr < -gclip) gbr = -gclip;\n        if (gbi > gclip) gbi = gclip;\n        if (gbi < -gclip) gbi = -gclip;\n        if (isfinite(gbr)) params[off_Br + i * D_in + d] -= lr * gbr;\n        if (isfinite(gbi)) params[off_Bi + i * D_in + d] -= lr * gbi;\n      }\n      float nv = params[off_nu + i] - (isfinite(gnu) ? lr * gnu : 0.0f);\n      if (nv < -12.0f) nv = -12.0f;\n      if (nv > 4.0f) nv = 4.0f;\n      params[off_nu + i] = nv;\n      if (isfinite(gth)) params[off_th + i] -= lr * gth;\n    }\n  }\n  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n  for (long i = (long)tid; i < N; i += 256L) {\n    for (long o = 0L; o < D_out; ++o) {\n      float gwr = 0.0f;\n      float gwi = 0.0f;\n      for (long b = 0L; b < B; ++b) {\n        float eo = y_pred[b * D_out + o] - target[b * D_out + o];\n        gwr = fma(eo, state[off_zr + b * N + i], gwr);\n        gwi = fma(eo, state[off_zi + b * N + i], gwi);\n      }\n      gwr *= inv_b; gwi *= inv_b;\n      if (gwr > gclip) gwr = gclip;\n      if (gwr < -gclip) gwr = -gclip;\n      if (gwi > gclip) gwi = gclip;\n      if (gwi < -gclip) gwi = -gclip;\n      if (isfinite(gwr)) params[off_Wr + o * N + i] -= lr * gwr;\n      if (isfinite(gwi)) params[off_Wi + o * N + i] -= lr * gwi;\n    }\n  }\n  for (long o = (long)tid; o < D_out; o += 256L) {\n    float gbo = 0.0f;\n    for (long b = 0L; b < B; ++b) gbo += (y_pred[b * D_out + o] - target[b * D_out + o]);\n    gbo *= inv_b;\n    if (gbo > gclip) gbo = gclip;\n    if (gbo < -gclip) gbo = -gclip;\n    if (isfinite(gbo)) params[off_bo + o] -= lr * gbo;\n  }\n}\n"
+
+class ComplexLruDendritic
+  dev: metal.Device
+  batch: Int
+  n_osc: Int
+  d_in: Int
+  d_out: Int
+  params: mt.Tensor
+  state: mt.Tensor
+  dummy: mt.Tensor
+  k_step: metal.Kernel
+  k_learn: metal.Kernel
+  k_zero: metal.Kernel
+
+  batch_size(self) -> Int = self.batch
+  oscillators(self) -> Int = self.n_osc
+  input_dim(self) -> Int = self.d_in
+  output_dim(self) -> Int = self.d_out
+  params_buf(self) -> mt.Tensor = self.params
+  state_buf(self) -> mt.Tensor = self.state
+
+  reset_state(self) -> Result[Unit, String]
+    n_s = self.state.numel()
+    metal.launch_1d_1buf_1i(self.dev, self.k_zero, n_s, self.state.gpu_buf().raw(), n_s, 256, 0)
+
+  step_into(self, x: mt.Tensor, y_out: mt.Tensor, upd_traces: Int = 1) -> Result[Unit, String]
+    if x.rows() != self.batch or x.cols() != self.d_in or y_out.rows() != self.batch or y_out.cols() != self.d_out
+      return Err("metal_continual.ComplexLruDendritic.step_into shape mismatch")
+    tr_bit = if upd_traces != 0 then 1 else 0
+    pack = self.d_out + (tr_bit * 65536)
+    metal.launch_groups_5buf_4i(self.dev, self.k_step, self.batch, 1, 1, 256, 1, 1, x.gpu_buf().raw(), self.params.gpu_buf().raw(), self.state.gpu_buf().raw(), y_out.gpu_buf().raw(), self.dummy.gpu_buf().raw(), self.batch, self.n_osc, self.d_in, pack, 0)
+
+  learn_step_into(self, x: mt.Tensor, target: mt.Tensor, y_out: mt.Tensor, lr: Float, upd_osc: Int = 1, grad_clip: Float = 5.0) -> Result[Unit, String]
+    if x.rows() != self.batch or x.cols() != self.d_in or target.rows() != self.batch or target.cols() != self.d_out or y_out.rows() != self.batch or y_out.cols() != self.d_out
+      return Err("metal_continual.ComplexLruDendritic.learn_step_into shape mismatch")
+    if not (lr >= 0.0 and lr <= F32_MAX_FINITE) or not (grad_clip >= 0.0 and grad_clip <= F32_MAX_FINITE)
+      return Err("metal_continual.ComplexLruDendritic.learn_step_into: lr and grad_clip must be finite and >= 0")
+    osc_bit = if upd_osc != 0 then 1 else 0
+    pack = self.d_out + (osc_bit * 65536)
+    mut batch_closed = false
+    match metal.begin_batch_unit(self.dev)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    defer end_batch_if(not batch_closed, self.dev)
+    match metal.launch_groups_5buf_4i(self.dev, self.k_step, self.batch, 1, 1, 256, 1, 1, x.gpu_buf().raw(), self.params.gpu_buf().raw(), self.state.gpu_buf().raw(), y_out.gpu_buf().raw(), self.dummy.gpu_buf().raw(), self.batch, self.n_osc, self.d_in, pack, 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    match metal.launch_groups_5buf_4i_2f(self.dev, self.k_learn, 1, 1, 1, 256, 1, 1, target.gpu_buf().raw(), self.params.gpu_buf().raw(), self.state.gpu_buf().raw(), y_out.gpu_buf().raw(), self.dummy.gpu_buf().raw(), self.batch, self.n_osc, self.d_in, pack, lr, grad_clip, 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    batch_closed = true
+    metal.end_batch_unit(self.dev)
+
+  free(self) -> Unit
+    self.k_step.free()
+    self.k_learn.free()
+    self.k_zero.free()
+    self.params.free()
+    self.state.free()
+    self.dummy.free()
+
+complex_lru_dendritic(dev: metal.Device, batch: Int, n_osc: Int = 64, d_in: Int = 16, d_out: Int = 4) -> Result[ComplexLruDendritic, String]
+  if batch <= 0 or n_osc <= 0 or d_in <= 0 or d_out <= 0 or d_out > 65535
+    return Err("metal_continual.complex_lru_dendritic: invalid dimensions")
+  nd = checked_mul_elems(n_osc, d_in, "metal_continual.complex_lru_dendritic")?
+  dn = checked_mul_elems(d_out, n_osc, "metal_continual.complex_lru_dendritic")?
+  bn = checked_mul_elems(batch, n_osc, "metal_continual.complex_lru_dendritic")?
+  bnd = checked_mul_elems(bn, d_in, "metal_continual.complex_lru_dendritic")?
+  n_params = (2 * nd) + (2 * n_osc) + (2 * dn) + d_out
+  n_state = (6 * bn) + (2 * bnd)
+  mut keep = false
+  k_step = metal.compile_kernel(dev, "thea_mtl_cont_lru_step", MSL_LRU_STEP)?
+  defer free_kernel_if(not keep, k_step)
+  k_learn = match metal.compile_kernel(dev, "thea_mtl_cont_lru_learn", MSL_LRU_LEARN)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_learn)
+  k_zero = match metal.compile_kernel(dev, "thea_mtl_cont_zero_f32", MSL_ZERO_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_zero)
+  params = match mt.zeros(dev, n_params, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, params)
+  state = match mt.zeros(dev, n_state, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, state)
+  dummy = match mt.zeros(dev, 4, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, dummy)
+  keep = true
+  Ok(ComplexLruDendritic(dev, batch, n_osc, d_in, d_out, params, state, dummy, k_step, k_learn, k_zero))
+
+// --- 6. Hippocampus1MQuest (IVF-PQ16x8 + 16 B Quest Min-Max Page Centroids + Tombstones) ---
+
+MSL_HIPPO_UPSERT = MSL_HDR + "kernel void thea_mtl_cont_hippo_upsert(\n  device const float *fids_f [[buffer(0)]],\n  device const float *vecs [[buffer(1)]],\n  device const float *codebooks [[buffer(2)]],\n  device uint *pq_idx [[buffer(3)]],\n  device uint *quest_buf [[buffer(4)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint gid [[thread_position_in_grid]]) {\n  long count = p.ints[0]; long D = p.ints[1]; long K_c = p.ints[2]; long list_cap = p.ints[3];\n  if ((long)gid >= count) return;\n  long cap = K_c * list_cap;\n  float fv = fids_f[gid];\n  if (!isfinite(fv) || fv < 0.0f || fv >= (float)cap) return;\n  uint fid = (uint)fv;\n  if (fid >= (uint)cap) return;\n  long D_sub = D >> 4;\n  device const float *coarse = codebooks;\n  device const float *pqcb = codebooks + K_c * D;\n  device const float *x = vecs + (long)gid * D;\n  float best_dot = -1e30f;\n  uint best_c = 0u;\n  for (uint c = 0u; c < (uint)K_c; ++c) {\n    device const float *ctr = coarse + (long)c * D;\n    float dt = 0.0f;\n    for (long d = 0L; d < D; ++d) dt = fma(x[d], ctr[d], dt);\n    if (dt > best_dot) { best_dot = dt; best_c = c; }\n  }\n  device uint *codes_u32 = pq_idx;\n  device uint *fids_u32 = pq_idx + cap * 4L;\n  device uint *alive = fids_u32 + cap;\n  device atomic_uint *list_len = (device atomic_uint *)(alive + ((cap + 31L) >> 5));\n  uint pos_in_list = atomic_fetch_add_explicit(list_len + best_c, 1u, memory_order_relaxed);\n  if (pos_in_list >= (uint)list_cap) return;\n  long slot = (long)best_c * list_cap + (long)pos_in_list;\n  fids_u32[slot] = fid;\n  uint packed[4] = {0u, 0u, 0u, 0u};\n  for (int m = 0; m < 16; ++m) {\n    long sb = (long)m * D_sub;\n    device const float *cbm = pqcb + (long)m * 256L * D_sub;\n    float best_d2 = 1e30f;\n    uint best_k = 0u;\n    for (uint k = 0u; k < 256u; ++k) {\n      device const float *ck = cbm + (long)k * D_sub;\n      float d2 = 0.0f;\n      for (long ds = 0L; ds < D_sub; ++ds) {\n        float e = x[sb + ds] - ck[ds];\n        d2 = fma(e, e, d2);\n      }\n      if (d2 < best_d2) { best_d2 = d2; best_k = k; }\n    }\n    packed[m >> 2] |= (best_k << ((m & 3) * 8));\n  }\n  codes_u32[slot * 4L + 0L] = packed[0];\n  codes_u32[slot * 4L + 1L] = packed[1];\n  codes_u32[slot * 4L + 2L] = packed[2];\n  codes_u32[slot * 4L + 3L] = packed[3];\n  device atomic_uint *alive_a = (device atomic_uint *)alive;\n  atomic_fetch_or_explicit(alive_a + (fid >> 5), 1u << (fid & 31u), memory_order_relaxed);\n  // Note: quest_buf is rebuilt cleanly by thea_mtl_cont_hippo_build_quest for zero-race exact bounds\n  (void)quest_buf;\n}\n"
+MSL_HIPPO_BUILD_QUEST = MSL_HDR + "kernel void thea_mtl_cont_hippo_build_quest(\n  device const float *codebooks [[buffer(0)]],\n  device const uint *pq_idx [[buffer(1)]],\n  device uint *quest_buf [[buffer(2)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]]) {\n  long D = p.ints[0]; long K_c = p.ints[1]; long list_cap = p.ints[2]; long pgs_per_list = p.ints[3];\n  long cap = K_c * list_cap;\n  long D_sub = D >> 4;\n  long total_pgs = K_c * pgs_per_list;\n  long pg = (long)tgid;\n  if (pg >= total_pgs) return;\n  long c = pg / pgs_per_list;\n  long lp = pg - c * pgs_per_list;\n  device const float *coarse = codebooks;\n  device const float *pqcb = codebooks + K_c * D;\n  device const float *axes = pqcb + 16L * 256L * D_sub;\n  device const uint *codes_u32 = pq_idx;\n  device const uint *fids_u32 = pq_idx + cap * 4L;\n  device const uint *alive = fids_u32 + cap;\n  device const uint *list_len = alive + ((cap + 31L) >> 5);\n  uint len = list_len[c];\n  if (len > (uint)list_cap) len = (uint)list_cap;\n  long p_start = lp * 64L;\n  long p_end = p_start + 64L;\n  if (p_end > (long)len) p_end = (long)len;\n  threadgroup float s_lo[8][64];\n  threadgroup float s_hi[8][64];\n  threadgroup float s_rm[64];\n  threadgroup float s_rpm[64];\n  float r_lo[7] = {1e30f,1e30f,1e30f,1e30f,1e30f,1e30f,1e30f};\n  float r_hi[7] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};\n  float r_max2 = 0.0f;\n  float rp_max2 = 0.0f;\n  if (tid < 64u) {\n    long j = p_start + (long)tid;\n    if (j < p_end) {\n      long slot = c * list_cap + j;\n      uint pk[4] = {codes_u32[slot*4L+0L], codes_u32[slot*4L+1L], codes_u32[slot*4L+2L], codes_u32[slot*4L+3L]};\n      device const float *cvec = coarse + c * D;\n      float rn2 = 0.0f;\n      float pvals[7] = {0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f};\n      for (int m = 0; m < 16; ++m) {\n        uint code = (pk[m >> 2] >> ((m & 3) * 8)) & 255u;\n        device const float *ck = pqcb + ((long)m * 256L + (long)code) * D_sub;\n        long sb = (long)m * D_sub;\n        for (long ds = 0L; ds < D_sub; ++ds) {\n          float rv = ck[ds] - cvec[sb + ds];\n          rn2 = fma(rv, rv, rn2);\n          for (int a = 0; a < 7; ++a) pvals[a] = fma(rv, axes[(long)a * D + sb + ds], pvals[a]);\n        }\n      }\n      float p2 = 0.0f;\n      for (int a = 0; a < 7; ++a) { r_lo[a] = pvals[a]; r_hi[a] = pvals[a]; p2 = fma(pvals[a], pvals[a], p2); }\n      r_max2 = rn2;\n      float rp2 = rn2 - p2;\n      rp_max2 = (rp2 > 0.0f) ? rp2 : 0.0f;\n    }\n    for (int a = 0; a < 7; ++a) { s_lo[a][tid] = r_lo[a]; s_hi[a][tid] = r_hi[a]; }\n    s_rm[tid] = r_max2;\n    s_rpm[tid] = rp_max2;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 32u; s > 0u; s >>= 1) {\n    if (tid < s) {\n      for (int a = 0; a < 7; ++a) {\n        if (s_lo[a][tid + s] < s_lo[a][tid]) s_lo[a][tid] = s_lo[a][tid + s];\n        if (s_hi[a][tid + s] > s_hi[a][tid]) s_hi[a][tid] = s_hi[a][tid + s];\n      }\n      if (s_rm[tid + s] > s_rm[tid]) s_rm[tid] = s_rm[tid + s];\n      if (s_rpm[tid + s] > s_rpm[tid]) s_rpm[tid] = s_rpm[tid + s];\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  if (tid == 0u) {\n    char lo_q[7]; char hi_q[7];\n    bool empty = (p_start >= p_end);\n    bool unprunable = false;\n    for (int a = 0; a < 7; ++a) {\n      if (empty) { lo_q[a] = 0; hi_q[a] = 0; }\n      else {\n        float mn = s_lo[a][0]; float mx = s_hi[a][0];\n        if (!isfinite(mn) || !isfinite(mx) || mn < -2.0f || mx > 2.0f) { unprunable = true; lo_q[a] = -127; hi_q[a] = 127; }\n        else {\n          int ql = (int)floor(mn * 63.0f); if (ql < -127) ql = -127; if (ql > 127) ql = 127;\n          int qh = (int)ceil(mx * 63.0f);  if (qh < -127) qh = -127; if (qh > 127) qh = 127;\n          lo_q[a] = (char)ql; hi_q[a] = (char)qh;\n        }\n      }\n    }\n    float rm_f = empty ? 0.0f : sqrt(s_rm[0]);\n    float rpm_f = empty ? 0.0f : sqrt(s_rpm[0]);\n    if (!isfinite(rm_f) || !isfinite(rpm_f) || rm_f > 2.0f || rpm_f > 2.0f) unprunable = true;\n    int r_q = unprunable ? 255 : (int)ceil(rm_f * 127.0f);\n    int rp_q = unprunable ? 255 : (int)ceil(rpm_f * 127.0f);\n    if (r_q < 0) r_q = 0; if (r_q > 255) r_q = 255;\n    if (rp_q < 0) rp_q = 0; if (rp_q > 255) rp_q = 255;\n    // Pack exact 16-byte QuestPage16B into 4 uint32 words!\n    uchar b[16];\n    for (int a = 0; a < 7; ++a) b[a] = (uchar)lo_q[a];\n    for (int a = 0; a < 7; ++a) b[7 + a] = (uchar)hi_q[a];\n    b[14] = (uchar)r_q; b[15] = (uchar)rp_q;\n    for (int w = 0; w < 4; ++w) {\n      quest_buf[pg * 4L + w] = ((uint)b[w*4]) | ((uint)b[w*4+1] << 8) | ((uint)b[w*4+2] << 16) | ((uint)b[w*4+3] << 24);\n    }\n  }\n}\n"
+MSL_HIPPO_TOMBSTONE = MSL_HDR + "kernel void thea_mtl_cont_hippo_tombstone(\n  device const float *fids_f [[buffer(0)]],\n  device uint *pq_idx [[buffer(1)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint gid [[thread_position_in_grid]]) {\n  long count = p.ints[0]; long cap = p.ints[1];\n  if ((long)gid >= count) return;\n  float fv = fids_f[gid];\n  if (!isfinite(fv) || fv < 0.0f || fv >= (float)cap) return;\n  uint fid = (uint)fv;\n  if (fid >= (uint)cap) return;\n  device atomic_uint *alive_a = (device atomic_uint *)(pq_idx + cap * 5L);\n  atomic_fetch_and_explicit(alive_a + (fid >> 5), ~(1u << (fid & 31u)), memory_order_relaxed);\n}\n"
+MSL_HIPPO_PROBE = MSL_HDR + "kernel void thea_mtl_cont_hippo_probe(\n  device const float *queries [[buffer(0)]],\n  device const float *codebooks [[buffer(1)]],\n  device float *work [[buffer(2)]],\n  device const float *dummy1 [[buffer(3)]],\n  device const float *dummy2 [[buffer(4)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]]) {\n  (void)dummy1; (void)dummy2;\n  long B = p.ints[0]; long D = p.ints[1]; long K_c = p.ints[2]; long n_probe = p.ints[3];\n  long qid = (long)tgid;\n  if (qid >= B || n_probe <= 0L) return;\n  long max_q = (long)(p.floats[0] + 0.5f);\n  if (n_probe > 32L) n_probe = 32L;\n  if (n_probe > K_c) n_probe = K_c;\n  threadgroup float s_qv[256];\n  threadgroup float s_csc[1024];\n  threadgroup float s_sc[256];\n  threadgroup uint  s_id[256];\n  for (long d = (long)tid; d < D && d < 256L; d += 256L) s_qv[d] = queries[qid * D + d];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (long c = (long)tid; c < K_c && c < 1024L; c += 256L) {\n    device const float *ctr = codebooks + c * D;\n    float dt = 0.0f;\n    for (long d = 0L; d < D; ++d) {\n      float qv = (d < 256L) ? s_qv[d] : queries[qid * D + d];\n      dt = fma(qv, ctr[d], dt);\n    }\n    s_csc[c] = dt;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  device uint  *p_ids  = (device uint *)work + qid * 32L;\n  device float *p_dots = work + max_q * 32L + qid * 32L;\n  for (long pr = 0L; pr < n_probe; ++pr) {\n    float bs = -1e30f; uint bc = 0xFFFFFFFFu;\n    for (long c = (long)tid; c < K_c && c < 1024L; c += 256L) {\n      float sc = s_csc[c];\n      if (sc > bs || (sc == bs && (uint)c < bc)) { bs = sc; bc = (uint)c; }\n    }\n    s_sc[tid] = bs; s_id[tid] = bc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) {\n        float os = s_sc[tid + s]; uint oc = s_id[tid + s];\n        float cs = s_sc[tid];     uint cc = s_id[tid];\n        if (oc != 0xFFFFFFFFu && (cc == 0xFFFFFFFFu || os > cs || (os == cs && oc < cc))) {\n          s_sc[tid] = os; s_id[tid] = oc;\n        }\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) {\n      uint chosen = s_id[0];\n      p_ids[pr] = chosen;\n      p_dots[pr] = s_sc[0];\n      if (chosen < (uint)K_c && chosen < 1024u) s_csc[chosen] = -1e31f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n}\n"
+MSL_HIPPO_SEARCH = MSL_HDR + "kernel void thea_mtl_cont_hippo_search(\n  device const float *queries [[buffer(0)]],\n  device const float *codebooks [[buffer(1)]],\n  device const uint  *pq_idx [[buffer(2)]],\n  device const uint  *quest_buf [[buffer(3)]],\n  device float *work [[buffer(4)]],\n  device float *out_id [[buffer(5)]],\n  device float *out_sc [[buffer(6)]],\n  device float *out_ptot [[buffer(7)]],\n  device float *out_pprn [[buffer(8)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]]) {\n  long B = p.ints[0]; long D = p.ints[1]; long K_c = p.ints[2]; long pack = p.ints[3];\n  long qid = (long)tgid;\n  if (qid >= B) return;\n  long list_cap = pack & 65535L;\n  long n_probe = (pack >> 16) & 63L;\n  long use_tomb = (pack >> 22) & 1L;\n  long use_quest = (pack >> 23) & 1L;\n  float quest_eps = p.floats[0];\n  long max_q = (long)(p.floats[1] + 0.5f);\n  if (n_probe <= 0L) {\n    if (tid == 0u) { out_id[qid] = -1.0f; out_sc[qid] = -1.0f; out_ptot[qid] = 0.0f; out_pprn[qid] = 0.0f; }\n    return;\n  }\n  if (n_probe > 32L) n_probe = 32L;\n  if (n_probe > K_c) n_probe = K_c;\n  long cap = K_c * list_cap;\n  long D_sub = D >> 4;\n  long pgs_per_list = (list_cap + 63L) >> 6;\n  device const float *coarse = codebooks;\n  device const float *pqcb = codebooks + K_c * D;\n  device const float *axes = pqcb + 16L * 256L * D_sub;\n  device const uint *codes_u32 = pq_idx;\n  device const uint *fids_u32 = pq_idx + cap * 4L;\n  device const uint *alive = fids_u32 + cap;\n  device const uint *list_len = alive + ((cap + 31L) >> 5);\n  device const uint  *p_ids  = (device const uint *)work + qid * 32L;\n  device const float *p_dots = work + max_q * 32L + qid * 32L;\n  device float *lut = work + max_q * 64L + qid * 4096L;\n  device const float *qv = queries + qid * D;\n  threadgroup float s_qp[7];\n  threadgroup float s_dp[7];\n  threadgroup float s_cvec[256];\n  threadgroup float s_dp_perp;\n  threadgroup float s_qc_d2;\n  threadgroup float s_global_best;\n  threadgroup float s_sc[256];\n  threadgroup uint  s_id[256];\n  threadgroup uint  s_ptot;\n  // Cooperative 16 x 256 ADC LUT (tid = k)\n  for (int m = 0; m < 16; ++m) {\n    long sb = (long)m * D_sub;\n    device const float *ck = pqcb + ((long)m * 256L + (long)tid) * D_sub;\n    float d2 = 0.0f;\n    for (long ds = 0L; ds < D_sub; ++ds) {\n      float e = qv[sb + ds] - ck[ds];\n      d2 = fma(e, e, d2);\n    }\n    lut[(long)m * 256L + (long)tid] = d2;\n  }\n  if (tid < 7u) {\n    device const float *ax = axes + (long)tid * D;\n    float dt = 0.0f;\n    for (long d = 0L; d < D; ++d) dt = fma(qv[d], ax[d], dt);\n    s_qp[tid] = dt;\n  }\n  if (tid == 0u) { s_global_best = 1e30f; s_ptot = 0u; s_sc[0] = 1e30f; s_id[0] = 0xFFFFFFFFu; }\n  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n  float best_d2 = 1e30f;\n  uint best_fid = 0xFFFFFFFFu;\n  uint local_prn = 0u;\n  uint grp = tid >> 4;\n  uint sub = tid & 15u;\n  for (long pr = 0L; pr < n_probe; ++pr) {\n    uint cid = p_ids[pr];\n    if (cid >= (uint)K_c) continue;\n    uint len = list_len[cid];\n    if (len > (uint)list_cap) len = (uint)list_cap;\n    if (len == 0u) continue;\n    uint n_list_pg = (len + 63u) >> 6;\n    (void)p_dots[pr];\n    if (use_quest != 0L && s_global_best < 1e29f) {\n      for (long d = (long)tid; d < D && d < 256L; d += 256L) s_cvec[d] = coarse[(long)cid * D + d];\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      if (tid < 7u) {\n        device const float *ax = axes + (long)tid * D;\n        float cp = 0.0f;\n        for (long d = 0L; d < D; ++d) {\n          float cv = (d < 256L) ? s_cvec[d] : coarse[(long)cid * D + d];\n          cp = fma(cv, ax[d], cp);\n        }\n        s_dp[tid] = s_qp[tid] - cp;\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      if (tid == 0u) {\n        float qcd2 = 0.0f;\n        for (long d = 0L; d < D; ++d) {\n          float cv = (d < 256L) ? s_cvec[d] : coarse[(long)cid * D + d];\n          float df = qv[d] - cv;\n          qcd2 = fma(df, df, qcd2);\n        }\n        s_qc_d2 = qcd2;\n        float dp2 = 0.0f;\n        for (int r = 0; r < 7; ++r) dp2 = fma(s_dp[r], s_dp[r], dp2);\n        float dpp2 = qcd2 - dp2;\n        s_dp_perp = sqrt(dpp2 > 0.0f ? dpp2 : 0.0f);\n        s_ptot += n_list_pg;\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      float qc_d2 = s_qc_d2;\n      float qc_d = sqrt(qc_d2);\n      float dp_perp = s_dp_perp;\n      float thresh = s_global_best + quest_eps;\n      for (uint idx = grp; idx < n_list_pg; idx += 16u) {\n        long pg = (long)cid * pgs_per_list + (long)idx;\n        uint w0 = quest_buf[pg * 4L + 0L];\n        uint w1 = quest_buf[pg * 4L + 1L];\n        uint w2 = quest_buf[pg * 4L + 2L];\n        uint w3 = quest_buf[pg * 4L + 3L];\n        uchar qb[16] = {\n          (uchar)(w0 & 255u), (uchar)((w0 >> 8) & 255u), (uchar)((w0 >> 16) & 255u), (uchar)((w0 >> 24) & 255u),\n          (uchar)(w1 & 255u), (uchar)((w1 >> 8) & 255u), (uchar)((w1 >> 16) & 255u), (uchar)((w1 >> 24) & 255u),\n          (uchar)(w2 & 255u), (uchar)((w2 >> 8) & 255u), (uchar)((w2 >> 16) & 255u), (uchar)((w2 >> 24) & 255u),\n          (uchar)(w3 & 255u), (uchar)((w3 >> 8) & 255u), (uchar)((w3 >> 16) & 255u), (uchar)((w3 >> 24) & 255u)\n        };\n        float r_max = (float)qb[14] * (1.0f / 127.0f);\n        float rp_max = (float)qb[15] * (1.0f / 127.0f);\n        float d_lb = qc_d - r_max;\n        float lb_tri = (d_lb > 0.0f) ? (d_lb * d_lb) : 0.0f;\n        float dp_lb = dp_perp - rp_max;\n        float lb_axis = (dp_lb > 0.0f) ? (dp_lb * dp_lb) : 0.0f;\n        for (int r = 0; r < 7; ++r) {\n          float lo = (float)((char)qb[r]) * (1.0f / 63.0f);\n          float hi = (float)((char)qb[7 + r]) * (1.0f / 63.0f);\n          float dv = s_dp[r];\n          float cd = (dv < lo) ? (lo - dv) : ((dv > hi) ? (dv - hi) : 0.0f);\n          lb_axis = fma(cd, cd, lb_axis);\n        }\n        float lb = (lb_tri > lb_axis) ? lb_tri : lb_axis;\n        bool is_unp = (qb[14] == 255u || qb[15] == 255u);\n        if (!is_unp && isfinite(lb) && isfinite(qc_d2) && lb > thresh) {\n          if (sub == 0u) local_prn += 1u;\n        } else {\n          uint pstart = idx * 64u;\n          uint pend = pstart + 64u;\n          if (pend > len) pend = len;\n          for (uint j = pstart + sub; j < pend; j += 16u) {\n            long slot = (long)cid * list_cap + (long)j;\n            uint fid = fids_u32[slot];\n            if (use_tomb != 0L && (((alive[fid >> 5] >> (fid & 31u)) & 1u) == 0u)) continue;\n            uint pk0 = codes_u32[slot*4L+0L], pk1 = codes_u32[slot*4L+1L], pk2 = codes_u32[slot*4L+2L], pk3 = codes_u32[slot*4L+3L];\n            float d2 = lut[0*256 + (int)(pk0 & 255u)] + lut[1*256 + (int)((pk0>>8)&255u)] + lut[2*256 + (int)((pk0>>16)&255u)] + lut[3*256 + (int)((pk0>>24)&255u)]\n                     + lut[4*256 + (int)(pk1 & 255u)] + lut[5*256 + (int)((pk1>>8)&255u)] + lut[6*256 + (int)((pk1>>16)&255u)] + lut[7*256 + (int)((pk1>>24)&255u)]\n                     + lut[8*256 + (int)(pk2 & 255u)] + lut[9*256 + (int)((pk2>>8)&255u)] + lut[10*256 + (int)((pk2>>16)&255u)] + lut[11*256 + (int)((pk2>>24)&255u)]\n                     + lut[12*256 + (int)(pk3 & 255u)] + lut[13*256 + (int)((pk3>>8)&255u)] + lut[14*256 + (int)((pk3>>16)&255u)] + lut[15*256 + (int)((pk3>>24)&255u)];\n            if (d2 < best_d2 || (d2 == best_d2 && fid < best_fid)) { best_d2 = d2; best_fid = fid; }\n          }\n        }\n      }\n    } else {\n      if (tid == 0u) s_ptot += n_list_pg;\n      long base = (long)cid * list_cap;\n      for (uint j = tid; j < len; j += 256u) {\n        long slot = base + (long)j;\n        uint fid = fids_u32[slot];\n        if (use_tomb != 0L && (((alive[fid >> 5] >> (fid & 31u)) & 1u) == 0u)) continue;\n        uint pk0 = codes_u32[slot*4L+0L], pk1 = codes_u32[slot*4L+1L], pk2 = codes_u32[slot*4L+2L], pk3 = codes_u32[slot*4L+3L];\n        float d2 = lut[0*256 + (int)(pk0 & 255u)] + lut[1*256 + (int)((pk0>>8)&255u)] + lut[2*256 + (int)((pk0>>16)&255u)] + lut[3*256 + (int)((pk0>>24)&255u)]\n                 + lut[4*256 + (int)(pk1 & 255u)] + lut[5*256 + (int)((pk1>>8)&255u)] + lut[6*256 + (int)((pk1>>16)&255u)] + lut[7*256 + (int)((pk1>>24)&255u)]\n                 + lut[8*256 + (int)(pk2 & 255u)] + lut[9*256 + (int)((pk2>>8)&255u)] + lut[10*256 + (int)((pk2>>16)&255u)] + lut[11*256 + (int)((pk2>>24)&255u)]\n                 + lut[12*256 + (int)(pk3 & 255u)] + lut[13*256 + (int)((pk3>>8)&255u)] + lut[14*256 + (int)((pk3>>16)&255u)] + lut[15*256 + (int)((pk3>>24)&255u)];\n        if (d2 < best_d2 || (d2 == best_d2 && fid < best_fid)) { best_d2 = d2; best_fid = fid; }\n      }\n    }\n    s_sc[tid] = best_d2; s_id[tid] = best_fid;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) {\n        float od = s_sc[tid + s]; uint oi = s_id[tid + s];\n        float cd = s_sc[tid];     uint ci = s_id[tid];\n        if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || od < cd || (od == cd && oi < ci))) {\n          s_sc[tid] = od; s_id[tid] = oi;\n        }\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) s_global_best = s_sc[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  uint win_id = s_id[0];\n  float win_d2 = s_sc[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  s_id[tid] = local_prn;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) s_id[tid] += s_id[tid + s];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  if (tid == 0u) {\n    out_id[qid] = (win_id != 0xFFFFFFFFu) ? (float)win_id : -1.0f;\n    out_sc[qid] = (win_id != 0xFFFFFFFFu) ? (1.0f - 0.5f * win_d2) : -1.0f;\n    out_ptot[qid] = (float)s_ptot;\n    out_pprn[qid] = (float)s_id[0];\n  }\n}\n"
+
+class Hippocampus1MQuest
+  dev: metal.Device
+  k_coarse: Int
+  list_cap: Int
+  d: Int
+  max_q: Int
+  pgs_per_list: Int
+  codebooks: mt.Tensor
+  pq_idx: metal.MetalU32
+  quest_buf: metal.MetalU32
+  work: mt.Tensor
+  dummy: mt.Tensor
+  k_upsert: metal.Kernel
+  k_build_q: metal.Kernel
+  k_tomb: metal.Kernel
+  k_probe: metal.Kernel
+  k_search: metal.Kernel
+  k_zero_u32: metal.Kernel
+
+  capacity(self) -> Int = self.k_coarse * self.list_cap
+  dim(self) -> Int = self.d
+  num_coarse(self) -> Int = self.k_coarse
+  max_queries(self) -> Int = self.max_q
+  codebooks_buf(self) -> mt.Tensor = self.codebooks
+  quest_bytes(self) -> Int = self.k_coarse * self.pgs_per_list * 16
+
+  reset(self) -> Result[Unit, String]
+    n_idx = self.pq_idx.length()
+    n_qst = self.quest_buf.length()
+    mut batch_closed = false
+    match metal.begin_batch_unit(self.dev)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    defer end_batch_if(not batch_closed, self.dev)
+    match metal.launch_1d_1buf_1i(self.dev, self.k_zero_u32, n_idx, self.pq_idx.raw(), n_idx, 256, 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    match metal.launch_1d_1buf_1i(self.dev, self.k_zero_u32, n_qst, self.quest_buf.raw(), n_qst, 256, 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    batch_closed = true
+    metal.end_batch_unit(self.dev)
+
+  upsert_facts_into(self, fids_f: mt.Tensor, vecs: mt.Tensor, count: Int) -> Result[Unit, String]
+    if count <= 0 or fids_f.numel() < count or vecs.rows() < count or vecs.cols() != self.d
+      return Err("metal_continual.Hippocampus1MQuest.upsert_facts_into shape mismatch")
+    gx = (count + 127) / 128
+    metal.launch_groups_5buf_4i(self.dev, self.k_upsert, gx, 1, 1, 128, 1, 1, fids_f.gpu_buf().raw(), vecs.gpu_buf().raw(), self.codebooks.gpu_buf().raw(), self.pq_idx.raw(), self.quest_buf.raw(), count, self.d, self.k_coarse, self.list_cap, 0)
+
+  rebuild_quest_pages(self) -> Result[Unit, String]
+    total_pgs = self.k_coarse * self.pgs_per_list
+    metal.launch_groups_5buf_4i(self.dev, self.k_build_q, total_pgs, 1, 1, 64, 1, 1, self.codebooks.gpu_buf().raw(), self.pq_idx.raw(), self.quest_buf.raw(), self.dummy.gpu_buf().raw(), self.dummy.gpu_buf().raw(), self.d, self.k_coarse, self.list_cap, self.pgs_per_list, 0)
+
+  tombstone_fids_into(self, fids_f: mt.Tensor, count: Int) -> Result[Unit, String]
+    if count <= 0 or fids_f.numel() < count
+      return Err("metal_continual.Hippocampus1MQuest.tombstone_fids_into shape mismatch")
+    cap = self.k_coarse * self.list_cap
+    gx = (count + 127) / 128
+    metal.launch_groups_2buf_2i_2f(self.dev, self.k_tomb, gx, 1, 1, 128, 1, 1, fids_f.gpu_buf().raw(), self.pq_idx.raw(), count, cap, 0.0, 0.0, 0)
+
+  query_into(self, queries: mt.Tensor, out_id: mt.Tensor, out_score: mt.Tensor, out_ptot: mt.Tensor, out_pprn: mt.Tensor, n_probe: Int, use_tombstone: Int = 1, use_quest: Int = 1, quest_eps: Float = 0.005) -> Result[Unit, String]
+    if n_probe <= 0
+      return Err("metal_continual.Hippocampus1MQuest.query_into: n_probe must be >= 1")
+    if not (quest_eps >= 0.0 and quest_eps <= F32_MAX_FINITE)
+      return Err("metal_continual.Hippocampus1MQuest.query_into: quest_eps must be finite and >= 0")
+    b = queries.rows()
+    if b <= 0 or b > self.max_q or queries.cols() != self.d
+      return Err("metal_continual.Hippocampus1MQuest.query_into query shape mismatch")
+    if out_id.numel() != b or out_score.numel() != b or out_ptot.numel() != b or out_pprn.numel() != b
+      return Err("metal_continual.Hippocampus1MQuest.query_into output shape mismatch")
+    np_eff = if n_probe > 32 then 32 else n_probe
+    t_bit = if use_tombstone != 0 then 1 else 0
+    q_bit = if use_quest != 0 then 1 else 0
+    pack = self.list_cap + (np_eff * 65536) + (t_bit * 4194304) + (q_bit * 8388608)
+    mut batch_closed = false
+    match metal.begin_batch_unit(self.dev)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    defer end_batch_if(not batch_closed, self.dev)
+    match metal.launch_groups_5buf_4i_2f(self.dev, self.k_probe, b, 1, 1, 256, 1, 1, queries.gpu_buf().raw(), self.codebooks.gpu_buf().raw(), self.work.gpu_buf().raw(), self.dummy.gpu_buf().raw(), self.dummy.gpu_buf().raw(), b, self.d, self.k_coarse, np_eff, Float(self.max_q), 0.0, 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    match metal.launch_groups_9buf_4i_2f(self.dev, self.k_search, b, 1, 1, 256, 1, 1, queries.gpu_buf().raw(), self.codebooks.gpu_buf().raw(), self.pq_idx.raw(), self.quest_buf.raw(), self.work.gpu_buf().raw(), out_id.gpu_buf().raw(), out_score.gpu_buf().raw(), out_ptot.gpu_buf().raw(), out_pprn.gpu_buf().raw(), b, self.d, self.k_coarse, pack, quest_eps, Float(self.max_q), 0)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    batch_closed = true
+    metal.end_batch_unit(self.dev)
+
+  free(self) -> Unit
+    self.k_upsert.free()
+    self.k_build_q.free()
+    self.k_tomb.free()
+    self.k_probe.free()
+    self.k_search.free()
+    self.k_zero_u32.free()
+    self.codebooks.free()
+    self.pq_idx.free()
+    self.quest_buf.free()
+    self.work.free()
+    self.dummy.free()
+
+hippocampus_quest(dev: metal.Device, k_coarse: Int = 256, list_cap: Int = 512, d: Int = 64, max_q: Int = 64) -> Result[Hippocampus1MQuest, String]
+  if k_coarse <= 0 or k_coarse > 1024 or list_cap <= 0 or list_cap > 65535 or d <= 0 or d > 256 or (d % 16) != 0 or max_q <= 0
+    return Err("metal_continual.hippocampus_quest: invalid dimensions")
+  cap = checked_mul_elems(k_coarse, list_cap, "metal_continual.hippocampus_quest")?
+  d_sub = d / 16
+  pgs_per_list = (list_cap + 63) / 64
+  total_pgs = checked_mul_elems(k_coarse, pgs_per_list, "metal_continual.hippocampus_quest")?
+  n_cb = (k_coarse * d) + (16 * 256 * d_sub) + (7 * d)
+  alive_words = (cap + 31) / 32
+  n_idx = (cap * 5) + alive_words + k_coarse
+  n_qst = total_pgs * 4
+  n_work = checked_mul_elems(max_q, 4160, "metal_continual.hippocampus_quest")?
+  mut keep = false
+  k_upsert = metal.compile_kernel(dev, "thea_mtl_cont_hippo_upsert", MSL_HIPPO_UPSERT)?
+  defer free_kernel_if(not keep, k_upsert)
+  k_build_q = match metal.compile_kernel(dev, "thea_mtl_cont_hippo_build_quest", MSL_HIPPO_BUILD_QUEST)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_build_q)
+  k_tomb = match metal.compile_kernel(dev, "thea_mtl_cont_hippo_tombstone", MSL_HIPPO_TOMBSTONE)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_tomb)
+  k_probe = match metal.compile_kernel(dev, "thea_mtl_cont_hippo_probe", MSL_HIPPO_PROBE)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_probe)
+  k_search = match metal.compile_kernel(dev, "thea_mtl_cont_hippo_search", MSL_HIPPO_SEARCH)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_search)
+  k_zero_u32 = match metal.compile_kernel(dev, "thea_mtl_cont_zero_u32", MSL_ZERO_U32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, k_zero_u32)
+  codebooks = match mt.zeros(dev, n_cb, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, codebooks)
+  pq_idx = match metal.u32_zeros(dev, n_idx)
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, pq_idx)
+  quest_buf = match metal.u32_zeros(dev, n_qst)
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, quest_buf)
+  work = match mt.zeros(dev, n_work, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, work)
+  dummy = match mt.zeros(dev, 4, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, dummy)
+  keep = true
+  Ok(Hippocampus1MQuest(dev, k_coarse, list_cap, d, max_q, pgs_per_list, codebooks, pq_idx, quest_buf, work, dummy, k_upsert, k_build_q, k_tomb, k_probe, k_search, k_zero_u32))
+
+// --- 7. ReversibleBeamPlanner (Exact 384-bit In-Place do->score->undo Beam Search) ---
+
+MSL_RBP_BEAM = MSL_HDR + "static inline ulong rbp_ld_u64(device const uint *p) { return (ulong)p[0] | ((ulong)p[1] << 32); }\nstatic inline void rbp_st_u64(device uint *p, ulong v) { p[0] = (uint)(v & 0xFFFFFFFFUL); p[1] = (uint)(v >> 32); }\nstatic inline uint rbp_pop64(ulong x) { return (uint)popcount(x); }\nstatic inline ulong rbp_apply_fwd(thread ulong &bits, thread ulong &h, thread uint *regs, ulong add_m, ulong del_m, ulong xtag, thread const char *rd) {\n  ulong next_b = (bits & ~del_m) | add_m;\n  ulong flip = bits ^ next_b;\n  bits ^= flip;\n  for (int r = 0; r < 8; ++r) regs[r] += (uint)((int)rd[r]);\n  h ^= (xtag ^ (flip * 0x9e3779b97f4a7c15UL));\n  return flip;\n}\nstatic inline void rbp_apply_inv(thread ulong &bits, thread ulong &h, thread uint *regs, ulong flip, ulong xtag, thread const char *rd) {\n  h ^= (xtag ^ (flip * 0x9e3779b97f4a7c15UL));\n  for (int r = 0; r < 8; ++r) regs[r] -= (uint)((int)rd[r]);\n  bits ^= flip;\n}\nkernel void thea_mtl_cont_rbp_beam(\n  device const uint *tools [[buffer(0)]],\n  device const uint *reqs [[buffer(1)]],\n  device uint *res [[buffer(2)]],\n  device const float *dummy1 [[buffer(3)]],\n  device const float *dummy2 [[buffer(4)]],\n  constant TheaMetalParams &p [[buffer(16)]],\n  uint tgid [[threadgroup_position_in_grid]],\n  uint tid [[thread_index_in_threadgroup]]) {\n  (void)dummy1; (void)dummy2;\n  long n_tools = p.ints[0]; long n_plans = p.ints[1];\n  long gid = (long)tgid;\n  if (gid >= n_plans) return;\n  if (n_tools > 256L) n_tools = 256L;\n  // Compact TG SRAM (13.48 KiB <= 16 KiB limit!): tools read from L1/constant cache!\n  threadgroup ulong s_b_bits[2][8];\n  threadgroup ulong s_b_path[2][8];\n  threadgroup ulong s_b_hash[2][8];\n  threadgroup float s_b_cost[2][8];\n  threadgroup uint  s_b_regs[2][8][8];\n  threadgroup ulong s_c_bits[256];\n  threadgroup ulong s_c_path[256];\n  threadgroup float s_c_cost[256];\n  threadgroup float s_c_score[256];\n  threadgroup uchar s_c_parent[256];\n  threadgroup uchar s_c_tool[256];\n  threadgroup float s_red_val[256];\n  threadgroup uint  s_red_idx[256];\n  threadgroup ulong s_rb_cnt[256];\n  threadgroup ulong s_drift[256];\n  threadgroup uint  s_beam_cnt;\n  threadgroup uint  s_n_keep;\n  threadgroup uint  s_goal_found;\n  threadgroup float s_goal_cost;\n  threadgroup ulong s_goal_path;\n  threadgroup uint  s_goal_len;\n  threadgroup uint  s_expanded;\n  threadgroup uint  s_pick_idx;\n  threadgroup ulong s_pick_bits;\n  device const uint *rq = reqs + gid * 18L;\n  ulong init_bits = rbp_ld_u64(rq + 0);\n  ulong goal_mask = rbp_ld_u64(rq + 2);\n  ulong forb_goal = rbp_ld_u64(rq + 4);\n  ulong init_hash = rbp_ld_u64(rq + 6);\n  uint  max_depth = rq[8];\n  if (max_depth > 5u) max_depth = 5u;\n  if (tid == 0u) {\n    s_b_bits[0][0] = init_bits;\n    s_b_path[0][0] = 0UL;\n    s_b_hash[0][0] = init_hash;\n    s_b_cost[0][0] = 0.0f;\n    for (int r = 0; r < 8; ++r) s_b_regs[0][0][r] = rq[10 + r];\n    s_beam_cnt = 1u;\n    s_goal_found = 0u;\n    s_goal_cost = 1e30f;\n    s_goal_path = 0UL;\n    s_goal_len = 0u;\n    s_expanded = 0u;\n    if ((init_bits & goal_mask) == goal_mask && (init_bits & forb_goal) == 0UL) {\n      s_goal_found = 1u; s_goal_cost = 0.0f; s_goal_path = 0UL; s_goal_len = 0u;\n    }\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  ulong my_rollbacks = 0UL;\n  ulong my_drift = 0UL;\n  for (uint depth = 0u; depth < max_depth; ++depth) {\n    if (s_goal_found != 0u || s_beam_cnt == 0u) break;\n    uint cur_buf = depth & 1u;\n    uint nxt_buf = cur_buf ^ 1u;\n    uint bc = s_beam_cnt;\n    // Step A: Parallel in-place reversible do->score->undo for all (beam, tool) pairs!\n    uint cand_n = 0u;\n    float best_sc = 1e30f;\n    ulong best_bits = 0UL, best_path = 0UL;\n    float best_cost = 1e30f;\n    uchar best_par = 0u, best_tool = 0u;\n    // Evaluate up to 256 candidates mapped deterministically across 256 threads\n    // Each thread tests tools t = tid, tid+256... across all active beams\n    uint c_idx = tid;\n    bool has_cand = false;\n    uint my_exp = 0u;\n    if ((long)tid < n_tools) {\n      device const uint *td = tools + (long)tid * 14L;\n      uint tstat = td[11];\n      if (tstat == 0u) {\n        ulong req_m  = rbp_ld_u64(td + 0);\n        ulong forb_m = rbp_ld_u64(td + 2);\n        ulong add_m  = rbp_ld_u64(td + 4);\n        ulong del_m  = rbp_ld_u64(td + 6);\n        ulong xtag   = rbp_ld_u64(td + 8);\n        float tcost  = as_type<float>(td[10]);\n        uint rw0 = td[12], rw1 = td[13];\n        char rd[8] = {\n          (char)(rw0 & 255u), (char)((rw0>>8)&255u), (char)((rw0>>16)&255u), (char)((rw0>>24)&255u),\n          (char)(rw1 & 255u), (char)((rw1>>8)&255u), (char)((rw1>>16)&255u), (char)((rw1>>24)&255u)\n        };\n        for (uint mi = 0u; mi < bc; ++mi) {\n          ulong saved_b = s_b_bits[cur_buf][mi];\n          if ((saved_b & req_m) != req_m || (saved_b & forb_m) != 0UL) continue;\n          ulong saved_h = s_b_hash[cur_buf][mi];\n          uint saved_r[8];\n          ulong bits = saved_b; ulong hh = saved_h; uint regs[8];\n          for (int r = 0; r < 8; ++r) { saved_r[r] = s_b_regs[cur_buf][mi][r]; regs[r] = saved_r[r]; }\n          // Reversible DO in-place!\n          ulong flip = rbp_apply_fwd(bits, hh, regs, add_m, del_m, xtag, rd);\n          my_exp += 1u;\n          // Evaluate transition score\n          ulong after_b = bits;\n          float after_c = s_b_cost[cur_buf][mi] + tcost;\n          bool hit_goal = ((after_b & goal_mask) == goal_mask && (after_b & forb_goal) == 0UL);\n          float h_rem = (float)rbp_pop64(goal_mask & ~after_b) + (float)rbp_pop64(forb_goal & after_b);\n          float sc = hit_goal ? (-1e6f + after_c) : (after_c + 2.5f * h_rem);\n          ulong npath = s_b_path[cur_buf][mi] | ((ulong)tid << (depth * 8u));\n          // Reversible UNDO in-place + EXACT 384-bit drift verification!\n          rbp_apply_inv(bits, hh, regs, flip, xtag, rd);\n          my_rollbacks += 1UL;\n          ulong dr = (ulong)rbp_pop64(bits ^ saved_b) + (ulong)rbp_pop64(hh ^ saved_h);\n          for (int r = 0; r < 8; ++r) dr += (ulong)popcount(regs[r] ^ saved_r[r]);\n          my_drift += dr;\n          if (!has_cand || sc < best_sc || (sc == best_sc && (after_b < best_bits || (after_b == best_bits && npath < best_path)))) {\n            has_cand = true; best_sc = sc; best_bits = after_b; best_cost = after_c;\n            best_path = npath; best_par = (uchar)mi; best_tool = (uchar)tid;\n          }\n        }\n      }\n    }\n    s_c_score[c_idx]  = has_cand ? best_sc : 1e30f;\n    s_c_bits[c_idx]   = best_bits;\n    s_c_path[c_idx]   = best_path;\n    s_c_cost[c_idx]   = best_cost;\n    s_c_parent[c_idx] = best_par;\n    s_c_tool[c_idx]   = best_tool;\n    s_rb_cnt[c_idx]   = my_exp;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint s = 128u; s > 0u; s >>= 1) {\n      if (tid < s) s_rb_cnt[tid] += s_rb_cnt[tid + s];\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) s_expanded += (uint)s_rb_cnt[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    // Select Top-8 distinct-state survivors deterministically\n    if (tid == 0u) s_n_keep = 0u;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint k = 0u; k < 8u; ++k) {\n      float lv = s_c_score[tid];\n      uint li = tid;\n      s_red_val[tid] = lv;\n      s_red_idx[tid] = li;\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      for (uint s = 128u; s > 0u; s >>= 1) {\n        if (tid < s) {\n          float ov = s_red_val[tid + s]; uint oi = s_red_idx[tid + s];\n          float cv = s_red_val[tid];     uint ci = s_red_idx[tid];\n          if (ov < cv || (ov == cv && oi < ci)) { s_red_val[tid] = ov; s_red_idx[tid] = oi; }\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n      }\n      if (tid == 0u) {\n        float wv = s_red_val[0];\n        uint wi = s_red_idx[0];\n        s_pick_idx = wi;\n        if (wv < 1e29f) {\n          ulong wb = s_c_bits[wi];\n          float wc = s_c_cost[wi];\n          ulong wp = s_c_path[wi];\n          uint par = (uint)s_c_parent[wi];\n          uint tl  = (uint)s_c_tool[wi];\n          s_pick_bits = wb;\n          if ((wb & goal_mask) == goal_mask && (wb & forb_goal) == 0UL) {\n            if (s_goal_found == 0u || wc < s_goal_cost || (wc == s_goal_cost && wp < s_goal_path)) {\n              s_goal_found = 1u; s_goal_cost = wc; s_goal_path = wp; s_goal_len = depth + 1u;\n            }\n          }\n          device const uint *td = tools + (long)tl * 14L;\n          ulong add_m = rbp_ld_u64(td + 4);\n          ulong del_m = rbp_ld_u64(td + 6);\n          ulong xtag  = rbp_ld_u64(td + 8);\n          uint rw0 = td[12], rw1 = td[13];\n          char rd[8] = {\n            (char)(rw0 & 255u), (char)((rw0>>8)&255u), (char)((rw0>>16)&255u), (char)((rw0>>24)&255u),\n            (char)(rw1 & 255u), (char)((rw1>>8)&255u), (char)((rw1>>16)&255u), (char)((rw1>>24)&255u)\n          };\n          ulong nb = s_b_bits[cur_buf][par]; ulong nh = s_b_hash[cur_buf][par]; uint nr[8];\n          for (int r = 0; r < 8; ++r) nr[r] = s_b_regs[cur_buf][par][r];\n          rbp_apply_fwd(nb, nh, nr, add_m, del_m, xtag, rd);\n          uint nk = s_n_keep;\n          s_b_bits[nxt_buf][nk] = nb; s_b_hash[nxt_buf][nk] = nh; s_b_cost[nxt_buf][nk] = wc; s_b_path[nxt_buf][nk] = wp;\n          for (int r = 0; r < 8; ++r) s_b_regs[nxt_buf][nk][r] = nr[r];\n          s_n_keep = nk + 1u;\n        } else {\n          s_pick_bits = 0xFFFFFFFFFFFFFFFFUL;\n        }\n      }\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n      // Invalidate winner and any duplicate state bits\n      if (s_red_val[0] >= 1e29f) break;\n      if (tid == s_pick_idx || s_c_bits[tid] == s_pick_bits) s_c_score[tid] = 1e30f;\n      threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (tid == 0u) s_beam_cnt = s_n_keep;\n    (void)cand_n;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  // Reduce exact rollback counts & bit drift across all 256 threads\n  s_rb_cnt[tid] = my_rollbacks;\n  s_drift[tid]  = my_drift;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  for (uint s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) {\n      s_rb_cnt[tid] += s_rb_cnt[tid + s];\n      s_drift[tid]  += s_drift[tid + s];\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  if (tid == 0u) {\n    device uint *ro = res + gid * 10L;\n    rbp_st_u64(ro + 0, s_goal_path);\n    rbp_st_u64(ro + 2, s_rb_cnt[0]);\n    rbp_st_u64(ro + 4, s_drift[0]);\n    ro[6] = as_type<uint>(s_goal_found != 0u ? s_goal_cost : 1e30f);\n    ro[7] = s_goal_found;\n    ro[8] = s_goal_len;\n    ro[9] = s_expanded;\n  }\n}\n"
+
+class ReversibleBeamPlanner
+  dev: metal.Device
+  n_tools: Int
+  max_batch: Int
+  dummy: mt.Tensor
+  k_beam: metal.Kernel
+
+  num_tools(self) -> Int = self.n_tools
+  batch_cap(self) -> Int = self.max_batch
+
+  plan_batch_into(self, tools_u32: metal.MetalU32, reqs_u32: metal.MetalU32, res_u32: metal.MetalU32, n_plans: Int) -> Result[Unit, String]
+    if n_plans <= 0 or n_plans > self.max_batch
+      return Err("metal_continual.ReversibleBeamPlanner.plan_batch_into: n_plans out of range")
+    if tools_u32.length() < self.n_tools * 14 or reqs_u32.length() < n_plans * 18 or res_u32.length() < n_plans * 10
+      return Err("metal_continual.ReversibleBeamPlanner.plan_batch_into: buffer length too small")
+    metal.launch_groups_5buf_4i(self.dev, self.k_beam, n_plans, 1, 1, 256, 1, 1, tools_u32.raw(), reqs_u32.raw(), res_u32.raw(), self.dummy.gpu_buf().raw(), self.dummy.gpu_buf().raw(), self.n_tools, n_plans, 0, 0, 0)
+
+  free(self) -> Unit
+    self.k_beam.free()
+    self.dummy.free()
+
+reversible_beam_planner(dev: metal.Device, n_tools: Int = 120, max_batch: Int = 256) -> Result[ReversibleBeamPlanner, String]
+  if n_tools <= 0 or n_tools > 256 or max_batch <= 0
+    return Err("metal_continual.reversible_beam_planner: invalid dimensions")
+  mut keep = false
+  k_beam = metal.compile_kernel(dev, "thea_mtl_cont_rbp_beam", MSL_RBP_BEAM)?
+  defer free_kernel_if(not keep, k_beam)
+  dummy = match mt.zeros(dev, 4, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, dummy)
+  keep = true
+  Ok(ReversibleBeamPlanner(dev, n_tools, max_batch, dummy, k_beam))

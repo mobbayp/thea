@@ -1,0 +1,58 @@
+from thea.compiler.parsing.parser import *
+from thea.compiler.parsing.parse_results import ParseOk, ParseError
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.type_system import type_text
+from thea.language.source_location import Diagnostic, Span
+
+checked_tag(value, state)
+  match value
+    CheckedBind(name, expression, value_type, value_span)
+      "B:" + type_text(value_type, state)
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      "F:" + name + ":" + type_text(value_type, state)
+    CheckedExprStmt(expression, value_type, value_span)
+      "E:" + type_text(value_type, state)
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      "I:" + type_text(value_type, state)
+    CheckedType(name, variants, compact, value_type, value_span)
+      "T:" + name
+    CheckedMatch(target, arms, value_type, value_span)
+      "M:" + type_text(value_type, state)
+    CheckedMutBind(name, expression, value_type, value_span)
+      "MB:" + type_text(value_type, state)
+    CheckedAssign(name, expression, value_type, value_span)
+      "A:" + type_text(value_type, state)
+    CheckedWhile(condition, body, value_type, value_span)
+      "W:" + type_text(value_type, state)
+    CheckedFor(name, sequence, body, value_type, value_span)
+      "FR:" + type_text(value_type, state)
+    CheckedTypeAlias(name, value_type, value_span)
+      "TA:" + name
+
+checked_signature(values, state, output)
+  if len(values) == 0
+    output
+  else
+    checked_signature(tail(values), state, output + checked_tag(head(values), state) + ";")
+
+args = arguments()
+path = args[0]
+parsed = parse_source(read_file(path), path)
+
+match parsed
+  ParseOk(program)
+    match typecheck_program(program)
+      CheckOk(checked)
+        match checked
+          CheckedProgram(statements, state)
+            print(len(statements))
+            print(checked_signature(statements, state, ""))
+      CheckError(error)
+        match error
+          Diagnostic(message, error_span)
+            abort(message)
+  ParseError(error)
+    match error
+      Diagnostic(message, error_span)
+        abort(message)

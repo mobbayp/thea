@@ -1,0 +1,55 @@
+// Exercise both directions across compute and rasterization without a host
+// wait. Every input handle closes while the dependent commands still own it.
+import metal
+
+paint(thread: metal.Thread, args: metal.Bindings) -> Int
+  if thread.x < metal.output_texture_width(args, 0) and thread.y < metal.output_texture_height(args, 0)
+    metal.store_texture(args, 0, thread.x, thread.y, metal.float4(Float(thread.x) / 16.0, Float(thread.y) / 16.0, 0.5, 1.0))
+  0
+
+vertex(input: metal.Vertex, args: metal.Bindings) -> metal.VertexOutput
+  x = if input.id == 1 then 3.0 else -1.0
+  y = if input.id == 2 then 3.0 else -1.0
+  metal.vertex_output(metal.float4(x, y, 0.5, 1.0), metal.float4(1.0, 1.0, 1.0, 1.0), metal.float2((x + 1.0) * 0.5, (1.0 - y) * 0.5))
+
+fragment(input: metal.Fragment, args: metal.Bindings) -> metal.Float4
+  metal.read_texture(args, 0, metal.trunc_int(input.position.x), metal.trunc_int(input.position.y))
+
+filter(thread: metal.Thread, args: metal.Bindings) -> Int
+  if thread.x < metal.texture_width(args, 0) and thread.y < metal.texture_height(args, 0)
+    value = metal.read_texture(args, 0, thread.x, thread.y)
+    metal.store_texture(args, 0, thread.x, thread.y, metal.float4(value.z, value.y, value.x, value.w))
+  0
+
+main(args: List[String]) -> Int
+  input = metal.texture_2d("rgba32float", 13, 17)
+  raster = metal.texture_2d("rgba32float", 13, 17)
+  output = metal.texture_2d("rgba32float", 13, 17)
+  paint_pipeline = metal.kernel(paint)
+  filter_pipeline = metal.kernel(filter)
+  graphics = metal.render_pipeline(vertex, fragment, "rgba32float", "opaque", false)
+  first_queue = metal.queue()
+  second_queue = metal.queue()
+  empty = metal.bindings([], [], array_filled(0, 0.0))
+  painted = metal.submit_textures(paint_pipeline, first_queue, metal.size(2, 3, 1), metal.size(8, 8, 1), 0, metal.texture_bindings(empty, [], [input], []), [])
+  drawn = metal.draw(graphics, second_queue, metal.render_pass(raster, "clear", metal.float4(0.0, 0.0, 0.0, 1.0)), "triangles", 0, 3, 1, metal.render_bindings(empty, [input], []), [painted])
+  filtered = metal.submit_textures(filter_pipeline, first_queue, metal.size(2, 3, 1), metal.size(8, 8, 1), 0, metal.texture_bindings(empty, [raster], [output], []), [drawn])
+  a = metal.close_texture(input)
+  b = metal.close_texture(raster)
+  c = metal.close_pipeline(paint_pipeline)
+  d = metal.close_pipeline(filter_pipeline)
+  e = metal.close_render_pipeline(graphics)
+  f = metal.close_queue(first_queue)
+  g = metal.close_queue(second_queue)
+  h = metal.close_command(painted)
+  i = metal.close_command(drawn)
+  waited = metal.wait(filtered)
+  written = write_file(args[0], metal.download_texture(output))
+  j = metal.close_command(filtered)
+  k = metal.close_texture(output)
+  print("Metal compute/texture/render chain passed")
+  print(metal.stats())
+  0
+
+main(arguments())
+0

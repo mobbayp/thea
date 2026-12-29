@@ -1,0 +1,32 @@
+import stdlib
+from memory import typed_buffer, configure_gc, collect
+from typed_buffer import Buffer, with_buffer
+from threads import start
+
+worker(payload: U64) -> U64
+  configure_gc(1, 256)
+  work(owner: Buffer[() -> Int]) -> U64
+    mut index = 0
+    while index < 32
+      base = Int(payload) + index
+      current() -> Int = base
+      owner.set(0, current)
+      collect()
+      index = index + 1
+    U64(owner.at(0)())
+  initial() -> Int = 0
+  with_buffer(1, initial, work)
+
+run() -> U64
+  first = start(c_thread_entry(worker), U64(10))
+  second = start(c_thread_entry(worker), U64(20))
+  third = start(c_thread_entry(worker), U64(30))
+  a = first.join()
+  b = second.join()
+  c = third.join()
+  first.close()
+  second.close()
+  third.close()
+  a + b + c
+
+print(run())

@@ -1,0 +1,87 @@
+// Private, byte-preserving receipts for the exact inputs read by the compiler.
+// Length framing permits arbitrary source bytes without evaluating metadata.
+class SourceInput
+  path: String
+  contents: String
+  absent: Bool
+
+class SourceInputLength
+  value: Int
+  next: Int
+
+SOURCE_INPUT_MAGIC = "THEA-SOURCE-INPUTS 1\n"
+
+source_input_chunks(values: List[SourceInput], reversed: List[String]) -> List[String]
+  if len(values) == 0
+    list_compact(list_reverse(reversed))
+  else
+    value = head(values)
+    // A NUL cannot start a filesystem path. Use it on the wire only, so
+    // ordinary files (including empty ones) retain their original framing.
+    name = if value.absent then byte_text(0) + value.path else value.path
+    chunk = number_text(len(name)) + "\n" + name + number_text(len(value.contents)) + "\n" + value.contents
+    source_input_chunks(tail(values), [chunk] + reversed)
+
+join_source_input_chunks(values: List[String], start: Int, end: Int) -> String
+  if start == end
+    ""
+  else
+    if end - start == 1
+      values[start]
+    else
+      middle = start + (end - start) / 2
+      join_source_input_chunks(values, start, middle) + join_source_input_chunks(values, middle, end)
+
+serialize_source_inputs(values: List[SourceInput]) -> String
+  chunks = source_input_chunks(values, [])
+  SOURCE_INPUT_MAGIC + join_source_input_chunks(chunks, 0, len(chunks)) + "0\n"
+
+source_input_length(data: String, offset: Int, start: Int, value: Int) -> SourceInputLength
+  if offset >= len(data)
+    abort("invalid source input snapshot length")
+  else
+    if data[offset] == "\n"
+      if offset == start
+        abort("empty source input snapshot length")
+      else
+        SourceInputLength(value, offset + 1)
+    else
+      digit = byte_at(data, offset) - 48
+      if digit < 0 or digit > 9 or value > len(data) / 10
+        abort("invalid source input snapshot length")
+      else
+        next_value = value * 10 + digit
+        if next_value > len(data)
+          abort("source input snapshot length exceeds its contents")
+        else
+          source_input_length(data, offset + 1, start, next_value)
+
+decode_source_inputs_at(data: String, offset: Int, reversed: List[SourceInput]) -> List[SourceInput]
+  name_length = source_input_length(data, offset, offset, 0)
+  if name_length.value == 0
+    if name_length.next != len(data)
+      abort("trailing bytes in source input snapshot")
+    else
+      list_reverse(reversed)
+  else
+    if name_length.value > len(data) - name_length.next
+      abort("truncated source input snapshot path")
+    else
+      path_end = name_length.next + name_length.value
+      path = data[name_length.next:path_end]
+      source_length = source_input_length(data, path_end, path_end, 0)
+      if source_length.value > len(data) - source_length.next
+        abort("truncated source input snapshot contents")
+      else
+        source_end = source_length.next + source_length.value
+        absent = byte_at(path, 0) == 0
+        if absent and (len(path) == 1 or source_length.value != 0)
+          abort("invalid missing module in source input snapshot")
+        value = SourceInput(if absent then path[1:] else path, data[source_length.next:source_end], absent)
+        decode_source_inputs_at(data, source_end, [value] + reversed)
+
+decode_source_inputs(data: String) -> List[SourceInput]
+  if len(data) < len(SOURCE_INPUT_MAGIC) or data[:len(SOURCE_INPUT_MAGIC)] != SOURCE_INPUT_MAGIC
+    abort("invalid source input snapshot header")
+  else
+    decode_source_inputs_at(data, len(SOURCE_INPUT_MAGIC), [])

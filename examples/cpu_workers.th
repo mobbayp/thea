@@ -1,0 +1,48 @@
+// Build: thea compile examples/cpu_workers.th build/cpu-workers
+// Run:   build/cpu-workers "$PWD/build/cpu-workers" 4
+// The same Thea executable runs both the supervisor and its CPU workers.
+from process import ProcessStarted, ProcessStartFailed, start_process, close_process
+
+work(rounds: Int, seed: U64) -> U64
+  mut value = seed
+  mut index = 0
+  while index < rounds
+    value = value ^ (value << 13)
+    value = value ^ (value >> 7)
+    value = value ^ (value << 17)
+    index = index + 1
+  value
+
+main(args: List[String]) -> Int
+  if len(args) == 0
+    abort("usage: cpu-workers <path-to-this-executable> [workers]")
+  if args[0] == "--worker"
+    if len(args) != 3
+      abort("worker requires a seed and round count")
+    print(work(parse_number(args[2]), U64(parse_number(args[1]))))
+    0
+  else
+    jobs = if len(args) == 1 then 4 else parse_number(args[1])
+    if jobs < 1 or jobs > 256
+      abort("choose between 1 and 256 workers")
+    mut running = []
+    mut status = 0
+    mut index = 0
+    while index < jobs and status == 0
+      match start_process(args[0], ["--worker", number_text(index + 1), "1000000"])
+        ProcessStarted(process)
+          running = [process] + running
+          ()
+        ProcessStartFailed(error_code)
+          print("could not start worker: " + number_text(error_code))
+          status = 1
+          ()
+      index = index + 1
+    for process in list_reverse(running)
+      if not close_process(process).success()
+        status = 1
+    if status == 0
+      print(number_text(jobs) + " workers completed")
+    status
+
+exit(main(arguments()))

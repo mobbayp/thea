@@ -1,0 +1,1219 @@
+// Unified cross-platform compile, check, outline, run, fast-run, and tooling
+// driver for all three hosts (macOS, Linux, Windows).
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import os
+import process
+import strings
+import platform
+import runtime_link
+import diagnostics
+
+// ============================================================================
+// Core Types & Small Utilities
+// ============================================================================
+
+public
+class CompileOpts
+  source: String
+  output: String
+  explicit_output: Bool
+  library_root: String
+  optimize: String
+  debug: Bool
+  dev: Bool
+  lto: Bool
+  fast_math: Bool
+  fma: Bool
+  cpu: String
+  target_triple: String
+  symbols: String
+  shared: Bool
+  c_library: Bool
+  emit_asm: Bool
+  emit_bc: Bool
+  remarks: Bool
+  linker_args: List[String]
+  quiet: Bool
+  diag_mode: diagnostics.DiagMode
+  for_run: Bool
+
+private
+status_to_exit_code(st: process.ProcessStatus, report_signal: Bool) -> Int
+  if st.exited
+    return st.exit_code
+  if st.signal > 0
+    if report_signal
+      io.eprint("thea: program terminated by signal " + number_text(st.signal))
+    return 128 + st.signal
+  1
+
+copy_file_bytes(src: String, dst: String) -> Result[Unit, String]
+  match io.read(src)
+    io.ReadError(_, msg)
+      Err("failed reading " + src + ": " + msg)
+    io.FileRead(data)
+      match io.write(dst, data)
+        io.WriteError(_, msg) => Err("failed writing " + dst + ": " + msg)
+        io.FileWritten(_) => Ok(unit)
+
+same_as_source(candidate: String, src: String, is_win: Bool) -> Bool
+  if not io.exists(candidate)
+    return false
+  if io.exists(src) and io.samefile(candidate, src)
+    return true
+  norm = platform.path_norm(src, is_win)
+  io.exists(norm) and io.samefile(candidate, norm)
+
+is_linker_value_flag(flag: String) -> Bool
+  flag == "-framework" or flag == "-weak_framework" or flag == "-Xlinker" or flag == "-L" or flag == "-l" or flag == "-F" or flag == "-u" or flag == "-e" or flag == "-rpath" or flag == "-install_name" or flag == "-soname" or flag == "-o" or flag == "-MF"
+
+resolve_linker_args(args: List[String], is_win: Bool) -> List[String]
+  mut out: List[String] = []
+  mut skip_next = false
+  for a in args
+    if skip_next
+      out = [a] + out
+      skip_next = false
+    elif is_linker_value_flag(a)
+      out = [a] + out
+      skip_next = true
+    elif not strings.starts_with(a, "-") and not platform.path_is_abs(a, is_win) and io.exists(a)
+      out = [platform.path_abs(a, is_win)] + out
+    else
+      out = [a] + out
+  list_reverse(out)
+
+class CcOutcome
+  exit_code: Int
+  stdout: String
+  stderr: String
+
+run_cc_cmd_cap(clang: String, args: List[String], cwd: String, quiet: Bool, capture_stdio: Bool) -> CcOutcome
+  if quiet or capture_stdio
+    cap = process.run_with(process.ProcessSpec(clang, args, [], true, cwd, ""))
+    rc = if cap.status.success() then 0 else status_to_exit_code(cap.status, false)
+    if rc != 0 and not capture_stdio
+      if cap.stderr != ""
+        io.eprint_raw(cap.stderr)
+      if cap.stdout != ""
+        io.eprint_raw(cap.stdout)
+    return CcOutcome(rc, cap.stdout, cap.stderr)
+  CcOutcome(status_to_exit_code(process.run_inherit_in(clang, args, cwd), false), "", "")
+
+current_pid() -> Int = c_call_i64("thea_sys_getpid", "")
+
+hex_nibble(v: Int) -> String = "0123456789abcdef"[v:v + 1]
+
+random_hex_nonce() -> String
+  raw = os.random_bytes(8)
+  mut out = ""
+  mut i = 0
+  n = len(raw)
+  while i < n
+    b = byte_at(raw, i)
+    out = out + hex_nibble(b / 16) + hex_nibble(b % 16)
+    i += 1
+  out
+
+link_with_output(tc: platform.Toolchain, clang: String, base_args: List[String], output: String, quiet: Bool, capture_stdio: Bool) -> CcOutcome
+  is_win = platform.is_windows_os(tc.host_os)
+  out_dir = platform.path_parent(output, is_win)
+  _ = io.mkdir_all(out_dir)
+  if tc.host_os == "linux"
+    tmp_name = ".thea-link-tmp." + number_text(current_pid()) + "." + random_hex_nonce()
+    tmp_path = platform.path_join(out_dir, tmp_name, false)
+    res = if strings.contains(out_dir, "%") then run_cc_cmd_cap(clang, base_args + ["-o", tmp_name], out_dir, quiet, capture_stdio) else run_cc_cmd_cap(clang, base_args + ["-o", tmp_path], "", quiet, capture_stdio)
+    if res.exit_code != 0
+      _ = io.remove(tmp_path)
+      return res
+    match io.rename(tmp_path, output)
+      Ok(_)
+        return CcOutcome(0, res.stdout, res.stderr)
+      Err(e)
+        _ = io.remove(tmp_path)
+        msg = "thea: failed installing output " + output + ": " + e
+        if not capture_stdio
+          io.eprint(msg)
+        return CcOutcome(1, res.stdout, res.stderr + msg + "\n")
+  if is_win and strings.contains(out_dir, "%")
+    return run_cc_cmd_cap(clang, base_args + ["-o", platform.path_name(output)], out_dir, quiet, capture_stdio)
+  run_cc_cmd_cap(clang, base_args + ["-o", output], "", quiet, capture_stdio)
+
+// ============================================================================
+// Check & Outline
+// ============================================================================
+
+public
+cmd_check(tc: platform.Toolchain, args: List[String], lib_root_override: String) -> Int
+  run_source_query(tc, "check", args, if lib_root_override != "" then lib_root_override else tc.library_root)
+
+cmd_outline(tc: platform.Toolchain, args: List[String], lib_root_override: String) -> Int
+  run_source_query(tc, "outline", args, if lib_root_override != "" then lib_root_override else tc.library_root)
+
+private
+// Caching is opt-in. Use a caller-selected private directory, never a
+// shared temporary directory or a cache supplied by a downloaded project.
+compiler_cache_args(tc: platform.Toolchain) -> List[String]
+  if has_nonempty_env("THEA_NO_CACHE")
+    return []
+  match os.getenv("THEA_CACHE_DIR")
+    None() => []
+    Some(root)
+      windows = platform.is_windows_os(tc.host_os)
+      if not platform.path_is_abs(root, windows) or io.is_symlink(root)
+        return []
+      dir = platform.path_join(root, "compiler-v2", windows)
+      if io.is_symlink(dir)
+        return []
+      match io.mkdir_all(dir)
+        Err(_) => []
+        Ok(_)
+          match io.cwd()
+            Err(_) => []
+            Ok(cwd) => [tc.compiler_bin, dir, cwd]
+
+run_source_query(tc: platform.Toolchain, command: String, args: List[String], lib_root: String) -> Int
+  mut mode = command
+  mut flags: List[String] = []
+  mut files: List[String] = []
+  mut diag_mode = diagnostics.DiagText()
+  for arg in args
+    if arg == "--json" or arg == "--diagnostics=json"
+      if command == "check"
+        mode = "check"
+        flags = ["--diagnostics=json"]
+        diag_mode = diagnostics.DiagAgentJson()
+      else
+        mode = "outline-json"
+        flags = []
+        diag_mode = diagnostics.DiagAgentJson()
+    elif command == "check" and arg == "--diagnostic-format=json"
+      mode = "check-json"
+      flags = []
+      diag_mode = diagnostics.DiagStructuredJson()
+  if not io.is_file(tc.compiler_bin)
+    if diagnostics.is_json_mode(diag_mode)
+      return diagnostics.emit_run_error("compiler not found at " + tc.compiler_bin, diag_mode)
+    io.eprint("thea: compiler not found at " + tc.compiler_bin)
+    return 1
+  for arg in args
+    if arg == "--json" or arg == "--diagnostics=json" or (command == "check" and arg == "--diagnostic-format=json")
+      unit
+    elif strings.starts_with(arg, "-")
+      if diagnostics.is_json_mode(diag_mode)
+        return diagnostics.emit_run_error("unknown " + command + " option: " + arg, diag_mode)
+      io.eprint("thea: unknown " + command + " option: " + arg)
+      return 1
+    else
+      files = files + [arg]
+  if len(files) != 1
+    if diagnostics.is_json_mode(diag_mode)
+      return diagnostics.emit_run_error("expected exactly one source file for " + command, diag_mode)
+    opt_str = if command == "check" then "--json | --diagnostics=json | --diagnostic-format=json" else "--json"
+    io.eprint("usage: thea " + command + " <file.th> [" + opt_str + "]")
+    return 1
+  cache = if command == "check" then compiler_cache_args(tc) else []
+  suffix = if len(cache) > 0 then ["", "speed", "none"] + cache else []
+  status_to_exit_code(process.run_inherit_in(tc.compiler_bin, flags + [mode, files[0], "", lib_root] + suffix, ""), false)
+
+// ============================================================================
+// Single-Unit Compilation Driver (All Targets & Output Formats)
+// ============================================================================
+
+public
+class UnitBuildOutcome
+  exit_code: Int
+  diag_json: String
+  stdout_cap: String
+  stderr_cap: String
+  error_message: String
+
+private
+class StepResult
+  exit_code: Int
+  diag_json: String
+  stdout_cap: String
+  stderr_cap: String
+
+fail_inner(td: String, msg: String, capture_stdio: Bool) -> UnitBuildOutcome
+  if td != ""
+    _ = io.remove_all_force(td)
+  if not capture_stdio
+    io.eprint("thea: " + msg)
+  UnitBuildOutcome(1, "", "", if capture_stdio then "thea: " + msg + "\n" else "", msg)
+
+run_compiler_step(tc: platform.Toolchain, mode_diag: diagnostics.DiagMode, step_args: List[String], capture_stdio: Bool) -> StepResult
+  if diagnostics.is_json_mode(mode_diag)
+    flag = if diagnostics.is_agent_json(mode_diag) then "--diagnostics=json" else "--diagnostic-format=json"
+    cap = process.run_capture(tc.compiler_bin, [flag] + step_args)
+    if not capture_stdio and cap.stderr != ""
+      io.eprint_raw(cap.stderr)
+    rc = status_to_exit_code(cap.status, false)
+    return StepResult(rc, if rc != 0 then cap.stdout else "", cap.stdout, cap.stderr)
+  if capture_stdio
+    cap = process.run_capture(tc.compiler_bin, step_args)
+    return StepResult(status_to_exit_code(cap.status, false), "", cap.stdout, cap.stderr)
+  StepResult(status_to_exit_code(process.run_inherit_in(tc.compiler_bin, step_args, ""), false), "", "", "")
+
+resolve_runtime_inputs(tc: platform.Toolchain, clang: String, rt_objs: List[String], lto: Bool, debug: Bool, cpu: String, quiet: Bool) -> Result[List[String], String]
+  if not lto and not (debug and tc.host_os == "linux")
+    return Ok(rt_objs)
+  replacement = if lto then runtime_link.ensure_runtime_bitcode(tc, clang, cpu, quiet)? else runtime_link.ensure_runtime_debug_object(tc, clang, cpu, quiet)?
+  mut out: List[String] = []
+  mut replaced = false
+  for o in rt_objs
+    st = platform.path_stem(o)
+    if st == "thea_llvm_runtime" or st == "thea_llvm_runtime_dbg"
+      out = out + [replacement]
+      replaced = true
+    else
+      out = out + [o]
+  if lto and not replaced
+    out = [replacement] + out
+  Ok(out)
+
+has_nonempty_env(name: String) -> Bool
+  match os.getenv(name)
+    Some(v) => strings.trim(v) != ""
+    None() => false
+
+is_external_link_file_token(tok: String) -> Bool
+  if tok == "" or strings.starts_with(tok, "-")
+    return false
+  ext = platform.ascii_lower(platform.path_ext(tok))
+  ext == ".o" or ext == ".obj" or ext == ".a" or ext == ".lib" or io.is_file(tok)
+
+is_force_symbol_ld_flag(tok: String) -> Bool
+  tok == "-u" or tok == "-all_load" or tok == "-ObjC" or tok == "-force_load"
+
+linker_args_has_external_inputs(args: List[String]) -> Bool
+  n = len(args)
+  mut i = 0
+  while i < n
+    a = args[i]
+    if is_force_symbol_ld_flag(a)
+      return true
+    elif a == "-Xlinker"
+      if i + 1 < n
+        nxt = args[i + 1]
+        if is_force_symbol_ld_flag(nxt) or is_external_link_file_token(nxt)
+          return true
+      i += 2
+    elif strings.starts_with(a, "-Wl,")
+      for seg in strings.split(a[4:], ",")
+        if is_force_symbol_ld_flag(seg) or is_external_link_file_token(seg)
+          return true
+      i += 1
+    elif is_linker_value_flag(a)
+      i += 2
+    elif a != "" and not strings.starts_with(a, "-")
+      return true
+    else
+      i += 1
+  false
+
+linker_args_disables_dead_strip(args: List[String]) -> Bool
+  for a in args
+    if a == "-rdynamic" or a == "-export_dynamic" or a == "-all_load" or a == "-force_load" or strings.contains(a, "export_dynamic") or strings.contains(a, "all_load") or strings.contains(a, "force_load")
+      return true
+  false
+
+is_darwin_ld_input_file(arg: String) -> Bool
+  ext = platform.ascii_lower(platform.path_ext(arg))
+  ext == ".o" or ext == ".a" or ext == ".dylib" or ext == ".tbd"
+
+translate_darwin_ld_args(args: List[String]) -> Result[List[String], String]
+  mut out: List[String] = []
+  n = len(args)
+  mut i = 0
+  while i < n
+    a = args[i]
+    if a == "-framework" or a == "-weak_framework" or a == "-F" or a == "-L" or a == "-l" or a == "-u" or a == "-e" or a == "-rpath" or a == "-install_name"
+      if i + 1 >= n
+        return Err("missing flag value")
+      out = out + [a, args[i + 1]]
+      i += 2
+    elif a == "-Xlinker"
+      if i + 1 >= n
+        return Err("missing -Xlinker value")
+      out = out + [args[i + 1]]
+      i += 2
+    elif strings.starts_with(a, "-Wl,")
+      parts = strings.split(a[4:], ",")
+      for p in parts
+        if p == ""
+          return Err("empty -Wl segment")
+        out = out + [p]
+      i += 1
+    elif strings.starts_with(a, "-L") or strings.starts_with(a, "-l") or strings.starts_with(a, "-F")
+      out = out + [a]
+      i += 1
+    elif a != "" and not strings.starts_with(a, "-") and is_darwin_ld_input_file(a)
+      out = out + [a]
+      i += 1
+    else
+      return Err("unsupported direct-ld arg: " + a)
+  Ok(out)
+
+try_build_darwin_direct_ld(tc: platform.Toolchain, clang: String, tmp_ll: String, td: String, opts: CompileOpts, rt_inputs: List[String], opt_inputs: runtime_link.OptionalLinkInputs, clang_opt: String, emit_debug_info: Bool, is_shared: Bool, linker_args: List[String], capture_stdio: Bool) -> Optional[CcOutcome]
+  if tc.host_os != "darwin" or opts.lto or emit_debug_info or opts.target_triple != tc.host_triple
+    return None()
+  if has_nonempty_env("MACOSX_DEPLOYMENT_TARGET") or has_nonempty_env("LIBRARY_PATH")
+    return None()
+  arch = if platform.is_aarch64_triple(opts.target_triple) then "arm64" elif platform.is_x86_64_triple(opts.target_triple) then "x86_64" else ""
+  if arch == ""
+    return None()
+  ld_bin = match platform.find_darwin_ld()
+    Some(p) => p
+    None()
+      return None()
+  sdk_dir = match platform.find_darwin_sdk()
+    Some(p) => p
+    None()
+      return None()
+  sdk_ver = platform.read_darwin_sdk_version(sdk_dir)
+  if sdk_ver == ""
+    return None()
+  rt_lib = match platform.find_darwin_clang_rt(clang)
+    Some(p) => p
+    None()
+      return None()
+  extra_ld_flags = match translate_darwin_ld_args(opt_inputs.extra_flags + linker_args)
+    Ok(v) => v
+    Err(_)
+      return None()
+
+  os_ver_raw = platform.read_darwin_os_version()
+  minos_ver = platform.normalize_darwin_triple_ver(if os_ver_raw != "" then os_ver_raw else sdk_ver)
+  tmp_obj = platform.path_join(td, "unit.o", false)
+
+  // Step 1: Single-job `clang -c` runs `-cc1` IN-PROCESS (avoids spawning a
+  // second 23ms `clang-23` process!).
+  mut cc_args: List[String] = [clang_opt] + platform.llvm_fp_flags(opts.fast_math, opts.fma) + platform.llvm_target_simd_flags(tc, opts.target_triple, opts.cpu, opts.fma)
+  if opts.remarks
+    cc_args = cc_args + ["-Rpass=loop-vectorize"]
+  cc_res = run_cc_cmd_cap(clang, cc_args + ["-c", tmp_ll, "-o", tmp_obj], "", opts.quiet, capture_stdio)
+  if cc_res.exit_code != 0
+    return Some(cc_res)
+
+  // Step 2: Direct Apple `ld` WITHOUT Homebrew clang's unconditional
+  // `-lto_library .../libLTO.dylib` (~13ms dlopen saved on non-LTO builds!)
+  // and WITH `-dead_strip` (~4x smaller executables!).
+  mut ld_args: List[String] = ["-demangle"]
+  if is_shared
+    ld_args = ld_args + ["-dylib", "-install_name", "@rpath/" + platform.path_name(opts.output)]
+  else
+    ld_args = ld_args + ["-dynamic", "-stack_size", "0x2000000"]
+    if not linker_args_disables_dead_strip(linker_args)
+      ld_args = ld_args + ["-dead_strip"]
+  ld_args = ld_args + [
+    "-arch", arch,
+    "-platform_version", "macos", minos_ver, sdk_ver,
+    "-syslibroot", sdk_dir,
+    tmp_obj
+  ] + rt_inputs + opt_inputs.extra_objs + [
+    "-lm", "-lpthread", "-lSystem", rt_lib
+  ] + extra_ld_flags
+  Some(link_with_output(tc, ld_bin, ld_args, opts.output, opts.quiet, capture_stdio))
+
+build_link_cmd(tc: platform.Toolchain, clang: String, ll_path: String, output: String, rt_inputs: List[String], opt_inputs: runtime_link.OptionalLinkInputs, opts: CompileOpts, clang_opt: String, emit_debug_info: Bool, is_shared: Bool, linker_args: List[String]) -> Result[List[String], String]
+  is_win = platform.is_windows_os(tc.host_os)
+  mut cmd: List[String] = [clang_opt]
+  if is_shared
+    if platform.is_darwin_triple(opts.target_triple)
+      cmd = cmd + ["-dynamiclib", "-Xlinker", "-install_name", "-Xlinker", "@rpath/" + platform.path_name(output)]
+    elif platform.is_windows_triple(opts.target_triple)
+      cmd = cmd + ["-shared"]
+    else
+      cmd = cmd + ["-fPIC", "-shared", "-Xlinker", "-soname", "-Xlinker", platform.path_name(output)]
+  cmd = cmd + platform.llvm_fp_flags(opts.fast_math, opts.fma) + platform.llvm_target_simd_flags(tc, opts.target_triple, opts.cpu, opts.fma)
+  if emit_debug_info
+    cmd = cmd + ["-g"]
+  if opts.lto
+    lto_flags = platform.find_lto_linker_flags(tc, clang)?
+    cmd = cmd + ["-flto=thin"] + lto_flags
+  elif platform.is_linux_triple(opts.target_triple) and tc.host_os == "linux"
+    cmd = cmd + platform.linux_linker_flags(tc, clang)
+  elif platform.is_windows_triple(opts.target_triple) and platform.has_lld(tc, clang)
+    cmd = cmd + ["-fuse-ld=lld"]
+  if opts.remarks
+    cmd = cmd + ["-Rpass=loop-vectorize"]
+  cmd = cmd + [ll_path] + rt_inputs + opt_inputs.extra_objs
+  if not is_shared
+    if platform.is_darwin_triple(opts.target_triple)
+      cmd = cmd + ["-Wl,-stack_size,0x2000000"]
+      if not emit_debug_info and not linker_args_disables_dead_strip(linker_args)
+        cmd = cmd + ["-Wl,-dead_strip"]
+    elif platform.is_linux_triple(opts.target_triple)
+      cmd = cmd + ["-Wl,-z,stack-size=33554432"]
+    elif platform.is_windows_triple(opts.target_triple)
+      cmd = cmd + ["-Wl,/STACK:33554432"]
+      manifest = platform.path_join(tc.root_dir, "tools/windows_utf8.manifest", is_win)
+      if io.is_file(manifest)
+        cmd = cmd + ["-Wl,/MANIFEST:EMBED", "-Xlinker", "/MANIFESTINPUT:" + platform.to_native_sep(manifest, is_win)]
+  if emit_debug_info and platform.is_windows_triple(opts.target_triple)
+    cmd = cmd + ["-Wl,/DEBUG"]
+  sys_libs = if platform.is_darwin_triple(opts.target_triple) then ["-lm", "-lpthread"] elif platform.is_windows_triple(opts.target_triple) then ["-lws2_32", "-ladvapi32", "-lbcrypt", "-lkernel32"] else ["-lm", "-lpthread", "-ldl"]
+  Ok(cmd + sys_libs + opt_inputs.extra_flags + linker_args)
+
+compile_single_unit_inner(tc: platform.Toolchain, opts: CompileOpts, capture_stdio: Bool) -> UnitBuildOutcome
+  is_win = platform.is_windows_os(tc.host_os)
+  if not io.is_file(tc.compiler_bin)
+    return fail_inner("", "compiler not found at " + tc.compiler_bin, capture_stdio)
+  if io.is_dir(opts.output)
+    return fail_inner("", "output path is a directory: " + opts.output, capture_stdio)
+  if same_as_source(opts.output, opts.source, is_win)
+    return fail_inner("", "output cannot replace source file: " + opts.output, capture_stdio)
+
+  ext = if opts.explicit_output then platform.ascii_lower(platform.path_ext(opts.output)) else ""
+  if ext == ".c"
+    return fail_inner("", "C source emission has been archived; emit native LLVM executable/shared/.o/.ll/.bc/.s (with --c-library for .h headers)", capture_stdio)
+
+  is_shared = opts.shared or ext == ".dylib" or ext == ".so" or ext == ".dll"
+  is_obj = ext == ".o" or ext == ".obj"
+  is_asm = opts.emit_asm or ext == ".s"
+  is_bc = opts.emit_bc or ext == ".bc"
+  is_ll = ext == ".ll" and not is_asm and not is_bc
+  emits_header = is_shared or (opts.c_library and (is_ll or is_bc or is_asm or is_obj))
+  hdr_out = platform.path_with_ext(opts.output, ".h")
+
+  if emits_header
+    if io.is_dir(hdr_out)
+      return fail_inner("", "library header output path is a directory: " + hdr_out, capture_stdio)
+    if same_as_source(hdr_out, opts.source, is_win)
+      return fail_inner("", "library header output cannot replace source file: " + hdr_out, capture_stdio)
+
+  resolved_linker = resolve_linker_args(opts.linker_args, is_win)
+  clang_opt = if opts.debug or opts.dev or opts.optimize == "none" then "-O0" else "-O3"
+  eff_symbols = if opts.symbols != "" then opts.symbols elif opts.debug then "lines" else "none"
+  emit_debug_info = opts.debug or eff_symbols == "functions" or eff_symbols == "lines"
+  compiler_tail = [opts.library_root, opts.target_triple, opts.optimize, eff_symbols] + compiler_cache_args(tc)
+  emit_mode = if is_shared or opts.c_library then "llvm-library" else "llvm"
+
+  td = match io.make_temp_dir("thea-build-")
+    Ok(d) => d
+    Err(e)
+      return fail_inner("", "failed creating temp directory: " + e, capture_stdio)
+
+  tmp_ll = platform.path_join(td, "unit.ll", is_win)
+  tmp_h = platform.path_join(td, "unit.h", is_win)
+  _ = io.mkdir_all(platform.path_parent(opts.output, is_win))
+
+  step_ir = run_compiler_step(tc, opts.diag_mode, [emit_mode, opts.source, tmp_ll] + compiler_tail, capture_stdio)
+  if step_ir.exit_code != 0
+    _ = io.remove_all_force(td)
+    return UnitBuildOutcome(step_ir.exit_code, step_ir.diag_json, step_ir.stdout_cap, step_ir.stderr_cap, "compile failed (exit " + number_text(step_ir.exit_code) + ")")
+
+  if emits_header
+    step_h = run_compiler_step(tc, opts.diag_mode, ["c-header", opts.source, tmp_h, opts.library_root, "", opts.optimize], capture_stdio)
+    if step_h.exit_code != 0
+      _ = io.remove_all_force(td)
+      return UnitBuildOutcome(step_h.exit_code, step_h.diag_json, step_h.stdout_cap, step_h.stderr_cap, "header emission failed")
+
+  if is_ll
+    if emits_header
+      match copy_file_bytes(tmp_h, hdr_out)
+        Ok(_) => unit
+        Err(e)
+          return fail_inner(td, e, capture_stdio)
+    // Move a new IR file into place without reading the whole module into
+    // the CLI. Preserve symlinks, existing file modes and cross-device copies.
+    if not io.exists(opts.output) and not io.is_symlink(opts.output)
+      match io.rename(tmp_ll, opts.output)
+        Ok(_)
+          _ = io.remove_all_force(td)
+          return UnitBuildOutcome(0, "", "", "", "")
+        Err(_)
+          unit
+    res_cp = copy_file_bytes(tmp_ll, opts.output)
+    _ = io.remove_all_force(td)
+    return match res_cp
+      Ok(_) => UnitBuildOutcome(0, "", "", "", "")
+      Err(e) => fail_inner("", e, capture_stdio)
+
+  clang = match platform.find_clang(tc)
+    Ok(cc) => cc
+    Err(e)
+      return fail_inner(td, e, capture_stdio)
+
+  if is_bc or is_asm or is_obj
+    mut cc_args: List[String] = [clang_opt]
+    if is_obj and opts.c_library and platform.is_linux_triple(opts.target_triple)
+      cc_args = cc_args + ["-fPIC"]
+    cc_args = cc_args + platform.llvm_fp_flags(opts.fast_math, opts.fma) + platform.llvm_target_simd_flags(tc, opts.target_triple, opts.cpu, opts.fma) + ["--target=" + opts.target_triple]
+    if emit_debug_info
+      cc_args = cc_args + ["-g"]
+    if opts.remarks
+      cc_args = cc_args + ["-Rpass=loop-vectorize"]
+    action = if is_bc then ["-emit-llvm", "-c"] elif is_asm then ["-S"] else ["-c"]
+    cc_res = run_cc_cmd_cap(clang, cc_args + action + [tmp_ll, "-o", opts.output], "", opts.quiet, capture_stdio)
+    if cc_res.exit_code == 0 and emits_header
+      match copy_file_bytes(tmp_h, hdr_out)
+        Ok(_) => unit
+        Err(e)
+          return fail_inner(td, e, capture_stdio)
+    _ = io.remove_all_force(td)
+    return UnitBuildOutcome(cc_res.exit_code, "", cc_res.stdout, cc_res.stderr, if cc_res.exit_code != 0 then "clang failed (exit " + number_text(cc_res.exit_code) + ")" else "")
+
+  rt_cpu = if opts.cpu != "" then opts.cpu elif tc.host_os == "darwin" then "native" else ""
+  ir_deps = runtime_link.scan_ir_deps(tmp_ll)
+  need_all_core = linker_args_has_external_inputs(resolved_linker)
+  rt_objs = match runtime_link.ensure_core_runtime_objects_for_deps(tc, clang, rt_cpu, ir_deps, need_all_core, opts.quiet or capture_stdio)
+    Ok(objs) => objs
+    Err(e)
+      return fail_inner(td, e, capture_stdio)
+  opt_inputs = match runtime_link.resolve_optional_linker_inputs_with_deps(tc, clang, ir_deps, opts.target_triple, rt_cpu, rt_objs, resolved_linker, opts.quiet or capture_stdio)
+    Ok(inp) => inp
+    Err(e)
+      return fail_inner(td, e, capture_stdio)
+  rt_inputs = match resolve_runtime_inputs(tc, clang, rt_objs, opts.lto, emit_debug_info, rt_cpu, opts.quiet or capture_stdio)
+    Ok(inp) => inp
+    Err(e)
+      return fail_inner(td, e, capture_stdio)
+
+  lk_res = match try_build_darwin_direct_ld(tc, clang, tmp_ll, td, opts, rt_inputs, opt_inputs, clang_opt, emit_debug_info, is_shared, resolved_linker, capture_stdio)
+    Some(res) => res
+    None()
+      link_args = match build_link_cmd(tc, clang, tmp_ll, opts.output, rt_inputs, opt_inputs, opts, clang_opt, emit_debug_info, is_shared, resolved_linker)
+        Ok(cmd) => cmd
+        Err(e)
+          return fail_inner(td, e, capture_stdio)
+      link_with_output(tc, clang, link_args, opts.output, opts.quiet, capture_stdio)
+  if lk_res.exit_code == 0 and emits_header
+    match copy_file_bytes(tmp_h, hdr_out)
+      Ok(_) => unit
+      Err(e)
+        return fail_inner(td, e, capture_stdio)
+  _ = io.remove_all_force(td)
+  UnitBuildOutcome(lk_res.exit_code, "", lk_res.stdout, lk_res.stderr, if lk_res.exit_code != 0 then "link failed (exit " + number_text(lk_res.exit_code) + ")" else "")
+
+public
+compile_unit_detailed(tc: platform.Toolchain, opts: CompileOpts, capture_stdio: Bool) -> UnitBuildOutcome
+  compile_single_unit_inner(tc, opts, capture_stdio)
+
+compile_single_unit(tc: platform.Toolchain, opts: CompileOpts) -> Int
+  if not diagnostics.is_json_mode(opts.diag_mode)
+    return compile_single_unit_inner(tc, opts, false).exit_code
+  saved_fd = match os.redirect_stdout_to_stderr()
+    Ok(fd) => fd
+    Err(_) => -1
+  res = compile_single_unit_inner(tc, opts, false)
+  if saved_fd >= 0
+    _ = os.restore_stdout(saved_fd)
+  if res.diag_json != ""
+    io.print_raw(res.diag_json)
+  elif res.exit_code != 0
+    msg = if res.error_message != "" then res.error_message else "compile failed (exit " + number_text(res.exit_code) + "), see stderr for toolchain diagnostics"
+    _ = diagnostics.emit_run_error(msg, opts.diag_mode)
+  elif not opts.for_run
+    if diagnostics.is_structured_json(opts.diag_mode)
+      print("{\"version\":1,\"diagnostics\":[]}")
+    else
+      print("[]")
+  res.exit_code
+
+// ============================================================================
+// Build / Compile Command Flag Parsing
+// ============================================================================
+
+private
+detect_entry_source() -> Optional[String]
+  if io.is_file("main.th")
+    return Some("main.th")
+  if io.is_file("src/main.th")
+    return Some("src/main.th")
+  None()
+
+split_double_dash(args: List[String]) -> (List[String], List[String])
+  mut left: List[String] = []
+  mut right: List[String] = []
+  mut seen = false
+  for a in args
+    if not seen and a == "--"
+      seen = true
+    elif seen
+      right = [a] + right
+    else
+      left = [a] + left
+  (list_reverse(left), list_reverse(right))
+
+extract_diag_mode(args: List[String]) -> (List[String], diagnostics.DiagMode)
+  mut cleaned: List[String] = []
+  mut mode = diagnostics.DiagText()
+  for a in args
+    if a == "--json" or a == "--diagnostics=json"
+      mode = diagnostics.DiagAgentJson()
+    elif a == "--diagnostic-format=json"
+      mode = diagnostics.DiagStructuredJson()
+    else
+      cleaned = [a] + cleaned
+  (list_reverse(cleaned), mode)
+
+class ValueFlagSpec
+  short_name: String
+  long_name: String
+  err_msg: String
+
+type OptVal
+  OptMiss()
+  OptBad(msg: String)
+  OptHit(name: String, value: String, step: Int)
+
+match_value_opt(args: List[String], i: Int, short_name: String, long_name: String, err_msg: String) -> OptVal
+  arg = args[i]
+  if arg == long_name or (short_name != "" and arg == short_name)
+    if i + 1 >= len(args) or args[i + 1] == ""
+      return OptBad(err_msg)
+    return OptHit(long_name, args[i + 1], 2)
+  long_eq = long_name + "="
+  if strings.starts_with(arg, long_eq)
+    v = arg[len(long_eq):]
+    return if v == "" then OptBad(err_msg) else OptHit(long_name, v, 1)
+  if short_name != "" and strings.starts_with(arg, short_name + "=")
+    v = arg[len(short_name) + 1:]
+    return if v == "" then OptBad(err_msg) else OptHit(long_name, v, 1)
+  OptMiss()
+
+match_value_table(args: List[String], i: Int, specs: List[ValueFlagSpec]) -> OptVal
+  for sp in specs
+    hit = match_value_opt(args, i, sp.short_name, sp.long_name, sp.err_msg)
+    match hit
+      OptMiss() => unit
+      _
+        return hit
+  OptMiss()
+
+BUILD_VALUE_SPECS = [
+  ValueFlagSpec("-o", "--output", "-o/--output requires an output path"),
+  ValueFlagSpec("", "--profile", "--profile requires a profile name"),
+  ValueFlagSpec("", "--bin", "--bin requires a target name"),
+  ValueFlagSpec("", "--cpu", "--cpu requires a CPU name (e.g. native, portable)"),
+  ValueFlagSpec("", "--target", "--target requires a target triple"),
+  ValueFlagSpec("", "--symbols", "--symbols requires 'none', 'functions', or 'lines'"),
+  ValueFlagSpec("", "--backend", "--backend requires 'native' or 'llvm'"),
+  ValueFlagSpec("", "--optimize", "--optimize requires 'none' or 'speed'")
+]
+
+public
+cmd_build(tc: platform.Toolchain, raw_args: List[String], lib_root_override: String, for_run: Bool) -> Int
+  split_pair = split_double_dash(raw_args)
+  diag_pair = extract_diag_mode(split_pair.0)
+  args = diag_pair.0
+  linker_args = split_pair.1
+  diag_mode = diag_pair.1
+
+  mut c_library = false
+  mut shared = false
+  mut debug = false
+  mut dev = false
+  mut lto = false
+  mut fast_math = false
+  mut fma = false
+  mut locked = false
+  mut build_all = false
+  mut emit_asm = false
+  mut emit_bc = false
+  mut remarks = false
+  mut cpu = ""
+  mut symbols = ""
+  mut output_opt = ""
+  mut has_output_opt = false
+  mut profile_name = ""
+  mut bin_name = ""
+  mut target_triple_opt = ""
+  mut optimize_opt = ""
+  mut positional: List[String] = []
+
+  n = len(args)
+  mut i = 0
+  while i < n
+    arg = args[i]
+    match match_value_table(args, i, BUILD_VALUE_SPECS)
+      OptBad(msg)
+        return diagnostics.emit_run_error(msg, diag_mode)
+      OptHit(flag_name, v, step)
+        if flag_name == "--output"
+          output_opt = v
+          has_output_opt = true
+        elif flag_name == "--profile"
+          profile_name = v
+        elif flag_name == "--bin"
+          bin_name = v
+        elif flag_name == "--cpu"
+          cpu = v
+        elif flag_name == "--target"
+          target_triple_opt = v
+        elif flag_name == "--symbols"
+          if v != "none" and v != "functions" and v != "lines"
+            return diagnostics.emit_run_error("--symbols requires 'none', 'functions', or 'lines'", diag_mode)
+          symbols = v
+        elif flag_name == "--backend"
+          if v != "native" and v != "llvm" and v != "llvm-ir"
+            return diagnostics.emit_run_error("--backend requires 'native' or 'llvm'", diag_mode)
+        elif flag_name == "--optimize"
+          if v != "none" and v != "speed"
+            return diagnostics.emit_run_error("--optimize requires 'none' or 'speed'", diag_mode)
+          optimize_opt = v
+        i += step
+      OptMiss()
+        if arg == "--all"
+          build_all = true
+        elif arg == "--shared"
+          shared = true
+          c_library = true
+        elif arg == "--c-library"
+          c_library = true
+        elif arg == "--release"
+          debug = false
+          dev = false
+          optimize_opt = "speed"
+        elif arg == "--debug"
+          debug = true
+          dev = false
+          optimize_opt = "none"
+        elif arg == "--dev"
+          dev = true
+          debug = false
+          optimize_opt = "none"
+        elif arg == "--lto"
+          lto = true
+        elif arg == "--fast-math"
+          fast_math = true
+        elif arg == "--fma"
+          fma = true
+        elif arg == "--locked"
+          locked = true
+        elif arg == "--emit-asm"
+          emit_asm = true
+        elif arg == "--emit-bc"
+          emit_bc = true
+        elif arg == "--remarks"
+          remarks = true
+        elif strings.starts_with(arg, "-")
+          return diagnostics.emit_run_error("unknown build option: " + arg, diag_mode)
+        else
+          positional = positional + [arg]
+        i += 1
+
+  if locked or build_all or bin_name != "" or profile_name != ""
+    return diagnostics.emit_run_error("project build options (--locked/--profile/--all/--bin) require a thea.toml project", diag_mode)
+
+  mut source = ""
+  if len(positional) == 0
+    source = match detect_entry_source()
+      Some(s) => s
+      None()
+        return diagnostics.emit_run_error("no source file specified (and no main.th or src/main.th found)", diag_mode)
+  elif len(positional) == 1
+    source = positional[0]
+  elif len(positional) == 2
+    if has_output_opt
+      return diagnostics.emit_run_error("cannot specify both a positional output and -o/--output", diag_mode)
+    source = positional[0]
+    output_opt = positional[1]
+    has_output_opt = true
+  else
+    if diagnostics.is_json_mode(diag_mode)
+      return diagnostics.emit_run_error("too many positional arguments for build", diag_mode)
+    io.eprint("usage: thea build [file.th|target] [-o <out>] [--release] [--profile <name>] [--all] [--locked]")
+    return 1
+
+  is_win = platform.is_windows_os(tc.host_os)
+  eff_out_raw = if has_output_opt then output_opt else (platform.path_stem(source) + (if emit_asm then ".s" elif emit_bc then ".bc" elif shared then platform.shared_ext(tc.host_os) else platform.exe_ext(tc.host_os)))
+  opts = CompileOpts(
+    source, platform.path_abs(eff_out_raw, is_win), has_output_opt,
+    if lib_root_override != "" then lib_root_override else tc.library_root,
+    if optimize_opt != "" then optimize_opt else "speed",
+    debug, dev, lto, fast_math, fma, cpu,
+    if target_triple_opt != "" then target_triple_opt else tc.host_triple,
+    symbols, shared, c_library, emit_asm, emit_bc, remarks,
+    linker_args, for_run, diag_mode, for_run
+  )
+  compile_single_unit(tc, opts)
+
+// ============================================================================
+// Fast-JIT Eligibility Scanner & Zero-Fork `cmd_run` / `cmd_fast_run`
+// ============================================================================
+
+private
+is_ident_byte(b: Int) -> Bool
+  b == 95 or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+
+is_disqualified_ident(tok: String) -> Bool
+  strings.starts_with(tok, "c_call_") or strings.starts_with(tok, "c_varargs_") or tok == "c_callback" or tok == "c_async_callback" or tok == "c_thread_entry" or tok == "host_accelerate_matmul" or tok == "asm"
+
+line_starts_with_kw(line: String, kw: String) -> Bool
+  n = len(line)
+  mut i = 0
+  while i < n and (byte_at(line, i) == 32 or byte_at(line, i) == 9)
+    i += 1
+  if i + 6 <= n and line[i:i + 6] == "public" and (i + 6 == n or not is_ident_byte(byte_at(line, i + 6)))
+    i += 6
+    while i < n and (byte_at(line, i) == 32 or byte_at(line, i) == 9)
+      i += 1
+  elif i + 7 <= n and line[i:i + 7] == "private" and (i + 7 == n or not is_ident_byte(byte_at(line, i + 7)))
+    i += 7
+    while i < n and (byte_at(line, i) == 32 or byte_at(line, i) == 9)
+      i += 1
+  klen = len(kw)
+  if i + klen > n or line[i:i + klen] != kw
+    return false
+  i + klen == n or not is_ident_byte(byte_at(line, i + klen))
+
+has_thea_extension(source: String) -> Bool
+  ext = platform.ascii_lower(platform.path_ext(source))
+  ext == ".th" or ext == ".thea"
+
+win_direct_x64_ready(tc: platform.Toolchain) -> Bool
+  if not io.is_file(tc.direct_x64_bin)
+    return false
+  rt_dll = platform.path_join(platform.path_parent(tc.direct_x64_bin, true), "thea_runtime_win.dll", true)
+  io.is_file(rt_dll)
+
+mac_direct_a64_ready(tc: platform.Toolchain) -> Bool
+  if not platform.is_executable(tc.direct_a64_bin, false)
+    return false
+  rt_dylib = platform.path_join(platform.path_parent(tc.direct_a64_bin, false), "libthea_runtime_mac.dylib", false)
+  io.is_file(rt_dylib)
+
+has_explicit_llvm_dylib_env() -> Bool
+  has_nonempty_env("THEA_LLVM_DYLIB")
+
+has_explicit_llvm_dll_env() -> Bool
+  has_nonempty_env("THEA_LLVM_DLL")
+
+can_use_fast_jit(source: String) -> Bool
+  if not io.is_file(source)
+    return false
+  match io.read(source)
+    io.ReadError(_, _) => false
+    io.FileRead(text)
+      for line in strings.lines(text)
+        if line_starts_with_kw(line, "import") or line_starts_with_kw(line, "from") or line_starts_with_kw(line, "extern")
+          return false
+      n = len(text)
+      mut i = 0
+      while i < n
+        b0 = byte_at(text, i)
+        if is_ident_byte(b0)
+          start = i
+          i += 1
+          while i < n and is_ident_byte(byte_at(text, i))
+            i += 1
+          if (b0 == 99 or b0 == 104 or b0 == 97) and is_disqualified_ident(text[start:i])
+            return false
+        else
+          i += 1
+      true
+
+is_run_bool_flag(fl: String) -> Bool
+  fl == "--release" or fl == "--debug" or fl == "--dev" or fl == "--lto" or fl == "--locked" or fl == "--fast-math" or fl == "--fma" or fl == "--remarks" or fl == "--diagnostics=json" or fl == "--diagnostic-format=json" or fl == "--json"
+
+is_run_value_flag(fl: String) -> Bool
+  fl == "--backend" or fl == "--optimize" or fl == "--cpu" or fl == "--symbols" or fl == "--profile" or fl == "--bin"
+
+is_run_prefix_flag(fl: String) -> Bool
+  strings.starts_with(fl, "--backend=") or strings.starts_with(fl, "--optimize=") or strings.starts_with(fl, "--cpu=") or strings.starts_with(fl, "--symbols=") or strings.starts_with(fl, "--profile=") or strings.starts_with(fl, "--bin=")
+
+run_flags_diag_mode(flags: List[String]) -> diagnostics.DiagMode
+  mut mode = diagnostics.DiagText()
+  for fl in flags
+    if fl == "--diagnostics=json" or fl == "--json"
+      mode = diagnostics.DiagAgentJson()
+    elif fl == "--diagnostic-format=json"
+      mode = diagnostics.DiagStructuredJson()
+  mode
+
+has_opt_flag(flags: List[String]) -> Bool
+  for fl in flags
+    if fl == "--release" or fl == "--debug" or fl == "--dev" or fl == "--lto" or fl == "--optimize" or strings.starts_with(fl, "--optimize=")
+      return true
+  false
+
+exec_or_report(exe: String, argv: List[String]) -> Int
+  match process.exec_replace(exe, argv)
+    Ok(_) => 0
+    Err(e)
+      io.eprint("thea: failed executing " + exe + ": " + e)
+      1
+
+public
+cmd_run(tc: platform.Toolchain, args: List[String]) -> Int
+  if len(args) > 0 and args[0] == "--fast"
+    return cmd_fast_run(tc, args[1:])
+
+  mut compile_flags: List[String] = []
+  mut i = 0
+  n = len(args)
+  pre_diag = run_flags_diag_mode(split_double_dash(args).0)
+  mut seen_sep_before_source = false
+  while i < n and strings.starts_with(args[i], "-")
+    fl = args[i]
+    if fl == "--"
+      i += 1
+      seen_sep_before_source = true
+      break
+    if is_run_value_flag(fl)
+      if i + 1 >= n
+        return diagnostics.emit_run_error(fl + " requires a value", pre_diag)
+      compile_flags = compile_flags + [fl, args[i + 1]]
+      i += 2
+    elif is_run_bool_flag(fl) or is_run_prefix_flag(fl)
+      compile_flags = compile_flags + [fl]
+      i += 1
+    else
+      break
+
+  if i >= n
+    if diagnostics.is_json_mode(pre_diag)
+      return diagnostics.emit_run_error("missing source file for run", pre_diag)
+    io.eprint("usage: thea run [file.th|target] [--release] [--profile <name>] [-- args...]")
+    return 1
+
+  source = args[i]
+  i += 1
+  if not seen_sep_before_source and strings.starts_with(source, "-")
+    return diagnostics.emit_run_error("unknown run option: " + source, pre_diag)
+
+  if not seen_sep_before_source
+    while i < n
+      fl = args[i]
+      if fl == "--"
+        i += 1
+        break
+      if is_run_value_flag(fl)
+        if i + 1 >= n
+          return diagnostics.emit_run_error(fl + " requires a value", pre_diag)
+        compile_flags = compile_flags + [fl, args[i + 1]]
+        i += 2
+      elif is_run_bool_flag(fl) or is_run_prefix_flag(fl)
+        compile_flags = compile_flags + [fl]
+        i += 1
+      else
+        break
+
+  prog_args = args[i:]
+  for fl in compile_flags
+    if fl == "--locked" or fl == "--profile" or strings.starts_with(fl, "--profile=") or fl == "--bin" or strings.starts_with(fl, "--bin=")
+      return diagnostics.emit_run_error("--locked/--profile/--bin require project mode (omit <file.th> inside a thea.toml project)", run_flags_diag_mode(compile_flags))
+
+  compile_source = if strings.starts_with(source, "-") then "./" + source else source
+
+  // Zero-fork process.exec_replace fast JIT path for pure dev runs
+  if len(compile_flags) == 0 and can_use_fast_jit(source) and io.is_file(tc.compiler_bin)
+    if tc.host_os == "darwin" and tc.host_arch == "arm64"
+      if not has_explicit_llvm_dylib_env() and has_thea_extension(source) and mac_direct_a64_ready(tc)
+        fb_args = if platform.is_executable(tc.fast_run_bin, false) then ["--fallback", tc.fast_run_bin] else []
+        jit_tail = if len(prog_args) > 0 then ["--"] + prog_args else []
+        return exec_or_report(tc.direct_a64_bin, ["--jit", "--compiler", tc.compiler_bin, "--library", tc.library_root] + fb_args + [compile_source] + jit_tail)
+      if platform.is_executable(tc.fast_run_bin, false)
+        return exec_or_report(tc.fast_run_bin, ["--dev", "--compiler", tc.compiler_bin, "--library", tc.library_root, "--", source] + prog_args)
+    if tc.host_os == "linux" and tc.host_arch == "x86_64" and has_thea_extension(source) and platform.is_executable(tc.direct_x64_bin, false)
+      fb_args = if platform.is_executable(tc.self_exe, false) then ["--fallback-dev", tc.self_exe] else []
+      jit_tail = if len(prog_args) > 0 then ["--"] + prog_args else []
+      return exec_or_report(tc.direct_x64_bin, ["--jit", "--compiler", tc.compiler_bin, "--library", tc.library_root] + fb_args + [compile_source] + jit_tail)
+    if tc.host_os == "windows" and tc.host_arch == "x86_64"
+      if not has_explicit_llvm_dll_env() and has_thea_extension(source) and win_direct_x64_ready(tc)
+        fb_args = if io.is_file(tc.fast_run_bin) then ["--fallback", tc.fast_run_bin, "--fallback-dev", tc.self_exe] elif io.is_file(tc.self_exe) then ["--fallback-dev", tc.self_exe] else []
+        jit_tail = if len(prog_args) > 0 then ["--"] + prog_args else []
+        return exec_or_report(tc.direct_x64_bin, ["--jit", "--compiler", tc.compiler_bin, "--library", tc.library_root] + fb_args + [compile_source] + jit_tail)
+      if io.is_file(tc.fast_run_bin)
+        return exec_or_report(tc.fast_run_bin, ["--dev", "--compiler", tc.compiler_bin, "--library", tc.library_root, "--", source] + prog_args)
+
+  eff_flags = if has_opt_flag(compile_flags) then compile_flags else compile_flags + ["--dev"]
+  is_win = platform.is_windows_os(tc.host_os)
+  td = match io.make_temp_dir("thea-run-")
+    Ok(d) => d
+    Err(e)
+      return diagnostics.emit_run_error("failed creating temp dir: " + e, run_flags_diag_mode(compile_flags))
+  exe = platform.path_join(td, "thea_run" + platform.exe_ext(tc.host_os), is_win)
+  rc = cmd_build(tc, [compile_source, exe] + eff_flags, "", true)
+  if rc != 0
+    _ = io.remove_all_force(td)
+    return rc
+  if not io.is_file(exe)
+    _ = io.remove_all_force(td)
+    return diagnostics.emit_run_error("compiled binary was not produced at " + exe, run_flags_diag_mode(compile_flags))
+  st = process.run_inherit_in(exe, prog_args, "")
+  _ = io.remove_all_force(td)
+  status_to_exit_code(st, true)
+
+cmd_fast_run(tc: platform.Toolchain, args: List[String]) -> Int
+  is_win = platform.is_windows_os(tc.host_os)
+  if tc.host_os == "darwin" and platform.is_executable(tc.fast_run_bin, false)
+    if len(args) > 0 and (args[0] == "-h" or args[0] == "--help" or args[0] == "run")
+      return exec_or_report(tc.fast_run_bin, args)
+    return exec_or_report(tc.fast_run_bin, ["--compiler", tc.compiler_bin, "--library", tc.library_root] + args)
+  mut opt = "-O0"
+  mut timing = false
+  mut cpu = ""
+  mut i = 0
+  n = len(args)
+  while i < n and strings.starts_with(args[i], "-")
+    fl = args[i]
+    if fl == "-h" or fl == "--help"
+      print("usage: thea fast-run [--dev|--O0|--O1|--O2|--O3] [--cpu <name>] [--timing] <file.th> [args...]")
+      return 0
+    if fl == "--"
+      i += 1
+      break
+    if fl == "--dev" or fl == "--O0" or fl == "-O0"
+      opt = "-O0"
+      i += 1
+    elif fl == "--O1" or fl == "-O1"
+      opt = "-O1"
+      i += 1
+    elif fl == "--O2" or fl == "-O2"
+      opt = "-O2"
+      i += 1
+    elif fl == "--O3" or fl == "-O3"
+      opt = "-O3"
+      i += 1
+    elif fl == "--timing"
+      timing = true
+      i += 1
+    else
+      match match_value_opt(args, i, "", "--cpu", "--cpu requires a CPU name")
+        OptHit(_, v, step)
+          cpu = v
+          i += step
+        OptBad(msg)
+          io.eprint("thea: " + msg)
+          return 1
+        OptMiss()
+          io.eprint("thea: unknown fast-run option: " + fl)
+          return 1
+  if i >= n
+    io.eprint("usage: thea fast-run [--dev|--O0|--O1|--O2|--O3] [--cpu <name>] [--timing] <file.th> [args...]")
+    return 1
+  source = args[i]
+  prog_args = args[i + 1:]
+  fast_source = if strings.starts_with(source, "-") then "./" + source else source
+
+  direct_ok = if is_win then (not has_explicit_llvm_dll_env() and win_direct_x64_ready(tc)) else platform.is_executable(tc.direct_x64_bin, false)
+  if opt == "-O0" and cpu == "" and tc.host_arch == "x86_64" and has_thea_extension(source) and direct_ok and io.is_file(tc.compiler_bin) and can_use_fast_jit(source)
+    t_flag = if timing then ["--timing"] else []
+    fb_args = if is_win then (if io.is_file(tc.fast_run_bin) then ["--fallback", tc.fast_run_bin, "--fallback-dev", tc.self_exe] elif io.is_file(tc.self_exe) then ["--fallback-dev", tc.self_exe] else []) else (if platform.is_executable(tc.self_exe, false) then ["--fallback-dev", tc.self_exe] else [])
+    tail_args = if len(prog_args) > 0 then ["--"] + prog_args else []
+    return exec_or_report(tc.direct_x64_bin, ["--jit", "--compiler", tc.compiler_bin, "--library", tc.library_root] + fb_args + t_flag + [fast_source] + tail_args)
+
+  if tc.host_os == "windows" and io.is_file(tc.fast_run_bin)
+    return exec_or_report(tc.fast_run_bin, ["--compiler", tc.compiler_bin, "--library", tc.library_root] + args)
+
+  t0 = os.monotonic_ns()
+  td = match io.make_temp_dir("thea-fast-")
+    Ok(d) => d
+    Err(e)
+      io.eprint("thea: failed creating temp dir: " + e)
+      return 1
+  exe = platform.path_join(td, "fast_bin" + platform.exe_ext(tc.host_os), is_win)
+  opts = CompileOpts(
+    source, exe, true, tc.library_root,
+    if opt == "-O0" then "none" else "speed",
+    false, opt == "-O0", false, false, false,
+    cpu, tc.host_triple, "none", false, false, false, false, false,
+    [], true, diagnostics.DiagText(), true
+  )
+  rc = compile_single_unit(tc, opts)
+  t_built = os.monotonic_ns()
+  if rc != 0
+    _ = io.remove_all_force(td)
+    return rc
+  st = process.run_inherit_in(exe, prog_args, "")
+  t_done = os.monotonic_ns()
+  _ = io.remove_all_force(td)
+  if timing
+    io.eprint("[fast-run " + tc.host_os + "] opt=" + opt + " build=" + number_text((t_built - t0) / 1000000) + "ms run=" + number_text((t_done - t_built) / 1000000) + "ms total=" + number_text((t_done - t0) / 1000000) + "ms")
+  status_to_exit_code(st, true)
+
+// ============================================================================
+// Tooling Dispatch (Quiet Native Auto-Rebuild + Zero-Fork exec_replace)
+// ============================================================================
+
+private
+file_mtime_ns(p: String) -> Int
+  match io.stat(p)
+    Ok(st) => st.mtime_ns
+    Err(_) => -1
+
+ensure_tooling_binary(tc: platform.Toolchain) -> Result[String, String]
+  is_win = platform.is_windows_os(tc.host_os)
+  tooling_src = platform.path_join(tc.root_dir, "tools/tooling.th", is_win)
+  has_bin = platform.is_executable(tc.tooling_bin, is_win)
+  if not io.is_file(tooling_src)
+    return if has_bin then Ok(tc.tooling_bin) else Err("tooling binary not found at " + tc.tooling_bin)
+  mut need = not has_bin
+  if not need
+    bin_m = file_mtime_ns(tc.tooling_bin)
+    src_m = file_mtime_ns(tooling_src)
+    comp_m = file_mtime_ns(tc.compiler_bin)
+    if bin_m < 0 or (src_m > 0 and src_m > bin_m) or (comp_m > 0 and comp_m > bin_m)
+      need = true
+  if not need
+    return Ok(tc.tooling_bin)
+  if not io.is_file(tc.compiler_bin)
+    return Err("compiler not found at " + tc.compiler_bin)
+  out_dir = platform.path_parent(tc.tooling_bin, is_win)
+  tmp_out = platform.path_join(out_dir, ".thea-tooling-tmp-" + number_text(current_pid()) + "-" + random_hex_nonce() + platform.exe_ext(tc.host_os), is_win)
+  opts = CompileOpts(
+    tooling_src, tmp_out, true, tc.library_root, "speed",
+    false, false, false, false, false, "", tc.host_triple,
+    "none", false, false, false, false, false, [], true, diagnostics.DiagText(), false
+  )
+  res = compile_single_unit_inner(tc, opts, true)
+  if res.exit_code != 0
+    _ = io.remove(tmp_out)
+    msg = if res.stderr_cap != "" then strings.trim(res.stderr_cap) else res.error_message
+    return Err("failed building thea-tooling: " + msg)
+  match io.rename(tmp_out, tc.tooling_bin)
+    Ok(_) => Ok(tc.tooling_bin)
+    Err(e)
+      _ = io.remove(tmp_out)
+      Err("failed installing " + tc.tooling_bin + ": " + e)
+
+public
+cmd_tooling(tc: platform.Toolchain, sub: String, args: List[String]) -> Int
+  bin = match ensure_tooling_binary(tc)
+    Ok(p) => p
+    Err(e)
+      io.eprint("thea: " + e)
+      return 1
+  exec_or_report(bin, [tc.self_exe, tc.library_root, sub] + args)
+
+private
+find_python_for_bind_c(is_win: Bool) -> Optional[String]
+  match os.getenv("THEA_PYTHON")
+    Some(raw)
+      v = strings.trim(raw)
+      if v != ""
+        if io.is_file(v)
+          return Some(v)
+        match os.which(v)
+          Some(p)
+            return Some(p)
+          None() => unit
+    None() => unit
+  names = if is_win then ["python", "python3"] else ["python3", "python"]
+  for name in names
+    match os.which(name)
+      Some(p)
+        return Some(p)
+      None() => unit
+  None()
+
+public
+cmd_bind_c(tc: platform.Toolchain, args: List[String]) -> Int
+  is_win = platform.is_windows_os(tc.host_os)
+  primary = platform.path_join(tc.root_dir, "src/bridge/ffi/bind_c.py", is_win)
+  fallback = platform.path_join(tc.bin_dir, "bind_c.py", is_win)
+  script = if io.is_file(primary) then primary elif io.is_file(fallback) then fallback else ""
+  if script == ""
+    io.eprint("thea bind-c: header binding generator not found at " + primary)
+    return 1
+  py = match find_python_for_bind_c(is_win)
+    Some(p) => p
+    None()
+      io.eprint("thea bind-c: Python 3 is required for C header binding generation ('python3' / 'python' not found in PATH). Install Python 3 and Clang, or set THEA_PYTHON.")
+      return 1
+  exec_or_report(py, [script] + args)

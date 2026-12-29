@@ -1,0 +1,134 @@
+// --cpu checks workspace sizing and the independent NumThea reference.
+// --ptx emits the two scan kernels. With no flags this requires CUDA.
+import cuda
+import numthea.ndarray as nd
+import numthea.backend_cuda as nc
+import numthea.cuda_scan as scan
+from option import Result, Ok, Err
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(x)
+      x
+    Err(e)
+      abort(e)
+
+reject[T](r: Result[T, String]) -> Unit
+  match r
+    Ok(_)
+      abort("invalid CUDA scan succeeded")
+    Err(_)
+      unit
+
+// All sums are exactly representable in FP64 for these sizes. The tiny
+// increment exposes accidental single-precision storage or accumulation.
+series(n: Int) -> nd.NDArray
+  i = nd.arange(0.0, Float(n))
+  k = nd.add(nd.scale(i, 13.0), nd.nd_floor(nd.div_scalar(i, 7.0)))
+  r = nd.sub(k, nd.scale(nd.nd_floor(nd.div_scalar(k, 31.0)), 31.0))
+  nd.add_scalar(nd.scale(nd.sub_scalar(r, 15.0), 0.0625), 0.000000000931322574615478515625)
+
+check_values(got: nd.NDArray, inclusive: nd.NDArray, exclusive: Bool) -> Unit
+  if got.shape != inclusive.shape
+    abort("CUDA scan shape mismatch")
+  a = nd.to_array(got)
+  b = nd.to_array(inclusive)
+  for i in 0..len(a)
+    want = if not exclusive then b[i] elif i == 0 then 0.0 else b[i - 1]
+    if a[i] != want
+      abort("CUDA scan mismatch at " + number_text(i) + " expected " + float_text(want) + " got " + float_text(a[i]))
+  unit
+
+view() -> nd.NDArray
+  a = nd.from_list([2, 4], [0.0, 1.0, -2.0, 3.0, 0.0, 4.0, -5.0, 6.0])
+  nd.transpose(nd.slice_axis(a, 1, 1, 4), 0, 1)
+
+host_checks() -> Unit
+  for pair in [(0, 0), (1, 1), (511, 1), (512, 1), (513, 3), (1025, 4), (262144, 513), (262145, 516), (134217729, 262661)]
+    if must(scan.workspace_size(pair.0)) != pair.1
+      abort("incorrect scan workspace for " + number_text(pair.0))
+  reject(scan.workspace_size(-1))
+  reject(scan.workspace_size(1152921504606846976))
+  inc = nd.cumsum(view())
+  check_values(nd.from_list([6], [1.0, 5.0, 3.0, -2.0, 1.0, 7.0]), inc, false)
+  check_values(nd.from_list([6], [0.0, 1.0, 5.0, 3.0, -2.0, 1.0]), inc, true)
+  print("PASS CUDA scan workspace boundaries and strided CPU reference")
+
+check_case(arrays: nc.Plan, p: scan.Plan, host: nd.NDArray) -> Unit
+  x = must(nc.upload(arrays, host))
+  ref = nd.cumsum(host)
+  for exclusive in [false, true]
+    out = must(scan.cumsum(p, x, exclusive))
+    check_values(must(nc.download(out)), ref, exclusive)
+    nc.free(out)
+  nc.free(x)
+
+check_graph(dev: cuda.Device, arrays: nc.Plan, p: scan.Plan) -> Unit
+  // 513 first-level tiles, then 2, then 1. Reuse one workspace for both
+  // modes. The second scan overwrites its input after the first has read it.
+  n = 262147
+  need = must(scan.workspace_size(n))
+  stream = must(cuda.open_stream(dev))
+  initial = series(n)
+  x = must(nc.upload(arrays, initial))
+  inc = must(nc.empty(arrays, [n]))
+  work = must(nc.empty(arrays, [need]))
+  short = must(nc.empty(arrays, [need - 1]))
+  wrong = must(nc.empty(arrays, [1, n]))
+  reject(scan.cumsum_into(p, stream, x, short, inc))
+  reject(scan.cumsum_into(p, stream, x, work, wrong))
+  reject(scan.cumsum_into(p, stream, x, x, inc))
+  reject(scan.cumsum_into(p, stream, x, inc, inc))
+  nc.free(short)
+  nc.free(wrong)
+  must(cuda.stream_sync(cuda.default_stream(dev)))
+  record(s: cuda.Stream) -> Result[Unit, String]
+    scan.cumsum_into(p, s, x, work, inc)?
+    scan.cumsum_into(p, s, x, work, x, true)
+  graph = must(cuda.capture(stream, record))
+  for j in 0..3
+    host = if j == 0 then initial else nd.add_scalar(nd.scale(initial, Float(j + 1)), -0.125)
+    must(cuda.upload_f64(dev, must(nc.borrow_buffer(x)), nd.to_array(host)))
+    must(cuda.stream_sync(cuda.default_stream(dev)))
+    must(cuda.launch_graph(stream, graph))
+    must(cuda.stream_sync(stream))
+    expected = nd.cumsum(host)
+    check_values(must(nc.download(inc)), expected, false)
+    check_values(must(nc.download(x)), expected, true)
+  must(cuda.close_graph(graph))
+  // Also permit exact in-place inclusive scans.
+  ones = nd.full([n], 1.0)
+  must(cuda.upload_f64(dev, must(nc.borrow_buffer(x)), nd.to_array(ones)))
+  must(cuda.stream_sync(cuda.default_stream(dev)))
+  must(scan.cumsum_into(p, stream, x, work, x))
+  must(cuda.stream_sync(stream))
+  check_values(must(nc.download(x)), nd.cumsum(ones), false)
+  must(cuda.close_stream(stream))
+  nc.free(work)
+  nc.free(inc)
+  nc.free(x)
+  print("PASS CUDA scan three-level graph replay, shared workspace and alias rules")
+
+main() -> Unit
+  if arguments() == ["--ptx"]
+    for module in scan.modules()
+      print(module)
+    return unit
+  host_checks()
+  if arguments() == ["--cpu"]
+    return unit
+  dev = must(cuda.open(0))
+  arrays = must(nc.open(dev))
+  p = must(scan.open(dev, arrays))
+  check_case(arrays, p, view())
+  check_case(arrays, p, nd.zeros([3, 0]))
+  check_case(arrays, p, nd.from_list([], [-3.5]))
+  for n in [0, 1, 2, 17, 255, 256, 257, 511, 512, 513, 1024, 1025, 4099, 262144, 262145]
+    check_case(arrays, p, series(n))
+  check_graph(dev, arrays, p)
+  scan.close(p)
+  nc.close(arrays)
+  cuda.close(dev)
+  print("PASS NumThea CUDA FP64 inclusive and exclusive prefix sums")
+
+main()

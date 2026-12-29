@@ -1,0 +1,67 @@
+from thea.runtime.bytecode.opcodes import *
+from thea.runtime.bytecode.virtual_machine import *
+from thea.runtime.bytecode.machine import *
+from thea.runtime.bytecode.read_tbc2 import read_tbc2
+
+VM_OPCODE_NAMES = ["const", "neg", "add_int", "concat_string", "concat_list", "sub_int", "mul_int", "div_int", "equal", "not_equal", "less_int", "greater_int", "less_equal_int", "greater_equal_int", "print_legacy", "pop", "get_local", "set_local", "get_global", "set_global", "call", "tail_call", "make_list", "index_string", "index_list", "slice_string", "slice_list", "dup", "is_variant", "get_variant_field", "match_fail", "jump", "jump_if_false", "return", "halt", "add_float", "sub_float", "mul_float", "div_float", "less_float", "greater_float", "less_equal_float", "greater_equal_float", "not_bool", "bit_not", "remainder_int", "power_int", "bit_and", "bit_or", "bit_xor", "shift_left", "shift_right", "remainder_float", "power_float", "index_array", "less_string", "greater_string", "less_equal_string", "greater_equal_string"]
+
+vm_opcode_name(op)
+  if op < 0
+    "unknown"
+  else
+    if op >= len(VM_OPCODE_NAMES)
+      "unknown"
+    else
+      VM_OPCODE_NAMES[op]
+
+vm_inspect_code(code: String, at: Int) -> Int
+  if at == len(code)
+    0
+  else
+    if at > len(code)
+      abort("TBC2 has a truncated instruction")
+    else
+      op = byte_at(code, at)
+      name = vm_opcode_name(op)
+      if name == "unknown"
+        abort("TBC2 has an unknown opcode")
+      else
+        shown = print("  " + number_text(at) + "  " + name)
+        vm_inspect_code(code, at + vm_opcode_size(op))
+
+vm_inspect_functions(functions: List[TbcFunction]) -> Int
+  if len(functions) == 0
+    0
+  else
+    function = head(functions)
+    shown = print("fn " + function.name + "/" + number_text(function.arity))
+    inspected = vm_inspect_code(function.code, 0)
+    vm_inspect_functions(tail(functions))
+
+vm_inspect(program: TbcProgram) -> Int
+  shown = print("TBC2 version " + number_text(program.format_version))
+  vm_inspect_functions(program.functions)
+
+vm_exec(args)
+  if len(args) == 0
+    abort("usage: thea-bytecode exec <program.tbc> [args...]")
+  else
+    path = head(args)
+    program = read_tbc2(read_file(path))
+    run_tbc2(program, tail(args))
+
+vm_main(args)
+  if len(args) < 2
+    abort("usage: thea-bytecode <exec|inspect> <program.tbc> [args...]")
+  else
+    command = head(args)
+    if command == "exec"
+      vm_exec(tail(args))
+    else
+      if command == "inspect"
+        path = head(tail(args))
+        vm_inspect(read_tbc2(read_file(path)))
+      else
+        abort("unknown bytecode runtime command " + command)
+
+vm_main(arguments())

@@ -1,0 +1,726 @@
+// SQLite owns SQL parsing, storage, locking and transactions. This wrapper owns
+// every C handle inside one call and returns detached immutable values. Link
+// libsqlite3 explicitly; importing this module adds no process-wide dependency.
+from option import Optional, Some, None, Result, Ok, Err
+
+public
+type SqlValue
+  SqlNull()
+  SqlInt(value: Int)
+  SqlFloat(value: Float)
+  SqlText(value: String)
+  // String is Thea's binary-safe byte container; no per-byte boxed List.
+  SqlBlob(value: String)
+
+class Statement
+  sql: String
+  parameters: List[SqlValue]
+
+class Rows
+  columns: List[String]
+  values: List[List[SqlValue]]
+  changes: Int
+  last_insert_id: Int
+
+class SqlError
+  code: Int
+  message: String
+
+type QueryResult
+  QueryOk(result: Rows)
+  QueryError(error: SqlError)
+
+type BatchResult
+  BatchOk(results: List[Rows])
+  BatchError(error: SqlError)
+
+private
+type Prepared
+  Ready(statement: U64)
+  PrepareError(error: SqlError)
+
+class RowCopy
+  values: List[SqlValue]
+  bytes: Int
+  error: Int
+
+class ColumnsCopy
+  names: List[String]
+  bytes: Int
+  error: Int
+
+class RowSet
+  result: Rows
+  bytes: Int
+  error: SqlError
+
+class BatchCopy
+  results: List[Rows]
+  error: SqlError
+
+empty_values() -> List[SqlValue] = []
+empty_rows() -> List[List[SqlValue]] = []
+empty_results() -> List[Rows] = []
+has_nul(text: String) -> Bool
+  mut index = 0
+  mut found = false
+  while index < len(text) and not found
+    found = byte_at(text, index) == 0
+    index = index + 1
+  found
+
+copy_c_text(pointer: U64) -> String
+  if pointer == U64(0)
+    "SQLite returned no error message"
+  else
+    size = c_call_u64("strlen", "p", pointer)
+    c_copy_string(pointer, Int(size))
+
+db_error(database: U64, code: Int) -> SqlError
+  SqlError(code, copy_c_text(c_call_ptr("sqlite3_errmsg", "p", database)))
+
+invalid(message: String) -> SqlError = SqlError(-1, message)
+
+bind_one(statement: U64, index: Int, value: SqlValue) -> Int
+  match value
+    SqlNull()
+      Int(c_call_i32("sqlite3_bind_null", "pI", statement, I32(index)))
+    SqlInt(number)
+      Int(c_call_i32("sqlite3_bind_int64", "pIi", statement, I32(index), number))
+    SqlFloat(number)
+      Int(c_call_i32("sqlite3_bind_double", "pId", statement, I32(index), number))
+    SqlText(text)
+      if len(text) > 16777216
+        -1
+      else
+        // SQLITE_TRANSIENT is the C sentinel (void (*)(void *))-1. SQLite
+        // copies borrowed bytes before bind returns, including embedded NUL.
+        Int(c_call_i32("sqlite3_bind_text", "pISIp", statement, I32(index), text, I32(len(text)), ~U64(0)))
+    SqlBlob(bytes)
+      if len(bytes) > 16777216
+        -1
+      else
+        Int(c_call_i32("sqlite3_bind_blob", "pISIp", statement, I32(index), bytes, I32(len(bytes)), ~U64(0)))
+
+bind_parameters(statement: U64, parameters: List[SqlValue]) -> Int
+  expected = Int(c_call_i32("sqlite3_bind_parameter_count", "p", statement))
+  if expected != len(parameters)
+    -2
+  else
+    mut rest = parameters
+    mut index = 1
+    mut code = 0
+    mut used = 0
+    while len(rest) > 0 and code == 0
+      size = parameter_size(head(rest))
+      if size > 16777216 - used
+        code = -1
+        ()
+      else
+        code = bind_one(statement, index, head(rest))
+        used = used + size
+        ()
+      rest = tail(rest)
+      index = index + 1
+    code
+
+parameter_size(value: SqlValue) -> Int
+  match value
+    SqlNull()
+      8
+    SqlInt(number)
+      8
+    SqlFloat(number)
+      8
+    SqlText(text)
+      len(text)
+    SqlBlob(bytes)
+      len(bytes)
+
+prepare_owned(database: U64, sql: String, cells: U64, owned_sql: U64) -> Prepared
+  code = Int(c_call_i32("sqlite3_prepare_v2", "ppIpp", database, owned_sql, I32(-1), cells, cells + U64(8)))
+  statement = c_load_ptr(cells)
+  remaining = c_load_ptr(cells + U64(8))
+  mut extra = U64(0)
+  mut trailing_code = 0
+  if code == 0 and statement != U64(0) and remaining != U64(0)
+    trailing_code = Int(c_call_i32("sqlite3_prepare_v2", "ppIpp", database, remaining, I32(-1), cells + U64(16), U64(0)))
+    extra = c_load_ptr(cells + U64(16))
+    ()
+  failure = if code != 0 then db_error(database, code) else if trailing_code != 0 then db_error(database, trailing_code) else if statement == U64(0) then invalid("SQL contains no statement") else if extra != U64(0) then invalid("one Statement must contain exactly one SQL statement") else SqlError(0, "")
+  if extra != U64(0)
+    discarded = c_call_i32("sqlite3_finalize", "p", extra)
+    ()
+  c_call_void("free", "p", owned_sql)
+  c_call_void("free", "p", cells)
+  if failure.code != 0
+    if statement != U64(0)
+      discarded = c_call_i32("sqlite3_finalize", "p", statement)
+      ()
+    PrepareError(failure)
+  else
+    Ready(statement)
+
+prepare(database: U64, sql: String) -> Prepared
+  if len(sql) > 1048576 or has_nul(sql)
+    PrepareError(invalid("SQL exceeds 1 MiB or contains a NUL byte"))
+  else
+    cells = c_call_ptr("calloc", "uu", U64(3), U64(8))
+    owned_sql = c_call_ptr("strdup", "s", sql)
+    if cells == U64(0) or owned_sql == U64(0)
+      c_call_void("free", "p", cells)
+      c_call_void("free", "p", owned_sql)
+      PrepareError(SqlError(7, "cannot allocate SQLite prepare buffers"))
+    else
+      prepare_owned(database, sql, cells, owned_sql)
+
+copy_columns(statement: U64, count: Int, budget: Int) -> ColumnsCopy
+  mut reversed = []
+  mut index = 0
+  mut used = 0
+  mut error = if count > 1024 then -3 else 0
+  while index < count and error == 0
+    name = c_call_ptr("sqlite3_column_name", "pI", statement, I32(index))
+    if name == U64(0)
+      error = 7
+      ()
+    else
+      size = c_call_u64("strlen", "p", name)
+      if size > U64(budget - used)
+        error = -3
+        ()
+      else
+        reversed = [c_copy_string(name, Int(size))] + reversed
+        used = used + Int(size)
+        ()
+    index = index + 1
+  ColumnsCopy(list_reverse(reversed), used, error)
+
+copy_row(statement: U64, count: Int, budget: Int) -> RowCopy
+  mut reversed = empty_values()
+  mut used = 0
+  mut index = 0
+  mut error = 0
+  while index < count and error == 0
+    kind = Int(c_call_i32("sqlite3_column_type", "pI", statement, I32(index)))
+    if kind == 3 or kind == 4
+      pointer = if kind == 3 then c_call_ptr("sqlite3_column_text", "pI", statement, I32(index)) else c_call_ptr("sqlite3_column_blob", "pI", statement, I32(index))
+      size = Int(c_call_i32("sqlite3_column_bytes", "pI", statement, I32(index)))
+      if size < 0 or size > budget - used
+        error = -3
+        ()
+      else
+        if pointer == U64(0) and (size != 0 or kind == 3)
+          error = 7
+          ()
+        else
+          copied = c_copy_string(pointer, size)
+          if kind == 3
+            reversed = [SqlText(copied)] + reversed
+            ()
+          else
+            reversed = [SqlBlob(copied)] + reversed
+            ()
+          used = used + size
+          ()
+    else
+      if 8 > budget - used
+        error = -3
+        ()
+      else
+        if kind == 1
+          reversed = [SqlInt(c_call_i64("sqlite3_column_int64", "pI", statement, I32(index)))] + reversed
+          ()
+        else
+          if kind == 2
+            reversed = [SqlFloat(c_call_f64("sqlite3_column_double", "pI", statement, I32(index)))] + reversed
+            ()
+          else
+            reversed = [SqlNull()] + reversed
+            ()
+        used = used + 8
+        ()
+    index = index + 1
+  RowCopy(list_reverse(reversed), used, error)
+
+read_rows(database: U64, statement: U64, row_limit: Int, byte_limit: Int, cell_limit: Int) -> RowSet
+  count = Int(c_call_i32("sqlite3_column_count", "p", statement))
+  columns = copy_columns(statement, count, byte_limit)
+  mut reversed = empty_rows()
+  mut used = columns.bytes
+  mut code = if columns.error != 0 then columns.error else Int(c_call_i32("sqlite3_step", "p", statement))
+  mut row_count = 0
+  while code == 100
+    if row_count == row_limit or count > cell_limit - row_count * count
+      code = -3
+      ()
+    else
+      copied = copy_row(statement, count, byte_limit - used)
+      if copied.error != 0
+        code = copied.error
+        ()
+      else
+        reversed = [copied.values] + reversed
+        used = used + copied.bytes
+        row_count = row_count + 1
+        code = Int(c_call_i32("sqlite3_step", "p", statement))
+        ()
+  failure = if code == 101 then SqlError(0, "") else if code == -3 then invalid("SQLite result exceeds the row, cell or byte limit") else db_error(database, code)
+  inserted = c_call_i64("sqlite3_last_insert_rowid", "p", database)
+  RowSet(Rows(columns.names, list_reverse(reversed), 0, inserted), used, failure)
+
+run_statement(database: U64, command: Statement, row_limit: Int, byte_limit: Int, cell_limit: Int) -> RowSet
+  match prepare(database, command.sql)
+    PrepareError(failure)
+      RowSet(Rows([], [], 0, 0), 0, failure)
+    Ready(statement)
+      before = c_call_i64("sqlite3_total_changes64", "p", database)
+      bound = bind_parameters(statement, command.parameters)
+      copied = if bound == 0 then read_rows(database, statement, row_limit, byte_limit, cell_limit) else RowSet(Rows([], [], 0, 0), 0, if bound == -2 then invalid("SQLite parameter count does not match") else if bound == -1 then invalid("SQLite parameter exceeds 16 MiB") else db_error(database, bound))
+      changed = c_call_i64("sqlite3_total_changes64", "p", database) - before
+      finalized = Int(c_call_i32("sqlite3_finalize", "p", statement))
+      result = Rows(copied.result.columns, copied.result.values, changed, copied.result.last_insert_id)
+      if copied.error.code == 0 and finalized != 0
+        RowSet(result, copied.bytes, db_error(database, finalized))
+      else
+        RowSet(result, copied.bytes, copied.error)
+
+run_commands(database: U64, commands: List[Statement]) -> BatchCopy
+  mut rest = commands
+  mut reversed = empty_results()
+  mut remaining_rows = 10000
+  mut remaining_bytes = 16777216
+  mut remaining_cells = 100000
+  mut failure = SqlError(0, "")
+  while len(rest) > 0 and failure.code == 0
+    command = head(rest)
+    copied = run_statement(database, command, remaining_rows, remaining_bytes, remaining_cells)
+    failure = copied.error
+    if failure.code == 0
+      reversed = [copied.result] + reversed
+      remaining_rows = remaining_rows - len(copied.result.values)
+      remaining_bytes = remaining_bytes - copied.bytes
+      remaining_cells = remaining_cells - len(copied.result.values) * len(copied.result.columns)
+      ()
+    rest = tail(rest)
+  BatchCopy(list_reverse(reversed), failure)
+
+with_database(database: U64, commands: List[Statement], atomic: Bool) -> BatchResult
+  timeout = Int(c_call_i32("sqlite3_busy_timeout", "pI", database, I32(5000)))
+  opened = if timeout != 0 then db_error(database, timeout) else if atomic then run_statement(database, Statement("BEGIN IMMEDIATE", []), 0, 1024, 0).error else SqlError(0, "")
+  // SQLite's own authorizer rejects every caller transaction/savepoint action
+  // before execution, including comments, BOMs and unusual SQL spelling.
+  guarded = if atomic and opened.code == 0 then Int(c_call_i32("thea_sqlite_transaction_guard", "pI", database, I32(1))) else 0
+  copied = if opened.code != 0 then BatchCopy([], opened) else if guarded != 0 then BatchCopy([], db_error(database, guarded)) else run_commands(database, commands)
+  unguarded = if atomic then Int(c_call_i32("thea_sqlite_transaction_guard", "pI", database, I32(0))) else 0
+  ready = if copied.error.code != 0 then copied.error else if unguarded != 0 then db_error(database, unguarded) else SqlError(0, "")
+  committed = if atomic and ready.code == 0 then run_statement(database, Statement("COMMIT", []), 0, 1024, 0).error else ready
+  if atomic and committed.code != 0
+    rollback = run_statement(database, Statement("ROLLBACK", []), 0, 1024, 0)
+    ()
+  closed = Int(c_call_i32("sqlite3_close_v2", "p", database))
+  if committed.code != 0
+    BatchError(committed)
+  else
+    if closed != 0
+      BatchError(SqlError(closed, "cannot close SQLite database"))
+    else
+      BatchOk(copied.results)
+
+open_batch(path: String, commands: List[Statement], atomic: Bool) -> BatchResult
+  if len(path) == 0 or has_nul(path) or len(commands) > 1024
+    BatchError(invalid("SQLite needs a nonempty NUL-free path and at most 1024 statements"))
+  else
+    cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+    if cell == U64(0)
+      BatchError(SqlError(7, "cannot allocate SQLite handle cell"))
+    else
+      code = Int(c_call_i32("sqlite3_open_v2", "spIp", path, cell, I32(6), U64(0)))
+      database = c_load_ptr(cell)
+      c_call_void("free", "p", cell)
+      if code != 0 or database == U64(0)
+        failure = if database == U64(0) then SqlError(if code == 0 then 7 else code, "cannot open SQLite database") else db_error(database, code)
+        if database != U64(0)
+          discarded = c_call_i32("sqlite3_close_v2", "p", database)
+          ()
+        BatchError(failure)
+      else
+        with_database(database, commands, atomic)
+
+public
+// batch() shares a connection for speed. Earlier successful writes remain
+// committed on a later error. transaction() commits every statement together
+// or rolls the transaction back; SQLite rejects caller transaction-control SQL.
+// batch/transaction also link @library/data/sqlite_adapter.c for the C authorizer.
+batch(path: String, commands: List[Statement]) -> BatchResult
+  open_batch(path, commands, false)
+
+transaction(path: String, commands: List[Statement]) -> BatchResult
+  open_batch(path, commands, true)
+
+query_limited(path: String, sql: String, parameters: List[SqlValue], max_rows: Int, max_bytes: Int) -> QueryResult
+  if max_rows < 0 or max_rows > 10000 or max_bytes < 0 or max_bytes > 16777216
+    QueryError(invalid("SQLite result limits must be 0..10000 rows and 0..16777216 bytes"))
+  else
+    // A limited query uses the same scoped lifecycle as batch. Its SQL-level
+    // row/byte limits are checked before each detached value is copied.
+    open_limited(path, Statement(sql, parameters), max_rows, max_bytes)
+
+private
+open_limited(path: String, command: Statement, max_rows: Int, max_bytes: Int) -> QueryResult
+  if len(path) == 0 or has_nul(path)
+    QueryError(invalid("SQLite needs a nonempty NUL-free path"))
+  else
+    cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+    if cell == U64(0)
+      QueryError(SqlError(7, "cannot allocate SQLite handle cell"))
+    else
+      code = Int(c_call_i32("sqlite3_open_v2", "spIp", path, cell, I32(6), U64(0)))
+      database = c_load_ptr(cell)
+      c_call_void("free", "p", cell)
+      if code != 0 or database == U64(0)
+        failure = if database == U64(0) then SqlError(if code == 0 then 7 else code, "cannot open SQLite database") else db_error(database, code)
+        if database != U64(0)
+          discarded = c_call_i32("sqlite3_close_v2", "p", database)
+          ()
+        QueryError(failure)
+      else
+        timeout = Int(c_call_i32("sqlite3_busy_timeout", "pI", database, I32(5000)))
+        copied = if timeout == 0 then run_statement(database, command, max_rows, max_bytes, 100000) else RowSet(Rows([], [], 0, 0), 0, db_error(database, timeout))
+        closed = Int(c_call_i32("sqlite3_close_v2", "p", database))
+        if copied.error.code != 0
+          QueryError(copied.error)
+        else
+          if closed != 0
+            QueryError(SqlError(closed, "cannot close SQLite database"))
+          else
+            QueryOk(copied.result)
+
+public
+query(path: String, sql: String, parameters: List[SqlValue]) -> QueryResult
+  query_limited(path, sql, parameters, 10000, 16777216)
+
+execute(path: String, sql: String, parameters: List[SqlValue]) -> QueryResult
+  query(path, sql, parameters)
+
+// ============================================================================
+// High-Level Ergonomic Database Handle, Transactions, and Schema Migrations
+// ============================================================================
+
+opaque class Db
+  slot: Array[U64]
+  path: String
+
+class Migration
+  version: Int
+  name: String
+  sql: String
+
+sql_error(message: String, code: Int = -1) -> SqlError = SqlError(code, message)
+
+sql_is_null(value: SqlValue) -> Bool
+  match value
+    SqlNull()
+      true
+    _
+      false
+
+sql_as_int(value: SqlValue) -> Optional[Int]
+  match value
+    SqlInt(v)
+      Some(v)
+    _
+      None()
+
+sql_as_float(value: SqlValue) -> Optional[Float]
+  match value
+    SqlFloat(v)
+      Some(v)
+    SqlInt(v)
+      Some(Float(v))
+    _
+      None()
+
+sql_as_text(value: SqlValue) -> Optional[String]
+  match value
+    SqlText(v)
+      Some(v)
+    _
+      None()
+
+sql_as_blob(value: SqlValue) -> Optional[String]
+  match value
+    SqlBlob(v)
+      Some(v)
+    _
+      None()
+
+open(path: String) -> Result[Db, SqlError]
+  if len(path) == 0 or has_nul(path)
+    return Err(invalid("SQLite needs a nonempty NUL-free path"))
+  cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+  if cell == U64(0)
+    return Err(SqlError(7, "cannot allocate SQLite handle cell"))
+  code = Int(c_call_i32("sqlite3_open_v2", "spIp", path, cell, I32(6), U64(0)))
+  database = c_load_ptr(cell)
+  c_call_void("free", "p", cell)
+  if code != 0 or database == U64(0)
+    failure = if database == U64(0) then SqlError(if code == 0 then 7 else code, "cannot open SQLite database") else db_error(database, code)
+    if database != U64(0)
+      discarded = c_call_i32("sqlite3_close_v2", "p", database)
+      ()
+    return Err(failure)
+  timeout = Int(c_call_i32("sqlite3_busy_timeout", "pI", database, I32(5000)))
+  if timeout != 0
+    failure = db_error(database, timeout)
+    discarded = c_call_i32("sqlite3_close_v2", "p", database)
+    return Err(failure)
+  Ok(Db(Array([database, U64(0)]), path))
+
+private
+set_db_handle(db: Db, handle: U64) -> Unit
+  mut arr = db.slot
+  arr[0] = handle
+  unit
+
+set_db_tx_depth(db: Db, depth: Int) -> Unit
+  mut arr = db.slot
+  arr[1] = U64(depth)
+  unit
+
+public
+close(db: Db) -> Result[Unit, SqlError]
+  database = db.slot[0]
+  if database == U64(0)
+    return Ok(unit)
+  closed = Int(c_call_i32("sqlite3_close_v2", "p", database))
+  set_db_handle(db, U64(0))
+  set_db_tx_depth(db, 0)
+  if closed != 0
+    Err(SqlError(closed, "cannot close SQLite database"))
+  else
+    Ok(unit)
+
+with_db[T](path: String, body: (Db) -> Result[T, SqlError]) -> Result[T, SqlError]
+  match open(path)
+    Err(e)
+      Err(e)
+    Ok(db)
+      res = body(db)
+      closed = close(db)
+      match res
+        Err(_)
+          res
+        Ok(_)
+          match closed
+            Err(ce)
+              Err(ce)
+            Ok(_)
+              res
+
+query_limited_params(db: Db, sql: String, parameters: List[SqlValue] = [], max_rows: Int = 10000, max_bytes: Int = 16777216) -> Result[Rows, SqlError]
+  database = db.slot[0]
+  if database == U64(0)
+    return Err(invalid("SQLite database is closed"))
+  if max_rows < 0 or max_rows > 10000 or max_bytes < 0 or max_bytes > 16777216
+    return Err(invalid("SQLite result limits must be 0..10000 rows and 0..16777216 bytes"))
+  copied = run_statement(database, Statement(sql, parameters), max_rows, max_bytes, 100000)
+  if copied.error.code != 0
+    Err(copied.error)
+  else
+    Ok(copied.result)
+
+query_params(db: Db, sql: String, parameters: List[SqlValue] = []) -> Result[Rows, SqlError]
+  query_limited_params(db, sql, parameters, 10000, 16777216)
+
+exec_params(db: Db, sql: String, parameters: List[SqlValue] = []) -> Result[Rows, SqlError]
+  query_limited_params(db, sql, parameters, 10000, 16777216)
+
+private
+step_until_done(database: U64, statement: U64) -> SqlError
+  mut code = Int(c_call_i32("sqlite3_step", "p", statement))
+  while code == 100
+    code = Int(c_call_i32("sqlite3_step", "p", statement))
+  step_err = if code == 101 then SqlError(0, "") else db_error(database, code)
+  finalized = Int(c_call_i32("sqlite3_finalize", "p", statement))
+  if step_err.code != 0
+    step_err
+  elif finalized != 0
+    db_error(database, finalized)
+  else
+    SqlError(0, "")
+
+public
+exec_script(db: Db, sql: String) -> Result[Unit, SqlError]
+  database = db.slot[0]
+  if database == U64(0)
+    return Err(invalid("SQLite database is closed"))
+  if len(sql) > 1048576 or has_nul(sql)
+    return Err(invalid("SQL exceeds 1 MiB or contains a NUL byte"))
+  cells = c_call_ptr("calloc", "uu", U64(2), U64(8))
+  owned_sql = c_call_ptr("strdup", "s", sql)
+  if cells == U64(0) or owned_sql == U64(0)
+    c_call_void("free", "p", cells)
+    c_call_void("free", "p", owned_sql)
+    return Err(SqlError(7, "cannot allocate SQLite script buffers"))
+  mut cursor = owned_sql
+  mut failure = SqlError(0, "")
+  while failure.code == 0 and cursor != U64(0) and c_call_u64("strlen", "p", cursor) > U64(0)
+    code = Int(c_call_i32("sqlite3_prepare_v2", "ppIpp", database, cursor, I32(-1), cells, cells + U64(8)))
+    stmt = c_load_ptr(cells)
+    next_ptr = c_load_ptr(cells + U64(8))
+    if code != 0
+      failure = db_error(database, code)
+      if stmt != U64(0)
+        discarded = c_call_i32("sqlite3_finalize", "p", stmt)
+        ()
+    else
+      if stmt != U64(0)
+        failure = step_until_done(database, stmt)
+      if next_ptr == U64(0) or next_ptr == cursor
+        cursor = U64(0)
+      else
+        cursor = next_ptr
+  c_call_void("free", "p", owned_sql)
+  c_call_void("free", "p", cells)
+  if failure.code != 0 then Err(failure) else Ok(unit)
+
+with_transaction[T](db: Db, body: () -> Result[T, SqlError]) -> Result[T, SqlError]
+  if db.slot[0] == U64(0)
+    return Err(invalid("SQLite database is closed"))
+  depth = Int(db.slot[1])
+  if depth == 0
+    match exec_params(db, "BEGIN", [])
+      Err(e)
+        return Err(e)
+      Ok(_)
+        ()
+    set_db_tx_depth(db, 1)
+    body_res = body()
+    match body_res
+      Ok(val)
+        commit_res = exec_params(db, "COMMIT", [])
+        set_db_tx_depth(db, 0)
+        match commit_res
+          Ok(_)
+            Ok(val)
+          Err(ce)
+            rb = exec_params(db, "ROLLBACK", [])
+            Err(ce)
+      Err(e)
+        rb = exec_params(db, "ROLLBACK", [])
+        set_db_tx_depth(db, 0)
+        Err(e)
+  else
+    sp = "_thea_sp_" + number_text(depth)
+    match exec_params(db, "SAVEPOINT " + sp, [])
+      Err(e)
+        return Err(e)
+      Ok(_)
+        ()
+    set_db_tx_depth(db, depth + 1)
+    body_res = body()
+    set_db_tx_depth(db, depth)
+    match body_res
+      Ok(val)
+        rel_res = exec_params(db, "RELEASE SAVEPOINT " + sp, [])
+        match rel_res
+          Ok(_)
+            Ok(val)
+          Err(ce)
+            rb1 = exec_params(db, "ROLLBACK TO SAVEPOINT " + sp, [])
+            rb2 = exec_params(db, "RELEASE SAVEPOINT " + sp, [])
+            Err(ce)
+      Err(e)
+        rb1 = exec_params(db, "ROLLBACK TO SAVEPOINT " + sp, [])
+        rb2 = exec_params(db, "RELEASE SAVEPOINT " + sp, [])
+        Err(e)
+
+private
+insert_sorted_migration(sorted: List[Migration], m: Migration) -> Result[List[Migration], SqlError]
+  mut before: List[Migration] = []
+  mut rest = sorted
+  mut inserted = false
+  while len(rest) > 0 and not inserted
+    cur = head(rest)
+    if m.version == cur.version
+      return Err(invalid("duplicate migration version " + number_text(m.version)))
+    elif m.version < cur.version
+      inserted = true
+    else
+      before = before + [cur]
+      rest = tail(rest)
+  Ok(before + [m] + rest)
+
+sort_migrations(migrations: List[Migration]) -> Result[List[Migration], SqlError]
+  mut sorted: List[Migration] = []
+  for m in migrations
+    if m.version < 0
+      return Err(invalid("migration version must be nonnegative"))
+    if len(m.name) == 0
+      return Err(invalid("migration name must be nonempty"))
+    sorted = match insert_sorted_migration(sorted, m)
+      Ok(next_list)
+        next_list
+      Err(e)
+        return Err(e)
+  Ok(sorted)
+
+find_applied_migration(applied: List[List[SqlValue]], version: Int) -> Optional[String]
+  for row in applied
+    if len(row) >= 2
+      match row[0]
+        SqlInt(v)
+          if v == version
+            return match row[1]
+              SqlText(n)
+                Some(n)
+              _
+                Some("")
+        _
+          ()
+  None()
+
+apply_migrations_tx(db: Db, sorted: List[Migration]) -> Result[Int, SqlError]
+  match exec_params(db, "CREATE TABLE IF NOT EXISTS _thea_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))", [])
+    Err(e)
+      return Err(e)
+    Ok(_)
+      ()
+  applied_rows = match query_params(db, "SELECT version, name FROM _thea_migrations ORDER BY version ASC", [])
+    Ok(r)
+      r.values
+    Err(e)
+      return Err(e)
+  mut count = 0
+  for m in sorted
+    match find_applied_migration(applied_rows, m.version)
+      Some(existing_name)
+        if existing_name != m.name
+          return Err(invalid("migration version " + number_text(m.version) + " already applied with name '" + existing_name + "', not '" + m.name + "'"))
+        ()
+      None()
+        match exec_script(db, m.sql)
+          Err(e)
+            return Err(e)
+          Ok(_)
+            ()
+        match exec_params(db, "INSERT INTO _thea_migrations (version, name) VALUES (?, ?)", [SqlInt(m.version), SqlText(m.name)])
+          Err(e)
+            return Err(e)
+          Ok(_)
+            ()
+        count = count + 1
+  Ok(count)
+
+public
+migrate_up(db: Db, migrations: List[Migration]) -> Result[Int, SqlError]
+  if db.slot[0] == U64(0)
+    return Err(invalid("SQLite database is closed"))
+  sorted = match sort_migrations(migrations)
+    Ok(ms)
+      ms
+    Err(e)
+      return Err(e)
+  run_step() -> Result[Int, SqlError] = apply_migrations_tx(db, sorted)
+  with_transaction(db, run_step)

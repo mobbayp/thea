@@ -1,0 +1,230 @@
+// Unified device-kernel lowering seam for explicit vendor GPU packages
+// (`import cuda` -> PTX 8.4/8.7, `import metal` -> MSL, `import hip` -> HIP C++).
+// Fast O(N) pre-check ensures zero overhead on CPU-only programs (including self-hosting).
+from thea.language.program.kernels import cuda_entry_symbol, cuda_single_entry, cuda_fast_entry, cuda_ptx_entry, cuda_target_arch, CUDA_KERNEL_COMPILED, HIP_KERNEL_SYMBOL, HIP_SOURCE_SYMBOL, HIP_KERNEL_COMPILED, METAL_KERNEL_SYMBOL, METAL_MSL_SYMBOL, METAL_KERNEL_FROM_MSL, metal_entry_symbol
+from thea.compiler.analysis.kernel_check import kernel_name, kernel_lookup, NoKernelFunction, FoundKernelFunction
+from thea.compiler.analysis.type_system import *
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.codegen.device.cuda_ptx import gpu_short_name, gpu_kernel_failure, emit_cuda_ptx_kernel_arch, emit_hip_cpp_kernel
+from thea.compiler.codegen.device.metal_msl import emit_metal_msl_kernel, msl_short_name, msl_failure
+
+device_is_entry_call(name: String) -> Bool
+  cuda_entry_symbol(name) or metal_entry_symbol(name) or name == HIP_KERNEL_SYMBOL or name == HIP_SOURCE_SYMBOL
+
+device_has_entry_opt(opt: IrOptionalExpr) -> Bool
+  match opt
+    NoIrExpr()
+      false
+    SomeIrExpr(e)
+      device_has_entry_expr(e)
+
+device_has_entry_expr(expr: IrExpr) -> Bool
+  match expr
+    IrCall(callee, args, _, _)
+      if device_is_entry_call(kernel_name(callee))
+        return true
+      if device_has_entry_expr(callee)
+        return true
+      for a in args
+        if device_has_entry_expr(a)
+          return true
+      false
+    IrUnary(_, r, _, _)
+      device_has_entry_expr(r)
+    IrBinary(_, l, r, _, _)
+      device_has_entry_expr(l) or device_has_entry_expr(r)
+    IrList(elems, _, _)
+      for e in elems
+        if device_has_entry_expr(e)
+          return true
+      false
+    IrIndex(_, tg, idx, _, _)
+      device_has_entry_expr(tg) or device_has_entry_expr(idx)
+    IrSlice(_, tg, s, e, _, _)
+      device_has_entry_expr(tg) or device_has_entry_opt(s) or device_has_entry_opt(e)
+    IrConditional(c, y, n, _, _)
+      device_has_entry_expr(c) or device_has_entry_expr(y) or device_has_entry_expr(n)
+    IrRecordBuild(b, _, _, _, vs, _, _, _)
+      if device_has_entry_opt(b)
+        return true
+      for nv in vs
+        if device_has_entry_expr(nv.value)
+          return true
+      false
+    IrFieldAccess(t, _, _, _, _, _)
+      device_has_entry_expr(t)
+    IrBlockExpr(body, _, _)
+      device_has_entry_stmts(body)
+    _
+      false
+
+device_has_entry_stmts(stmts: List[IrStmt]) -> Bool
+  for s in stmts
+    match s
+      IrBind(_, e, _, _)
+        if device_has_entry_expr(e)
+          return true
+        unit
+      IrAssign(_, e, _, _)
+        if device_has_entry_expr(e)
+          return true
+        unit
+      IrExprStmt(e, _, _)
+        if device_has_entry_expr(e)
+          return true
+        unit
+      IrFunction(_, _, body, _, _, _)
+        if device_has_entry_stmts(body)
+          return true
+        unit
+      IrIf(c, b, a, _, _)
+        if device_has_entry_expr(c) or device_has_entry_stmts(b) or device_has_entry_stmts(a)
+          return true
+        unit
+      IrWhile(c, b, _, _)
+        if device_has_entry_expr(c) or device_has_entry_stmts(b)
+          return true
+        unit
+      IrMatch(t, arms, _, _)
+        if device_has_entry_expr(t)
+          return true
+        for arm in arms
+          if device_has_entry_stmts(arm.body)
+            return true
+        unit
+      IrReturn(e, _, _)
+        if device_has_entry_expr(e)
+          return true
+        unit
+      _
+        unit
+  false
+
+device_rewrite_opt(opt: IrOptionalExpr, functions: List[IrStmt]) -> IrOptionalExpr
+  match opt
+    NoIrExpr()
+      NoIrExpr()
+    SomeIrExpr(e)
+      SomeIrExpr(device_rewrite_expr(e, functions))
+
+device_rewrite_expr(expr: IrExpr, functions: List[IrStmt]) -> IrExpr
+  match expr
+    IrCall(callee, args, vt, sp)
+      cname = kernel_name(callee)
+      if cuda_entry_symbol(cname) and len(args) == 1
+        target_name = kernel_name(args[0])
+        match kernel_lookup(target_name, functions)
+          NoKernelFunction()
+            gpu_kernel_failure(sp, "CUDA entry requires a statically named function, not a variable or callback")
+            expr
+          FoundKernelFunction(fn)
+            single = cuda_single_entry(cname)
+            fast = cuda_fast_entry(cname)
+            arch = cuda_target_arch(cname)
+            ptx_code = emit_cuda_ptx_kernel_arch(fn, sp, if single then "f32" else "f64", fast, arch)
+            if cuda_ptx_entry(cname)
+              IrString(ptx_code, StringType(), sp)
+            else
+              fn_type = FunctionType([StringType(), StringType()], vt)
+              IrCall(IrName(CUDA_KERNEL_COMPILED, fn_type, sp), [IrString(gpu_short_name(target_name), StringType(), sp), IrString(ptx_code, StringType(), sp)], vt, sp)
+      elif metal_entry_symbol(cname) and len(args) == 1
+        target_name = kernel_name(args[0])
+        match kernel_lookup(target_name, functions)
+          NoKernelFunction()
+            msl_failure(sp, "Metal entry requires a statically named function, not a variable or callback")
+            expr
+          FoundKernelFunction(fn)
+            msl_code = emit_metal_msl_kernel(fn, functions, sp)
+            if cname == METAL_MSL_SYMBOL
+              IrString(msl_code, StringType(), sp)
+            else
+              fn_type = FunctionType([StringType(), StringType()], vt)
+              IrCall(IrName(METAL_KERNEL_FROM_MSL, fn_type, sp), [IrString(msl_short_name(target_name), StringType(), sp), IrString(msl_code, StringType(), sp)], vt, sp)
+      elif (cname == HIP_KERNEL_SYMBOL or cname == HIP_SOURCE_SYMBOL) and len(args) == 1
+        target_name = kernel_name(args[0])
+        match kernel_lookup(target_name, functions)
+          NoKernelFunction()
+            gpu_kernel_failure(sp, "HIP entry requires a statically named function, not a variable or callback")
+            expr
+          FoundKernelFunction(fn)
+            hip_code = emit_hip_cpp_kernel(fn, sp)
+            if cname == HIP_SOURCE_SYMBOL
+              IrString(hip_code, StringType(), sp)
+            else
+              fn_type = FunctionType([StringType(), StringType()], vt)
+              IrCall(IrName(HIP_KERNEL_COMPILED, fn_type, sp), [IrString(gpu_short_name(target_name), StringType(), sp), IrString(hip_code, StringType(), sp)], vt, sp)
+      else
+        mut new_args: List[IrExpr] = []
+        for a in args
+          new_args = new_args + [device_rewrite_expr(a, functions)]
+        IrCall(device_rewrite_expr(callee, functions), new_args, vt, sp)
+    IrUnary(op, r, vt, sp)
+      IrUnary(op, device_rewrite_expr(r, functions), vt, sp)
+    IrBinary(op, l, r, vt, sp)
+      IrBinary(op, device_rewrite_expr(l, functions), device_rewrite_expr(r, functions), vt, sp)
+    IrList(elems, vt, sp)
+      mut out: List[IrExpr] = []
+      for e in elems
+        out = out + [device_rewrite_expr(e, functions)]
+      IrList(out, vt, sp)
+    IrIndex(seq, tg, idx, vt, sp)
+      IrIndex(seq, device_rewrite_expr(tg, functions), device_rewrite_expr(idx, functions), vt, sp)
+    IrSlice(seq, tg, s, e, vt, sp)
+      IrSlice(seq, device_rewrite_expr(tg, functions), device_rewrite_opt(s, functions), device_rewrite_opt(e, functions), vt, sp)
+    IrConditional(c, y, n, vt, sp)
+      IrConditional(device_rewrite_expr(c, functions), device_rewrite_expr(y, functions), device_rewrite_expr(n, functions), vt, sp)
+    IrRecordBuild(b, o, n, fs, vs, l, vt, sp)
+      mut nvs: List[IrNamedValue] = []
+      for nv in vs
+        nvs = nvs + [IrNamedValue(nv.name, nv.index, device_rewrite_expr(nv.value, functions), nv.span)]
+      IrRecordBuild(device_rewrite_opt(b, functions), o, n, fs, nvs, l, vt, sp)
+    IrFieldAccess(t, i, n, l, vt, sp)
+      IrFieldAccess(device_rewrite_expr(t, functions), i, n, l, vt, sp)
+    IrBlockExpr(body, vt, sp)
+      IrBlockExpr(device_rewrite_stmts(body, functions), vt, sp)
+    _
+      expr
+
+device_rewrite_stmts(stmts: List[IrStmt], functions: List[IrStmt]) -> List[IrStmt]
+  mut out: List[IrStmt] = []
+  for s in stmts
+    match s
+      IrBind(n, e, vt, sp)
+        out = out + [IrBind(n, device_rewrite_expr(e, functions), vt, sp)]
+        unit
+      IrAssign(n, e, vt, sp)
+        out = out + [IrAssign(n, device_rewrite_expr(e, functions), vt, sp)]
+        unit
+      IrExprStmt(e, vt, sp)
+        out = out + [IrExprStmt(device_rewrite_expr(e, functions), vt, sp)]
+        unit
+      IrFunction(n, p, body, vt, fn_no_alloc, sp)
+        out = out + [IrFunction(n, p, device_rewrite_stmts(body, functions), vt, fn_no_alloc, sp)]
+        unit
+      IrIf(c, b, a, vt, sp)
+        out = out + [IrIf(device_rewrite_expr(c, functions), device_rewrite_stmts(b, functions), device_rewrite_stmts(a, functions), vt, sp)]
+        unit
+      IrWhile(c, b, vt, sp)
+        out = out + [IrWhile(device_rewrite_expr(c, functions), device_rewrite_stmts(b, functions), vt, sp)]
+        unit
+      IrMatch(t, arms, vt, sp)
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          narms = narms + [IrMatchArm(arm.variant, arm.bindings, device_rewrite_stmts(arm.body, functions), arm.span)]
+        out = out + [IrMatch(device_rewrite_expr(t, functions), narms, vt, sp)]
+        unit
+      IrReturn(e, vt, sp)
+        out = out + [IrReturn(device_rewrite_expr(e, functions), vt, sp)]
+        unit
+      _
+        out = out + [s]
+        unit
+  out
+
+rewrite_device_kernels(program: IrProgram) -> IrProgram
+  match program
+    IrProgram(stmts, state)
+      if not device_has_entry_stmts(stmts)
+        program
+      else
+        IrProgram(device_rewrite_stmts(stmts, stmts), state)

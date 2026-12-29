@@ -1,0 +1,1409 @@
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.checker_expression import checked_expr_type
+from thea.compiler.analysis.checker_context import context_state, symbol_hash, symbol_map_put_at, symbol_map_lookup_at
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.generic_functions import generic_display_name
+from thea.compiler.analysis.generic_methods import generic_nominal_method_owner
+from thea.language.program.resource_scopes import *
+from thea.language.program.tokens import TOKEN_PLUS
+from thea.language.source_location import Diagnostic, Span
+
+// Resource labels and callable targets flow through immutable containers and
+// snapshots of captured environments. Interpreting helper bodies with actual
+// arguments avoids assuming that a function-valued result has no captures.
+// Unknown/recursive calls retain every input/capture label when their result
+// can contain a capability. This is intentionally conservative.
+class ResourceValue
+  labels: List[String]
+  targets: List[ResourceTarget]
+  unknown: Bool
+
+class ResourceBinding
+  name: String
+  value: ResourceValue
+
+class ResourceTarget
+  name: String
+  captures: List[ResourceBinding]
+  bound: List[ResourceValue]
+
+class ResourceFunction
+  name: String
+  binding_name: String
+  params: List[String]
+  body: List[CheckedStmt]
+  value_type: TypeNode
+  span: Span
+
+type ResourceFunctionLookup
+  ResourceFunctionMissing()
+  ResourceFunctionFound(value: ResourceFunction)
+
+class ResourceMemoEntry
+  key: String
+  value: ResourceValue
+
+type ResourceMemoMap
+  EmptyResourceMemo()
+  ResourceMemoNode(entries: List[ResourceMemoEntry], zero: ResourceMemoMap, one: ResourceMemoMap)
+
+resource_memo_lookup_list(key: String, entries: List[ResourceMemoEntry]) -> List[ResourceValue]
+  mut i = 0
+  n = len(entries)
+  while i < n
+    if entries[i].key == key
+      return [entries[i].value]
+    i = i + 1
+  []
+
+resource_memo_get(key: String, m: ResourceMemoMap) -> List[ResourceValue]
+  mut id = symbol_hash(0, key)
+  mut cur = m
+  while true
+    match cur
+      EmptyResourceMemo()
+        return []
+      ResourceMemoNode(entries, zero, one)
+        if id == 0
+          return resource_memo_lookup_list(key, entries)
+        bit = id & 1
+        id = id >> 1
+        cur = if bit == 0 then zero else one
+        unit
+  []
+
+resource_memo_put_at(id: Int, entry: ResourceMemoEntry, m: ResourceMemoMap) -> ResourceMemoMap
+  match m
+    EmptyResourceMemo()
+      if id == 0
+        ResourceMemoNode([entry], EmptyResourceMemo(), EmptyResourceMemo())
+      elif (id & 1) == 0
+        ResourceMemoNode([], resource_memo_put_at(id >> 1, entry, EmptyResourceMemo()), EmptyResourceMemo())
+      else
+        ResourceMemoNode([], EmptyResourceMemo(), resource_memo_put_at(id >> 1, entry, EmptyResourceMemo()))
+    ResourceMemoNode(entries, zero, one)
+      if id == 0
+        ResourceMemoNode([entry] + entries, zero, one)
+      elif (id & 1) == 0
+        ResourceMemoNode(entries, resource_memo_put_at(id >> 1, entry, zero), one)
+      else
+        ResourceMemoNode(entries, zero, resource_memo_put_at(id >> 1, entry, one))
+
+class ResourceContext
+  functions: List[ResourceFunction]
+  fn_index: SymbolMap
+  relevant: SymbolMap
+  known_nominals: SymbolMap
+  carrying_nominals: SymbolMap
+  memo: ResourceMemoMap
+  has_typed_pkg: Bool
+  globals: List[ResourceBinding]
+  state: TypeState
+  stack: List[String]
+  errors: List[Diagnostic]
+  returned: ResourceValue
+
+class ResourceResult
+  value: ResourceValue
+  context: ResourceContext
+
+class ResourceArguments
+  values: List[ResourceValue]
+  context: ResourceContext
+
+class ResourceBlock
+  value: ResourceValue
+  environment: List[ResourceBinding]
+  context: ResourceContext
+
+type ResourceCheckResult
+  ResourceCheckOk()
+  ResourceCheckError(error: Diagnostic)
+
+resource_empty() -> ResourceValue
+  ResourceValue([], [], false)
+
+resource_member(name: String, names: List[String]) -> Bool
+  if len(names) == 0 then false else head(names) == name or resource_member(name, tail(names))
+
+resource_union_labels(values: List[String], output: List[String]) -> List[String]
+  if len(values) == 0
+    output
+  else
+    next = if resource_member(head(values), output) then output else output + [head(values)]
+    resource_union_labels(tail(values), next)
+
+resource_target_member(value: ResourceTarget, values: List[ResourceTarget]) -> Bool
+  if len(values) == 0 then false else value == head(values) or resource_target_member(value, tail(values))
+
+resource_union_targets(values: List[ResourceTarget], output: List[ResourceTarget]) -> List[ResourceTarget]
+  if len(values) == 0
+    output
+  else
+    next = if resource_target_member(head(values), output) then output else output + [head(values)]
+    resource_union_targets(tail(values), next)
+
+resource_union(a: ResourceValue, b: ResourceValue) -> ResourceValue
+  ResourceValue(resource_union_labels(a.labels, b.labels), resource_union_targets(a.targets, b.targets), a.unknown or b.unknown)
+
+resource_union_values(values: List[ResourceValue], output: ResourceValue) -> ResourceValue
+  if len(values) == 0 then output else resource_union_values(tail(values), resource_union(head(values), output))
+
+resource_union_bindings(values: List[ResourceBinding], output: ResourceValue) -> ResourceValue
+  if len(values) == 0 then output else resource_union_bindings(tail(values), resource_union(head(values).value, output))
+
+resource_lookup(name: String, values: List[ResourceBinding]) -> ResourceValue
+  if len(values) == 0 then resource_empty() else if head(values).name == name then head(values).value else resource_lookup(name, tail(values))
+
+resource_has_binding(name: String, values: List[ResourceBinding]) -> Bool
+  if len(values) == 0 then false else head(values).name == name or resource_has_binding(name, tail(values))
+
+resource_function(name: String, context: ResourceContext) -> ResourceFunctionLookup
+  match symbol_map_lookup_at(symbol_hash(0, name), 0, name, context.fn_index)
+    SymbolMissing()
+      ResourceFunctionMissing()
+    SymbolFound(sym)
+      match sym
+        IndexSymbol(idx)
+          ResourceFunctionFound(context.functions[idx])
+        _
+          ResourceFunctionMissing()
+
+resource_is_relevant(name: String, relevant: SymbolMap) -> Bool
+  match symbol_map_lookup_at(symbol_hash(0, name), 0, name, relevant)
+    SymbolMissing()
+      false
+    SymbolFound(_)
+      true
+
+resource_any_labels(values: List[ResourceValue]) -> Bool
+  mut i = 0
+  n = len(values)
+  while i < n
+    if len(values[i].labels) > 0
+      return true
+    i = i + 1
+  false
+
+resource_any_relevant_targets(targets: List[ResourceTarget], relevant: SymbolMap) -> Bool
+  mut i = 0
+  n = len(targets)
+  while i < n
+    t = targets[i]
+    if t.name == "<typed storage callable>" or len(t.captures) > 0 or len(t.bound) > 0 or resource_name_is_direct_seed(t.name) or resource_is_relevant(t.name, relevant)
+      return true
+    i = i + 1
+  false
+
+resource_any_actual_relevant_targets(values: List[ResourceValue], relevant: SymbolMap) -> Bool
+  mut i = 0
+  n = len(values)
+  while i < n
+    if resource_any_relevant_targets(values[i].targets, relevant)
+      return true
+    i = i + 1
+  false
+
+resource_labels_key(values: List[String]) -> String
+  mut out = ""
+  mut i = 0
+  n = len(values)
+  while i < n
+    out = out + values[i] + ";"
+    i = i + 1
+  out
+
+resource_simple_targets_key(targets: List[ResourceTarget]) -> String
+  n = len(targets)
+  if n == 0
+    return ""
+  if n > 4
+    return "!"
+  mut out = "["
+  mut i = 0
+  while i < n
+    t = targets[i]
+    if len(t.captures) > 0 or len(t.bound) > 0
+      return "!"
+    out = out + t.name + ","
+    i = i + 1
+  out + "]"
+
+resource_args_memo_key(fn_name: String, global_count: Int, captured_count: Int, actuals: List[ResourceValue]) -> String
+  if captured_count > 0
+    return ""
+  mut key = number_text(global_count) + ":" + fn_name
+  mut i = 0
+  n = len(actuals)
+  while i < n
+    v = actuals[i]
+    tk = resource_simple_targets_key(v.targets)
+    if tk == "!"
+      return ""
+    key = key + "|" + (if v.unknown then "?" else "") + resource_labels_key(v.labels) + tk
+    i = i + 1
+  key
+
+resource_name(name: String, environment: List[ResourceBinding], context: ResourceContext) -> ResourceValue
+  if resource_has_binding(name, environment)
+    resource_lookup(name, environment)
+  elif resource_has_binding(name, context.globals)
+    resource_lookup(name, context.globals)
+  else
+    ResourceValue([], [ResourceTarget(name, [], [])], false)
+
+resource_type_carries_with(value: TypeNode, state: TypeState, known_nominals: SymbolMap, carrying_nominals: SymbolMap) -> Bool
+  match prune_type(value, state)
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    NominalType(name)
+      if name == "Unit" or name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name)
+        false
+      elif not resource_is_relevant(name, known_nominals)
+        true
+      else
+        resource_is_relevant(name, carrying_nominals)
+    ListType(element)
+      resource_type_carries_with(element, state, known_nominals, carrying_nominals)
+    FunctionType(params, result)
+      true
+    VariableType(id)
+      true
+    AppliedNominalType(owner, args)
+      true
+
+resource_type_carries(value: TypeNode, context: ResourceContext) -> Bool
+  resource_type_carries_with(value, context.state, context.known_nominals, context.carrying_nominals)
+
+resource_typed(value: ResourceValue, value_type: TypeNode, context: ResourceContext) -> ResourceValue
+  if resource_type_carries(value_type, context) then value else resource_empty()
+
+resource_failure(context: ResourceContext, message: String, value_span: Span) -> ResourceContext
+  if len(context.errors) > 0 then context else context.with(errors = [Diagnostic(message, value_span)])
+
+resource_key(name: String, value_span: Span) -> String
+  "<scoped closure>" + value_span.path + ":" + number_text(value_span.start_line) + ":" + number_text(value_span.start_col) + ":" + name
+
+resource_scope_label(kind: Int, value_span: Span) -> String
+  "<resource scope " + number_text(kind) + ">" + value_span.path + ":" + number_text(value_span.start_line) + ":" + number_text(value_span.start_col)
+
+resource_bind_params(names: List[String], values: List[ResourceValue], output: List[ResourceBinding]) -> List[ResourceBinding]
+  if len(names) == 0 or len(values) == 0 then output else resource_bind_params(tail(names), tail(values), [ResourceBinding(head(names), head(values))] + output)
+
+resource_bind_match(names: List[String], value: ResourceValue, output: List[ResourceBinding]) -> List[ResourceBinding]
+  if len(names) == 0 then output else resource_bind_match(tail(names), value, [ResourceBinding(head(names), value)] + output)
+
+type ResourceEnvMap
+  EmptyResourceEnvMap()
+  ResourceEnvMapNode8(entries: List[ResourceBinding], c0: ResourceEnvMap, c1: ResourceEnvMap, c2: ResourceEnvMap, c3: ResourceEnvMap, c4: ResourceEnvMap, c5: ResourceEnvMap, c6: ResourceEnvMap, c7: ResourceEnvMap)
+
+resource_env_map_put_at(id: Int, binding: ResourceBinding, m: ResourceEnvMap) -> ResourceEnvMap
+  match m
+    EmptyResourceEnvMap()
+      e = EmptyResourceEnvMap()
+      if id == 0
+        ResourceEnvMapNode8([binding], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        child = resource_env_map_put_at(id >> 3, binding, e)
+        if d == 0
+          ResourceEnvMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          ResourceEnvMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          ResourceEnvMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          ResourceEnvMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          ResourceEnvMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          ResourceEnvMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          ResourceEnvMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          ResourceEnvMapNode8([], e, e, e, e, e, e, e, child)
+    ResourceEnvMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        ResourceEnvMapNode8([binding] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        nid = id >> 3
+        if d == 0
+          ResourceEnvMapNode8(entries, resource_env_map_put_at(nid, binding, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          ResourceEnvMapNode8(entries, c0, resource_env_map_put_at(nid, binding, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          ResourceEnvMapNode8(entries, c0, c1, resource_env_map_put_at(nid, binding, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          ResourceEnvMapNode8(entries, c0, c1, c2, resource_env_map_put_at(nid, binding, c3), c4, c5, c6, c7)
+        elif d == 4
+          ResourceEnvMapNode8(entries, c0, c1, c2, c3, resource_env_map_put_at(nid, binding, c4), c5, c6, c7)
+        elif d == 5
+          ResourceEnvMapNode8(entries, c0, c1, c2, c3, c4, resource_env_map_put_at(nid, binding, c5), c6, c7)
+        elif d == 6
+          ResourceEnvMapNode8(entries, c0, c1, c2, c3, c4, c5, resource_env_map_put_at(nid, binding, c6), c7)
+        else
+          ResourceEnvMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, resource_env_map_put_at(nid, binding, c7))
+
+resource_env_map_from_list(values: List[ResourceBinding]) -> ResourceEnvMap
+  // Insert in reverse so head-most (most recent) binding ends up at head of bucket.
+  rev = list_reverse(values)
+  mut m: ResourceEnvMap = EmptyResourceEnvMap()
+  mut cur = rev
+  while len(cur) > 0
+    item = head(cur)
+    m = resource_env_map_put_at(symbol_hash(0, item.name), item, m)
+    cur = tail(cur)
+  m
+
+resource_env_map_lookup(name: String, m: ResourceEnvMap) -> ResourceValue
+  mut id = symbol_hash(0, name)
+  mut cur = m
+  while true
+    match cur
+      EmptyResourceEnvMap()
+        return resource_empty()
+      ResourceEnvMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if id == 0
+          return resource_lookup(name, entries)
+        d = id & 7
+        id = id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+  resource_empty()
+
+resource_join_environments_small(original: List[ResourceBinding], first: List[ResourceBinding], second: List[ResourceBinding]) -> List[ResourceBinding]
+  if len(original) == 0
+    []
+  else
+    name = head(original).name
+    value = resource_union(resource_lookup(name, first), resource_lookup(name, second))
+    [ResourceBinding(name, value)] + resource_join_environments_small(tail(original), first, second)
+
+resource_join_environments(original: List[ResourceBinding], first: List[ResourceBinding], second: List[ResourceBinding]) -> List[ResourceBinding]
+  if len(original) == 0
+    []
+  elif len(original) <= 8 and len(first) <= 16 and len(second) <= 16
+    resource_join_environments_small(original, first, second)
+  else
+    first_map = resource_env_map_from_list(first)
+    second_map = resource_env_map_from_list(second)
+    mut rev: List[ResourceBinding] = []
+    mut cur = original
+    while len(cur) > 0
+      name = head(cur).name
+      value = resource_union(resource_env_map_lookup(name, first_map), resource_env_map_lookup(name, second_map))
+      rev = [ResourceBinding(name, value)] + rev
+      cur = tail(cur)
+    list_reverse(rev)
+
+resource_exprs(values: List[CheckedExpr], environment: List[ResourceBinding], context: ResourceContext) -> ResourceArguments
+  if len(values) == 0
+    ResourceArguments([], context)
+  else
+    first = resource_expr(head(values), environment, context)
+    rest = resource_exprs(tail(values), environment, first.context)
+    ResourceArguments([first.value] + rest.values, rest.context)
+
+resource_optional(value: CheckedOptionalExpr, environment: List[ResourceBinding], context: ResourceContext) -> ResourceResult
+  match value
+    NoCheckedExpr()
+      ResourceResult(resource_empty(), context)
+    SomeCheckedExpr(expression)
+      resource_expr(expression, environment, context)
+
+resource_named(values: List[CheckedNamedValue], environment: List[ResourceBinding], context: ResourceContext, output: ResourceValue) -> ResourceResult
+  if len(values) == 0
+    ResourceResult(output, context)
+  else
+    first = resource_expr(head(values).value, environment, context)
+    resource_named(tail(values), environment, first.context, resource_union(first.value, output))
+
+resource_apply_scope(kind: Int, args: List[ResourceValue], result_type: TypeNode, value_span: Span, context: ResourceContext) -> ResourceResult
+  callback_index = resource_scope_callback_index(kind)
+  if len(args) <= callback_index
+    ResourceResult(resource_empty(), resource_failure(context, "cannot establish scoped resource callback", value_span))
+  else
+    label = resource_scope_label(kind, value_span)
+    initial_index = if kind == 4 then 1 else 0
+    guarded = if (kind == 4 or kind == 5) and len(args[initial_index].labels) > 0 then resource_failure(context, "scoped capabilities and closures capturing them cannot be stored in typed buffers", value_span) else context
+    inherited = if resource_scope_owner(kind) then [] else head(args).labels
+    capability = ResourceValue(resource_union_labels([label], inherited), [], false)
+    callback = args[callback_index]
+    // Both halves are born and closed by the same split scope. They share
+    // the escape label even though their runtime exclusion cells differ.
+    bindings = if resource_scope_callback_arity(kind) == 2 then [capability, capability] else [capability]
+    result = resource_apply(callback, bindings, result_type, value_span, guarded)
+    if resource_member(label, result.value.labels)
+      message = if kind == 9
+        "byte queue escapes its worker scope; return detached results instead"
+      elif kind == 10
+        "block writer escapes handoff; return detached data, not a writer or a closure over it"
+      elif kind == 11
+        "block reader escapes its worker callback; return detached data instead"
+      elif resource_scope_owner(kind)
+        "scoped buffer escapes with_buffer callback; return detached data instead"
+      else
+        "borrowed slice escapes its callback; return detached data instead"
+      ResourceResult(result.value, resource_failure(result.context, message, value_span))
+    else
+      result
+
+// Preserve the unresolved storage origin through helpers/recursive summaries.
+// Ordinary abstract callback parameters are not storage loads and need no such
+// restriction; actual call targets are interpreted with their real arguments.
+resource_storage_targets(values: List[ResourceTarget]) -> List[ResourceTarget]
+  if len(values) == 0
+    []
+  elif head(values).name == "<typed storage callable>"
+    [head(values)]
+  else
+    resource_storage_targets(tail(values))
+
+resource_unknown_result(callee: ResourceValue, args: List[ResourceValue], result_type: TypeNode, context: ResourceContext) -> ResourceValue
+  incoming = resource_union(callee, resource_union_values(args, resource_empty()))
+  known_storage = resource_storage_targets(incoming.targets)
+  targets = if context.has_typed_pkg then [ResourceTarget("<typed storage callable>", [], [])] else known_storage
+  resource_typed(ResourceValue(incoming.labels, targets, true), result_type, context)
+
+resource_apply_target(target: ResourceTarget, args: List[ResourceValue], result_type: TypeNode, value_span: Span, context: ResourceContext) -> ResourceResult
+  displayed = generic_display_name(target.name)
+  method_owner = generic_nominal_method_owner(displayed)
+  name = if method_owner == "" then displayed else method_owner
+  kind = resource_scope_kind(name)
+  actuals = target.bound + args
+  if kind != 0
+    resource_apply_scope(kind, actuals, result_type, value_span, context)
+  elif name == "<typed storage callable>"
+    incoming = resource_union_values(actuals, resource_empty())
+    guarded = if len(incoming.labels) > 0 then resource_failure(context, "cannot pass scoped capabilities to an unresolved callable that may come from typed storage", value_span) else context
+    ResourceResult(resource_typed(ResourceValue([], [target], true), result_type, guarded), guarded)
+  elif resource_typed_store(name)
+    incoming = if len(actuals) == 0 then resource_empty() else actuals[len(actuals) - 1]
+    guarded = if len(incoming.labels) > 0 then resource_failure(context, "scoped capabilities and closures capturing them cannot be stored in typed buffers", value_span) else context
+    ResourceResult(resource_empty(), guarded)
+  elif resource_typed_read(name)
+    // Insertion rejects scoped provenance, so loaded values and detached
+    // snapshots cannot contain a capability from the receiver lifetime.
+    ResourceResult(ResourceValue([], [ResourceTarget("<typed storage callable>", [], [])], true), context)
+  elif target.name == "<constructor>"
+    ResourceResult(resource_typed(resource_union_values(actuals, resource_empty()), result_type, context), context)
+  elif resource_buffer_implementation(name)
+    ResourceResult(resource_typed(resource_union_values(actuals, resource_empty()), result_type, context), context)
+  else
+    match resource_function(target.name, context)
+      ResourceFunctionMissing()
+        combined = resource_union_values(actuals, resource_empty())
+        // Builtins operate on immutable values or numeric arrays. Preserve
+        // targets for list/head/tail identity operations and discard them for
+        // scalar/detached return types. General foreign values cannot contain
+        // an opaque capability; callbacks are synchronous runtime borrows.
+        ResourceResult(resource_typed(combined, result_type, context), context)
+      ResourceFunctionFound(function)
+        captured = resource_union_bindings(target.captures, resource_empty())
+        self = ResourceValue(captured.labels, [target], false)
+        if not resource_is_relevant(function.name, context.relevant) and len(captured.labels) == 0 and not resource_any_labels(actuals) and not resource_any_relevant_targets(captured.targets, context.relevant) and not resource_any_actual_relevant_targets(actuals, context.relevant) and not resource_type_carries(result_type, context)
+          ResourceResult(resource_empty(), context)
+        elif len(actuals) != len(function.params) or resource_member(function.name, context.stack) or len(context.stack) >= 64
+          incoming = resource_union(self, resource_union_values(actuals, resource_empty()))
+          guarded = if len(incoming.labels) > 0 and context.has_typed_pkg then resource_failure(context, "cannot prove scoped capability safety through a recursive or unresolved typed-storage call", value_span) else context
+          ResourceResult(resource_unknown_result(self, actuals, result_type, context), guarded)
+        else
+          memo_key = resource_args_memo_key(function.name, len(context.globals), len(target.captures), actuals)
+          if memo_key != ""
+            cached = resource_memo_get(memo_key, context.memo)
+            if len(cached) > 0
+              return ResourceResult(resource_typed(head(cached), result_type, context), context)
+          bindings = resource_bind_params(function.params, actuals, [ResourceBinding(function.binding_name, self)] + target.captures)
+          saved_returned = context.returned
+          entered = context.with(stack = [function.name] + context.stack, returned = resource_empty())
+          body = resource_block(function.body, bindings, true, entered)
+          combined = resource_union(body.value, body.context.returned)
+          final_val = resource_typed(combined, result_type, body.context)
+          restored = body.context.with(stack = context.stack, returned = saved_returned)
+          if memo_key != "" and len(restored.errors) == 0
+            next_memo = resource_memo_put_at(symbol_hash(0, memo_key), ResourceMemoEntry(memo_key, combined), restored.memo)
+            ResourceResult(final_val, restored.with(memo = next_memo))
+          else
+            ResourceResult(final_val, restored)
+
+resource_apply_targets(targets: List[ResourceTarget], args: List[ResourceValue], result_type: TypeNode, value_span: Span, context: ResourceContext, output: ResourceValue) -> ResourceResult
+  if len(targets) == 0
+    ResourceResult(output, context)
+  else
+    first = resource_apply_target(head(targets), args, result_type, value_span, context)
+    resource_apply_targets(tail(targets), args, result_type, value_span, first.context, resource_union(first.value, output))
+
+resource_apply(callee: ResourceValue, args: List[ResourceValue], result_type: TypeNode, value_span: Span, context: ResourceContext) -> ResourceResult
+  output = if callee.unknown then resource_unknown_result(callee, args, result_type, context) else resource_empty()
+  resource_apply_targets(callee.targets, args, result_type, value_span, context, output)
+
+resource_expr(value: CheckedExpr, environment: List[ResourceBinding], context: ResourceContext) -> ResourceResult
+  if len(context.errors) > 0
+    ResourceResult(resource_empty(), context)
+  else
+    match value
+      CheckedNumber(number, value_type, value_span)
+        ResourceResult(resource_empty(), context)
+      CheckedFloat(text, value_type, value_span)
+        ResourceResult(resource_empty(), context)
+      CheckedBool(flag, value_type, value_span)
+        ResourceResult(resource_empty(), context)
+      CheckedString(text, value_type, value_span)
+        ResourceResult(resource_empty(), context)
+      CheckedName(name, value_type, value_span)
+        ResourceResult(resource_typed(resource_name(name, environment, context), value_type, context), context)
+      CheckedConstructor(type_name, name, fields, layout, value_type, value_span)
+        ResourceResult(ResourceValue([], [ResourceTarget("<constructor>", [], [])], false), context)
+      CheckedList(elements, value_type, value_span)
+        result = resource_exprs(elements, environment, context)
+        ResourceResult(resource_typed(resource_union_values(result.values, resource_empty()), value_type, result.context), result.context)
+      CheckedUnary(op, right, value_type, value_span)
+        result = resource_expr(right, environment, context)
+        ResourceResult(resource_empty(), result.context)
+      CheckedBinary(op, left, right, value_type, value_span)
+        first = resource_expr(left, environment, context)
+        second = resource_expr(right, environment, first.context)
+        ResourceResult(resource_typed(resource_union(first.value, second.value), value_type, second.context), second.context)
+      CheckedCall(callee, args, value_type, value_span)
+        function = resource_expr(callee, environment, context)
+        actuals = resource_exprs(args, environment, function.context)
+        resource_apply(function.value, actuals.values, value_type, value_span, actuals.context)
+      CheckedRecordBuild(base, type_name, name, fields, values, layout, value_type, value_span)
+        original = resource_optional(base, environment, context)
+        if type_name == "<bound method>"
+          receiver = resource_expr(head(values).value, environment, original.context)
+          target = ResourceTarget(name, [], [receiver.value])
+          ResourceResult(ResourceValue(receiver.value.labels, [target], false), receiver.context)
+        else
+          resource_named(values, environment, original.context, original.value)
+      CheckedFieldAccess(target, index, name, layout, value_type, value_span)
+        result = resource_expr(target, environment, context)
+        ResourceResult(resource_typed(result.value, value_type, result.context), result.context)
+      CheckedIndex(target, index, value_type, value_span)
+        first = resource_expr(target, environment, context)
+        second = resource_expr(index, environment, first.context)
+        ResourceResult(resource_typed(first.value, value_type, second.context), second.context)
+      CheckedSlice(target, start, end, value_type, value_span)
+        first = resource_expr(target, environment, context)
+        second = resource_optional(start, environment, first.context)
+        third = resource_optional(end, environment, second.context)
+        ResourceResult(resource_typed(first.value, value_type, third.context), third.context)
+      CheckedConditional(condition, consequent, alternative, value_type, value_span)
+        tested = resource_expr(condition, environment, context)
+        first = resource_expr(consequent, environment, tested.context)
+        second = resource_expr(alternative, environment, first.context)
+        ResourceResult(resource_union(first.value, second.value), second.context)
+      CheckedBlockExpr(body, value_type, value_span)
+        result = resource_block(body, environment, true, context)
+        ResourceResult(result.value, result.context)
+
+resource_arms(arms: List[CheckedMatchArm], value: ResourceValue, environment: List[ResourceBinding], context: ResourceContext, output: ResourceValue, joined: List[ResourceBinding]) -> ResourceBlock
+  if len(arms) == 0
+    ResourceBlock(output, joined, context)
+  else
+    arm = head(arms)
+    result = resource_block(arm.body, resource_bind_match(arm.bindings, value, environment), true, context)
+    next = resource_join_environments(environment, joined, result.environment)
+    resource_arms(tail(arms), value, environment, result.context, resource_union(result.value, output), next)
+
+resource_loop(condition: CheckedOptionalExpr, body: List[CheckedStmt], environment: List[ResourceBinding], context: ResourceContext, attempts: Int, value_span: Span) -> ResourceBlock
+  tested = resource_optional(condition, environment, context)
+  result = resource_block(body, environment, true, tested.context)
+  joined = resource_join_environments(environment, environment, result.environment)
+  if len(result.context.errors) > 0 or joined == environment
+    ResourceBlock(resource_empty(), joined, result.context)
+  elif attempts == 0
+    ResourceBlock(resource_empty(), joined, resource_failure(result.context, "cannot establish scoped resource lifetime through this loop", value_span))
+  else
+    resource_loop(condition, body, joined, result.context, attempts - 1, value_span)
+
+resource_statement(value: CheckedStmt, environment: List[ResourceBinding], local: Bool, context: ResourceContext) -> ResourceBlock
+  match value
+    CheckedBind(name, expression, value_type, value_span)
+      result = resource_expr(expression, environment, context)
+      bindings = [ResourceBinding(name, result.value)] + environment
+      next = if local then result.context else result.context.with(globals = [ResourceBinding(name, result.value)] + result.context.globals)
+      ResourceBlock(result.value, bindings, next)
+    CheckedMutBind(name, expression, value_type, value_span)
+      result = resource_expr(expression, environment, context)
+      ResourceBlock(result.value, [ResourceBinding(name, result.value)] + environment, result.context)
+    CheckedAssign(name, expression, value_type, value_span)
+      result = resource_expr(expression, environment, context)
+      ResourceBlock(result.value, [ResourceBinding(name, result.value)] + environment, result.context)
+    CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      key = if local then resource_key(name, value_span) else name
+      captures = if local and len(environment) > 0 then resource_capture_bindings(environment, resource_references_block(body, params + [name], environment, []), []) else []
+      target = ResourceTarget(key, captures, [])
+      captured = resource_union_bindings(captures, resource_empty())
+      function = ResourceValue(captured.labels, [target], false)
+      next_env = if local or resource_has_binding(name, environment) or resource_has_binding(name, context.globals) then [ResourceBinding(name, function)] + environment else environment
+      ResourceBlock(function, next_env, context)
+    CheckedExprStmt(expression, value_type, value_span)
+      result = resource_expr(expression, environment, context)
+      ResourceBlock(result.value, environment, result.context)
+    CheckedIf(condition, body, alternative, value_type, value_span)
+      tested = resource_expr(condition, environment, context)
+      first = resource_block(body, environment, local, tested.context)
+      second = resource_block(alternative, environment, local, first.context)
+      joined = resource_join_environments(environment, first.environment, second.environment)
+      ResourceBlock(resource_union(first.value, second.value), joined, second.context)
+    CheckedMatch(target, arms, value_type, value_span)
+      tested = resource_expr(target, environment, context)
+      result = resource_arms(arms, tested.value, environment, tested.context, resource_empty(), environment)
+      ResourceBlock(result.value, result.environment, result.context)
+    CheckedWhile(condition, body, value_type, value_span)
+      resource_loop(SomeCheckedExpr(condition), body, environment, context, 32, value_span)
+    CheckedFor(name, sequence, body, value_type, value_span)
+      tested = resource_expr(sequence, environment, context)
+      bound = [ResourceBinding(name, tested.value)] + environment
+      result = resource_loop(NoCheckedExpr(), body, bound, tested.context, 32, value_span)
+      ResourceBlock(resource_empty(), resource_join_environments(environment, environment, result.environment), result.context)
+    CheckedType(name, variants, layout, value_type, value_span)
+      ResourceBlock(resource_empty(), environment, context)
+    CheckedTypeAlias(name, value_type, value_span)
+      ResourceBlock(resource_empty(), environment, context)
+    CheckedReturn(expression, value_type, value_span)
+      result = resource_expr(expression, environment, context)
+      next_context = result.context.with(returned = resource_union(result.value, result.context.returned))
+      ResourceBlock(resource_empty(), environment, next_context)
+    CheckedBreak(value_type, value_span)
+      ResourceBlock(resource_empty(), environment, context)
+    CheckedContinue(value_type, value_span)
+      ResourceBlock(resource_empty(), environment, context)
+
+resource_block(values: List[CheckedStmt], environment: List[ResourceBinding], local: Bool, context: ResourceContext) -> ResourceBlock
+  if len(values) == 0 or len(context.errors) > 0
+    ResourceBlock(resource_empty(), environment, context)
+  else
+    first = resource_statement(head(values), environment, local, context)
+    if len(tail(values)) == 0 then first else resource_block(tail(values), first.environment, local, first.context)
+
+resource_capture_bindings(environment: List[ResourceBinding], references: List[String], output: List[ResourceBinding]) -> List[ResourceBinding]
+  if len(environment) == 0
+    output
+  else
+    item = head(environment)
+    next = if resource_member(item.name, references) and not resource_has_binding(item.name, output) then output + [item] else output
+    resource_capture_bindings(tail(environment), references, next)
+
+resource_references_exprs(values: List[CheckedExpr], bound: List[String], env: List[ResourceBinding], output: List[String]) -> List[String]
+  if len(values) == 0 then output else resource_references_exprs(tail(values), bound, env, resource_references_expr(head(values), bound, env, output))
+
+resource_references_optional(value: CheckedOptionalExpr, bound: List[String], env: List[ResourceBinding], output: List[String]) -> List[String]
+  match value
+    NoCheckedExpr()
+      output
+    SomeCheckedExpr(expression)
+      resource_references_expr(expression, bound, env, output)
+
+resource_references_named(values: List[CheckedNamedValue], bound: List[String], env: List[ResourceBinding], output: List[String]) -> List[String]
+  if len(values) == 0 then output else resource_references_named(tail(values), bound, env, resource_references_expr(head(values).value, bound, env, output))
+
+resource_references_expr(value: CheckedExpr, bound: List[String], env: List[ResourceBinding], output: List[String]) -> List[String]
+  match value
+    CheckedName(name, value_type, value_span)
+      if resource_member(name, bound) or resource_member(name, output) or not resource_has_binding(name, env) then output else [name] + output
+    CheckedList(elements, value_type, value_span)
+      resource_references_exprs(elements, bound, env, output)
+    CheckedUnary(op, right, value_type, value_span)
+      resource_references_expr(right, bound, env, output)
+    CheckedBinary(op, left, right, value_type, value_span)
+      resource_references_expr(right, bound, env, resource_references_expr(left, bound, env, output))
+    CheckedCall(callee, args, value_type, value_span)
+      resource_references_exprs(args, bound, env, resource_references_expr(callee, bound, env, output))
+    CheckedRecordBuild(base, type_name, name, fields, values, layout, value_type, value_span)
+      resource_references_named(values, bound, env, resource_references_optional(base, bound, env, output))
+    CheckedFieldAccess(target, index, name, layout, value_type, value_span)
+      resource_references_expr(target, bound, env, output)
+    CheckedIndex(target, index, value_type, value_span)
+      resource_references_expr(index, bound, env, resource_references_expr(target, bound, env, output))
+    CheckedSlice(target, start, end, value_type, value_span)
+      resource_references_optional(end, bound, env, resource_references_optional(start, bound, env, resource_references_expr(target, bound, env, output)))
+    CheckedConditional(condition, consequent, alternative, value_type, value_span)
+      resource_references_expr(alternative, bound, env, resource_references_expr(consequent, bound, env, resource_references_expr(condition, bound, env, output)))
+    CheckedNumber(number, value_type, value_span)
+      output
+    CheckedFloat(text, value_type, value_span)
+      output
+    CheckedBool(flag, value_type, value_span)
+      output
+    CheckedString(text, value_type, value_span)
+      output
+    CheckedConstructor(type_name, name, fields, layout, value_type, value_span)
+      output
+    CheckedBlockExpr(body, value_type, value_span)
+      resource_references_block(body, bound, env, output)
+
+resource_references_arms(arms: List[CheckedMatchArm], bound: List[String], env: List[ResourceBinding], output: List[String]) -> List[String]
+  if len(arms) == 0 then output else resource_references_arms(tail(arms), bound, env, resource_references_block(head(arms).body, head(arms).bindings + bound, env, output))
+
+resource_references_block(values: List[CheckedStmt], bound: List[String], env: List[ResourceBinding], output: List[String]) -> List[String]
+  if len(values) == 0
+    output
+  else
+    value = head(values)
+    match value
+      CheckedBind(name, expression, value_type, value_span)
+        resource_references_block(tail(values), [name] + bound, env, resource_references_expr(expression, bound, env, output))
+      CheckedMutBind(name, expression, value_type, value_span)
+        resource_references_block(tail(values), [name] + bound, env, resource_references_expr(expression, bound, env, output))
+      CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        nested = resource_references_block(body, params + [name] + bound, env, output)
+        resource_references_block(tail(values), [name] + bound, env, nested)
+      CheckedExprStmt(expression, value_type, value_span)
+        resource_references_block(tail(values), bound, env, resource_references_expr(expression, bound, env, output))
+      CheckedAssign(name, expression, value_type, value_span)
+        resource_references_block(tail(values), bound, env, resource_references_expr(expression, bound, env, output))
+      CheckedIf(condition, body, alternative, value_type, value_span)
+        tested = resource_references_expr(condition, bound, env, output)
+        branches = resource_references_block(alternative, bound, env, resource_references_block(body, bound, env, tested))
+        resource_references_block(tail(values), bound, env, branches)
+      CheckedMatch(target, arms, value_type, value_span)
+        referenced = resource_references_arms(arms, bound, env, resource_references_expr(target, bound, env, output))
+        resource_references_block(tail(values), bound, env, referenced)
+      CheckedWhile(condition, body, value_type, value_span)
+        referenced = resource_references_block(body, bound, env, resource_references_expr(condition, bound, env, output))
+        resource_references_block(tail(values), bound, env, referenced)
+      CheckedFor(name, sequence, body, value_type, value_span)
+        referenced = resource_references_block(body, [name] + bound, env, resource_references_expr(sequence, bound, env, output))
+        resource_references_block(tail(values), bound, env, referenced)
+      CheckedType(name, variants, layout, value_type, value_span)
+        resource_references_block(tail(values), bound, env, output)
+      CheckedTypeAlias(name, value_type, value_span)
+        resource_references_block(tail(values), bound, env, output)
+      CheckedReturn(expression, value_type, value_span)
+        resource_references_block(tail(values), bound, env, resource_references_expr(expression, bound, env, output))
+      CheckedBreak(value_type, value_span)
+        resource_references_block(tail(values), bound, env, output)
+      CheckedContinue(value_type, value_span)
+        resource_references_block(tail(values), bound, env, output)
+
+resource_collect_arms(arms: List[CheckedMatchArm], output: List[ResourceFunction]) -> List[ResourceFunction]
+  if len(arms) == 0 then output else resource_collect_arms(tail(arms), resource_collect_functions(head(arms).body, true, output))
+
+resource_collect_expr_list(values: List[CheckedExpr], output: List[ResourceFunction]) -> List[ResourceFunction]
+  if len(values) == 0
+    output
+  else
+    resource_collect_expr_list(tail(values), resource_collect_expr_functions(head(values), output))
+
+resource_collect_opt_expr(value: CheckedOptionalExpr, output: List[ResourceFunction]) -> List[ResourceFunction]
+  match value
+    NoCheckedExpr()
+      output
+    SomeCheckedExpr(expr)
+      resource_collect_expr_functions(expr, output)
+
+resource_collect_named_exprs(values: List[CheckedNamedValue], output: List[ResourceFunction]) -> List[ResourceFunction]
+  if len(values) == 0
+    output
+  else
+    resource_collect_named_exprs(tail(values), resource_collect_expr_functions(head(values).value, output))
+
+resource_collect_expr_functions(value: CheckedExpr, output: List[ResourceFunction]) -> List[ResourceFunction]
+  match value
+    CheckedNumber(_, _, _)
+      output
+    CheckedFloat(_, _, _)
+      output
+    CheckedBool(_, _, _)
+      output
+    CheckedString(_, _, _)
+      output
+    CheckedName(_, _, _)
+      output
+    CheckedConstructor(_, _, _, _, _, _)
+      output
+    CheckedList(elements, _, _)
+      resource_collect_expr_list(elements, output)
+    CheckedUnary(_, right, _, _)
+      resource_collect_expr_functions(right, output)
+    CheckedBinary(_, left, right, _, _)
+      resource_collect_expr_functions(right, resource_collect_expr_functions(left, output))
+    CheckedCall(callee, args, _, _)
+      resource_collect_expr_list(args, resource_collect_expr_functions(callee, output))
+    CheckedRecordBuild(base, _, _, _, values, _, _, _)
+      resource_collect_named_exprs(values, resource_collect_opt_expr(base, output))
+    CheckedFieldAccess(target, _, _, _, _, _)
+      resource_collect_expr_functions(target, output)
+    CheckedIndex(target, index, _, _)
+      resource_collect_expr_functions(index, resource_collect_expr_functions(target, output))
+    CheckedSlice(target, start, end, _, _)
+      resource_collect_opt_expr(end, resource_collect_opt_expr(start, resource_collect_expr_functions(target, output)))
+    CheckedConditional(condition, consequent, alternative, _, _)
+      resource_collect_expr_functions(alternative, resource_collect_expr_functions(consequent, resource_collect_expr_functions(condition, output)))
+    CheckedBlockExpr(body, _, _)
+      resource_collect_functions(body, true, output)
+
+resource_collect_functions(values: List[CheckedStmt], local: Bool, output: List[ResourceFunction]) -> List[ResourceFunction]
+  if len(values) == 0
+    output
+  else
+    value = head(values)
+    match value
+      CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        key = if local then resource_key(name, value_span) else name
+        next = [ResourceFunction(key, name, params, body, value_type, value_span)] + output
+        resource_collect_functions(tail(values), local, resource_collect_functions(body, true, next))
+      CheckedIf(condition, body, alternative, value_type, value_span)
+        branches = resource_collect_functions(alternative, local, resource_collect_functions(body, local, resource_collect_expr_functions(condition, output)))
+        resource_collect_functions(tail(values), local, branches)
+      CheckedMatch(target, arms, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_arms(arms, resource_collect_expr_functions(target, output)))
+      CheckedWhile(condition, body, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_functions(body, local, resource_collect_expr_functions(condition, output)))
+      CheckedFor(name, sequence, body, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_functions(body, local, resource_collect_expr_functions(sequence, output)))
+      CheckedBind(name, expression, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_expr_functions(expression, output))
+      CheckedMutBind(name, expression, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_expr_functions(expression, output))
+      CheckedAssign(name, expression, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_expr_functions(expression, output))
+      CheckedExprStmt(expression, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_expr_functions(expression, output))
+      CheckedType(name, variants, layout, value_type, value_span)
+        resource_collect_functions(tail(values), local, output)
+      CheckedTypeAlias(name, value_type, value_span)
+        resource_collect_functions(tail(values), local, output)
+      CheckedReturn(expression, value_type, value_span)
+        resource_collect_functions(tail(values), local, resource_collect_expr_functions(expression, output))
+      CheckedBreak(value_type, value_span)
+        resource_collect_functions(tail(values), local, output)
+      CheckedContinue(value_type, value_span)
+        resource_collect_functions(tail(values), local, output)
+
+resource_has_typed_package(values: List[ResourceFunction]) -> Bool
+  if len(values) == 0
+    false
+  else
+    name = generic_display_name(head(values).name)
+    (len(name) >= len(RESOURCE_TYPED_PREFIX) and name[:len(RESOURCE_TYPED_PREFIX)] == RESOURCE_TYPED_PREFIX) or resource_has_typed_package(tail(values))
+
+resource_has_package(values: List[ResourceFunction]) -> Bool
+  if len(values) == 0 then false else resource_buffer_implementation(generic_display_name(head(values).name)) or resource_has_package(tail(values))
+
+resource_default_params_for_type(names: List[String], value_type: TypeNode, context: ResourceContext) -> List[ResourceValue]
+  param_types = match prune_type(value_type, context.state)
+    FunctionType(params, _)
+      params
+    _
+      []
+  n = len(names)
+  pt_n = len(param_types)
+  mut out: List[ResourceValue] = []
+  mut i = 0
+  while i < n
+    v = if i < pt_n and not resource_type_carries(param_types[i], context) then resource_empty() else ResourceValue([], [], true)
+    out = [v] + out
+    i = i + 1
+  list_reverse(out)
+
+class ResourceNominalTables
+  known: SymbolMap
+  carrying: SymbolMap
+
+resource_variants_carry(variants: List[CheckedVariant], state: TypeState, known: SymbolMap, carrying: SymbolMap) -> Bool
+  mut i = 0
+  vn = len(variants)
+  while i < vn
+    fields = variants[i].fields
+    mut j = 0
+    fn_n = len(fields)
+    while j < fn_n
+      if resource_type_carries_with(fields[j].value_type, state, known, carrying)
+        return true
+      j = j + 1
+    i = i + 1
+  false
+
+resource_compute_nominals(values: List[CheckedStmt], state: TypeState) -> ResourceNominalTables
+  mut known: SymbolMap = EmptySymbolMap()
+  mut carrying: SymbolMap = EmptySymbolMap()
+  mut type_indices: List[Int] = []
+  n = len(values)
+  mut i = 0
+  while i < n
+    match values[i]
+      CheckedType(tname, _, _, _, _)
+        known = symbol_map_put_at(symbol_hash(0, tname), SymbolEntry(0, tname, IndexSymbol(1)), known)
+        type_indices = [i] + type_indices
+        if resource_buffer_owner(generic_display_name(tname))
+          carrying = symbol_map_put_at(symbol_hash(0, tname), SymbolEntry(0, tname, IndexSymbol(1)), carrying)
+      _
+        unit
+    i = i + 1
+  type_indices = list_compact(type_indices)
+  tn = len(type_indices)
+  mut changed = true
+  while changed
+    changed = false
+    mut k = 0
+    while k < tn
+      match values[type_indices[k]]
+        CheckedType(tname, variants, _, _, _)
+          if not resource_is_relevant(tname, carrying)
+            if resource_variants_carry(variants, state, known, carrying)
+              carrying = symbol_map_put_at(symbol_hash(0, tname), SymbolEntry(0, tname, IndexSymbol(1)), carrying)
+              changed = true
+        _
+          unit
+      k = k + 1
+  ResourceNominalTables(known, carrying)
+
+resource_index_functions(values: List[ResourceFunction]) -> SymbolMap
+  mut idx: SymbolMap = EmptySymbolMap()
+  mut i = len(values) - 1
+  while i >= 0
+    name = values[i].name
+    idx = symbol_map_put_at(symbol_hash(0, name), SymbolEntry(0, name, IndexSymbol(i)), idx)
+    i = i - 1
+  idx
+
+resource_name_is_direct_seed(raw_name: String) -> Bool
+  if len(raw_name) == 0 or byte_at(raw_name, 0) != 64
+    false
+  else
+    displayed = generic_display_name(raw_name)
+    method_owner = generic_nominal_method_owner(displayed)
+    name = if method_owner == "" then displayed else method_owner
+    resource_scope_kind(name) != 0 or resource_typed_store(name) or resource_typed_read(name) or resource_buffer_implementation(name)
+
+type ResourceIntListMap
+  EmptyIntListMap()
+  IntListMapNode8(items: List[Int], c0: ResourceIntListMap, c1: ResourceIntListMap, c2: ResourceIntListMap, c3: ResourceIntListMap, c4: ResourceIntListMap, c5: ResourceIntListMap, c6: ResourceIntListMap, c7: ResourceIntListMap)
+
+resource_int_list_get(key: Int, m: ResourceIntListMap) -> List[Int]
+  mut id = key
+  mut cur = m
+  while true
+    match cur
+      EmptyIntListMap()
+        return []
+      IntListMapNode8(items, c0, c1, c2, c3, c4, c5, c6, c7)
+        if id == 0
+          return items
+        d = id & 7
+        id = id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+  []
+
+resource_int_list_add_at(id: Int, caller: Int, m: ResourceIntListMap) -> ResourceIntListMap
+  match m
+    EmptyIntListMap()
+      e = EmptyIntListMap()
+      if id == 0
+        IntListMapNode8([caller], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        child = resource_int_list_add_at(id >> 3, caller, e)
+        if d == 0
+          IntListMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          IntListMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          IntListMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          IntListMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          IntListMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          IntListMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          IntListMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          IntListMapNode8([], e, e, e, e, e, e, e, child)
+    IntListMapNode8(items, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        if len(items) > 0 and head(items) == caller
+          m
+        else
+          IntListMapNode8([caller] + items, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        nid = id >> 3
+        if d == 0
+          IntListMapNode8(items, resource_int_list_add_at(nid, caller, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          IntListMapNode8(items, c0, resource_int_list_add_at(nid, caller, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          IntListMapNode8(items, c0, c1, resource_int_list_add_at(nid, caller, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          IntListMapNode8(items, c0, c1, c2, resource_int_list_add_at(nid, caller, c3), c4, c5, c6, c7)
+        elif d == 4
+          IntListMapNode8(items, c0, c1, c2, c3, resource_int_list_add_at(nid, caller, c4), c5, c6, c7)
+        elif d == 5
+          IntListMapNode8(items, c0, c1, c2, c3, c4, resource_int_list_add_at(nid, caller, c5), c6, c7)
+        elif d == 6
+          IntListMapNode8(items, c0, c1, c2, c3, c4, c5, resource_int_list_add_at(nid, caller, c6), c7)
+        else
+          IntListMapNode8(items, c0, c1, c2, c3, c4, c5, c6, resource_int_list_add_at(nid, caller, c7))
+
+type ResourceIntSet
+  EmptyIntSet()
+  IntSetNode8(present: Bool, c0: ResourceIntSet, c1: ResourceIntSet, c2: ResourceIntSet, c3: ResourceIntSet, c4: ResourceIntSet, c5: ResourceIntSet, c6: ResourceIntSet, c7: ResourceIntSet)
+
+resource_int_set_has(key: Int, m: ResourceIntSet) -> Bool
+  mut id = key
+  mut cur = m
+  while true
+    match cur
+      EmptyIntSet()
+        return false
+      IntSetNode8(present, c0, c1, c2, c3, c4, c5, c6, c7)
+        if id == 0
+          return present
+        d = id & 7
+        id = id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+  false
+
+resource_int_set_put(id: Int, m: ResourceIntSet) -> ResourceIntSet
+  match m
+    EmptyIntSet()
+      e = EmptyIntSet()
+      if id == 0
+        IntSetNode8(true, e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        child = resource_int_set_put(id >> 3, e)
+        if d == 0
+          IntSetNode8(false, child, e, e, e, e, e, e, e)
+        elif d == 1
+          IntSetNode8(false, e, child, e, e, e, e, e, e)
+        elif d == 2
+          IntSetNode8(false, e, e, child, e, e, e, e, e)
+        elif d == 3
+          IntSetNode8(false, e, e, e, child, e, e, e, e)
+        elif d == 4
+          IntSetNode8(false, e, e, e, e, child, e, e, e)
+        elif d == 5
+          IntSetNode8(false, e, e, e, e, e, child, e, e)
+        elif d == 6
+          IntSetNode8(false, e, e, e, e, e, e, child, e)
+        else
+          IntSetNode8(false, e, e, e, e, e, e, e, child)
+    IntSetNode8(present, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        if present then m else IntSetNode8(true, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        nid = id >> 3
+        if d == 0
+          IntSetNode8(present, resource_int_set_put(nid, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          IntSetNode8(present, c0, resource_int_set_put(nid, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          IntSetNode8(present, c0, c1, resource_int_set_put(nid, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          IntSetNode8(present, c0, c1, c2, resource_int_set_put(nid, c3), c4, c5, c6, c7)
+        elif d == 4
+          IntSetNode8(present, c0, c1, c2, c3, resource_int_set_put(nid, c4), c5, c6, c7)
+        elif d == 5
+          IntSetNode8(present, c0, c1, c2, c3, c4, resource_int_set_put(nid, c5), c6, c7)
+        elif d == 6
+          IntSetNode8(present, c0, c1, c2, c3, c4, c5, resource_int_set_put(nid, c6), c7)
+        else
+          IntSetNode8(present, c0, c1, c2, c3, c4, c5, c6, resource_int_set_put(nid, c7))
+
+class ResourceScanResult
+  direct: Bool
+  rev_edges: ResourceIntListMap
+
+resource_scan_name(name: String, caller_idx: Int, fn_index: SymbolMap, rev_edges: ResourceIntListMap) -> ResourceScanResult
+  if resource_name_is_direct_seed(name)
+    ResourceScanResult(true, rev_edges)
+  else
+    match symbol_map_lookup_at(symbol_hash(0, name), 0, name, fn_index)
+      SymbolMissing()
+        ResourceScanResult(false, rev_edges)
+      SymbolFound(sym)
+        match sym
+          IndexSymbol(callee_idx)
+            if callee_idx == caller_idx
+              ResourceScanResult(false, rev_edges)
+            else
+              ResourceScanResult(false, resource_int_list_add_at(callee_idx, caller_idx, rev_edges))
+          _
+            ResourceScanResult(false, rev_edges)
+
+resource_scan_opt(opt: CheckedOptionalExpr, caller_idx: Int, fn_index: SymbolMap, rev_edges: ResourceIntListMap) -> ResourceScanResult
+  match opt
+    NoCheckedExpr()
+      ResourceScanResult(false, rev_edges)
+    SomeCheckedExpr(e)
+      resource_scan_expr(e, caller_idx, fn_index, rev_edges)
+
+resource_scan_exprs(elems: List[CheckedExpr], caller_idx: Int, fn_index: SymbolMap, rev_edges: ResourceIntListMap) -> ResourceScanResult
+  mut cur_edges = rev_edges
+  mut i = 0
+  n = len(elems)
+  while i < n
+    r = resource_scan_expr(elems[i], caller_idx, fn_index, cur_edges)
+    if r.direct
+      return r
+    cur_edges = r.rev_edges
+    i = i + 1
+  ResourceScanResult(false, cur_edges)
+
+resource_scan_expr(value: CheckedExpr, caller_idx: Int, fn_index: SymbolMap, rev_edges: ResourceIntListMap) -> ResourceScanResult
+  match value
+    CheckedNumber(_, _, _)
+      ResourceScanResult(false, rev_edges)
+    CheckedFloat(_, _, _)
+      ResourceScanResult(false, rev_edges)
+    CheckedBool(_, _, _)
+      ResourceScanResult(false, rev_edges)
+    CheckedString(_, _, _)
+      ResourceScanResult(false, rev_edges)
+    CheckedConstructor(_, _, _, _, _, _)
+      ResourceScanResult(false, rev_edges)
+    CheckedName(name, _, _)
+      resource_scan_name(name, caller_idx, fn_index, rev_edges)
+    CheckedUnary(_, right, _, _)
+      resource_scan_expr(right, caller_idx, fn_index, rev_edges)
+    CheckedBinary(_, left, right, _, _)
+      r1 = resource_scan_expr(left, caller_idx, fn_index, rev_edges)
+      if r1.direct then r1 else resource_scan_expr(right, caller_idx, fn_index, r1.rev_edges)
+    CheckedFieldAccess(target, _, _, _, _, _)
+      resource_scan_expr(target, caller_idx, fn_index, rev_edges)
+    CheckedIndex(target, index, _, _)
+      r1 = resource_scan_expr(target, caller_idx, fn_index, rev_edges)
+      if r1.direct then r1 else resource_scan_expr(index, caller_idx, fn_index, r1.rev_edges)
+    CheckedSlice(target, start, end, _, _)
+      r1 = resource_scan_expr(target, caller_idx, fn_index, rev_edges)
+      if r1.direct
+        r1
+      else
+        r2 = resource_scan_opt(start, caller_idx, fn_index, r1.rev_edges)
+        if r2.direct then r2 else resource_scan_opt(end, caller_idx, fn_index, r2.rev_edges)
+    CheckedConditional(c, t, e, _, _)
+      r1 = resource_scan_expr(c, caller_idx, fn_index, rev_edges)
+      if r1.direct
+        r1
+      else
+        r2 = resource_scan_expr(t, caller_idx, fn_index, r1.rev_edges)
+        if r2.direct then r2 else resource_scan_expr(e, caller_idx, fn_index, r2.rev_edges)
+    CheckedBlockExpr(body, _, _)
+      resource_scan_stmts(body, caller_idx, fn_index, rev_edges)
+    CheckedList(elems, _, _)
+      resource_scan_exprs(elems, caller_idx, fn_index, rev_edges)
+    CheckedRecordBuild(base, type_name, name, _, vals, _, _, _)
+      r0 = if type_name == "<bound method>" then resource_scan_name(name, caller_idx, fn_index, rev_edges) else ResourceScanResult(false, rev_edges)
+      if r0.direct
+        r0
+      else
+        r1 = resource_scan_opt(base, caller_idx, fn_index, r0.rev_edges)
+        if r1.direct
+          r1
+        else
+          mut cur_edges = r1.rev_edges
+          mut i = 0
+          n = len(vals)
+          while i < n
+            rv = resource_scan_expr(vals[i].value, caller_idx, fn_index, cur_edges)
+            if rv.direct
+              return rv
+            cur_edges = rv.rev_edges
+            i = i + 1
+          ResourceScanResult(false, cur_edges)
+    CheckedCall(callee, args, _, _)
+      r1 = resource_scan_expr(callee, caller_idx, fn_index, rev_edges)
+      if r1.direct then r1 else resource_scan_exprs(args, caller_idx, fn_index, r1.rev_edges)
+
+resource_scan_stmts(stmts: List[CheckedStmt], caller_idx: Int, fn_index: SymbolMap, rev_edges: ResourceIntListMap) -> ResourceScanResult
+  mut cur_edges = rev_edges
+  mut i = 0
+  n = len(stmts)
+  while i < n
+    match stmts[i]
+      CheckedBind(_, e, _, _)
+        r = resource_scan_expr(e, caller_idx, fn_index, cur_edges)
+        if r.direct
+          return r
+        cur_edges = r.rev_edges
+      CheckedMutBind(_, e, _, _)
+        r = resource_scan_expr(e, caller_idx, fn_index, cur_edges)
+        if r.direct
+          return r
+        cur_edges = r.rev_edges
+      CheckedAssign(_, e, _, _)
+        r = resource_scan_expr(e, caller_idx, fn_index, cur_edges)
+        if r.direct
+          return r
+        cur_edges = r.rev_edges
+      CheckedExprStmt(e, _, _)
+        r = resource_scan_expr(e, caller_idx, fn_index, cur_edges)
+        if r.direct
+          return r
+        cur_edges = r.rev_edges
+      CheckedReturn(e, _, _)
+        r = resource_scan_expr(e, caller_idx, fn_index, cur_edges)
+        if r.direct
+          return r
+        cur_edges = r.rev_edges
+      CheckedFunction(_, _, body, _, _, _)
+        r = resource_scan_stmts(body, caller_idx, fn_index, cur_edges)
+        if r.direct
+          return r
+        cur_edges = r.rev_edges
+      CheckedIf(c, b, a, _, _)
+        r1 = resource_scan_expr(c, caller_idx, fn_index, cur_edges)
+        if r1.direct
+          return r1
+        r2 = resource_scan_stmts(b, caller_idx, fn_index, r1.rev_edges)
+        if r2.direct
+          return r2
+        r3 = resource_scan_stmts(a, caller_idx, fn_index, r2.rev_edges)
+        if r3.direct
+          return r3
+        cur_edges = r3.rev_edges
+      CheckedWhile(c, b, _, _)
+        r1 = resource_scan_expr(c, caller_idx, fn_index, cur_edges)
+        if r1.direct
+          return r1
+        r2 = resource_scan_stmts(b, caller_idx, fn_index, r1.rev_edges)
+        if r2.direct
+          return r2
+        cur_edges = r2.rev_edges
+      CheckedFor(_, s, b, _, _)
+        r1 = resource_scan_expr(s, caller_idx, fn_index, cur_edges)
+        if r1.direct
+          return r1
+        r2 = resource_scan_stmts(b, caller_idx, fn_index, r1.rev_edges)
+        if r2.direct
+          return r2
+        cur_edges = r2.rev_edges
+      CheckedMatch(t, arms, _, _)
+        r1 = resource_scan_expr(t, caller_idx, fn_index, cur_edges)
+        if r1.direct
+          return r1
+        cur_edges = r1.rev_edges
+        mut j = 0
+        an = len(arms)
+        while j < an
+          ra = resource_scan_stmts(arms[j].body, caller_idx, fn_index, cur_edges)
+          if ra.direct
+            return ra
+          cur_edges = ra.rev_edges
+          j = j + 1
+      _
+        unit
+    i = i + 1
+  ResourceScanResult(false, cur_edges)
+
+resource_compute_relevant(functions: List[ResourceFunction], fn_index: SymbolMap) -> SymbolMap
+  mut rel: SymbolMap = EmptySymbolMap()
+  mut visited: ResourceIntSet = EmptyIntSet()
+  mut queue: List[Int] = []
+  mut rev_edges: ResourceIntListMap = EmptyIntListMap()
+  n = len(functions)
+  mut i = 0
+  while i < n
+    f = functions[i]
+    if not resource_buffer_implementation(generic_display_name(f.name))
+      is_local = len(f.name) >= 16 and f.name[:16] == "<scoped closure>"
+      if is_local
+        visited = resource_int_set_put(i, visited)
+        rel = symbol_map_put_at(symbol_hash(0, f.name), SymbolEntry(0, f.name, IndexSymbol(1)), rel)
+        queue = [i] + queue
+      else
+        scan = resource_scan_stmts(f.body, i, fn_index, rev_edges)
+        if scan.direct
+          visited = resource_int_set_put(i, visited)
+          rel = symbol_map_put_at(symbol_hash(0, f.name), SymbolEntry(0, f.name, IndexSymbol(1)), rel)
+          queue = [i] + queue
+        else
+          rev_edges = scan.rev_edges
+    i = i + 1
+  while len(queue) > 0
+    cur_idx = head(queue)
+    queue = tail(queue)
+    mut callers = resource_int_list_get(cur_idx, rev_edges)
+    while len(callers) > 0
+      caller_idx = head(callers)
+      callers = tail(callers)
+      if not resource_int_set_has(caller_idx, visited)
+        visited = resource_int_set_put(caller_idx, visited)
+        cf = functions[caller_idx]
+        rel = symbol_map_put_at(symbol_hash(0, cf.name), SymbolEntry(0, cf.name, IndexSymbol(1)), rel)
+        queue = [caller_idx] + queue
+  rel
+
+resource_validate_functions(values: List[ResourceFunction], context: ResourceContext) -> ResourceContext
+  mut ctx = context
+  mut i = 0
+  n = len(values)
+  while i < n and len(ctx.errors) == 0
+    value = values[i]
+    if not resource_buffer_implementation(generic_display_name(value.name)) and not (len(value.name) >= 16 and value.name[:16] == "<scoped closure>") and resource_is_relevant(value.name, ctx.relevant)
+      target = ResourceTarget(value.name, [], [])
+      result = resource_apply_target(target, resource_default_params_for_type(value.params, value.value_type, ctx), resource_function_result_type(value.value_type), value.span, ctx)
+      ctx = result.context
+    i = i + 1
+  ctx
+
+resource_function_result_type(value: TypeNode) -> TypeNode
+  match value
+    FunctionType(params, result)
+      result
+    VariableType(id)
+      value
+    NumberType()
+      value
+    FixedIntType(kind)
+      value
+    FloatType()
+      value
+    F32Type()
+      value
+    SimdType(sk)
+      value
+    BoolType()
+      value
+    StringType()
+      value
+    ListType(element)
+      value
+    ArrayType(element)
+      value
+    FixedArrayType(element, length)
+      value
+    NominalType(name)
+      value
+    AppliedNominalType(owner, args)
+      value
+
+validate_resource_scopes(values: List[CheckedStmt], context: CheckContext) -> ResourceCheckResult
+  functions = list_compact(resource_collect_functions(values, false, []))
+  if not resource_has_package(functions)
+    ResourceCheckOk()
+  else
+    fn_index = resource_index_functions(functions)
+    relevant = resource_compute_relevant(functions, fn_index)
+    has_typed = resource_has_typed_package(functions)
+    state = context_state(context)
+    nominals = resource_compute_nominals(values, state)
+    initial = ResourceContext(functions, fn_index, relevant, nominals.known, nominals.carrying, EmptyResourceMemo(), has_typed, [], state, [], [], resource_empty())
+    program = resource_block(values, [], false, initial)
+    checked = resource_validate_functions(functions, program.context)
+    if len(checked.errors) == 0 then ResourceCheckOk() else ResourceCheckError(head(checked.errors))

@@ -1,0 +1,392 @@
+// Full-sequence training for tied and untied CUDA transformers. One trainer
+// borrows a loaded brain. Parameters and optimizer history stay on device.
+import cuda
+import thorch.cuda_ops as tc
+from thorch.cuda_ops import CudaTensor, CudaContext
+from thorch.cuda_attention import cuda_attention_forward, cuda_attention_backward
+from thorch.cuda_train_ops import CudaTrainOps, cuda_train_ops_open, cuda_train_ops_close, cuda_train_ops_ptx
+from thorch.cuda_train_ops import cuda_swiglu_bwd, cuda_rms_backward_into, cuda_embed_accumulate
+from thorch.safetensors import decode_f64_le_bytes, save_safetensors
+from thorch.tensor import Tensor
+from thorch.cuda_transformer import CudaBrain, cuda_brain_context, cuda_brain_config, cuda_brain_weights, cuda_brain_plan, cuda_brain_layout, cuda_output_index
+from memory import typed_buffer as tb
+from option import Result, Ok, Err
+from io import exists
+
+public
+opaque class CudaTrainer
+  brain: CudaBrain
+  ctx: CudaContext
+  ops: CudaTrainOps
+  moments: List[CudaTensor]
+  norm_kernel: cuda.Kernel
+  update_kernel: cuda.Kernel
+  partials: cuda.Buffer
+  total: cuda.Buffer
+  step: Int
+
+private
+// Allocate and zero both moments directly on device.
+zero_moments(t: cuda.Thread) -> Unit
+  if t.x < cuda.int_arg(0)
+    cuda.store_f32(0, t.x, 0.0)
+    cuda.store_f32(1, t.x, 0.0)
+  unit
+
+// Aim for four coalesced reads per lane on projection weights. Cap the
+// grid for large embeddings so each tensor needs at most 8 KiB of scratch.
+norm_blocks(count: Int) -> Int
+  blocks = (count + 1023) / 1024
+  if blocks > 1024 then 1024 else blocks
+
+// Pass one writes consecutive block sums to this tensor's slice of the
+// shared workspace. One final block (stride zero) combines *all* tensors.
+// Both passes use a fixed reduction tree with f64 accumulation.
+gradient_squares(t: cuda.Thread) -> Unit
+  count = cuda.int_arg(0)
+  stride = cuda.int_arg(1)
+  offset = cuda.int_arg(2)
+  lane = t.local_x
+  mut i = t.x
+  mut sum = 0.0
+  if stride == 0
+    while i < count
+      sum = sum + cuda.load_f64(1, i)
+      i = i + t.threads_x
+  else
+    while i < count
+      g = cuda.load_f32(0, i)
+      sum = sum + g * g
+      i = i + stride
+  cuda.shared_store_f64(256, lane, sum)
+  cuda.barrier()
+  mut width = 128
+  while width > 0
+    if lane < width
+      left = cuda.shared_load_f64(256, lane)
+      right = cuda.shared_load_f64(256, lane + width)
+      cuda.shared_store_f64(256, lane, left + right)
+    cuda.barrier()
+    width = width / 2
+  if lane == 0
+    reduced = cuda.shared_load_f64(256, 0)
+    if stride == 0
+      cuda.store_f64(2, 0, reduced)
+    else
+      cuda.store_f64(1, offset + t.group_x, reduced)
+  unit
+
+// Apply the global clip factor in registers. The gradient stays unchanged.
+// Match thorch.optim.adamw_step through the update, then store FP32 state.
+clipped_adamw(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  scale = cuda.float_arg(0)
+  lr = cuda.float_arg(1)
+  b1 = cuda.float_arg(2)
+  b2 = cuda.float_arg(3)
+  inv_bc1 = cuda.float_arg(4)
+  inv_bc2 = cuda.float_arg(5)
+  decay = cuda.float_arg(6)
+  eps = cuda.float_arg(7)
+  i = t.x
+  if i < n
+    p = cuda.load_f32(0, i)
+    g = cuda.load_f32(1, i) * scale
+    m = b1 * cuda.load_f32(2, i) + (1.0 - b1) * g
+    v = b2 * cuda.load_f32(3, i) + (1.0 - b2) * g * g
+    m_hat = m * inv_bc1
+    v_hat = v * inv_bc2
+    next = p - decay * p - lr * m_hat / (sqrt(v_hat) + eps)
+    cuda.store_f32(2, i, m)
+    cuda.store_f32(3, i, v)
+    cuda.store_f32(0, i, next)
+  unit
+
+public
+cuda_train_ptx() -> List[String]
+  cuda_train_ops_ptx() + [cuda.ptx(zero_moments), cuda.ptx(gradient_squares), cuda.ptx(clipped_adamw)]
+
+private
+free_all(ctx: CudaContext, ts: List[CudaTensor]) -> Unit
+  for x in ts
+    tc.cuda_free(ctx, x)
+  unit
+
+allocate_moments(ctx: CudaContext, weights: List[CudaTensor], init: cuda.Kernel) -> Result[List[CudaTensor], String]
+  mut state: List[CudaTensor] = []
+  for w in weights
+    for j in 0..2
+      match cuda.alloc(ctx.dev, w.numel, "f32")
+        Err(e)
+          free_all(ctx, state)
+          return Err(e)
+        Ok(buf)
+          state = state + [CudaTensor(buf, w.shape, w.numel)]
+          unit
+    grid = cuda.dim3((w.numel + 255) / 256, 1, 1)
+    pair = [state[len(state) - 2].buf, state[len(state) - 1].buf]
+    match cuda.launch(ctx.dev, init, grid, cuda.dim3(256, 1, 1), pair, [w.numel])
+      Err(e)
+        free_all(ctx, state)
+        return Err(e)
+      Ok(_)
+        unit
+  Ok(state)
+
+public
+cuda_train_open(b: CudaBrain) -> Result[CudaTrainer, String]
+  ctx = cuda_brain_context(b)
+  weights = cuda_brain_weights(b)
+  init = cuda.load_kernel(ctx.dev, cuda.kernel(zero_moments))?
+  result = allocate_moments(ctx, weights, init)
+  cuda.close_kernel(ctx.dev, init)
+  state = result?
+  ops = match cuda_train_ops_open(ctx, cuda_brain_config(b).max_seq)
+    Ok(x)
+      x
+    Err(e)
+      free_all(ctx, state)
+      return Err(e)
+  mut kernels: List[cuda.Kernel] = []
+  for module in [cuda.kernel(gradient_squares), cuda.kernel(clipped_adamw)]
+    match cuda.load_kernel(ctx.dev, module)
+      Ok(k)
+        kernels = kernels + [k]
+        unit
+      Err(e)
+        for k in kernels
+          cuda.close_kernel(ctx.dev, k)
+        cuda_train_ops_close(ops)
+        free_all(ctx, state)
+        return Err(e)
+  mut count = 0
+  for w in weights
+    count = count + norm_blocks(w.numel)
+  mut scratch: List[cuda.Buffer] = []
+  for n in [count, 1]
+    match cuda.alloc(ctx.dev, n, "f64")
+      Ok(buf)
+        scratch = scratch + [buf]
+        unit
+      Err(e)
+        for buf in scratch
+          cuda.close_buffer(ctx.dev, buf)
+        for k in kernels
+          cuda.close_kernel(ctx.dev, k)
+        cuda_train_ops_close(ops)
+        free_all(ctx, state)
+        return Err(e)
+  Ok(CudaTrainer(b, ctx, ops, state, kernels[0], kernels[1], scratch[0], scratch[1], 0))
+
+cuda_train_close(t: CudaTrainer) -> Unit
+  cuda.close_buffer(t.ctx.dev, t.total)
+  cuda.close_buffer(t.ctx.dev, t.partials)
+  cuda.close_kernel(t.ctx.dev, t.update_kernel)
+  cuda.close_kernel(t.ctx.dev, t.norm_kernel)
+  cuda_train_ops_close(t.ops)
+  free_all(t.ctx, t.moments)
+
+private
+// A typed buffer scopes ownership even when a later operation returns Err.
+// Slot 0 holds short-lived intermediates, slot 1 holds the forward tape,
+// and slot i+2 owns the gradient of parameter i in checkpoint layout order.
+track(pool: tb.Buffer[List[CudaTensor]], x: CudaTensor, slot: Int = 0) -> CudaTensor
+  pool.set(slot, [x] + pool.at(slot))
+  x
+
+clear_scratch(ctx: CudaContext, pool: tb.Buffer[List[CudaTensor]]) -> Unit
+  free_all(ctx, pool.at(0))
+  pool.set(0, [])
+
+class ResidualTape
+  index: Int
+  input: CudaTensor
+  norm: CudaTensor
+  projected: List[CudaTensor]
+  mixed: CudaTensor
+
+// A residual has one normalization, two or three projections, a mixer
+// (SwiGLU or causal attention) and an output projection, in that order.
+forward_block(t: CudaTrainer, pool: tb.Buffer[List[CudaTensor]], x: CudaTensor, index: Int, count: Int) -> Result[(ResidualTape, CudaTensor), String]
+  w = cuda_brain_weights(t.brain)
+  ctx = t.ctx
+  norm = track(pool, tc.cuda_rmsnorm(ctx, x, w[index], cuda_brain_config(t.brain).eps)?, 1)
+  mut p: List[CudaTensor] = []
+  for j in 0..count
+    y = track(pool, tc.cuda_matmul_a_bt(ctx, norm, w[index + 1 + j])?, 1)
+    p = p + [y]
+  mixed = if count == 3
+    cuda_attention_forward(cuda_brain_plan(t.brain), p[0], p[1], p[2])
+  else
+    tc.cuda_swiglu(ctx, p[0], p[1])
+  activation = track(pool, mixed?, 1)
+  projected = track(pool, tc.cuda_matmul_a_bt(ctx, activation, w[index + count + 1])?)
+  next = track(pool, tc.cuda_add(ctx, x, projected)?, 1)
+  clear_scratch(ctx, pool)
+  Ok((ResidualTape(index, x, norm, p, activation), next))
+
+backward_block(t: CudaTrainer, pool: tb.Buffer[List[CudaTensor]], a: ResidualTape, dy: CudaTensor) -> Result[Unit, String]
+  ctx = t.ctx
+  w = cuda_brain_weights(t.brain)
+  p = a.projected
+  out = a.index + 1 + len(p)
+  // y = x + mixed @ Wout^T
+  track(pool, tc.cuda_matmul_at_b(ctx, dy, a.mixed)?, out + 2)
+  dm = track(pool, tc.cuda_matmul(ctx, dy, w[out])?)
+  dp = if len(p) == 3
+    g = cuda_attention_backward(cuda_brain_plan(t.brain), p[0], p[1], p[2], dm)?
+    [g.dq, g.dk, g.dv]
+  else
+    g = cuda_swiglu_bwd(t.ops, p[0], p[1], dm)?
+    [g.0, g.1]
+  pool.set(0, dp + pool.at(0))
+  // Accumulate the VJP of the projections before differentiating RMSNorm.
+  mut dx = track(pool, tc.cuda_matmul(ctx, dp[0], w[a.index + 1])?)
+  for j in 0..len(dp)
+    idx = a.index + 1 + j
+    track(pool, tc.cuda_matmul_at_b(ctx, dp[j], a.norm)?, idx + 2)
+    if j > 0
+      part = track(pool, tc.cuda_matmul(ctx, dp[j], w[idx])?)
+      dx = track(pool, tc.cuda_add(ctx, dx, part)?)
+  eps = cuda_brain_config(t.brain).eps
+  // Both output-projection products have consumed dy. Add the RMSNorm
+  // input gradient directly to this residual for the next block.
+  track(pool, cuda_rms_backward_into(t.ops, a.input, w[a.index], dx, dy, eps, true)?, a.index + 2)
+  clear_scratch(ctx, pool)
+  Ok(unit)
+
+differentiate(t: CudaTrainer, pool: tb.Buffer[List[CudaTensor]], ids: List[Int], targets: List[Int]) -> Result[Float, String]
+  b = t.brain
+  c = cuda_brain_config(b)
+  ctx = t.ctx
+  w = cuda_brain_weights(b)
+  mut x = track(pool, tc.cuda_embed_fwd(ctx, w[0], ids)?, 1)
+  mut tape: List[ResidualTape] = []
+  for layer in 0..c.layers
+    index = 2 + layer * 9
+    att = forward_block(t, pool, x, index, 3)?
+    ff = forward_block(t, pool, att.1, index + 5, 2)?
+    tape = [ff.0, att.0] + tape
+    x = ff.1
+  hidden = track(pool, tc.cuda_rmsnorm(ctx, x, w[1], c.eps)?, 1)
+  output_id = cuda_output_index(b)
+  logits = track(pool, tc.cuda_matmul_a_bt(ctx, hidden, w[output_id])?)
+  ce = tc.cuda_ce_loss_grad(ctx, logits, targets)?
+  dl = track(pool, ce.0)
+  if not (ce.1 >= 0.0 and ce.1 - ce.1 == 0.0)
+    return Err("nonfinite CUDA training loss")
+  // A tied embedding starts with the gradient from its output projection.
+  // For MiniGPT the output head and embedding have independent gradients.
+  projected = track(pool, tc.cuda_matmul_at_b(ctx, dl, hidden)?, output_id + 2)
+  mut embedding = projected
+  if output_id != 0
+    buf = cuda.alloc(ctx.dev, w[0].numel, "f32")?
+    embedding = track(pool, CudaTensor(buf, w[0].shape, w[0].numel), 2)
+    cuda.zero_buffer(ctx.dev, buf)?
+  dh = track(pool, tc.cuda_matmul(ctx, dl, w[output_id])?)
+  // The final normalized activations are dead after the weight product.
+  // Reuse their storage for one running residual gradient across all layers.
+  grad = hidden
+  track(pool, cuda_rms_backward_into(t.ops, x, w[1], dh, grad, c.eps)?, 3)
+  clear_scratch(ctx, pool)
+  for block in tape
+    backward_block(t, pool, block, grad)?
+  cuda_embed_accumulate(t.ops, embedding, ids, grad)?
+  Ok(ce.1)
+
+// Check all gradients before mutating the first parameter. A caller can
+// also request gradients on the host to compare against an independent tape.
+gradient_norm(t: CudaTrainer, pool: tb.Buffer[List[CudaTensor]]) -> Result[Float, String]
+  w = cuda_brain_weights(t.brain)
+  dev = t.ctx.dev
+  block = cuda.dim3(256, 1, 1)
+  mut offset = 0
+  for i in 0..len(w)
+    if len(pool.at(i + 2)) != 1
+      return Err("missing or duplicate gradient")
+    g = pool.at(i + 2)[0]
+    if g.numel != w[i].numel or g.shape != w[i].shape
+      return Err("invalid gradient shape or size")
+    blocks = norm_blocks(g.numel)
+    inputs = [g.buf, t.partials, t.total]
+    cuda.launch(dev, t.norm_kernel, cuda.dim3(blocks, 1, 1), block, inputs, [g.numel, blocks * 256, offset])?
+    offset = offset + blocks
+  // Only the partials are read on this pass. The first slot is unused.
+  inputs = [pool.at(2)[0].buf, t.partials, t.total]
+  cuda.launch(dev, t.norm_kernel, cuda.dim3(1, 1, 1), block, inputs, [offset, 0, 0])?
+  cuda.sync(dev)?
+  total = decode_f64_le_bytes(cuda.download_bytes(dev, t.total)?)[0]
+  if not (total >= 0.0 and total - total == 0.0)
+    return Err("nonfinite CUDA gradients")
+  Ok(sqrt(total))
+
+run_batch(t: CudaTrainer, ids: List[Int], targets: List[Int], lr: Float, clip: Float, update: Bool, weight_decay: Float = 0.01) -> Result[(List[Tensor], Float), String]
+  c = cuda_brain_config(t.brain)
+  if len(ids) == 0 or len(ids) > c.max_seq or len(ids) != len(targets)
+    return Err("expected matching nonempty inputs and labels within context")
+  for i in 0..len(ids)
+    if ids[i] < 0 or ids[i] >= c.vocab or targets[i] < 0 or targets[i] >= c.vocab
+      return Err("training token outside vocabulary")
+  w = cuda_brain_weights(t.brain)
+  compute(pool: tb.Buffer[List[CudaTensor]]) -> Result[(List[Tensor], Float), String]
+    loss = differentiate(t, pool, ids, targets)?
+    norm = gradient_norm(t, pool)?
+    mut result: List[Tensor] = []
+    if update
+      scale = if clip > 0.0 and norm > clip then clip / (norm + 0.000001) else 1.0
+      step = Float(t.step + 1)
+      b1 = 0.9
+      b2 = 0.999
+      inv_bc1 = 1.0 / (1.0 - pow(b1, step))
+      inv_bc2 = 1.0 / (1.0 - pow(b2, step))
+      args = [scale, lr, b1, b2, inv_bc1, inv_bc2, lr * weight_decay, 0.00000001]
+      no_decay = [scale, lr, b1, b2, inv_bc1, inv_bc2, 0.0, 0.00000001]
+      separate_head = cuda_output_index(t.brain) != 0
+      block = cuda.dim3(256, 1, 1)
+      for i in 0..len(w)
+        g = pool.at(i + 2)[0]
+        grid = cuda.dim3((g.numel + 255) / 256, 1, 1)
+        buffers = [w[i].buf, g.buf, t.moments[2 * i].buf, t.moments[2 * i + 1].buf]
+        // Metal MiniGPT excludes all normalization gains from decay.
+        update_args = if separate_head and len(w[i].shape) == 1 then no_decay else args
+        cuda.launch_with_floats(t.ctx.dev, t.update_kernel, grid, block, buffers, [g.numel], update_args)?
+      cuda.sync(t.ctx.dev)?
+    else
+      for i in 0..len(w)
+        result = result + [tc.cuda_download(t.ctx, pool.at(i + 2)[0])?]
+    Ok((result, loss))
+  scoped(pool: tb.Buffer[List[CudaTensor]]) -> Result[(List[Tensor], Float), String]
+    result = compute(pool)
+    for slot in 0..pool.length()
+      free_all(t.ctx, pool.at(slot))
+    result
+  empty: List[CudaTensor] = []
+  tb.with_buffer(len(w) + 2, empty, scoped)
+
+public
+cuda_train_gradients(t: CudaTrainer, ids: List[Int], targets: List[Int]) -> Result[(List[Tensor], Float), String]
+  run_batch(t, ids, targets, 0.0, 0.0, false)
+
+// Replace the old trainer handle on success. Weight and moment buffers are
+// updated in place. Discard any populated KV cache before decoding again.
+cuda_train_step(t: CudaTrainer, ids: List[Int], targets: List[Int], lr: Float, clip: Float = 0.0, weight_decay: Float = 0.01) -> Result[(CudaTrainer, Float), String]
+  if not (lr > 0.0 and lr - lr == 0.0 and clip >= 0.0 and clip - clip == 0.0)
+    return Err("expected a positive finite learning rate and nonnegative clipping threshold")
+  if not (weight_decay >= 0.0 and weight_decay - weight_decay == 0.0)
+    return Err("expected finite nonnegative weight decay")
+  batch = run_batch(t, ids, targets, lr, clip, true, weight_decay)?
+  Ok((t.with(step = t.step + 1), batch.1))
+
+// Write a new inference checkpoint in canonical order. AdamW moments are
+// transient, so loading these weights starts a new optimizer history.
+cuda_train_save(t: CudaTrainer, path: String) -> Result[Unit, String]
+  if cuda_output_index(t.brain) != 0
+    return Err("use cuda_gpt_state_dict for a model with an independent output head")
+  if exists(path)
+    return Err("CUDA training checkpoint path already exists")
+  layout = cuda_brain_layout(cuda_brain_config(t.brain))?
+  weights = cuda_brain_weights(t.brain)
+  mut items: List[(String, Tensor)] = []
+  for i in 0..len(weights)
+    items = items + [(layout[i].0, tc.cuda_download(t.ctx, weights[i])?)]
+  save_safetensors(path, items)

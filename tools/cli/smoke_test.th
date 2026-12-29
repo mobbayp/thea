@@ -1,0 +1,118 @@
+// Pure-Thea native smoke test suite (zero Python dependency).
+from option import Result, Ok, Err
+import io
+import os
+import process
+import strings
+import platform
+import compile
+
+private
+run_smoke_case(tc: platform.Toolchain, work: String, name: String, code: String, expected: String, prog_args: List[String], extra_flags: List[String]) -> Result[Unit, String]
+  is_win = platform.is_windows_os(tc.host_os)
+  src = platform.path_join(work, name + ".th", is_win)
+  exe = platform.path_join(work, name + platform.exe_ext(tc.host_os), is_win)
+  match io.write(src, code)
+    io.WriteError(_, msg)
+      return Err(name + ": write failed: " + msg)
+    io.FileWritten(_) => unit
+  rc_chk = compile.cmd_check(tc, [src], tc.library_root)
+  if rc_chk != 0
+    return Err(name + ": check failed (exit " + number_text(rc_chk) + ")")
+  rc_bld = compile.cmd_build(tc, [src, exe] + extra_flags, tc.library_root, true)
+  if rc_bld != 0
+    return Err(name + ": build failed (exit " + number_text(rc_bld) + ")")
+  cap = process.run_capture(exe, prog_args)
+  if not cap.status.success()
+    return Err(name + ": execution failed (stderr=" + cap.stderr + ")")
+  if cap.stdout != expected
+    return Err(name + ": output mismatch\n  expected: " + expected + "\n  got:      " + cap.stdout)
+  print("  [PASS] " + name)
+  Ok(unit)
+
+fail_smoke(work: String, msg: String) -> Int
+  _ = io.remove_all_force(work)
+  io.eprint("thea test FAIL: " + msg)
+  1
+
+public
+cmd_smoke_test(tc: platform.Toolchain, args: List[String]) -> Int
+  if len(args) > 0
+    io.eprint("thea: unknown test option outside a thea.toml project: " + args[0])
+    return 1
+  if not io.is_file(tc.compiler_bin)
+    io.eprint("thea: compiler not found at " + tc.compiler_bin)
+    return 1
+  t0 = os.monotonic_ns()
+  print("Running Thea Native Smoke Suite (" + tc.host_triple + ")...")
+  work = match io.make_temp_dir("thea-smoke-")
+    Ok(d) => d
+    Err(e)
+      io.eprint("thea: failed creating temp dir: " + e)
+      return 1
+  is_win = platform.is_windows_os(tc.host_os)
+
+  // 1. Arithmetic, recursion, floats, exact-width integers (+ ThinLTO on macOS)
+  code1 = "fib(n: Int) -> Int\n  if n <= 1 then n else fib(n - 1) + fib(n - 2)\nprint(fib(20))\nprint(sqrt(144.0))\na = U32(0x12345678)\nb = U32(0x0F0F0F0F)\nprint(Int(a ^ b))\nprint(wrapping_add(9223372036854775807, 1))\n"
+  flags1 = if tc.host_os == "darwin" then ["--release", "--lto"] else ["--release"]
+  match run_smoke_case(tc, work, "math_recursion", code1, "6765\n12\n490428791\n-9223372036854775808\n", [], flags1)
+    Err(e)
+      return fail_smoke(work, e)
+    Ok(_) => unit
+
+  // 2. Sum types, classes, methods, strings, CLI arguments
+  code2 = "type Shape\n  Circle(r: Int)\n  Rect(w: Int, h: Int)\nclass Acc\n  total: Int\n  label: String\n  add(self, v: Int) -> Acc = Acc(self.total + v, self.label)\narea(s: Shape) -> Int\n  match s\n    Circle(r) => r * r * 3\n    Rect(w, h) => w * h\nitems = [Circle(4), Rect(5, 6), Circle(2)]\nmut acc = Acc(0, \"sum\")\nfor s in items\n  acc = acc.add(area(s))\nprint(acc.label + \"=\" + number_text(acc.total))\nprint(\"abcdef\"[1:4])\nprint(head(arguments()))\n"
+  match run_smoke_case(tc, work, "types_strings_args", code2, "sum=90\nbcd\nnative-arg-ok\n", ["native-arg-ok"], [])
+    Err(e)
+      return fail_smoke(work, e)
+    Ok(_) => unit
+
+  // 3. File I/O, atomic writes, env, clocks, CSPRNG, SHA-256
+  io_base = platform.to_slashes(platform.path_join(work, "io_box", is_win))
+  code3 = "import io\nimport os\nbase = \"" + io_base + "\"\n_ = io.mkdir_all(base + \"/sub\")\nf = base + \"/sub/data.txt\"\n_ = io.write(f, \"alpha\\nbeta\\ngamma\")\nmatch io.read(f)\n  io.FileRead(t) => print(len(t))\n  io.ReadError(_, m) => abort(m)\nmatch io.read_range(f, 6, 4)\n  io.FileRead(p) => print(p)\n  io.ReadError(_, m) => abort(m)\nap = base + \"/atomic.bin\"\n_ = io.write_atomic(ap, \"native-atomic\")\nmatch io.read(ap)\n  io.FileRead(t) => print(t)\n  io.ReadError(_, m) => abort(m)\n_ = os.setenv(\"THEA_SMOKE_ENV\", \"ok_val\")\nmatch os.getenv(\"THEA_SMOKE_ENV\")\n  Some(v) => print(v)\n  None() => abort(\"missing env\")\nt0 = os.monotonic_ns()\nos.sleep_ms(10)\nprint(os.monotonic_ns() > t0)\nprint(len(os.random_bytes(32)))\nprint(os.sha256(\"abc\"))\n_ = io.remove_all(base)\nprint(io.exists(base))\n"
+  exp3 = "16\nbeta\nnative-atomic\nok_val\ntrue\n32\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nfalse\n"
+  match run_smoke_case(tc, work, "io_os_crypto", code3, exp3, [], [])
+    Err(e)
+      return fail_smoke(work, e)
+    Ok(_) => unit
+
+  // 4. Process spawning & stdin/stdout/stderr capture (native Thea helper — zero Python)
+  helper_src = platform.path_join(work, "child_helper.th", is_win)
+  helper_exe = platform.path_join(work, "child_helper" + platform.exe_ext(tc.host_os), is_win)
+  helper_code = "import io\nargs = arguments()\nif len(args) > 0 and args[0] == \"exit7\"\n  exit(7)\nmatch io.read_stdin()\n  Ok(data)\n    io.print_raw(\"OUT:\" + data)\n    io.eprint_raw(\"ERR:ok\")\n  Err(e) => abort(e)\n"
+  _ = io.write(helper_src, helper_code)
+  if compile.cmd_build(tc, [helper_src, helper_exe, "--dev"], tc.library_root, true) != 0
+    return fail_smoke(work, "failed building process helper")
+  helper_lit = platform.to_slashes(helper_exe)
+  code4 = "import process\nh = \"" + helper_lit + "\"\nst1 = process.run_process(h, [\"exit7\"])\nprint(st1.exit_code)\ncap = process.run_capture(h, [], \"ping\")\nprint(cap.status.success())\nprint(cap.stdout)\nprint(cap.stderr)\n"
+  match run_smoke_case(tc, work, "process_capture", code4, "7\ntrue\nOUT:ping\nERR:ok\n", [], [])
+    Err(e)
+      return fail_smoke(work, e)
+    Ok(_) => unit
+
+  // 5. Threads primitives (SharedBuffer atomics, Mutex, Channel)
+  code5 = "import threads\nsb = threads.shared_buffer(2, U64(10))\nprint(Int(sb.fetch_add(0, U64(32))))\nprint(Int(sb.compare_exchange(0, U64(42), U64(99))))\nprint(Int(sb.load(0)))\nsb.release()\nmu = threads.mutex()\nmu.lock()\nprint(mu.try_lock())\nmu.unlock()\nprint(mu.try_lock())\nmu.unlock()\nmu.release()\nch = threads.string_channel(4)\nprint(ch.send(\"chan-ok\"))\nmatch ch.recv()\n  Some(m) => print(m)\n  None() => abort(\"empty\")\nch.close()\nch.release()\n"
+  match run_smoke_case(tc, work, "threads_primitives", code5, "10\n42\n99\nfalse\ntrue\ntrue\nchan-ok\n", [], [])
+    Err(e)
+      return fail_smoke(work, e)
+    Ok(_) => unit
+
+  // 6. Shared library + C header emission
+  lib_src = platform.path_join(work, "smoke_lib.th", is_win)
+  lib_out = platform.path_join(work, "smoke_lib" + platform.shared_ext(tc.host_os), is_win)
+  hdr_out = platform.path_join(work, "smoke_lib.h", is_win)
+  _ = io.write(lib_src, "export extern \"C\" smoke_add\nsmoke_add(a: Int, b: Int) -> Int = a + b\n")
+  if compile.cmd_build(tc, ["--shared", lib_src, "-o", lib_out], tc.library_root, true) != 0 or not io.is_file(lib_out) or not io.is_file(hdr_out)
+    return fail_smoke(work, "shared_library build failed")
+  match io.read(hdr_out)
+    io.FileRead(h)
+      if not strings.contains(h, "smoke_add")
+        return fail_smoke(work, "shared_library header missing smoke_add")
+    io.ReadError(_, m)
+      return fail_smoke(work, "shared_library header read failed: " + m)
+  print("  [PASS] shared_library_and_header")
+
+  _ = io.remove_all_force(work)
+  ms = (os.monotonic_ns() - t0) / 1000000
+  print("\nALL NATIVE SMOKE TESTS PASSED (" + number_text(ms) + "ms)")
+  0

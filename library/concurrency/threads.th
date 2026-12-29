@@ -1,0 +1,648 @@
+// Native OS threads, lock-free atomic SharedBuffer, Mutex, Condvar, and Channels.
+// Threads have isolated Thea heaps; values crossing threads are atomic U64 words
+// or copied byte/String messages through channels, or scoped native byte blocks.
+from option import Optional, Some, None
+from bytes import byte_buffer, encode_u32_le, encode_i64_le
+
+public
+opaque class Thread
+  token: U64
+
+  join(self) -> U64
+    c_call_u64("thea_thread_join", "u", self.token)
+
+  close(self) -> Unit
+    c_call_void("thea_thread_close", "u", self.token)
+
+class SharedBuffer
+  token: U64
+
+  len(self) -> Int
+    Int(c_call_u64("thea_shared_len", "u", self.token))
+
+  load(self, index: Int) -> U64
+    c_call_u64("thea_shared_load", "uu", self.token, checked_index(index))
+
+  store(self, index: Int, value: U64) -> Unit
+    c_call_void("thea_shared_store", "uuu", self.token, checked_index(index), value)
+
+  fetch_add(self, index: Int, value: U64) -> U64
+    c_call_u64("thea_shared_fetch_add", "uuu", self.token, checked_index(index), value)
+
+  fetch_sub(self, index: Int, value: U64) -> U64
+    c_call_u64("thea_shared_fetch_sub", "uuu", self.token, checked_index(index), value)
+
+  exchange(self, index: Int, value: U64) -> U64
+    c_call_u64("thea_shared_exchange", "uuu", self.token, checked_index(index), value)
+
+  compare_exchange(self, index: Int, expected: U64, desired: U64) -> U64
+    c_call_u64("thea_shared_cas", "uuuu", self.token, checked_index(index), expected, desired)
+
+  retain(self) -> SharedBuffer
+    SharedBuffer(c_call_u64("thea_shared_retain", "u", self.token))
+
+  release(self) -> Unit
+    c_call_void("thea_shared_release", "u", self.token)
+
+  // A checked opaque SDK token, usable as a worker payload. This is not a raw
+  // memory address. The worker obtains its own retained reference explicitly.
+  payload(self) -> U64
+    checked = c_call_u64("thea_shared_len", "u", self.token)
+    self.token
+
+class Mutex
+  token: U64
+
+  lock(self) -> Unit
+    c_call_void("thea_mutex_lock", "u", self.token)
+
+  try_lock(self) -> Bool
+    Int(c_call_i32("thea_mutex_try_lock", "u", self.token)) != 0
+
+  unlock(self) -> Unit
+    c_call_void("thea_mutex_unlock", "u", self.token)
+
+  retain(self) -> Mutex
+    Mutex(c_call_u64("thea_mutex_retain", "u", self.token))
+
+  release(self) -> Unit
+    c_call_void("thea_mutex_release", "u", self.token)
+
+  payload(self) -> U64 = self.token
+
+class Condvar
+  token: U64
+
+  wait(self, mu: Mutex) -> Unit
+    c_call_void("thea_cond_wait", "uu", self.token, mu.token)
+
+  wait_timeout_ms(self, mu: Mutex, timeout_ms: Int) -> Bool
+    Int(c_call_i32("thea_cond_wait_timeout_ms", "uui", self.token, mu.token, timeout_ms)) != 0
+
+  signal(self) -> Unit
+    c_call_void("thea_cond_signal", "u", self.token)
+
+  broadcast(self) -> Unit
+    c_call_void("thea_cond_broadcast", "u", self.token)
+
+  retain(self) -> Condvar
+    Condvar(c_call_u64("thea_cond_retain", "u", self.token))
+
+  release(self) -> Unit
+    c_call_void("thea_cond_release", "u", self.token)
+
+  payload(self) -> U64 = self.token
+
+class U64Channel
+  token: U64
+
+  send(self, value: U64) -> Bool
+    Int(c_call_i32("thea_chan_send_u64", "uu", self.token, value)) == 1
+
+  try_send(self, value: U64) -> Int
+    Int(c_call_i32("thea_chan_try_send_u64", "uu", self.token, value))
+
+  recv(self) -> Optional[U64]
+    cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+    ok = Int(c_call_i32("thea_chan_recv_u64", "up", self.token, cell))
+    val = c_load_ptr(cell)
+    c_call_void("free", "p", cell)
+    if ok == 1 then Some(val) else None()
+
+  try_recv(self) -> Optional[U64]
+    cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+    ok = Int(c_call_i32("thea_chan_try_recv_u64", "up", self.token, cell))
+    val = c_load_ptr(cell)
+    c_call_void("free", "p", cell)
+    if ok == 1 then Some(val) else None()
+
+  close(self) -> Unit
+    c_call_void("thea_chan_close", "u", self.token)
+
+  is_closed(self) -> Bool
+    Int(c_call_i32("thea_chan_is_closed", "u", self.token)) != 0
+
+  len(self) -> Int
+    c_call_i64("thea_chan_len", "u", self.token)
+
+  retain(self) -> U64Channel
+    U64Channel(c_call_u64("thea_chan_retain", "u", self.token))
+
+  release(self) -> Unit
+    c_call_void("thea_chan_release", "u", self.token)
+
+  payload(self) -> U64 = self.token
+
+class StringChannel
+  token: U64
+
+  send(self, message: String) -> Bool
+    Int(c_call_i32("thea_chan_send_bytes", "uSi", self.token, message, len(message))) == 1
+
+  try_send(self, message: String) -> Int
+    Int(c_call_i32("thea_chan_try_send_bytes", "uSi", self.token, message, len(message)))
+
+  recv(self) -> Optional[String]
+    cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+    ptr = c_call_ptr("thea_chan_recv_bytes", "up", self.token, cell)
+    raw_len = c_load_ptr(cell)
+    c_call_void("free", "p", cell)
+    if ptr == U64(0)
+      None()
+    else
+      n = Int(raw_len)
+      msg = c_copy_string(ptr, n)
+      c_call_void("thea_chan_free_bytes", "p", ptr)
+      Some(msg)
+
+  try_recv(self) -> Optional[String]
+    cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+    ptr = c_call_ptr("thea_chan_try_recv_bytes", "up", self.token, cell)
+    raw_len = c_load_ptr(cell)
+    c_call_void("free", "p", cell)
+    if ptr == U64(0)
+      None()
+    else
+      n = Int(raw_len)
+      msg = c_copy_string(ptr, n)
+      c_call_void("thea_chan_free_bytes", "p", ptr)
+      Some(msg)
+
+  close(self) -> Unit
+    c_call_void("thea_chan_close", "u", self.token)
+
+  is_closed(self) -> Bool
+    Int(c_call_i32("thea_chan_is_closed", "u", self.token)) != 0
+
+  len(self) -> Int
+    c_call_i64("thea_chan_len", "u", self.token)
+
+  retain(self) -> StringChannel
+    StringChannel(c_call_u64("thea_chan_retain", "u", self.token))
+
+  release(self) -> Unit
+    c_call_void("thea_chan_release", "u", self.token)
+
+  payload(self) -> U64 = self.token
+
+private
+checked_index(index: Int) -> U64
+  if index < 0 then abort("shared buffer index must be nonnegative") else U64(index)
+
+public
+shared_buffer(length: Int, initial: U64) -> SharedBuffer
+  if length < 0
+    abort("shared buffer length must be nonnegative")
+  else
+    SharedBuffer(c_call_u64("thea_shared_new", "uu", U64(length), initial))
+
+shared_from_payload(payload: U64) -> SharedBuffer
+  SharedBuffer(c_call_u64("thea_shared_retain", "u", payload))
+
+// Obtain an entry token with c_thread_entry(a_module_function). The entry has
+// signature (U64) -> U64; captured closures cannot cross a managed-heap boundary.
+start(entry: U64, payload: U64) -> Thread
+  Thread(c_call_u64("thea_thread_start", "uu", entry, payload))
+
+// Direct calls threads.spawn(worker, payload) are lowered by the compiler to
+// start(c_thread_entry(worker), payload) for a statically named module function.
+spawn(worker: (U64) -> U64, payload: U64) -> Thread
+  if false
+    start(U64(0), payload)
+  else
+    abort("threads.spawn must be called directly with a statically named worker function")
+
+with_thread[R](entry: U64, payload: U64, body: (Thread) -> R) -> R
+  worker = start(entry, payload)
+  result = body(worker)
+  released = worker.close()
+  result
+
+with_shared_buffer[R](length: Int, initial: U64, body: (SharedBuffer) -> R) -> R
+  shared = shared_buffer(length, initial)
+  result = body(shared)
+  released = shared.release()
+  result
+
+// A scoped single producer with a fixed ring of native bytes. The producer
+// owns a slot until its fill callback returns. Only a fresh, read-only lease
+// in the worker's own heap can observe the published bytes.
+opaque class ByteQueue
+  token: U64
+
+  pending(self) -> Int = c_call_i64("thea_thread_queue_pending", "u", self.token)
+
+  // Open one regular file for direct reads into the ring. Returns its
+  // captured length, or a negative errno. No file handle leaves this scope.
+  open_source(self, path: String) -> Int
+    c_call_i64("thea_thread_queue_source", "us", self.token, path)
+
+  try_take(self) -> Optional[U64]
+    if Int(c_call_i32("thea_thread_queue_ready", "u", self.token)) == 0
+      None()
+    else
+      Some(c_call_u64("thea_thread_queue_take", "u", self.token))
+
+  take(self) -> Optional[U64]
+    if self.pending() == 0 then None() else Some(c_call_u64("thea_thread_queue_take", "u", self.token))
+
+  // Stop admitting work, drop queued blocks and join running callbacks.
+  // Return the count of uncollected results (including skipped blocks).
+  cancel(self) -> Int = c_call_i64("thea_thread_queue_cancel", "u", self.token)
+
+class BlockWriter
+  token: U64
+
+  len(self) -> Int = c_call_i64("thea_thread_writer_len", "u", self.token)
+
+  push(self, value: U8) -> Unit
+    c_call_void("thea_thread_writer_push", "ui", self.token, Int(value))
+
+  append(self, data: String) -> Unit
+    c_call_void("thea_thread_writer_append", "uSi", self.token, data, len(data))
+
+  // Fill an empty block from the attached file. Negative errno on failure,
+  // zero at the captured EOF. Neither case publishes an empty block.
+  read_at(self, offset: Int) -> Int
+    c_call_i64("thea_thread_writer_read", "ui", self.token, offset)
+
+class BlockReader
+  token: U64
+
+  len(self) -> Int = c_call_i64("thea_thread_reader_len", "u", self.token)
+  at(self, index: Int) -> U8 = U8(c_call_i64("thea_thread_reader_at", "ui", self.token, index))
+  word_le(self, offset: Int) -> U64 = c_call_u64("thea_thread_reader_word", "ui", self.token, offset)
+  cancelled(self) -> Bool = Int(c_call_i32("thea_thread_reader_cancelled", "u", self.token)) != 0
+
+with_byte_queue[R](entry: U64, workers: Int, slots: Int, block_bytes: Int, body: (ByteQueue) -> R) -> R
+  token = c_call_u64("thea_thread_queue_open", "uiii", entry, workers, slots, block_bytes)
+  answer = body(ByteQueue(token))
+  c_call_void("thea_thread_queue_close", "u", token)
+  answer
+
+// None means full or cancelled: fill has not been called. Otherwise return
+// its detached result locally and transfer any bytes it wrote to a worker.
+try_send_block[R](queue: ByteQueue, fill: (BlockWriter) -> R) -> Optional[R]
+  lease = c_call_u64("thea_thread_writer_begin", "u", queue.token)
+  if lease == U64(0)
+    None()
+  else
+    result = fill(BlockWriter(lease))
+    c_call_void("thea_thread_writer_commit", "u", lease)
+    Some(result)
+
+// Use once in the statically named (U64) -> U64 worker. The callback may
+// capture worker-local values, but neither it nor its reader is sent.
+with_received_block[R](job: U64, body: (BlockReader) -> R) -> R
+  lease = c_call_u64("thea_thread_reader_begin", "u", job)
+  result = body(BlockReader(lease))
+  c_call_void("thea_thread_reader_end", "u", lease)
+  result
+
+// A chunk describes one half-open contiguous range in the worker's heap.
+class Chunk
+  first: Int
+  stop: Int
+  payload: U64
+
+private
+class PendingChunk
+  worker: Thread
+  descriptor: SharedBuffer
+
+public
+// Decode a run_chunks descriptor. No retained handle escapes this function.
+chunk_from_payload(payload: U64) -> Chunk
+  descriptor = shared_from_payload(payload)
+  if descriptor.len() != 3
+    descriptor.release()
+    abort("thread chunk descriptor must contain three words")
+  first = Int(descriptor.load(0))
+  stop = Int(descriptor.load(1))
+  data = descriptor.load(2)
+  descriptor.release()
+  if stop < first
+    abort("thread chunk stop precedes its start")
+  Chunk(first, stop, data)
+
+private
+chunk_count(count: Int, workers: Int, min_chunk: Int) -> Int
+  if count < 0
+    abort("thread chunk count must be nonnegative")
+  if workers < 1
+    abort("thread chunk workers must be positive")
+  if min_chunk < 1
+    abort("thread minimum chunk size must be positive")
+  if count == 0
+    return 0
+  fit = count / min_chunk
+  limit = if fit < 1 then 1 else fit
+  budget = if workers < 64 then workers else 64
+  if budget < limit then budget else limit
+
+public
+// Spawn one native thread per coarse chunk and return results in range order.
+// Keep each descriptor alive until its worker has joined. The callback and
+// descriptor carry only exact words; no managed payload crosses heaps.
+run_chunks(entry: U64, payload: U64, count: Int, workers: Int, min_chunk: Int) -> List[U64]
+  chunks = chunk_count(count, workers, min_chunk)
+  if chunks == 0
+    return []
+  width = count / chunks
+  extra = count % chunks
+  mut pending: List[PendingChunk] = []
+  mut first = 0
+  mut index = 0
+  while index < chunks
+    // Quotient/remainder partition: no count + min_chunk or count * index.
+    // The running sum of these widths never exceeds count.
+    stop = first + width + (if index < extra then 1 else 0)
+    descriptor = shared_buffer(3, U64(0))
+    descriptor.store(0, U64(first))
+    descriptor.store(1, U64(stop))
+    descriptor.store(2, payload)
+    worker = start(entry, descriptor.payload())
+    pending = [PendingChunk(worker, descriptor)] + pending
+    first = stop
+    index = index + 1
+  mut results: List[U64] = []
+  for item in pending
+    answer = item.worker.join()
+    item.worker.close()
+    item.descriptor.release()
+    results = [answer] + results
+  results
+
+private
+class BatchWorker
+  token: U64
+  descriptor: SharedBuffer
+
+public
+// Same partition for every payload. Reuse native threads and descriptors, not
+// managed heaps. Finish a whole row before dispatching the next one.
+run_chunk_batches(entry: U64, payloads: List[U64], count: Int, workers: Int, min_chunk: Int) -> List[List[U64]]
+  chunks = chunk_count(count, workers, min_chunk)
+  if len(payloads) == 0
+    return []
+  mut rows: List[List[U64]] = []
+  if chunks == 0
+    for payload in payloads
+      rows = [[]] + rows
+    return rows
+  width = count / chunks
+  extra = count % chunks
+  mut dispatch: List[BatchWorker] = []
+  mut first = 0
+  mut index = 0
+  while index < chunks
+    stop = first + width + (if index < extra then 1 else 0)
+    descriptor = shared_buffer(3, U64(0))
+    descriptor.store(0, U64(first))
+    descriptor.store(1, U64(stop))
+    token = c_call_u64("thea_worker_start", "u", entry)
+    dispatch = [BatchWorker(token, descriptor)] + dispatch
+    first = stop
+    index = index + 1
+  for payload in payloads
+    for item in dispatch
+      item.descriptor.store(2, payload)
+      c_call_void("thea_worker_submit", "uu", item.token, item.descriptor.payload())
+    mut row: List[U64] = []
+    for item in dispatch
+      answer = c_call_u64("thea_worker_take", "u", item.token)
+      row = [answer] + row
+    rows = [row] + rows
+  for item in dispatch
+    c_call_void("thea_thread_close", "u", item.token)
+    item.descriptor.release()
+  list_reverse(rows)
+
+
+mutex() -> Mutex = Mutex(c_call_u64("thea_mutex_new", ""))
+mutex_from_payload(payload: U64) -> Mutex = Mutex(c_call_u64("thea_mutex_retain", "u", payload))
+with_mutex[R](body: (Mutex) -> R) -> R
+  mu = mutex()
+  res = body(mu)
+  mu.release()
+  res
+
+condvar() -> Condvar = Condvar(c_call_u64("thea_cond_new", ""))
+condvar_from_payload(payload: U64) -> Condvar = Condvar(c_call_u64("thea_cond_retain", "u", payload))
+with_condvar[R](body: (Condvar) -> R) -> R
+  cv = condvar()
+  res = body(cv)
+  cv.release()
+  res
+
+u64_channel(capacity: Int = 0) -> U64Channel
+  if capacity < 0 then abort("channel capacity must be nonnegative") else U64Channel(c_call_u64("thea_chan_new", "u", U64(capacity)))
+
+u64_channel_from_payload(payload: U64) -> U64Channel
+  U64Channel(c_call_u64("thea_chan_retain", "u", payload))
+
+with_u64_channel[R](capacity: Int, body: (U64Channel) -> R) -> R
+  ch = u64_channel(capacity)
+  res = body(ch)
+  ch.release()
+  res
+
+string_channel(capacity: Int = 0) -> StringChannel
+  if capacity < 0 then abort("channel capacity must be nonnegative") else StringChannel(c_call_u64("thea_chan_new", "u", U64(capacity)))
+
+string_channel_from_payload(payload: U64) -> StringChannel
+  StringChannel(c_call_u64("thea_chan_retain", "u", payload))
+
+with_string_channel[R](capacity: Int, body: (StringChannel) -> R) -> R
+  ch = string_channel(capacity)
+  res = body(ch)
+  ch.release()
+  res
+
+private
+// ============================================================================
+// Wire Codecs, TypedChannel[T], and TypedThread[T] / spawn_typed
+// ============================================================================
+
+wire_decode_u32_at(s: String, off: Int) -> Int
+  b0 = byte_at(s, off)
+  b1 = byte_at(s, off + 1)
+  b2 = byte_at(s, off + 2)
+  b3 = byte_at(s, off + 3)
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+public
+wire_encode_u64(v: U64) -> String
+  b0 = Int(v & U64(255))
+  b1 = Int((v >> 8) & U64(255))
+  b2 = Int((v >> 16) & U64(255))
+  b3 = Int((v >> 24) & U64(255))
+  b4 = Int((v >> 32) & U64(255))
+  b5 = Int((v >> 40) & U64(255))
+  b6 = Int((v >> 48) & U64(255))
+  b7 = Int((v >> 56) & U64(255))
+  byte_text(b0) + byte_text(b1) + byte_text(b2) + byte_text(b3) + byte_text(b4) + byte_text(b5) + byte_text(b6) + byte_text(b7)
+
+private
+wire_decode_u64_at(s: String, off: Int) -> U64
+  U64(byte_at(s, off)) | (U64(byte_at(s, off + 1)) << 8) | (U64(byte_at(s, off + 2)) << 16) | (U64(byte_at(s, off + 3)) << 24) | (U64(byte_at(s, off + 4)) << 32) | (U64(byte_at(s, off + 5)) << 40) | (U64(byte_at(s, off + 6)) << 48) | (U64(byte_at(s, off + 7)) << 56)
+
+public
+wire_decode_u64(s: String) -> U64
+  wire_decode_u64_at(s, 0)
+
+wire_encode_int(v: Int) -> String = encode_i64_le(v)
+
+wire_decode_int(s: String) -> Int
+  i64_bits(wire_decode_u64_at(s, 0))
+
+wire_encode_float(v: Float) -> String = float_text(v)
+wire_decode_float(s: String) -> Float = parse_float(s)
+
+wire_encode_bool(v: Bool) -> String = if v then "1" else "0"
+wire_decode_bool(s: String) -> Bool = len(s) > 0 and byte_at(s, 0) != 48
+
+wire_encode_str(s: String) -> String = s
+wire_decode_str(s: String) -> String = s
+
+wire_encode_unit(u: Unit) -> String = ""
+wire_decode_unit(s: String) -> Unit = unit
+
+wire_encode_int_list(xs: List[Int]) -> String
+  mut buf = byte_buffer().append(encode_u32_le(len(xs)))
+  for x in xs
+    buf = buf.append(encode_i64_le(x))
+  buf.finish()
+
+wire_decode_int_list(s: String) -> List[Int]
+  n = wire_decode_u32_at(s, 0)
+  mut out: List[Int] = []
+  mut i = 0
+  while i < n
+    out = [i64_bits(wire_decode_u64_at(s, 4 + i * 8))] + out
+    i += 1
+  list_reverse(out)
+
+wire_encode_str_list(xs: List[String]) -> String
+  mut buf = byte_buffer().append(encode_u32_le(len(xs)))
+  for x in xs
+    buf = buf.append(encode_u32_le(len(x))).append(x)
+  buf.finish()
+
+wire_decode_str_list(s: String) -> List[String]
+  n = wire_decode_u32_at(s, 0)
+  mut out: List[String] = []
+  mut off = 4
+  mut i = 0
+  while i < n
+    slen = wire_decode_u32_at(s, off)
+    off += 4
+    out = [s[off:off + slen]] + out
+    off += slen
+    i += 1
+  list_reverse(out)
+
+wire_encode_float_list(xs: List[Float]) -> String
+  mut parts: List[String] = []
+  for x in xs
+    parts = [float_text(x)] + parts
+  wire_encode_str_list(list_reverse(parts))
+
+wire_decode_float_list(s: String) -> List[Float]
+  parts = wire_decode_str_list(s)
+  mut out: List[Float] = []
+  for p in parts
+    out = [parse_float(p)] + out
+  list_reverse(out)
+
+class TypedChannel[T]
+  raw: StringChannel
+  encode_fn: (T) -> String
+  decode_fn: (String) -> T
+
+  send(self, value: T) -> Bool
+    self.raw.send(self.encode_fn(value))
+
+  recv(self) -> Optional[T]
+    match self.raw.recv()
+      Some(bytes)
+        Some(self.decode_fn(bytes))
+      None()
+        None()
+
+  try_recv(self) -> Optional[T]
+    match self.raw.try_recv()
+      Some(bytes)
+        Some(self.decode_fn(bytes))
+      None()
+        None()
+
+  close(self) -> Unit = self.raw.close()
+  is_closed(self) -> Bool = self.raw.is_closed()
+  release(self) -> Unit = self.raw.release()
+  payload(self) -> U64 = self.raw.payload()
+
+typed_channel[T](capacity: Int, encode_fn: (T) -> String, decode_fn: (String) -> T) -> TypedChannel[T]
+  TypedChannel(string_channel(capacity), encode_fn, decode_fn)
+
+typed_channel_from_payload[T](payload: U64, encode_fn: (T) -> String, decode_fn: (String) -> T) -> TypedChannel[T]
+  TypedChannel(string_channel_from_payload(payload), encode_fn, decode_fn)
+
+class TypedLaunch
+  thread: Thread
+  req_ch: StringChannel
+  reply_ch: StringChannel
+
+class TypedPacket
+  reply_tok: U64
+  arg_bytes: String
+
+class TypedThread[R]
+  launch: TypedLaunch
+  decode_fn: (String) -> R
+
+  join(self) -> R
+    _ = self.launch.thread.join()
+    self.launch.thread.close()
+    res = match self.launch.reply_ch.recv()
+      Some(bytes)
+        self.decode_fn(bytes)
+      None()
+        abort("typed thread exited without sending a result")
+    self.launch.req_ch.release()
+    self.launch.reply_ch.release()
+    res
+
+typed_thread_new[R](launch: TypedLaunch, decode_fn: (String) -> R) -> TypedThread[R]
+  TypedThread(launch, decode_fn)
+
+start_typed_raw(entry: U64, arg_bytes: String) -> TypedLaunch
+  req_ch = string_channel(1)
+  reply_ch = string_channel(1)
+  pkt = wire_encode_u64(reply_ch.payload()) + arg_bytes
+  _ = req_ch.send(pkt)
+  th = start(entry, req_ch.payload())
+  TypedLaunch(th, req_ch, reply_ch)
+
+recv_typed_packet(tok: U64) -> TypedPacket
+  req = string_channel_from_payload(tok)
+  pkt = match req.recv()
+    Some(s)
+      s
+    None()
+      abort("typed worker missing request packet")
+  req.release()
+  reply_tok = wire_decode_u64_at(pkt, 0)
+  arg_bytes = pkt[8:len(pkt)]
+  TypedPacket(reply_tok, arg_bytes)
+
+send_typed_reply(reply_tok: U64, reply_bytes: String) -> U64
+  rep = string_channel_from_payload(reply_tok)
+  _ = rep.send(reply_bytes)
+  rep.release()
+  U64(0)
+
+// Direct calls threads.spawn_typed(worker, arg) are lowered by the compiler to
+// a statically generated (U64)->U64 trampoline using wire codecs.
+spawn_typed[A, R](worker: (A) -> R, arg: A) -> TypedThread[R]
+  abort("threads.spawn_typed must be called directly with a statically named worker function")

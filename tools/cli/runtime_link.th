@@ -1,0 +1,492 @@
+// Content-hashed cached runtime object builder (SHA-256 compatible with
+// tools/build_*.py, with prebuilt fallback for standalone release tarballs)
+// and table-driven LLVM IR auto-link scanner.
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import os
+import crypto
+import process
+import strings
+import platform
+
+private
+class RuntimeSpec
+  name: String
+  src_rel: String
+  dep_rels: List[String]
+
+core_runtime_specs(host_os: String) -> List[RuntimeSpec]
+  if host_os == "windows"
+    [
+      RuntimeSpec("thea_llvm_runtime", "src/compiler/codegen/llvm/runtime/thea_llvm_runtime.c", []),
+      RuntimeSpec("callback_scope", "src/bridge/ffi/callback_scope.c", ["src/bridge/ffi/callback_scope.h"]),
+      RuntimeSpec("threads", "src/bridge/ffi/threads.c", ["src/bridge/ffi/threads.h", "src/bridge/ffi/callback_scope.h"]),
+      RuntimeSpec("sys", "src/bridge/ffi/sys.c", []),
+      RuntimeSpec("cuda_bridge", "src/bridge/ffi/cuda_bridge.c", []),
+      RuntimeSpec("owned_buffer", "library/memory/owned_buffer.c", []),
+      RuntimeSpec("arena", "library/memory/arena.c", [])
+    ]
+  else
+    [
+      RuntimeSpec("thea_llvm_runtime", "src/compiler/codegen/llvm/runtime/thea_llvm_runtime.c", []),
+      RuntimeSpec("callback_scope", "src/bridge/ffi/callback_scope.c", ["src/bridge/ffi/callback_scope.h"]),
+      RuntimeSpec("threads", "src/bridge/ffi/threads.c", ["src/bridge/ffi/threads.h", "src/bridge/ffi/callback_scope.h"]),
+      RuntimeSpec("sys", "src/bridge/ffi/sys.c", []),
+      RuntimeSpec("owned_buffer", "library/memory/owned_buffer.c", []),
+      RuntimeSpec("arena", "library/memory/arena.c", [])
+    ]
+
+runtime_c_flags(tc: platform.Toolchain, name: String, bitcode: Bool, debug: Bool, is_objc: Bool, cpu: String, extra_defs: List[String]) -> List[String]
+  is_win = platform.is_windows_os(tc.host_os)
+  ffi_dir = platform.to_native_sep(platform.path_join(tc.root_dir, "src/bridge/ffi", is_win), is_win)
+  if tc.host_os == "darwin"
+    eff_cpu = if cpu != "" then cpu else "native"
+    simd = platform.llvm_target_simd_flags(tc, tc.host_triple, eff_cpu, false)
+    if is_objc
+      return ["-fobjc-arc", "-O3"] + simd + ["-ffp-contract=off", "-fno-fast-math", "-Wall", "-Wextra", "-Werror"]
+    opt = if name == "thea_metal_stub" then "-O2" else "-O3"
+    mut fl = ["-std=c11", opt] + simd + ["-ffp-contract=off", "-fno-fast-math", "-Wall", "-Wextra", "-Werror"]
+    if bitcode
+      fl = fl + ["-flto=thin", "-emit-llvm"]
+    if name != "thea_metal_stub"
+      fl = fl + ["-I" + ffi_dir]
+    return fl
+  if tc.host_os == "windows"
+    opt = if name == "thea_llvm_runtime" then "-O3" else "-O2"
+    mut fl = ["-std=c11", opt, "-ffp-contract=off", "-fno-fast-math", "-Wall", "-Wextra", "-Werror"]
+    if name == "thea_llvm_runtime"
+      fl = fl + ["-mavx2"]
+    if bitcode
+      fl = fl + ["-flto=thin", "-emit-llvm"]
+    return fl + ["-I" + ffi_dir]
+  opt = if debug then "-O2" elif name == "thea_llvm_runtime" or name == "cuda_bridge" then "-O3" else "-O2"
+  simd = platform.llvm_target_simd_flags(tc, tc.host_triple, cpu, false)
+  mut fl = ["-std=c11", opt, "-fPIC"] + simd + ["-ffp-contract=off", "-fno-fast-math", "-Wall", "-Wextra", "-Werror"]
+  if debug
+    fl = fl + ["-g"]
+  if bitcode
+    fl = fl + ["-flto=thin", "-emit-llvm"]
+  fl + extra_defs + ["-I" + ffi_dir]
+
+content_hash_key(clang: String, flags: List[String], files: List[String], is_win: Bool) -> Result[String, String]
+  mut h = crypto.sha256_new()
+  resolved_cc = if io.exists(clang) then platform.to_native_sep(platform.path_realpath(clang), is_win) else clang
+  h.update(resolved_cc)
+  h.update(byte_text(0))
+  for fl in flags
+    h.update(fl)
+    h.update(byte_text(0))
+  for p in files
+    rp = platform.to_native_sep(platform.path_realpath(p), is_win)
+    h.update(rp)
+    h.update(byte_text(0))
+    match io.read(p)
+      io.FileRead(raw)
+        h.update(raw)
+        h.update(byte_text(0))
+      io.ReadError(_, msg)
+        return Err("cannot read runtime source " + p + ": " + msg)
+  Ok(h.finalize())
+
+is_cache_valid(artifact: String, key: String) -> Bool
+  if not io.is_file(artifact)
+    return false
+  match io.read(artifact + ".sha256")
+    io.FileRead(txt) => strings.trim(txt) == key
+    io.ReadError(_, _) => false
+
+stat_token(p: String) -> Optional[String]
+  match io.stat(p)
+    Ok(st)
+      if st.is_file then Some(number_text(st.mtime_ns) + ":" + number_text(st.size)) else None()
+    Err(_) => None()
+
+build_stat_signature(clang: String, flags: List[String], files: List[String], artifact: String, is_win: Bool) -> Optional[String]
+  art_tok = match stat_token(artifact)
+    Some(t) => t
+    None()
+      return None()
+  sha_tok = match stat_token(artifact + ".sha256")
+    Some(t) => t
+    None()
+      return None()
+  resolved_cc = if io.exists(clang) then platform.to_native_sep(platform.path_realpath(clang), is_win) else clang
+  cc_tok = match stat_token(resolved_cc)
+    Some(t) => t
+    None()
+      return None()
+  mut sig = "v2|" + resolved_cc + "|" + cc_tok + "|" + art_tok + "|" + sha_tok
+  for fl in flags
+    sig = sig + "|" + fl
+  for f in files
+    ftok = match stat_token(f)
+      Some(t) => t
+      None()
+        return None()
+    sig = sig + "|" + f + "=" + ftok
+  Some(sig)
+
+is_stat_cache_valid(artifact: String, stat_sig: String) -> Bool
+  match io.read(artifact + ".stat")
+    io.FileRead(txt) => strings.trim(txt) == stat_sig
+    io.ReadError(_, _) => false
+
+run_clang_compile_cached(clang: String, flags: List[String], src: String, artifact: String, key: String, quiet: Bool, is_win: Bool) -> Result[String, String]
+  tag = crypto.hex_encode(os.random_bytes(6))
+  tmp_art = platform.path_join(platform.path_parent(artifact, is_win), "." + platform.path_name(artifact) + ".tmp." + tag + platform.path_ext(artifact), is_win)
+  cmd = flags + ["-c", src, "-o", tmp_art]
+  if quiet
+    cap = process.run_capture(clang, cmd)
+    if not cap.status.success()
+      _ = io.remove(tmp_art)
+      if cap.stderr != ""
+        io.eprint_raw(cap.stderr)
+      if cap.stdout != ""
+        io.eprint_raw(cap.stdout)
+      return Err("failed compiling runtime object " + platform.path_name(artifact))
+  else
+    st = process.run_inherit_in(clang, cmd, "")
+    if not st.success()
+      _ = io.remove(tmp_art)
+      return Err("failed compiling runtime object " + platform.path_name(artifact))
+  match io.rename(tmp_art, artifact)
+    Ok(_) => unit
+    Err(e)
+      _ = io.remove(tmp_art)
+      return Err("failed installing runtime object " + platform.path_name(artifact) + ": " + e)
+  _ = io.write_atomic(artifact + ".sha256", key + "\n")
+  Ok(artifact)
+
+ensure_runtime_artifact(tc: platform.Toolchain, clang: String, name: String, out_name: String, src_rel: String, dep_rels: List[String], bitcode: Bool, debug: Bool, is_objc: Bool, cpu: String, extra_defs: List[String], quiet: Bool) -> Result[String, String]
+  is_win = platform.is_windows_os(tc.host_os)
+  artifact = platform.path_join(tc.obj_dir, out_name, is_win)
+  src = platform.path_join(tc.root_dir, src_rel, is_win)
+  // Standalone release tarballs ship prebuilt runtime objects without src/*.c.
+  if not io.is_file(src)
+    if io.is_file(artifact)
+      return Ok(artifact)
+    return Err("missing runtime artifact " + artifact + " and source " + src)
+  mut files: List[String] = [src]
+  for dep_rel in dep_rels
+    files = files + [platform.path_join(tc.root_dir, dep_rel, is_win)]
+  flags = runtime_c_flags(tc, name, bitcode, debug, is_objc, cpu, extra_defs)
+  // Fast stat (mtime_ns + size) cache check avoids reading & SHA-256-hashing
+  // ~540 KB of runtime C sources on warm builds while staying 100% sound.
+  stat_opt = build_stat_signature(clang, flags, files, artifact, is_win)
+  match stat_opt
+    Some(sig)
+      if is_stat_cache_valid(artifact, sig)
+        return Ok(artifact)
+    None() => unit
+  key = content_hash_key(clang, flags, files, is_win)?
+  if is_cache_valid(artifact, key)
+    match stat_opt
+      Some(sig)
+        _ = io.write_atomic(artifact + ".stat", sig + "\n")
+      None() => unit
+    return Ok(artifact)
+  _ = io.mkdir_all(tc.obj_dir)
+  built = run_clang_compile_cached(clang, flags, src, artifact, key, quiet, is_win)?
+  match build_stat_signature(clang, flags, files, built, is_win)
+    Some(new_sig)
+      _ = io.write_atomic(built + ".stat", new_sig + "\n")
+    None() => unit
+  Ok(built)
+
+spec_needed_for_deps(name: String, deps: IrDeps) -> Bool
+  if name == "thea_llvm_runtime"
+    true
+  elif name == "callback_scope"
+    deps.callback_scope or deps.threads
+  elif name == "threads"
+    deps.threads
+  elif name == "sys"
+    deps.sys
+  elif name == "owned_buffer"
+    deps.owned_buffer
+  elif name == "arena"
+    deps.arena
+  elif name == "cuda_bridge"
+    deps.cuda
+  else
+    true
+
+public
+ensure_core_runtime_objects_for_deps(tc: platform.Toolchain, clang: String, cpu: String, deps: IrDeps, link_all: Bool, quiet: Bool) -> Result[List[String], String]
+  oext = platform.obj_ext(tc.host_os)
+  mut out: List[String] = []
+  for spec in core_runtime_specs(tc.host_os)
+    if link_all or spec_needed_for_deps(spec.name, deps)
+      art = ensure_runtime_artifact(tc, clang, spec.name, spec.name + oext, spec.src_rel, spec.dep_rels, false, false, false, cpu, [], quiet)?
+      out = out + [art]
+  Ok(out)
+
+ensure_core_runtime_objects(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[List[String], String]
+  ensure_core_runtime_objects_for_deps(tc, clang, cpu, IrDeps(false, false, false, false, false, false, false, false, false, false, false), true, quiet)
+
+ensure_runtime_bitcode(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "thea_llvm_runtime", "thea_llvm_runtime.bc", "src/compiler/codegen/llvm/runtime/thea_llvm_runtime.c", [], true, false, false, cpu, [], quiet)
+
+ensure_runtime_debug_object(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "thea_llvm_runtime", "thea_llvm_runtime_dbg" + platform.obj_ext(tc.host_os), "src/compiler/codegen/llvm/runtime/thea_llvm_runtime.c", [], false, true, false, cpu, [], quiet)
+
+ensure_metal_runtime_object(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "thea_metal_runtime", "thea_metal_runtime.o", "library/metal/thea_metal_runtime.m", [], false, false, true, cpu, [], quiet)
+
+ensure_metal_stub_object(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "thea_metal_stub", "thea_metal_stub" + platform.obj_ext(tc.host_os), "library/metal/thea_metal_stub.c", [], false, false, false, cpu, [], quiet)
+
+ensure_cuda_bridge_object(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "cuda_bridge", "cuda_bridge" + platform.obj_ext(tc.host_os), "src/bridge/ffi/cuda_bridge.c", [], false, false, false, cpu, [], quiet)
+
+ensure_sqlite_adapter_object(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "sqlite_adapter", "sqlite_adapter" + platform.obj_ext(tc.host_os), "library/data/sqlite_adapter.c", [], false, false, false, cpu, [], quiet)
+
+ensure_http_adapter_object(tc: platform.Toolchain, clang: String, cpu: String, quiet: Bool) -> Result[String, String]
+  ensure_runtime_artifact(tc, clang, "http_adapter", "http_adapter" + platform.obj_ext(tc.host_os), "library/net/http_adapter.c", [], false, false, false, cpu, [], quiet)
+
+// ============================================================================
+// Table-Driven LLVM IR Auto-Link Scanner
+// ============================================================================
+
+class IrDeps
+  metal_rt: Bool
+  metal_objc: Bool
+  cuda: Bool
+  sqlite: Bool
+  http: Bool
+  tls: Bool
+  callback_scope: Bool
+  threads: Bool
+  sys: Bool
+  owned_buffer: Bool
+  arena: Bool
+
+class OptionalLinkInputs
+  extra_objs: List[String]
+  extra_flags: List[String]
+
+private
+// The compiler emits one external symbol per declaration, quoted or bare.
+decl_has_prefix(symbol: String, prefixes: List[String]) -> Bool
+  for pref in prefixes
+    if strings.starts_with(symbol, pref)
+      return true
+  false
+
+public
+scan_ir_deps(ll_path: String) -> IrDeps
+  match io.read(ll_path)
+    io.ReadError(_, _)
+      IrDeps(false, false, false, false, false, false, false, false, false, false, false)
+    io.FileRead(raw)
+      mut metal_rt = false
+      mut metal_objc = false
+      mut cuda = false
+      mut sqlite = false
+      mut http = false
+      mut tls = false
+      mut callback_scope = false
+      mut threads = false
+      mut sys = false
+      mut owned_buffer = false
+      mut arena = false
+      // Only declarations can add link inputs. Keep byte offsets into
+      // the IR instead of building a list of strings for every instruction.
+      mut next_line = 0
+      while next_line < len(raw)
+        mut start = next_line
+        mut stop = start
+        while stop < len(raw) and byte_at(raw, stop) != 10
+          stop += 1
+        next_line = stop + 1
+        while start < stop
+          b = byte_at(raw, start)
+          if b != 32 and (b < 9 or b > 13)
+            break
+          start += 1
+        if stop - start < 8 or byte_at(raw, start) != 100
+          continue
+        trimmed = raw[start:stop]
+        if not (strings.starts_with(trimmed, "declare ") or strings.starts_with(trimmed, "declare\t"))
+          continue
+        at = strings.find(trimmed, "@")
+        if at < 0 or at + 1 >= len(trimmed)
+          continue
+        name_start = if byte_at(trimmed, at + 1) == 34 then at + 2 else at + 1
+        symbol = trimmed[name_start:]
+        if not metal_rt and decl_has_prefix(symbol, ["thea_metal_"])
+          metal_rt = true
+        if not metal_objc and decl_has_prefix(symbol, ["MTLCreateSystemDefaultDevice"])
+          metal_objc = true
+        if not cuda and decl_has_prefix(symbol, ["thea_cuda_"])
+          cuda = true
+        if not sqlite and decl_has_prefix(symbol, ["thea_sqlite_", "sqlite3_"])
+          sqlite = true
+        if not http and decl_has_prefix(symbol, ["thea_http_buffer_", "curl_"])
+          http = true
+        if not tls and decl_has_prefix(symbol, ["thea_sys_tls_"])
+          tls = true
+        if not callback_scope and decl_has_prefix(symbol, ["thea_c_bind_", "thea_c_callback_", "thea_c_closure_", "thea_c_unbind_"])
+          callback_scope = true
+        if not threads and decl_has_prefix(symbol, ["thea_chan_", "thea_cond_", "thea_ll_thread_", "thea_mutex_", "thea_shared_", "thea_thread_", "thea_worker_"])
+          threads = true
+        if not sys and decl_has_prefix(symbol, ["thea_sys_"])
+          sys = true
+        if not owned_buffer and decl_has_prefix(symbol, ["thea_owned_"])
+          owned_buffer = true
+        if not arena and decl_has_prefix(symbol, ["thea_arena_", "thea_buf_"])
+          arena = true
+      IrDeps(metal_rt, metal_objc, cuda, sqlite, http, tls, callback_scope, threads, sys, owned_buffer, arena)
+
+private
+has_framework_flag(flags: List[String], framework: String) -> Bool
+  n = len(flags)
+  mut i = 0
+  while i + 1 < n
+    if flags[i] == "-framework" and flags[i + 1] == framework
+      return true
+    i += 1
+  false
+
+has_input_stem(args: List[String], stems: List[String]) -> Bool
+  for arg in args
+    if arg != "" and not strings.starts_with(arg, "-")
+      st = platform.ascii_lower(platform.path_stem(arg))
+      for target in stems
+        if st == platform.ascii_lower(target)
+          return true
+  false
+
+has_lib_flag(args: List[String], lib_flag: String, soname_prefix: String) -> Bool
+  for arg in args
+    if arg == lib_flag or (soname_prefix != "" and strings.contains(arg, soname_prefix))
+      return true
+  false
+
+has_adapter_input(args: List[String], named_stem: String, subdir: String) -> Bool
+  for arg in args
+    if arg != "" and not strings.starts_with(arg, "-")
+      st = platform.path_stem(arg)
+      if st == named_stem or (st == "adapter" and platform.path_name(platform.path_parent(arg, false)) == subdir)
+        return true
+  false
+
+has_custom_lib_dir(args: List[String]) -> Bool
+  for arg in args
+    if arg == "-L" or strings.starts_with(arg, "-L")
+      return true
+  false
+
+find_ldconfig() -> Optional[String]
+  match os.which("ldconfig")
+    Some(p)
+      return Some(p)
+    None() => unit
+  for cand in ["/sbin/ldconfig", "/usr/sbin/ldconfig"]
+    if io.is_file(cand)
+      return Some(cand)
+  None()
+
+find_linux_shared_lib(sonames: List[String], target_triple: String) -> Optional[String]
+  is_arm64 = platform.is_aarch64_triple(target_triple)
+  arch_tag = if is_arm64 then "aarch64" else "x86-64"
+  match find_ldconfig()
+    Some(ldc)
+      cap = process.run_capture(ldc, ["-p"])
+      if cap.status.success()
+        for so in sonames
+          needle = "\t" + so + " "
+          for line in strings.lines(cap.stdout)
+            if strings.contains(line, needle) and strings.contains(line, "=>")
+              arrow = strings.find(line, "=>")
+              meta = platform.ascii_lower(line[:arrow])
+              if strings.contains(meta, arch_tag)
+                p = strings.trim(line[arrow + 2:])
+                if io.is_file(p)
+                  return Some(p)
+    None() => unit
+  dirs = if is_arm64 then ["/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib"] else ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"]
+  for d in dirs
+    for so in sonames
+      cand = d + "/" + so
+      if io.is_file(cand)
+        return Some(cand)
+  None()
+
+has_c_header(clang: String, header: String) -> Bool
+  process.run_capture(clang, ["-E", "-x", "c", "-"], "#include <" + header + ">\n").status.success()
+
+public
+resolve_optional_linker_inputs(tc: platform.Toolchain, clang: String, ll_path: String, target_triple: String, cpu: String, rt_objs: List[String], user_flags: List[String], quiet: Bool) -> Result[OptionalLinkInputs, String]
+  resolve_optional_linker_inputs_with_deps(tc, clang, scan_ir_deps(ll_path), target_triple, cpu, rt_objs, user_flags, quiet)
+
+resolve_optional_linker_inputs_with_deps(tc: platform.Toolchain, clang: String, deps: IrDeps, target_triple: String, cpu: String, rt_objs: List[String], user_flags: List[String], quiet: Bool) -> Result[OptionalLinkInputs, String]
+  existing = rt_objs + user_flags
+  mut extra_objs: List[String] = []
+  mut extra_flags: List[String] = []
+  has_metal_stub = has_input_stem(existing, ["thea_metal_stub"])
+  has_metal_rt = has_input_stem(existing, ["thea_metal_runtime"])
+  has_cuda = has_input_stem(existing, ["cuda_bridge"])
+
+  if platform.is_darwin_triple(target_triple)
+    if deps.metal_rt and not has_metal_stub
+      if not has_metal_rt
+        obj = ensure_metal_runtime_object(tc, clang, cpu, quiet)?
+        extra_objs = extra_objs + [obj]
+      if not has_framework_flag(user_flags, "Metal")
+        extra_flags = extra_flags + ["-framework", "Metal"]
+      if not has_framework_flag(user_flags, "Foundation")
+        extra_flags = extra_flags + ["-framework", "Foundation"]
+    elif deps.metal_objc and not has_metal_stub
+      if not has_framework_flag(user_flags, "Metal")
+        extra_flags = extra_flags + ["-framework", "Metal"]
+      if not has_framework_flag(user_flags, "Foundation")
+        extra_flags = extra_flags + ["-framework", "Foundation"]
+    if deps.cuda and not has_cuda
+      obj = ensure_cuda_bridge_object(tc, clang, cpu, quiet)?
+      extra_objs = extra_objs + [obj]
+    return Ok(OptionalLinkInputs(extra_objs, extra_flags))
+
+  if deps.metal_rt and not has_metal_stub and not has_metal_rt
+    obj = ensure_metal_stub_object(tc, clang, cpu, quiet)?
+    extra_objs = extra_objs + [obj]
+  if deps.cuda and not has_cuda
+    obj = ensure_cuda_bridge_object(tc, clang, cpu, quiet)?
+    extra_objs = extra_objs + [obj]
+
+  if platform.is_linux_triple(target_triple)
+    if deps.sqlite
+      sqlite_c = platform.path_join(tc.root_dir, "library/data/sqlite_adapter.c", false)
+      if io.is_file(sqlite_c) and not has_adapter_input(existing, "sqlite_adapter", "sqlite")
+        obj = ensure_sqlite_adapter_object(tc, clang, cpu, quiet)?
+        extra_objs = extra_objs + [obj]
+      if not has_lib_flag(existing, "-lsqlite3", "libsqlite3.so") and not has_input_stem(existing, ["sqlite3", "libsqlite3"])
+        sqlite_flag = match find_linux_shared_lib(["libsqlite3.so"], target_triple)
+          Some(_) => "-lsqlite3"
+          None()
+            match find_linux_shared_lib(["libsqlite3.so.0"], target_triple)
+              Some(rt_so) => rt_so
+              None()
+                if has_custom_lib_dir(user_flags)
+                  "-lsqlite3"
+                else
+                  return Err("import sqlite requires SQLite3 (libsqlite3.so.0 or libsqlite3-dev)")
+        extra_flags = extra_flags + [sqlite_flag]
+    if deps.http
+      http_c = platform.path_join(tc.root_dir, "library/net/http_adapter.c", false)
+      if io.is_file(http_c) and not has_adapter_input(existing, "http_adapter", "http")
+        if not has_c_header(clang, "curl/curl.h")
+          return Err("import http requires libcurl development headers (<curl/curl.h>)")
+        obj = ensure_http_adapter_object(tc, clang, cpu, quiet)?
+        extra_objs = extra_objs + [obj]
+      if not has_lib_flag(existing, "-lcurl", "libcurl.so")
+        curl_flag = match find_linux_shared_lib(["libcurl.so"], target_triple)
+          Some(_) => "-lcurl"
+          None()
+            match find_linux_shared_lib(["libcurl.so.4"], target_triple)
+              Some(rt_so) => rt_so
+              None() => "-lcurl"
+        extra_flags = extra_flags + [curl_flag]
+
+  Ok(OptionalLinkInputs(extra_objs, extra_flags))

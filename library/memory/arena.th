@@ -1,0 +1,214 @@
+// Lock-free, off-heap, zero-GC-pause LinearArena and flat mutable engine buffers
+// for real-time engines (vertex/index staging, per-frame scratch, Vulkan/C FFI).
+
+public
+class MutF32Buffer
+  ptr: U64
+  count: Int
+  owned: Bool
+
+  length(self) -> Int = self.count
+  byte_len(self) -> Int = self.count * 4
+  data_ptr(self) -> U64 = self.ptr
+
+  get(self, index: Int) -> F32
+    if index < 0 or index >= self.count
+      abort("MutF32Buffer.get index out of bounds")
+    c_call_f32("thea_buf_get_f32", "ui", self.ptr, index)
+
+  get_unchecked(self, index: Int) -> F32
+    c_call_f32("thea_buf_get_f32", "ui", self.ptr, index)
+
+  set(self, index: Int, value: F32) -> Unit
+    if index < 0 or index >= self.count
+      abort("MutF32Buffer.set index out of bounds")
+    c_call_void("thea_buf_set_f32", "uiF", self.ptr, index, value)
+
+  set_unchecked(self, index: Int, value: F32) -> Unit
+    c_call_void("thea_buf_set_f32", "uiF", self.ptr, index, value)
+
+  fill(self, value: F32) -> Unit
+    c_call_void("thea_buf_fill_f32", "uiF", self.ptr, self.count, value)
+
+  free(self) -> Unit
+    if self.owned and self.ptr != U64(0)
+      c_call_void("thea_buf_free", "u", self.ptr)
+    else
+      unit
+
+class MutU32Buffer
+  ptr: U64
+  count: Int
+  owned: Bool
+
+  length(self) -> Int = self.count
+  byte_len(self) -> Int = self.count * 4
+  data_ptr(self) -> U64 = self.ptr
+
+  get(self, index: Int) -> U32
+    if index < 0 or index >= self.count
+      abort("MutU32Buffer.get index out of bounds")
+    U32(c_call_i64("thea_buf_get_u32", "ui", self.ptr, index))
+
+  get_unchecked(self, index: Int) -> U32
+    U32(c_call_i64("thea_buf_get_u32", "ui", self.ptr, index))
+
+  set(self, index: Int, value: U32) -> Unit
+    if index < 0 or index >= self.count
+      abort("MutU32Buffer.set index out of bounds")
+    c_call_void("thea_buf_set_u32", "uiU", self.ptr, index, value)
+
+  set_unchecked(self, index: Int, value: U32) -> Unit
+    c_call_void("thea_buf_set_u32", "uiU", self.ptr, index, value)
+
+  fill(self, value: U32) -> Unit
+    c_call_void("thea_buf_fill_u32", "uiU", self.ptr, self.count, value)
+
+  free(self) -> Unit
+    if self.owned and self.ptr != U64(0)
+      c_call_void("thea_buf_free", "u", self.ptr)
+    else
+      unit
+
+class MutU8Buffer
+  ptr: U64
+  count: Int
+  owned: Bool
+
+  length(self) -> Int = self.count
+  byte_len(self) -> Int = self.count
+  data_ptr(self) -> U64 = self.ptr
+
+  get(self, index: Int) -> U8
+    if index < 0 or index >= self.count
+      abort("MutU8Buffer.get index out of bounds")
+    U8(c_call_i64("thea_buf_get_u8", "ui", self.ptr, index))
+
+  get_unchecked(self, index: Int) -> U8
+    U8(c_call_i64("thea_buf_get_u8", "ui", self.ptr, index))
+
+  set(self, index: Int, value: U8) -> Unit
+    if index < 0 or index >= self.count
+      abort("MutU8Buffer.set index out of bounds")
+    c_call_void("thea_buf_set_u8", "uii", self.ptr, index, Int(value))
+
+  set_unchecked(self, index: Int, value: U8) -> Unit
+    c_call_void("thea_buf_set_u8", "uii", self.ptr, index, Int(value))
+
+  fill(self, value: U8) -> Unit
+    c_call_void("thea_buf_fill_u8", "uii", self.ptr, self.count, Int(value))
+
+  free(self) -> Unit
+    if self.owned and self.ptr != U64(0)
+      c_call_void("thea_buf_free", "u", self.ptr)
+    else
+      unit
+
+class LinearArena
+  handle: U64
+
+  alloc_bytes(self, size: Int, align: Int = 8) -> U64
+    if size < 0
+      abort("LinearArena.alloc_bytes size cannot be negative")
+    ptr = c_call_u64("thea_arena_alloc", "uii", self.handle, size, align)
+    if ptr == U64(0)
+      abort("LinearArena.alloc_bytes failed (out of capacity or invalid alignment)")
+    ptr
+
+  alloc_zeroed(self, size: Int, align: Int = 8) -> U64
+    if size < 0
+      abort("LinearArena.alloc_zeroed size cannot be negative")
+    ptr = c_call_u64("thea_arena_alloc_zeroed", "uii", self.handle, size, align)
+    if ptr == U64(0)
+      abort("LinearArena.alloc_zeroed failed (out of capacity or invalid alignment)")
+    ptr
+
+  alloc_f32_buffer(self, count: Int) -> MutF32Buffer
+    if count < 0
+      abort("LinearArena.alloc_f32_buffer count cannot be negative")
+    ptr = self.alloc_zeroed(count * 4, 64)
+    MutF32Buffer(ptr, count, false)
+
+  alloc_u32_buffer(self, count: Int) -> MutU32Buffer
+    if count < 0
+      abort("LinearArena.alloc_u32_buffer count cannot be negative")
+    ptr = self.alloc_zeroed(count * 4, 64)
+    MutU32Buffer(ptr, count, false)
+
+  alloc_u8_buffer(self, count: Int) -> MutU8Buffer
+    if count < 0
+      abort("LinearArena.alloc_u8_buffer count cannot be negative")
+    ptr = self.alloc_zeroed(count, 64)
+    MutU8Buffer(ptr, count, false)
+
+  reset(self) -> Unit
+    c_call_void("thea_arena_reset", "u", self.handle)
+
+  mark(self) -> U64
+    c_call_u64("thea_arena_mark", "u", self.handle)
+
+  rewind(self, saved_mark: U64) -> Unit
+    c_call_void("thea_arena_rewind", "uu", self.handle, saved_mark)
+
+  used(self) -> Int
+    c_call_i64("thea_arena_used", "u", self.handle)
+
+  capacity(self) -> Int
+    c_call_i64("thea_arena_capacity", "u", self.handle)
+
+  block_count(self) -> Int
+    c_call_i64("thea_arena_block_count", "u", self.handle)
+
+  destroy(self) -> Unit
+    c_call_void("thea_arena_destroy", "u", self.handle)
+
+linear_arena(initial_capacity: Int = 65536, growable: Bool = true) -> LinearArena
+  if initial_capacity < 0
+    abort("linear_arena initial_capacity cannot be negative")
+  flag = if growable then 1 else 0
+  handle = c_call_u64("thea_arena_create", "ii", initial_capacity, flag)
+  if handle == U64(0)
+    abort("linear_arena allocation failed")
+  LinearArena(handle)
+
+mut_f32_buffer(count: Int) -> MutF32Buffer
+  if count < 0
+    abort("mut_f32_buffer count cannot be negative")
+  ptr = c_call_u64("thea_buf_alloc_zeroed", "ii", count * 4, 64)
+  if ptr == U64(0)
+    abort("mut_f32_buffer allocation failed")
+  MutF32Buffer(ptr, count, true)
+
+mut_u32_buffer(count: Int) -> MutU32Buffer
+  if count < 0
+    abort("mut_u32_buffer count cannot be negative")
+  ptr = c_call_u64("thea_buf_alloc_zeroed", "ii", count * 4, 64)
+  if ptr == U64(0)
+    abort("mut_u32_buffer allocation failed")
+  MutU32Buffer(ptr, count, true)
+
+mut_u8_buffer(count: Int) -> MutU8Buffer
+  if count < 0
+    abort("mut_u8_buffer count cannot be negative")
+  ptr = c_call_u64("thea_buf_alloc_zeroed", "ii", count, 64)
+  if ptr == U64(0)
+    abort("mut_u8_buffer allocation failed")
+  MutU8Buffer(ptr, count, true)
+
+impl Index for MutF32Buffer
+  index(self, i: Int) -> F32 = self.get(i)
+
+impl IndexMut for MutF32Buffer
+  index_set(self, i: Int, value: F32) -> Unit = self.set(i, value)
+
+impl Index for MutU32Buffer
+  index(self, i: Int) -> U32 = self.get(i)
+
+impl IndexMut for MutU32Buffer
+  index_set(self, i: Int, value: U32) -> Unit = self.set(i, value)
+
+impl Index for MutU8Buffer
+  index(self, i: Int) -> U8 = self.get(i)
+
+impl IndexMut for MutU8Buffer
+  index_set(self, i: Int, value: U8) -> Unit = self.set(i, value)

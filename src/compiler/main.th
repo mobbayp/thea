@@ -1,0 +1,583 @@
+from thea.language.program.builtins import thea_c_ffi_symbol_valid, thea_builtin_list_contains
+from thea.compiler.parsing.module_loader import *
+from thea.compiler.parsing.source_inputs import SourceInput
+from thea.compiler.parsing.ast_cache import ast_hash_128_hex
+from thea.compiler.build_cache import build_cache_has_colon, build_cache_request_key, build_cache_try_hit, build_cache_store
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.exact_width import *
+from thea.compiler.ir.lower import *
+from thea.compiler.ir.dead_strip import strip_unused_imported_ir_functions
+from thea.compiler.ir.optimizer import *
+from thea.compiler.ir.constant_loops import optimize_constant_loops, ConstantLoopResult
+from thea.compiler.codegen.llvm.llvm_types import LlvmExportSpec, LlvmOk, LlvmError
+from thea.compiler.codegen.llvm.emit_llvm import compile_llvm_ir_with_debug
+from thea.compiler.codegen.device.device_lower import rewrite_device_kernels
+from thea.compiler.codegen.c_abi_scan import c_abi_scan, c_abi_names, c_abi_contains
+from thea.compiler.analysis.checked_syntax import CheckError, CheckErrors, CheckOk, CheckedProgram, CheckedFunction, CheckedBind
+from thea.language.program.syntax import ProgramNode
+from thea.language.source_location import Diagnostic, Span, format_diagnostic_snippet, format_diagnostics_json, format_diagnostics_agent_json
+from thea.compiler.parsing.parser import parse_source
+from thea.compiler.parsing.parse_results import ParseOk, ParseError
+from thea.compiler.outline import format_outline_json, format_outline_text
+
+// The stage 1 interpreter has no native log sink. Keep --trace on plain print.
+compiler_phase(phase: String) -> Unit
+  print("DEBUG [compiler.driver] " + phase)
+  unit
+
+format_compiler_diagnostic(error: Diagnostic) -> String
+  match error
+    Diagnostic(message, error_span)
+      match error_span
+        Span(path, start_line, start_col, end_line, end_col)
+          if path == ""
+            message
+          else
+            header = error_span.location() + ": " + message
+            got = host_read_file(path)
+            if len(got) == 1
+              header + format_diagnostic_snippet(head(got), error_span)
+            else
+              header
+
+compiler_failure(error)
+  abort(format_compiler_diagnostic(error))
+
+compiler_failures(errors: List[Diagnostic])
+  mut out = ""
+  mut first = true
+  for err in errors
+    if not first
+      out = out + "\n"
+    first = false
+    out = out + format_compiler_diagnostic(err)
+  abort(out)
+
+report_check_diagnostics(errors: List[Diagnostic], code: String, diag_format: Int)
+  if diag_format == 2
+    print(format_diagnostics_agent_json(errors, code))
+    exit(1)
+  elif diag_format == 1
+    print(format_diagnostics_json(errors, code))
+    exit(1)
+  else
+    compiler_failures(errors)
+
+run_outline_mode(source_path: String, as_json: Bool, diag_format: Int) -> Int
+  got = host_read_file(source_path)
+  if len(got) != 1
+    err = Diagnostic("could not read source file: " + source_path, Span(source_path, 1, 1, 1, 1))
+    if as_json or diag_format == 2
+      print(format_diagnostics_agent_json([err], "TH100"))
+      exit(1)
+    elif diag_format == 1
+      print(format_diagnostics_json([err], "TH100"))
+      exit(1)
+    compiler_failure(err)
+    return 1
+  match parse_source(head(got), source_path)
+    ParseOk(program)
+      if as_json
+        print(format_outline_json(source_path, program))
+      else
+        print(format_outline_text(source_path, program))
+      0
+    ParseError(err)
+      if as_json or diag_format == 2
+        print(format_diagnostics_agent_json([err], "TH100"))
+        exit(1)
+      elif diag_format == 1
+        print(format_diagnostics_json([err], "TH100"))
+        exit(1)
+      compiler_failure(err)
+      1
+
+write_compiler_output(path: String, bytes: String, diag_format: Int) -> Int
+  written = write_file(path, bytes)
+  if written != len(bytes)
+    message = "compiler could not write complete output: " + path
+    if diag_format != 0
+      report_check_diagnostics([Diagnostic(message, Span(path, 1, 1, 1, 1))], "TH400", diag_format)
+    abort(message)
+  else
+    if diag_format == 2
+      print("[]")
+    written
+
+c_header_type_name(vt: TypeNode) -> String
+  match vt
+    NumberType()
+      "int64_t"
+    FloatType()
+      "double"
+    F32Type()
+      "float"
+    BoolType()
+      "bool"
+    FixedIntType(kind)
+      if kind == EXACT_I64
+        "int64_t"
+      elif kind == EXACT_U64
+        "uint64_t"
+      elif kind == EXACT_I32
+        "int32_t"
+      elif kind == EXACT_U32
+        "uint32_t"
+      elif kind == EXACT_I16
+        "int16_t"
+      elif kind == EXACT_U16
+        "uint16_t"
+      elif kind == EXACT_I8
+        "int8_t"
+      else
+        "uint8_t"
+    NominalType(name)
+      if name == "Unit" then "void" else "void *"
+    _
+      "void *"
+
+// C and C++ allow unnamed parameters in prototypes. Omit only spellings
+// that could change the declaration, leaving every other name untouched.
+c_header_parameter(name: String) -> String
+  if not thea_c_ffi_symbol_valid(name)
+    return ""
+  n = len(name)
+  for i in 1..n
+    if byte_at(name, i - 1) == 95
+      ch = byte_at(name, i)
+      if ch == 95 or (i == 1 and ch >= 65 and ch <= 90)
+        return ""
+  // Extra keywords in C++ and macros in the headers we include.
+  mut words = ["alignas", "alignof", "and", "and_eq", "asm", "bitand", "bitor", "bool", "catch"]
+  words = words + ["char8_t", "char16_t", "char32_t", "class", "co_await", "co_return", "co_yield", "compl", "concept"]
+  words = words + ["const_cast", "consteval", "constexpr", "constinit", "decltype", "delete", "dynamic_cast", "explicit", "export"]
+  words = words + ["false", "friend", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr"]
+  words = words + ["operator", "or", "or_eq", "private", "protected", "public", "reinterpret_cast", "requires", "static_assert"]
+  words = words + ["static_cast", "template", "this", "thread_local", "throw", "true", "try", "typeid", "typename"]
+  words = words + ["typeof", "typeof_unqual", "using", "virtual", "wchar_t", "xor", "xor_eq"]
+  mut headers = ["NULL", "offsetof", "unreachable", "complex", "imaginary", "noreturn", "errno", "unix", "linux"]
+  headers = headers + ["i386", "SIZE_MAX", "SIZE_WIDTH", "RSIZE_MAX", "PTRDIFF_MIN", "PTRDIFF_MAX", "PTRDIFF_WIDTH", "WCHAR_MIN", "WCHAR_MAX"]
+  headers = headers + ["WCHAR_WIDTH", "WINT_MIN", "WINT_MAX", "WINT_WIDTH", "SIG_ATOMIC_MIN", "SIG_ATOMIC_MAX", "SIG_ATOMIC_WIDTH"]
+  if thea_builtin_list_contains(name, words) or thea_builtin_list_contains(name, headers)
+    return ""
+  if n >= 4 and (name[:3] == "INT" or name[:4] == "UINT")
+    if name[n - 4:] == "_MIN" or name[n - 4:] == "_MAX" or name[n - 2:] == "_C" or (n >= 6 and name[n - 6:] == "_WIDTH")
+      return ""
+  // A parameter can shadow the type of a later parameter.
+  if n >= 5 and (name[:3] == "int" or name[:4] == "uint") and name[n - 2:] == "_t"
+    return ""
+  " " + name
+
+c_header_params(names: List[String], types: List[TypeNode], index: Int) -> String
+  if len(types) == 0
+    if index == 0 then "void" else ""
+  else
+    pname = if len(names) > 0 then head(names) else "arg" + number_text(index)
+    sep = if index == 0 then "" else ", "
+    rest_names = if len(names) > 0 then tail(names) else []
+    sep + c_header_type_name(head(types)) + c_header_parameter(pname) + c_header_params(rest_names, tail(types), index + 1)
+
+emit_c_header_for_exports(exports: List[ModuleExport], statements: List[IrStmt]) -> String
+  mut out = "#pragma once\n#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+  for exp in exports
+    if exp.extern_c != ""
+      mut found = false
+      for st in statements
+        match st
+          IrFunction(fn_name, params, body, vt, fn_no_alloc, sp)
+            if fn_name == exp.symbol and not found
+              found = true
+              match vt
+                FunctionType(ptypes, rtype)
+                  out = out + c_header_type_name(rtype) + " " + exp.extern_c + "(" + c_header_params(params, ptypes, 0) + ");\n"
+                  unit
+                _
+                  unit
+            unit
+          _
+            unit
+      if not found
+        abort("export extern \"C\" '" + exp.public_name + "' must name a defined module function")
+      unit
+  out + "\n#ifdef __cplusplus\n}\n#endif\n"
+
+extract_llvm_exports(exports: List[ModuleExport]) -> List[LlvmExportSpec]
+  mut out: List[LlvmExportSpec] = []
+  for exp in exports
+    if exp.extern_c != ""
+      out = out + [LlvmExportSpec(exp.symbol, exp.extern_c)]
+  out
+
+generate_compiler_output_bytes(mode: String, program: IrProgram, module_exports: List[ModuleExport], target_triple: String, function_symbols: String, source_path: String, diag_format: Int) -> String
+  if mode == "llvm" or mode == "llvm-library"
+    include_main = mode == "llvm"
+    match compile_llvm_ir_with_debug(program, target_triple, include_main, extract_llvm_exports(module_exports), function_symbols, source_path)
+      LlvmOk(ir_text)
+        ir_text
+      LlvmError(error)
+        if diag_format != 0
+          report_check_diagnostics([error], "TH400", diag_format)
+        compiler_failure(error)
+        ""
+  elif mode == "c-header"
+    emit_c_header_for_exports(module_exports, program.statements)
+  else
+    abort("unknown compiler output mode '" + mode + "'")
+    ""
+
+prepare_optimized_ir(ir: IrProgram, function_symbols: String) -> IrProgram
+  first_pass = if function_symbols == "lines" then optimize_ir_program_for_debug(ir) else optimize_ir_program(ir)
+  match first_pass
+    OptimizationResult(optimized, rewrites)
+      // Source-line debugging retains the original loop and function boundaries.
+      loops = if function_symbols == "lines" then ConstantLoopResult(optimized, 0) else optimize_constant_loops(optimized)
+      if loops.rewrites == 0
+        if rewrites == 0 then optimized else strip_unused_imported_ir_functions(optimized)
+      else
+        match optimize_ir_program(loops.program)
+          OptimizationResult(final, more)
+            // Folding can remove the last reference to an imported helper.
+            strip_unused_imported_ir_functions(final)
+
+compile_lowered_output(mode: String, ir: IrProgram, output_path: String, optimization: String, function_symbols: String, source_path: String, module_exports: List[ModuleExport], target_triple: String, build_cache_dir: String, req_key: String, cache_inputs: List[SourceInput], graph_count: Int, diag_format: Int, trace: Bool)
+  prepared = if optimization == "none" or mode == "c-header"
+    ir
+  else
+    if trace
+      compiler_phase("optimize")
+    prepare_optimized_ir(ir, function_symbols)
+  if trace
+    compiler_phase("emit")
+  bytes = generate_compiler_output_bytes(mode, prepared, module_exports, target_triple, function_symbols, source_path, diag_format)
+  if build_cache_dir != ""
+    build_cache_store(build_cache_dir, req_key, mode, cache_inputs, graph_count, bytes)
+  if trace
+    compiler_phase("write")
+  write_compiler_output(output_path, bytes, diag_format)
+
+compiler_library_root(args)
+  if len(args) >= 4
+    args[3]
+  else
+    "library"
+
+compiler_optimization(args)
+  if len(args) < 6
+    "speed"
+  else
+    if args[5] == "none" or args[5] == "speed"
+      args[5]
+    else
+      abort("optimization must be 'none' or 'speed'")
+
+compiler_function_symbols(args, mode)
+  if len(args) < 7 or args[6] == "none"
+    "none"
+  elif args[6] != "functions" and args[6] != "lines"
+    abort("symbol mode must be 'none', 'functions' or 'lines'")
+  elif mode != "llvm" and mode != "llvm-library"
+    abort("debug symbols require native LLVM output")
+  else
+    args[6]
+
+class PreparedChecked
+  checked: CheckedProgram
+  exports: List[ModuleExport]
+  source_inputs: List[SourceInput]
+
+class PreparedHostIr
+  done: Bool
+  host_ir: IrProgram
+  exports: List[ModuleExport]
+  cache_inputs: List[SourceInput]
+
+prepare_checked_program(graph: ModuleLoadResult, src_inputs: List[SourceInput], diag_format: Int, trace: Bool) -> PreparedChecked
+  match graph
+    ModuleLoaded(statements, exports, loaded)
+      program = ProgramNode([], [], statements, [])
+      if trace
+        compiler_phase("typecheck")
+      match typecheck_program_with_visibility_mode(program, module_visibility(loaded), false)
+        CheckOk(checked)
+          // Validate C-ABI export signatures: scalar pairs, value records, SIMD,
+          // and Unit parameters cannot cross the extern "C" boundary directly.
+          for exp in exports
+            if exp.extern_c != ""
+              for stmt in checked.statements
+                match stmt
+                  CheckedFunction(name, params, body, vt, _, sp)
+                    if name == exp.symbol
+                      for p in params
+                        if len(p) > 6 and p[:6] == "@span:"
+                          error = Diagnostic("cannot export a span helper over the C ABI", sp)
+                          if diag_format != 0
+                            report_check_diagnostics([error], "TH200", diag_format)
+                          compiler_failure(error)
+                        if len(p) >= 8 and p[:8] == "@valrec:"
+                          error = Diagnostic("cannot export a value-record signature over the C ABI", sp)
+                          if diag_format != 0
+                            report_check_diagnostics([error], "TH200", diag_format)
+                          compiler_failure(error)
+                      if len(body) > 0
+                        match head(body)
+                          CheckedBind(bname, _, _, _)
+                            if bname == "@valrec:ret1_fn"
+                              error = Diagnostic("cannot export a value-record signature over the C ABI", sp)
+                              if diag_format != 0
+                                report_check_diagnostics([error], "TH200", diag_format)
+                              compiler_failure(error)
+                          _
+                            unit
+                      match prune_type(vt, checked.state)
+                        FunctionType(ptypes, rtype)
+                          for pt in ptypes
+                            match prune_type(pt, checked.state)
+                              SimdType(_)
+                                error = Diagnostic("cannot export extern \"C\" function '" + exp.extern_c + "' with SIMD parameter type", sp)
+                                if diag_format != 0
+                                  report_check_diagnostics([error], "TH200", diag_format)
+                                compiler_failure(error)
+                              NominalType(tn)
+                                if tn == "Unit"
+                                  error = Diagnostic("cannot export extern \"C\" function '" + exp.extern_c + "' with Unit parameter type", sp)
+                                  if diag_format != 0
+                                    report_check_diagnostics([error], "TH200", diag_format)
+                                  compiler_failure(error)
+                              _
+                                unit
+                          match prune_type(rtype, checked.state)
+                            SimdType(_)
+                              error = Diagnostic("cannot export extern \"C\" function '" + exp.extern_c + "' with SIMD return type", sp)
+                              if diag_format != 0
+                                report_check_diagnostics([error], "TH200", diag_format)
+                              compiler_failure(error)
+                            _
+                              unit
+                        _
+                          unit
+                      break
+                    unit
+                  _
+                    unit
+              unit
+            unit
+          PreparedChecked(checked, exports, src_inputs)
+        CheckError(error)
+          if diag_format != 0
+            report_check_diagnostics([error], "TH200", diag_format)
+          compiler_failure(error)
+          PreparedChecked(CheckedProgram([], empty_type_state()), [], [])
+        CheckErrors(errors)
+          if diag_format != 0
+            report_check_diagnostics(errors, "TH200", diag_format)
+          compiler_failures(errors)
+          PreparedChecked(CheckedProgram([], empty_type_state()), [], [])
+    ModuleLoadError(error)
+      if diag_format != 0
+        report_check_diagnostics([error], "TH100", diag_format)
+      compiler_failure(error)
+      PreparedChecked(CheckedProgram([], empty_type_state()), [], [])
+
+prepare_host_ir(mode: String, graph: ModuleLoadResult, inputs: List[SourceInput], primary_root: String, need_inputs: Bool, diag_format: Int, trace: Bool) -> PreparedHostIr
+  loaded_checked = prepare_checked_program(graph, inputs, diag_format, trace)
+  if mode == "check"
+    PreparedHostIr(true, IrProgram([], empty_type_state()), [], loaded_checked.source_inputs)
+  else
+    if trace
+      compiler_phase("lower")
+    ir = lower_checked_program(loaded_checked.checked)
+    device_ir = rewrite_device_kernels(ir)
+    stripped = strip_unused_imported_ir_functions(device_ir)
+    mut all_inputs = loaded_checked.source_inputs
+    if need_inputs
+      shipped_root = shipped_library_root(primary_root)
+      // Installed toolchains ship the native shims under src/ without the
+      // bootstrap compiler sources used to identify a development checkout.
+      root = source_package_root(primary_root)
+      sibling = normalize_path(shipped_root + "/../src")
+      ffi_root = if root == shipped_root and module_file_exists(sibling + "/bridge/ffi/sys.c") then sibling else root
+      ffi_inputs = compiler_ffi_adapter_inputs(stripped.statements, shipped_root, ffi_root)
+      all_inputs = loaded_checked.source_inputs + ffi_inputs
+    host_ir = lower_host_structural_ops(stripped)
+    PreparedHostIr(false, host_ir, loaded_checked.exports, all_inputs)
+
+compiler_main(raw_args)
+  mut trace = false
+  mut cli_diag_format = 0
+  mut args = raw_args
+  while len(args) > 0
+    first_arg = head(args)
+    if first_arg == "--trace"
+      trace = true
+      args = tail(args)
+    elif first_arg == "--diagnostics=json"
+      cli_diag_format = 2
+      args = tail(args)
+    elif first_arg == "--diagnostic-format=json"
+      cli_diag_format = 1
+      args = tail(args)
+    else
+      break
+  if host_memory_control(9, 0) == 1
+    host_memory_control(4, 134217728)
+    host_memory_control(5, 4294967296)
+  if len(args) >= 2 and (args[0] == "outline" or args[0] == "outline-json")
+    return run_outline_mode(args[1], args[0] == "outline-json" or cli_diag_format == 2, cli_diag_format)
+  if len(args) < 3 or len(args) > 10
+    abort("usage: thea-compiler [--trace] [--diagnostics=json] <check|check-json|check-agent-json|outline|outline-json|native|native-library|llvm|llvm-library|object|native-object|c-header> <source.th> <output> [library-root] [target-triple|source-input-snapshot] [none|speed] [none|functions|lines] [compiler-path] [cache-dir] [cache-key]")
+  else
+    is_check_json = args[0] == "check-json"
+    is_check_agent_json = args[0] == "check-agent-json"
+    diag_format = if cli_diag_format != 0
+      cli_diag_format
+    elif is_check_agent_json
+      2
+    elif is_check_json
+      1
+    else
+      0
+    if diag_format != 0
+      trace = false
+    mode = if is_check_json or is_check_agent_json
+      "check"
+    elif args[0] == "native" or args[0] == "llvm-ir" or args[0] == "object" or args[0] == "native-object"
+      "llvm"
+    elif args[0] == "native-library" or args[0] == "lib-object" or args[0] == "native-lib-object"
+      "llvm-library"
+    else
+      args[0]
+    source_path = args[1]
+    output_path = args[2]
+    library_root = compiler_library_root(args)
+    primary_root = primary_library_root(library_root)
+    optimization = compiler_optimization(args)
+    function_symbols = compiler_function_symbols(args, mode)
+    mut cache_dir = if len(args) >= 9 then args[8] else ""
+    // The native CLI supplies the exact compiler used. Keep decoded trees
+    // and generated output separate across upgrades, even at the same path.
+    if cache_dir != "" and args[7] != ""
+      compiler = host_read_file(args[7])
+      cache_dir = if len(compiler) == 1 then cache_dir + "/" + ast_hash_128_hex(head(compiler)) + "_" else ""
+    elif cache_dir != ""
+      cache_dir = cache_dir + "/"
+    cache_key = if len(args) >= 10 then args[9] else "v1"
+    is_llvm_mode = mode == "llvm" or mode == "llvm-library"
+    target_triple = if is_llvm_mode and len(args) >= 5 and args[4] != "" then args[4] else "x86_64-pc-windows-msvc"
+    if (not is_llvm_mode) and len(args) >= 5 and args[4] != ""
+      abort("source input snapshots are not used in mode '" + mode + "'")
+    normalized_source = normalize_path(source_path)
+    project_dir = module_project_directory(normalized_source)
+    source_root = if project_dir == "" then directory_name(normalized_source) else project_dir
+    norm_primary = normalize_path(primary_root)
+    use_build_cache = cache_dir != "" and not build_cache_has_colon(library_root)
+    cache_target = if is_llvm_mode then target_triple else ""
+    req_key = if use_build_cache then build_cache_request_key(cache_key, mode, normalized_source, source_root, norm_primary, cache_target, optimization, function_symbols) else ""
+    if trace
+      compiler_phase(if mode == "check" then "check" else "compile")
+    if trace
+      compiler_phase("load")
+    graph = load_program_cached(source_path, library_root, cache_dir, diag_format != 0)
+    mut inputs: List[SourceInput] = []
+    if use_build_cache
+      match graph
+        ModuleLoaded(_, _, loaded)
+          inputs = module_source_inputs(loaded, [])
+        ModuleLoadError(_)
+          unit
+    if use_build_cache and len(inputs) > 0
+      cached = build_cache_try_hit(cache_dir, req_key, mode, inputs)
+      if trace
+        print("DEBUG [compiler.cache] " + cached.decision)
+      if cached.hit
+        if mode == "check"
+          if diag_format == 2
+            print("[]")
+          elif diag_format == 1
+            print(format_diagnostics_json([], ""))
+          return 0
+        else
+          if trace
+            compiler_phase("write")
+          return write_compiler_output(output_path, cached.output_bytes, diag_format)
+    elif trace
+      print("DEBUG [compiler.cache] " + (if cache_dir == "" then "bypass.disabled" else "bypass.multiple-roots"))
+    prepared = prepare_host_ir(mode, graph, inputs, primary_root, use_build_cache, diag_format, trace)
+    if prepared.done
+      if use_build_cache
+        build_cache_store(cache_dir, req_key, mode, prepared.cache_inputs, len(inputs), "")
+      if diag_format == 2
+        print("[]")
+      elif diag_format == 1
+        print(format_diagnostics_json([], ""))
+      0
+    else
+      active_cache_dir = if use_build_cache then cache_dir else ""
+      compile_lowered_output(mode, prepared.host_ir, output_path, optimization, function_symbols, normalized_source, prepared.exports, target_triple, active_cache_dir, req_key, prepared.cache_inputs, len(inputs), diag_format, trace)
+
+compiler_adapter_inputs(library_root, names)
+  if len(names) == 0
+    []
+  else
+    path = normalize_path(library_root + "/" + head(names))
+    // An IR-only build may be using an SDK without C sources.
+    got = host_read_file(path)
+    missing = len(got) != 1
+    data = if missing then "" else head(got)
+    [SourceInput(path, data, missing)] + compiler_adapter_inputs(library_root, tail(names))
+
+compiler_ffi_thread_names(names: List[String]) -> Bool
+  if len(names) == 0
+    false
+  else
+    name = head(names)
+    (len(name) >= 12 and name[:12] == "thea_thread_") or (len(name) >= 12 and name[:12] == "thea_shared_") or (len(name) >= 11 and name[:11] == "thea_mutex_") or (len(name) >= 10 and name[:10] == "thea_cond_") or (len(name) >= 10 and name[:10] == "thea_chan_") or compiler_ffi_thread_names(tail(names))
+
+compiler_ffi_sys_names(names: List[String]) -> Bool
+  if len(names) == 0
+    false
+  else
+    name = head(names)
+    (len(name) >= 9 and name[:9] == "thea_sys_") or compiler_ffi_sys_names(tail(names))
+
+compiler_ffi_closure_names(names: List[String]) -> Bool
+  if len(names) == 0
+    false
+  else
+    name = head(names)
+    (len(name) >= 15 and name[:15] == "thea_c_closure_") or name == "thea_c_bind_closure" or name == "thea_c_unbind_closure" or compiler_ffi_closure_names(tail(names))
+
+compiler_ffi_adapter_inputs(statements, library_root, src_root)
+  names = c_abi_names(c_abi_scan(statements))
+  threads = compiler_ffi_thread_names(names)
+  scope = if threads or c_abi_contains(names, "thea_c_callback_current") or compiler_ffi_closure_names(names) then compiler_adapter_inputs(src_root, ["bridge/ffi/callback_scope.c", "bridge/ffi/callback_scope.h"]) else []
+  owned = if compiler_ffi_owned_names(names) then compiler_adapter_inputs(library_root, ["memory/owned_buffer.c"]) else []
+  arena_files = if compiler_ffi_arena_names(names) then compiler_adapter_inputs(library_root, ["memory/arena.c"]) else []
+  sys_files = if compiler_ffi_sys_names(names) then compiler_adapter_inputs(src_root, ["bridge/ffi/sys.c"]) else []
+  cuda_files = if compiler_ffi_cuda_names(names) then compiler_adapter_inputs(src_root, ["bridge/ffi/cuda_bridge.c"]) else []
+  scope + (if threads then compiler_adapter_inputs(src_root, ["bridge/ffi/threads.c", "bridge/ffi/threads.h"]) else []) + owned + arena_files + sys_files + cuda_files
+
+compiler_ffi_cuda_names(names: List[String]) -> Bool
+  if len(names) == 0
+    false
+  else
+    name = head(names)
+    (len(name) >= 10 and name[:10] == "thea_cuda_") or compiler_ffi_cuda_names(tail(names))
+
+compiler_ffi_owned_names(names: List[String]) -> Bool
+  if len(names) == 0
+    false
+  else
+    name = head(names)
+    (len(name) >= 11 and name[:11] == "thea_owned_") or compiler_ffi_owned_names(tail(names))
+
+compiler_ffi_arena_names(names: List[String]) -> Bool
+  if len(names) == 0
+    false
+  else
+    name = head(names)
+    (len(name) >= 11 and name[:11] == "thea_arena_") or (len(name) >= 9 and name[:9] == "thea_buf_") or compiler_ffi_arena_names(tail(names))
+
+compiler_main(arguments())
+exit(0)

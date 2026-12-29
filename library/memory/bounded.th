@@ -1,0 +1,142 @@
+// Bounded unaligned byte access to caller-owned memory. Every call names an
+// explicit base address (U64), byte capacity (Int) and byte offset (Int).
+// no_alloc and libc-free. Bytes move one at a time through
+// volatile_read_u8/volatile_write_u8, so neither alignment nor host byte order
+// matters.
+//
+// Reads return the caller's fallback for an invalid span. Call bounded_ok
+// separately if the fallback can also be a valid result. Writes return false
+// without touching any byte on failure. Spans must describe owned memory.
+// Multi-byte accesses are not atomic.
+
+public
+// True iff address is not null, capacity and offset are nonnegative,
+// width is positive, width bytes at offset lie within capacity, and the
+// exclusive end address + capacity is representable (at most 2^64 - 1).
+// The order of the checks keeps every Int and U64 step free of overflow.
+no_alloc bounded_ok(address: U64, capacity: Int, offset: Int, width: Int) -> Bool
+  if address == U64(0) or capacity < 0 or offset < 0 or width < 1
+    return false
+  // Here capacity >= 0 and width >= 1, so capacity - width cannot overflow.
+  if offset > capacity - width
+    return false
+  // ~address is the number of bytes above address in the U64 space.
+  U64(capacity) <= ~address
+
+private
+// Assemble from the most significant byte down. That byte comes first in
+// memory for big endian and last for little endian.
+no_alloc bounded_load(address: U64, capacity: Int, offset: Int, width: Int, big: Bool, fallback: U64) -> U64
+  if not bounded_ok(address, capacity, offset, width)
+    return fallback
+  p = address + U64(offset)
+  mut value = U64(0)
+  for k in 0..width
+    i = if big then k else width - 1 - k
+    value = (value << 8) | U64(Int(volatile_read_u8(p + U64(i))))
+  value
+
+// Emit from the least significant byte up. The span is validated before the
+// first write, so an invalid span never causes a partial write.
+no_alloc bounded_store(address: U64, capacity: Int, offset: Int, width: Int, big: Bool, value: U64) -> Bool
+  if not bounded_ok(address, capacity, offset, width)
+    return false
+  p = address + U64(offset)
+  mut bits = value
+  for k in 0..width
+    i = if big then width - 1 - k else k
+    volatile_write_u8(p + U64(i), U8(Int(bits & U64(255))))
+    bits = bits >> 8
+  true
+
+public
+no_alloc read_u8_or(address: U64, capacity: Int, offset: Int, fallback: U8) -> U8
+  U8(Int(bounded_load(address, capacity, offset, 1, true, U64(Int(fallback)))))
+
+no_alloc read_u16_le_or(address: U64, capacity: Int, offset: Int, fallback: U16) -> U16
+  U16(Int(bounded_load(address, capacity, offset, 2, false, U64(Int(fallback)))))
+
+no_alloc read_u16_be_or(address: U64, capacity: Int, offset: Int, fallback: U16) -> U16
+  U16(Int(bounded_load(address, capacity, offset, 2, true, U64(Int(fallback)))))
+
+no_alloc read_u32_le_or(address: U64, capacity: Int, offset: Int, fallback: U32) -> U32
+  U32(Int(bounded_load(address, capacity, offset, 4, false, U64(Int(fallback)))))
+
+no_alloc read_u32_be_or(address: U64, capacity: Int, offset: Int, fallback: U32) -> U32
+  U32(Int(bounded_load(address, capacity, offset, 4, true, U64(Int(fallback)))))
+
+no_alloc read_u64_le_or(address: U64, capacity: Int, offset: Int, fallback: U64) -> U64
+  bounded_load(address, capacity, offset, 8, false, fallback)
+
+no_alloc read_u64_be_or(address: U64, capacity: Int, offset: Int, fallback: U64) -> U64
+  bounded_load(address, capacity, offset, 8, true, fallback)
+
+no_alloc write_u8(address: U64, capacity: Int, offset: Int, value: U8) -> Bool
+  bounded_store(address, capacity, offset, 1, true, U64(Int(value)))
+
+no_alloc write_u16_be(address: U64, capacity: Int, offset: Int, value: U16) -> Bool
+  bounded_store(address, capacity, offset, 2, true, U64(Int(value)))
+
+no_alloc write_u16_le(address: U64, capacity: Int, offset: Int, value: U16) -> Bool
+  bounded_store(address, capacity, offset, 2, false, U64(Int(value)))
+
+no_alloc write_u32_be(address: U64, capacity: Int, offset: Int, value: U32) -> Bool
+  bounded_store(address, capacity, offset, 4, true, U64(Int(value)))
+
+no_alloc write_u32_le(address: U64, capacity: Int, offset: Int, value: U32) -> Bool
+  bounded_store(address, capacity, offset, 4, false, U64(Int(value)))
+
+no_alloc write_u64_be(address: U64, capacity: Int, offset: Int, value: U64) -> Bool
+  bounded_store(address, capacity, offset, 8, true, value)
+
+no_alloc write_u64_le(address: U64, capacity: Int, offset: Int, value: U64) -> Bool
+  bounded_store(address, capacity, offset, 8, false, value)
+
+
+// Compiler-recognized byte loans. At the trusted boundary the caller owns the
+// mapping and guarantees a live, non-overlapping region for a writer (or
+// shared read access for a reader). A raw address cannot prove this. Inside
+// no_alloc code these factories and the opaque handles lower to scalar pairs;
+// checked helper calls borrow those pairs, never copy an owning allocation.
+opaque class ReadSpan
+  address: U64
+  capacity: Int
+
+class WriteSpan
+  address: U64
+  capacity: Int
+
+trusted_read_span(address: U64, capacity: Int) -> ReadSpan = ReadSpan(address, capacity)
+trusted_write_span(address: U64, capacity: Int) -> WriteSpan = WriteSpan(address, capacity)
+read_span(parent: WriteSpan) -> ReadSpan = ReadSpan(parent.address, parent.capacity)
+write_span(parent: WriteSpan) -> WriteSpan = WriteSpan(parent.address, parent.capacity)
+
+// In the imported SDK the compiler verifies these scalarized bodies under
+// exactly the same no_alloc checks as a user helper.
+span_len(view: ReadSpan) -> Int = view.capacity
+span_capacity(view: WriteSpan) -> Int = view.capacity
+
+span_read_or(view: ReadSpan, offset: Int, fallback: U8) -> U8
+  read_u8_or(view.address, view.capacity, offset, fallback)
+
+span_write(view: WriteSpan, offset: Int, value: U8) -> Bool
+  write_u8(view.address, view.capacity, offset, value)
+
+// Copy the entire source or write nothing. Check both extents once, not
+// inside the hot loop. Even an empty copy rejects a negative capacity.
+span_copy(target: WriteSpan, source: ReadSpan) -> Bool
+  n = source.capacity
+  if n == 0
+    return target.capacity >= 0
+  dst = target.address
+  src = source.address
+  if not bounded_ok(src, n, 0, n) or not bounded_ok(dst, target.capacity, 0, n)
+    return false
+  count = U64(n)
+  if dst < src + count and src < dst + count
+    return false
+  mut i = U64(0)
+  while i < count
+    volatile_write_u8(dst + i, volatile_read_u8(src + i))
+    i = i + U64(1)
+  true

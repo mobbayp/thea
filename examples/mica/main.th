@@ -1,0 +1,71 @@
+from io import read, FileRead, ReadError
+from parse import parse_mica
+from analyze import check_mica
+from optimize import optimize_mica
+from compile import compile_mica
+from verify import verify_mica_bytecode
+from vm import run_mica
+from render import render_errors, render_disassembly
+
+print_lines(lines: List[String], index: Int) -> Int
+  if index == len(lines)
+    0
+  else
+    print(lines[index])
+    print_lines(lines, index + 1)
+
+read_source(path: String) -> String
+  match read(path)
+    ReadError(failed, message)
+      abort("mica input '" + failed + "': " + message)
+    FileRead(contents)
+      contents
+
+compile_source(source: String, mode: String) -> Int
+  parsed = parse_mica(source)
+  if len(parsed.errors) > 0
+    print(render_errors(parsed.errors))
+    1
+  else
+    checked = check_mica(parsed)
+    if len(checked.errors) > 0
+      print(render_errors(checked.errors))
+      1
+    else
+      optimized = optimize_mica(checked.program)
+      compiled = compile_mica(optimized)
+      if len(compiled.errors) > 0
+        print(render_errors(compiled.errors))
+        1
+      else
+        verification_errors = verify_mica_bytecode(compiled)
+        if len(verification_errors) > 0
+          print(render_errors(verification_errors))
+          1
+        elif mode == "check"
+          print("ok")
+          0
+        elif mode == "dump"
+          print(render_disassembly(compiled))
+          0
+        else
+          result = run_mica(compiled, 1000000)
+          print_lines(result.output, 0)
+          if result.success
+            result.exit_code
+          else
+            print("mica runtime: " + result.error)
+            1
+
+main(args: List[String]) -> Int
+  if len(args) == 1
+    compile_source(read_source(args[0]), "run")
+  elif len(args) == 2 and args[0] == "--check"
+    compile_source(read_source(args[1]), "check")
+  elif len(args) == 2 and args[0] == "--dump"
+    compile_source(read_source(args[1]), "dump")
+  else
+    print("usage: mica [--check|--dump] SOURCE")
+    2
+
+exit(main(arguments()))

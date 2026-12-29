@@ -1,0 +1,840 @@
+// Native 2D Linear Algebra over NumThea NDArrays.
+// Uses unboxed packed Array[Float] scratch workspaces (`array_filled` +
+// `array_write`) with hoisted row offsets and NEON-accelerated matmul.
+
+from option import Result, Ok, Err
+from memory.scalar_buffer import Buffer, with_ints
+from numthea.ndarray import NDArray, ndarray, zeros, eye, diag, contiguous_copy
+from numthea.ndarray import matmul as nd_matmul, dot as nd_dot
+
+public
+class QrResult
+  q: NDArray
+  r: NDArray
+
+class EigResult
+  values: NDArray
+  vectors: NDArray
+
+class SvdResult
+  u: NDArray
+  s: NDArray
+  vt: NDArray
+
+// ============================================================================
+// Basic Operations: matmul, matvec, dot, trace, norm_fro
+// ============================================================================
+
+matmul(a: NDArray, b: NDArray) -> NDArray = nd_matmul(a, b)
+
+matvec(a: NDArray, v: NDArray) -> NDArray
+  if len(a.shape) != 2 or len(v.shape) != 1
+    abort("matvec requires a 2D matrix and 1D vector")
+  nd_matmul(a, v)
+
+dot(a: NDArray, b: NDArray) -> Float = nd_dot(a, b)
+
+trace(a: NDArray) -> Float
+  if len(a.shape) != 2 or a.shape[0] != a.shape[1]
+    abort("trace requires a square 2D matrix")
+  n = a.shape[0]
+  d = a.data
+  off = a.offset
+  s0 = a.strides[0]
+  s1 = a.strides[1]
+  mut total = 0.0
+  mut i = 0
+  while i < n
+    total = total + d[off + i * s0 + i * s1]
+    i += 1
+  total
+
+norm_fro(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    return 0.0
+  mut max_a = 0.0
+  mut i = 0
+  while i < n
+    v = abs_float(d[i])
+    if v > max_a
+      max_a = v
+    i += 1
+  if max_a == 0.0
+    return 0.0
+  inv_m = 1.0 / max_a
+  mut sq = 0.0
+  mut j = 0
+  while j < n
+    scaled = d[j] * inv_m
+    sq = sq + scaled * scaled
+    j += 1
+  max_a * sqrt(sq)
+
+// ============================================================================
+// LU Decomposition with Partial Pivoting: det, solve, inv
+// ============================================================================
+
+det(a: NDArray) -> Float
+  if len(a.shape) != 2 or a.shape[0] != a.shape[1]
+    abort("det requires a square 2D matrix")
+  n = a.shape[0]
+  if n == 0
+    return 1.0
+  if n == 1
+    return a.at2(0, 0)
+  if n == 2
+    return a.at2(0, 0) * a.at2(1, 1) - a.at2(0, 1) * a.at2(1, 0)
+  ca = contiguous_copy(a)
+  da = ca.data
+  nn = n * n
+  mut m = array_filled(nn, 0.0)
+  mut idx = 0
+  while idx < nn
+    array_write(m, idx, da[idx])
+    idx += 1
+  mut sign = 1.0
+  mut prod = 1.0
+  mut k = 0
+  while k < n
+    k_off = k * n
+    mut piv = k
+    mut max_val = abs_float(m[k_off + k])
+    mut r = k + 1
+    while r < n
+      v = abs_float(m[r * n + k])
+      if v > max_val
+        max_val = v
+        piv = r
+        ()
+      r += 1
+    if max_val == 0.0
+      return 0.0
+    if piv != k
+      p_off = piv * n
+      mut c = k
+      while c < n
+        tmp = m[k_off + c]
+        array_write(m, k_off + c, m[p_off + c])
+        array_write(m, p_off + c, tmp)
+        c += 1
+      sign = 0.0 - sign
+      ()
+    diag_val = m[k_off + k]
+    prod = prod * diag_val
+    mut i = k + 1
+    while i < n
+      i_off = i * n
+      factor = m[i_off + k] / diag_val
+      mut j = k + 1
+      while j < n
+        array_write(m, i_off + j, m[i_off + j] - factor * m[k_off + j])
+        j += 1
+      i += 1
+    k += 1
+  sign * prod
+
+solve(a: NDArray, b: NDArray) -> Result[NDArray, String]
+  if len(a.shape) != 2 or a.shape[0] != a.shape[1]
+    return Err("solve: coefficient matrix A must be square 2D")
+  n = a.shape[0]
+  rb = len(b.shape)
+  if rb != 1 and rb != 2
+    return Err("solve: right-hand side b must be 1D or 2D")
+  if b.shape[0] != n
+    return Err("solve: A and b row counts differ")
+  nrhs = if rb == 1 then 1 else b.shape[1]
+  if n == 0
+    out_sh = if rb == 1 then [0] else [0, nrhs]
+    return Ok(zeros(out_sh))
+  ca = contiguous_copy(a)
+  cb = contiguous_copy(b)
+  da = ca.data
+  db = cb.data
+  nn = n * n
+  mut max_a = 0.0
+  mut mi = 0
+  while mi < nn
+    av = abs_float(da[mi])
+    if av > max_a
+      max_a = av
+    mi += 1
+  if max_a == 0.0
+    return Err("solve: matrix is singular")
+  tol = 1e-15 * max_a
+
+  mut lu = array_filled(nn, 0.0)
+  mut i0 = 0
+  while i0 < nn
+    array_write(lu, i0, da[i0])
+    i0 += 1
+  n_rhs = n * nrhs
+  mut rhs = array_filled(n_rhs, 0.0)
+  mut j0 = 0
+  while j0 < n_rhs
+    array_write(rhs, j0, db[j0])
+    j0 += 1
+
+  // Gaussian elimination with partial pivoting
+  mut k = 0
+  while k < n
+    k_off = k * n
+    k_rhs = k * nrhs
+    mut piv = k
+    mut best = abs_float(lu[k_off + k])
+    mut r = k + 1
+    while r < n
+      v = abs_float(lu[r * n + k])
+      if v > best
+        best = v
+        piv = r
+        ()
+      r += 1
+    if best <= tol
+      return Err("solve: matrix is singular or numerically rank-deficient")
+    if piv != k
+      p_off = piv * n
+      p_rhs = piv * nrhs
+      mut c = k
+      while c < n
+        tmp = lu[k_off + c]
+        array_write(lu, k_off + c, lu[p_off + c])
+        array_write(lu, p_off + c, tmp)
+        c += 1
+      mut col = 0
+      while col < nrhs
+        tmp = rhs[k_rhs + col]
+        array_write(rhs, k_rhs + col, rhs[p_rhs + col])
+        array_write(rhs, p_rhs + col, tmp)
+        col += 1
+      ()
+    pivot_val = lu[k_off + k]
+    mut row = k + 1
+    while row < n
+      r_off = row * n
+      r_rhs = row * nrhs
+      factor = lu[r_off + k] / pivot_val
+      array_write(lu, r_off + k, 0.0)
+      mut c = k + 1
+      while c < n
+        array_write(lu, r_off + c, lu[r_off + c] - factor * lu[k_off + c])
+        c += 1
+      mut col = 0
+      while col < nrhs
+        array_write(rhs, r_rhs + col, rhs[r_rhs + col] - factor * rhs[k_rhs + col])
+        col += 1
+      row += 1
+    k += 1
+
+  // Back substitution
+  mut row = n - 1
+  while row >= 0
+    r_off = row * n
+    r_rhs = row * nrhs
+    inv_diag = 1.0 / lu[r_off + row]
+    mut col = 0
+    while col < nrhs
+      mut acc = rhs[r_rhs + col]
+      mut c = row + 1
+      while c < n
+        acc = acc - lu[r_off + c] * rhs[c * nrhs + col]
+        c += 1
+      array_write(rhs, r_rhs + col, acc * inv_diag)
+      col += 1
+    row -= 1
+  out_shape = if rb == 1 then [n] else [n, nrhs]
+  Ok(ndarray(out_shape, rhs))
+
+inv(a: NDArray) -> Result[NDArray, String]
+  if len(a.shape) != 2 or a.shape[0] != a.shape[1]
+    return Err("inv: matrix must be square 2D")
+  solve(a, eye(a.shape[0]))
+
+// ============================================================================
+// Cholesky Decomposition: A = L @ L^T
+// ============================================================================
+
+cholesky(a: NDArray) -> Result[NDArray, String]
+  if len(a.shape) != 2 or a.shape[0] != a.shape[1]
+    return Err("cholesky: matrix must be square 2D")
+  n = a.shape[0]
+  if n == 0
+    return Ok(zeros([0, 0]))
+  ca = contiguous_copy(a)
+  da = ca.data
+  // Verify approximate symmetry
+  mut r = 0
+  while r < n
+    mut c = r + 1
+    while c < n
+      diff = abs_float(da[r * n + c] - da[c * n + r])
+      scale_v = 1.0 + abs_float(da[r * n + c]) + abs_float(da[c * n + r])
+      if diff > 1e-10 * scale_v
+        return Err("cholesky: matrix is not symmetric")
+      c += 1
+    r += 1
+
+  mut lbuf = array_filled(n * n, 0.0)
+  mut i = 0
+  while i < n
+    i_off = i * n
+    mut j = 0
+    while j <= i
+      j_off = j * n
+      mut s = da[i_off + j]
+      mut k = 0
+      while k < j
+        s = s - lbuf[i_off + k] * lbuf[j_off + k]
+        k += 1
+      if i == j
+        if s <= 1e-15
+          return Err("cholesky: matrix is not positive definite")
+        array_write(lbuf, i_off + j, sqrt(s))
+        ()
+      else
+        array_write(lbuf, i_off + j, s / lbuf[j_off + j])
+        ()
+      j += 1
+    i += 1
+  Ok(ndarray([n, n], lbuf))
+
+// ============================================================================
+// Householder QR Decomposition (Reduced/Thin QR: Q [m, k], R [k, n])
+// ============================================================================
+
+qr(a: NDArray) -> QrResult
+  if len(a.shape) != 2
+    abort("qr requires a 2D matrix")
+  m = a.shape[0]
+  n = a.shape[1]
+  k = if m < n then m else n
+  if m == 0 or n == 0
+    return QrResult(zeros([m, k]), zeros([k, n]))
+  ca = contiguous_copy(a)
+  da = ca.data
+
+  mut rbuf = array_filled(m * n, 0.0)
+  mut vbuf = array_filled(m * k, 0.0)
+  mut betas = array_filled(k, 0.0)
+  mut qbuf = array_filled(m * k, 0.0)
+  mut idx = 0
+  mn = m * n
+  while idx < mn
+    array_write(rbuf, idx, da[idx])
+    idx += 1
+  // Householder reflections for columns j = 0..k-1
+  mut j = 0
+  while j < k
+    mut norm_sq = 0.0
+    mut i = j
+    while i < m
+      val = rbuf[i * n + j]
+      norm_sq = norm_sq + val * val
+      i += 1
+    norm_x = sqrt(norm_sq)
+    if norm_x > 0.0
+      x0 = rbuf[j * n + j]
+      alpha = if x0 >= 0.0 then 0.0 - norm_x else norm_x
+      v0 = x0 - alpha
+      array_write(vbuf, j * k + j, 1.0)
+      mut v_sq = 1.0
+      mut i2 = j + 1
+      while i2 < m
+        vi = rbuf[i2 * n + j] / v0
+        array_write(vbuf, i2 * k + j, vi)
+        v_sq = v_sq + vi * vi
+        i2 += 1
+      beta = 2.0 / v_sq
+      array_write(betas, j, beta)
+      array_write(rbuf, j * n + j, alpha)
+      mut z = j + 1
+      while z < m
+        array_write(rbuf, z * n + j, 0.0)
+        z += 1
+      mut col = j + 1
+      while col < n
+        mut dot_vr = rbuf[j * n + col]
+        mut i3 = j + 1
+        while i3 < m
+          dot_vr = dot_vr + vbuf[i3 * k + j] * rbuf[i3 * n + col]
+          i3 += 1
+        scale_v = beta * dot_vr
+        array_write(rbuf, j * n + col, rbuf[j * n + col] - scale_v)
+        mut i4 = j + 1
+        while i4 < m
+          array_write(rbuf, i4 * n + col, rbuf[i4 * n + col] - scale_v * vbuf[i4 * k + j])
+          i4 += 1
+        col += 1
+      ()
+    else
+      array_write(betas, j, 0.0)
+      ()
+    j += 1
+
+  // Build Q [m, k] starting from leading k columns of I_m, applying H_j backwards
+  mut d = 0
+  while d < k
+    array_write(qbuf, d * k + d, 1.0)
+    d += 1
+  mut jb = k - 1
+  while jb >= 0
+    beta = betas[jb]
+    if beta != 0.0
+      mut col = jb
+      while col < k
+        mut dot_vq = qbuf[jb * k + col]
+        mut i5 = jb + 1
+        while i5 < m
+          dot_vq = dot_vq + vbuf[i5 * k + jb] * qbuf[i5 * k + col]
+          i5 += 1
+        scale_v = beta * dot_vq
+        array_write(qbuf, jb * k + col, qbuf[jb * k + col] - scale_v)
+        mut i6 = jb + 1
+        while i6 < m
+          array_write(qbuf, i6 * k + col, qbuf[i6 * k + col] - scale_v * vbuf[i6 * k + jb])
+          i6 += 1
+        col += 1
+      ()
+    jb -= 1
+
+  // Pack upper [k, n] of rbuf into R
+  mut rout = array_filled(k * n, 0.0)
+  mut r_i = 0
+  while r_i < k
+    r_off = r_i * n
+    mut c_i = r_i
+    while c_i < n
+      array_write(rout, r_off + c_i, rbuf[r_off + c_i])
+      c_i += 1
+    r_i += 1
+  QrResult(ndarray([m, k], qbuf), ndarray([k, n], rout))
+
+// ============================================================================
+// Symmetric Eigendecomposition (Cyclic Jacobi, sorted ascending)
+// ============================================================================
+
+eig_symmetric(a: NDArray, max_iter: Int = 200) -> EigResult
+  if len(a.shape) != 2 or a.shape[0] != a.shape[1]
+    abort("eig_symmetric requires a square 2D matrix")
+  n = a.shape[0]
+  if n == 0
+    return EigResult(zeros([0]), zeros([0, 0]))
+  if n == 1
+    return EigResult(ndarray([1], Array([a.at2(0, 0)])), eye(1))
+  ca = contiguous_copy(a)
+  da = ca.data
+
+  mut abuf = array_filled(n * n, 0.0)
+  mut vbuf = array_filled(n * n, 0.0)
+  mut max_entry = 0.0
+  mut r = 0
+  while r < n
+    array_write(vbuf, r * n + r, 1.0)
+    r_off = r * n
+    mut c = 0
+    while c < n
+      val = 0.5 * (da[r_off + c] + da[c * n + r])
+      array_write(abuf, r_off + c, val)
+      av = abs_float(val)
+      if av > max_entry
+        max_entry = av
+      c += 1
+    r += 1
+  tol = if max_entry == 0.0 then 1e-15 else 1e-15 * max_entry
+
+  mut sweep = 0
+  mut converged = false
+  while sweep < max_iter and not converged
+    mut max_off = 0.0
+    mut p = 0
+    while p < n - 1
+      p_off = p * n
+      mut q = p + 1
+      while q < n
+        apq = abuf[p_off + q]
+        abs_apq = abs_float(apq)
+        if abs_apq > max_off
+          max_off = abs_apq
+        if abs_apq > tol
+          q_off = q * n
+          app = abuf[p_off + p]
+          aqq = abuf[q_off + q]
+          tau = (aqq - app) / (2.0 * apq)
+          t = if tau >= 0.0 then 1.0 / (tau + sqrt(1.0 + tau * tau)) else -1.0 / ((0.0 - tau) + sqrt(1.0 + tau * tau))
+          c_rot = 1.0 / sqrt(1.0 + t * t)
+          s_rot = t * c_rot
+          array_write(abuf, p_off + p, app - t * apq)
+          array_write(abuf, q_off + q, aqq + t * apq)
+          array_write(abuf, p_off + q, 0.0)
+          array_write(abuf, q_off + p, 0.0)
+          mut k = 0
+          while k < n
+            if k != p and k != q
+              k_off = k * n
+              akp = abuf[k_off + p]
+              akq = abuf[k_off + q]
+              np = c_rot * akp - s_rot * akq
+              nq = s_rot * akp + c_rot * akq
+              array_write(abuf, k_off + p, np)
+              array_write(abuf, p_off + k, np)
+              array_write(abuf, k_off + q, nq)
+              array_write(abuf, q_off + k, nq)
+              ()
+            k += 1
+          mut rv = 0
+          while rv < n
+            rv_off = rv * n
+            vp = vbuf[rv_off + p]
+            vq = vbuf[rv_off + q]
+            array_write(vbuf, rv_off + p, c_rot * vp - s_rot * vq)
+            array_write(vbuf, rv_off + q, s_rot * vp + c_rot * vq)
+            rv += 1
+          ()
+        q += 1
+      p += 1
+    if max_off <= tol
+      converged = true
+    sweep += 1
+
+  sort_eigs(perm: Buffer[Int]) -> EigResult
+    mut i = 0
+    while i < n
+      perm.set(i, i)
+      i += 1
+    mut a_i = 0
+    while a_i < n - 1
+      mut best = a_i
+      pa = perm.at(a_i)
+      mut best_val = abuf[pa * n + pa]
+      mut b_i = a_i + 1
+      while b_i < n
+        pb = perm.at(b_i)
+        cand = abuf[pb * n + pb]
+        if cand < best_val
+          best_val = cand
+          best = b_i
+          ()
+        b_i += 1
+      if best != a_i
+        tmp = perm.at(a_i)
+        perm.set(a_i, perm.at(best))
+        perm.set(best, tmp)
+        ()
+      a_i += 1
+    mut vals = array_filled(n, 0.0)
+    mut vecs = array_filled(n * n, 0.0)
+    mut col = 0
+    while col < n
+      src = perm.at(col)
+      array_write(vals, col, abuf[src * n + src])
+      mut row = 0
+      while row < n
+        array_write(vecs, row * n + col, vbuf[row * n + src])
+        row += 1
+      col += 1
+    EigResult(ndarray([n], vals), ndarray([n, n], vecs))
+  with_ints(n, 0, sort_eigs)
+
+private
+// ============================================================================
+// Compact SVD via One-Sided Hestenes-Jacobi (Full Double Precision)
+// Returns U [m, k], S [k] (descending >= 0), Vt [k, n] where k = min(m, n)
+// ============================================================================
+
+svd_tall(a: NDArray, max_iter: Int) -> SvdResult
+  m = a.shape[0]
+  n = a.shape[1]
+  ca = contiguous_copy(a)
+  da = ca.data
+  if n == 0 or m == 0
+    return SvdResult(zeros([m, n]), zeros([n]), zeros([n, n]))
+
+  mn = m * n
+  nn = n * n
+  mut bbuf = array_filled(mn, 0.0)
+  mut vbuf = array_filled(nn, 0.0)
+  mut idx = 0
+  while idx < mn
+    array_write(bbuf, idx, da[idx])
+    idx += 1
+  mut d_i = 0
+  while d_i < n
+    array_write(vbuf, d_i * n + d_i, 1.0)
+    d_i += 1
+
+  // One-sided Jacobi sweeps orthogonalizing columns of B
+  mut sweep = 0
+  mut converged = false
+  while sweep < max_iter and not converged
+    mut rotated = false
+    mut p = 0
+    while p < n - 1
+      mut q = p + 1
+      while q < n
+        mut alpha = 0.0
+        mut beta = 0.0
+        mut gam = 0.0
+        mut r = 0
+        mut r_off = 0
+        while r < m
+          bp = bbuf[r_off + p]
+          bq = bbuf[r_off + q]
+          alpha = alpha + bp * bp
+          beta = beta + bq * bq
+          gam = gam + bp * bq
+          r_off += n
+          r += 1
+        if alpha > 0.0 and beta > 0.0 and abs_float(gam) > 1e-15 * sqrt(alpha * beta)
+          rotated = true
+          zeta = (beta - alpha) / (2.0 * gam)
+          t = if zeta >= 0.0 then 1.0 / (zeta + sqrt(1.0 + zeta * zeta)) else -1.0 / ((0.0 - zeta) + sqrt(1.0 + zeta * zeta))
+          c_rot = 1.0 / sqrt(1.0 + t * t)
+          s_rot = t * c_rot
+          mut r2 = 0
+          mut r2_off = 0
+          while r2 < m
+            bp = bbuf[r2_off + p]
+            bq = bbuf[r2_off + q]
+            array_write(bbuf, r2_off + p, c_rot * bp - s_rot * bq)
+            array_write(bbuf, r2_off + q, s_rot * bp + c_rot * bq)
+            r2_off += n
+            r2 += 1
+          mut rv = 0
+          mut rv_off = 0
+          while rv < n
+            vp = vbuf[rv_off + p]
+            vq = vbuf[rv_off + q]
+            array_write(vbuf, rv_off + p, c_rot * vp - s_rot * vq)
+            array_write(vbuf, rv_off + q, s_rot * vp + c_rot * vq)
+            rv_off += n
+            rv += 1
+          ()
+        q += 1
+      p += 1
+    if not rotated
+      converged = true
+    sweep += 1
+
+  mut norms = array_filled(n, 0.0)
+  mut s_max = 0.0
+  mut j = 0
+  while j < n
+    mut sq = 0.0
+    mut r = 0
+    while r < m
+      v = bbuf[r * n + j]
+      sq = sq + v * v
+      r += 1
+    sn = sqrt(sq)
+    array_write(norms, j, sn)
+    if sn > s_max
+      s_max = sn
+    j += 1
+
+  run_perm(perm: Buffer[Int]) -> SvdResult
+    mut pi = 0
+    while pi < n
+      perm.set(pi, pi)
+      pi += 1
+    mut a_i = 0
+    while a_i < n - 1
+      mut best = a_i
+      mut best_val = norms[perm.at(a_i)]
+      mut b_i = a_i + 1
+      while b_i < n
+        cand = norms[perm.at(b_i)]
+        if cand > best_val
+          best_val = cand
+          best = b_i
+          ()
+        b_i += 1
+      if best != a_i
+        tmp = perm.at(a_i)
+        perm.set(a_i, perm.at(best))
+        perm.set(best, tmp)
+        ()
+      a_i += 1
+
+    rank_tol = 1e-15 * s_max
+    mut ubuf = array_filled(mn, 0.0)
+    mut sbuf = array_filled(n, 0.0)
+    mut vtbuf = array_filled(nn, 0.0)
+    mut filled = 0
+    mut col = 0
+    while col < n
+      src = perm.at(col)
+      sv = norms[src]
+      array_write(sbuf, col, sv)
+      mut rv = 0
+      while rv < n
+        array_write(vtbuf, col * n + rv, vbuf[rv * n + src])
+        rv += 1
+      if sv > rank_tol and sv > 0.0
+        inv_sv = 1.0 / sv
+        mut r = 0
+        while r < m
+          array_write(ubuf, r * n + col, bbuf[r * n + src] * inv_sv)
+          r += 1
+        filled = col + 1
+        ()
+      col += 1
+    mut zc = filled
+    mut basis_idx = 0
+    while zc < n
+      mut placed = false
+      while basis_idx < m and not placed
+        mut r = 0
+        while r < m
+          array_write(ubuf, r * n + zc, if r == basis_idx then 1.0 else 0.0)
+          r += 1
+        mut pass = 0
+        while pass < 2
+          mut prev = 0
+          while prev < zc
+            mut dp = 0.0
+            mut r2 = 0
+            while r2 < m
+              dp = dp + ubuf[r2 * n + prev] * ubuf[r2 * n + zc]
+              r2 += 1
+            mut r3 = 0
+            while r3 < m
+              array_write(ubuf, r3 * n + zc, ubuf[r3 * n + zc] - dp * ubuf[r3 * n + prev])
+              r3 += 1
+            prev += 1
+          pass += 1
+        mut sq = 0.0
+        mut r4 = 0
+        while r4 < m
+          uv = ubuf[r4 * n + zc]
+          sq = sq + uv * uv
+          r4 += 1
+        vn = sqrt(sq)
+        if vn > 1e-10
+          inv_vn = 1.0 / vn
+          mut r5 = 0
+          while r5 < m
+            array_write(ubuf, r5 * n + zc, ubuf[r5 * n + zc] * inv_vn)
+            r5 += 1
+          placed = true
+          ()
+        basis_idx += 1
+      zc += 1
+    SvdResult(ndarray([m, n], ubuf), ndarray([n], sbuf), ndarray([n, n], vtbuf))
+  with_ints(n, 0, run_perm)
+
+public
+svd(a: NDArray, max_iter: Int = 100) -> SvdResult
+  if len(a.shape) != 2
+    abort("svd requires a 2D matrix")
+  m = a.shape[0]
+  n = a.shape[1]
+  if m >= n
+    svd_tall(a, max_iter)
+  else
+    res = svd_tall(contiguous_copy(a.t()), max_iter)
+    SvdResult(contiguous_copy(res.vt.t()), res.s, contiguous_copy(res.u.t()))
+
+// ============================================================================
+// Pseudoinverse, Least Squares, and Condition Number
+// ============================================================================
+
+pinv(a: NDArray, rcond: Float = 1e-12) -> NDArray
+  if len(a.shape) != 2
+    abort("pinv requires a 2D matrix")
+  m = a.shape[0]
+  n = a.shape[1]
+  if m == 0 or n == 0
+    return zeros([n, m])
+  sv = svd(a)
+  k = sv.s.shape[0]
+  s_max = sv.s.at1(0)
+  cutoff = rcond * s_max
+  ut = contiguous_copy(sv.u.t())
+  v = contiguous_copy(sv.vt.t())
+  dv = v.data
+  ds = sv.s.data
+  mut v_buf = array_filled(n * k, 0.0)
+  mut r = 0
+  while r < n
+    r_off = r * k
+    mut j = 0
+    while j < k
+      sj = ds[j]
+      inv_s = if sj > cutoff and sj > 0.0 then 1.0 / sj else 0.0
+      array_write(v_buf, r_off + j, dv[r_off + j] * inv_s)
+      j += 1
+    r += 1
+  v_scaled = ndarray([n, k], v_buf)
+  nd_matmul(v_scaled, ut)
+
+lstsq(a: NDArray, b: NDArray) -> Result[NDArray, String]
+  if len(a.shape) != 2
+    return Err("lstsq: A must be a 2D matrix")
+  m = a.shape[0]
+  n = a.shape[1]
+  rb = len(b.shape)
+  if rb != 1 and rb != 2
+    return Err("lstsq: b must be 1D or 2D")
+  if b.shape[0] != m
+    return Err("lstsq: row count of A and b must match")
+  if m == 0 or n == 0
+    out_sh = if rb == 1 then [n] else [n, b.shape[1]]
+    return Ok(zeros(out_sh))
+  if m >= n
+    qres = qr(a)
+    r_mat = qres.r
+    mut max_d = 0.0
+    mut i = 0
+    while i < n
+      ad = abs_float(r_mat.at2(i, i))
+      if ad > max_d
+        max_d = ad
+      i += 1
+    mut full_rank = max_d > 0.0
+    mut i2 = 0
+    while i2 < n and full_rank
+      if abs_float(r_mat.at2(i2, i2)) <= 1e-12 * max_d
+        full_rank = false
+      i2 += 1
+    if full_rank
+      qt = contiguous_copy(qres.q.t())
+      qtb = nd_matmul(qt, b)
+      nrhs = if rb == 1 then 1 else b.shape[1]
+      dq = contiguous_copy(qtb).data
+      dr = r_mat.data
+      mut xbuf = array_filled(n * nrhs, 0.0)
+      mut row = n - 1
+      while row >= 0
+        r_off = row * n
+        r_rhs = row * nrhs
+        inv_diag = 1.0 / dr[r_off + row]
+        mut col = 0
+        while col < nrhs
+          mut acc = dq[r_rhs + col]
+          mut c = row + 1
+          while c < n
+            acc = acc - dr[r_off + c] * xbuf[c * nrhs + col]
+            c += 1
+          array_write(xbuf, r_rhs + col, acc * inv_diag)
+          col += 1
+        row -= 1
+      out_sh = if rb == 1 then [n] else [n, nrhs]
+      return Ok(ndarray(out_sh, xbuf))
+  // Rank-deficient or underdetermined fallback via SVD pseudoinverse
+  Ok(nd_matmul(pinv(a), b))
+
+cond(a: NDArray) -> Float
+  if len(a.shape) != 2
+    abort("cond requires a 2D matrix")
+  sv = svd(a)
+  k = sv.s.shape[0]
+  if k == 0
+    return parse_float("inf")
+  s_max = sv.s.at1(0)
+  s_min = sv.s.at1(k - 1)
+  if s_min <= 0.0
+    parse_float("inf")
+  else
+    s_max / s_min

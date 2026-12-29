@@ -1,0 +1,81 @@
+// Package-owned scoped capability identities, after ordinary import authority
+// and generic expansion. The compiler enforces their non-escaping callbacks.
+RESOURCE_BUFFER_PREFIX = "@module:memory.owned_buffer:"
+RESOURCE_WITH_BUFFER = RESOURCE_BUFFER_PREFIX + "with_buffer"
+RESOURCE_WITH_SLICE = RESOURCE_BUFFER_PREFIX + "with_slice"
+RESOURCE_WITH_MUT_SLICE = RESOURCE_BUFFER_PREFIX + "with_mut_slice"
+RESOURCE_WITH_SUBSLICE = RESOURCE_BUFFER_PREFIX + "with_subslice"
+RESOURCE_WITH_MUT_SUBSLICE = RESOURCE_BUFFER_PREFIX + "with_mut_subslice"
+RESOURCE_OWNED_BUFFER = RESOURCE_BUFFER_PREFIX + "OwnedBuffer"
+RESOURCE_BUFFER_SLICE = RESOURCE_BUFFER_PREFIX + "BufferSlice"
+RESOURCE_MUTABLE_BUFFER_SLICE = RESOURCE_BUFFER_PREFIX + "MutableBufferSlice"
+
+// The queue and its producer/consumer leases have three distinct lifetimes.
+// Only these SDK callbacks are scopes; other threads APIs are ordinary calls.
+
+resource_queue_scope(name: String) -> Int
+  if name == "@module:threads:with_byte_queue"
+    9
+  elif name == "@module:threads:try_send_block"
+    10
+  elif name == "@module:threads:with_received_block"
+    11
+  else
+    0
+
+RESOURCE_TYPED_PREFIX = "@module:memory.typed_buffer:"
+
+resource_typed_method(name: String, method: String) -> Bool
+  name == "@class:" + RESOURCE_TYPED_PREFIX + "Buffer." + method or name == "@class:" + RESOURCE_TYPED_PREFIX + "Slice." + method or name == "@class:" + RESOURCE_TYPED_PREFIX + "MutableSlice." + method
+
+resource_typed_store(name: String) -> Bool
+  resource_typed_method(name, "set") or resource_typed_method(name, "fill")
+
+resource_typed_read(name: String) -> Bool
+  resource_typed_method(name, "at") or resource_typed_method(name, "snapshot")
+
+resource_scope_owner(kind: Int) -> Bool
+  kind == 1 or kind == 4 or kind == 5 or kind == 9 or kind == 11
+
+resource_scope_kind(name: String) -> Int
+  if name == RESOURCE_TYPED_PREFIX + "with_buffer"
+    4
+  elif name == RESOURCE_TYPED_PREFIX + "with_values"
+    5
+  elif name == RESOURCE_TYPED_PREFIX + "with_slice"
+    6
+  elif name == RESOURCE_TYPED_PREFIX + "with_mut_slice" or name == RESOURCE_TYPED_PREFIX + "with_mut_subslice"
+    7
+  elif name == RESOURCE_TYPED_PREFIX + "with_subslice" or name == RESOURCE_TYPED_PREFIX + "with_read_slice"
+    6
+  elif name == RESOURCE_TYPED_PREFIX + "with_split_mut"
+    8
+  elif name == RESOURCE_WITH_BUFFER
+    1
+  // Each reborrow introduces a new scope using the same callback position
+  // and provenance rules as a slice, inheriting its immediate parent.
+  elif name == RESOURCE_WITH_SLICE or name == RESOURCE_WITH_SUBSLICE
+    2
+  elif name == RESOURCE_WITH_MUT_SLICE or name == RESOURCE_WITH_MUT_SUBSLICE
+    3
+  else
+    resource_queue_scope(name)
+
+resource_scope_callback_index(kind: Int) -> Int
+  if kind == 9
+    4
+  elif kind == 10 or kind == 11 or kind == 1 or kind == 5
+    1
+  elif kind == 4 or kind == 8
+    2
+  else
+    3
+
+resource_scope_callback_arity(kind: Int) -> Int
+  if kind == 8 then 2 else 1
+
+resource_buffer_owner(name: String) -> Bool
+  name == "@module:threads:ByteQueue" or name == "@module:threads:BlockWriter" or name == "@module:threads:BlockReader" or name == RESOURCE_TYPED_PREFIX + "Buffer" or name == RESOURCE_TYPED_PREFIX + "Slice" or name == RESOURCE_TYPED_PREFIX + "MutableSlice" or name == RESOURCE_OWNED_BUFFER or name == RESOURCE_BUFFER_SLICE or name == RESOURCE_MUTABLE_BUFFER_SLICE
+
+resource_buffer_implementation(name: String) -> Bool
+  resource_queue_scope(name) != 0 or (len(name) >= len(RESOURCE_TYPED_PREFIX) and name[:len(RESOURCE_TYPED_PREFIX)] == RESOURCE_TYPED_PREFIX) or (len(name) >= len(RESOURCE_TYPED_PREFIX) + 7 and name[:7] == "@class:" and name[7:7 + len(RESOURCE_TYPED_PREFIX)] == RESOURCE_TYPED_PREFIX) or (len(name) >= len(RESOURCE_BUFFER_PREFIX) and name[:len(RESOURCE_BUFFER_PREFIX)] == RESOURCE_BUFFER_PREFIX) or (len(name) >= len(RESOURCE_BUFFER_PREFIX) + 7 and name[:7] == "@class:" and name[7:7 + len(RESOURCE_BUFFER_PREFIX)] == RESOURCE_BUFFER_PREFIX)

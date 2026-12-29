@@ -1,0 +1,1779 @@
+from thea.language.program.syntax import *
+from thea.language.program.exact_width import EXACT_U8, exact_width_name
+from thea.language.program.simd import simd_name
+from thea.language.source_location import Diagnostic, Span
+
+type TypeNode
+  VariableType(id: Int)
+  NumberType()
+  FixedIntType(kind: Int)
+  FloatType()
+  F32Type()
+  SimdType(kind: Int)
+  BoolType()
+  StringType()
+  ListType(element: TypeNode)
+  ArrayType(element: TypeNode)
+  FixedArrayType(element: TypeNode, length: Int)
+  FunctionType(params: List[TypeNode], result: TypeNode)
+  NominalType(name: String)
+  AppliedNominalType(name: String, args: List[TypeNode])
+
+// Persistent radix trie keyed by the binary digits of a type-variable id.
+// Sequential variable ids would turn an ordinary binary-search tree into a
+// linked list; this keeps lookup and update logarithmic without mutation.
+type TypeBindings
+  EmptyTypeBindings()
+  TypeBindingsNode(present: Bool, value: TypeNode, zero: TypeBindings, one: TypeBindings)
+  TypeBindingsNode8(present: Bool, value: TypeNode, c0: TypeBindings, c1: TypeBindings, c2: TypeBindings, c3: TypeBindings, c4: TypeBindings, c5: TypeBindings, c6: TypeBindings, c7: TypeBindings)
+
+class TypeConstraint
+  kind: Int
+  value: TypeNode
+  result: TypeNode
+  span: Span
+
+class TypeState
+  next_id: Int
+  substitutions: TypeBindings
+  constraints: List[TypeConstraint]
+
+type FreshTypeResult
+  FreshType(value: TypeNode, state: TypeState)
+
+type FreshTypeListResult
+  FreshTypeList(values: List[TypeNode], state: TypeState)
+
+type TypeStateResult
+  TypeStateOk(state: TypeState)
+  TypeStateError(error: Diagnostic)
+
+CONSTRAINT_ADD = 0
+CONSTRAINT_SEQUENCE = 1
+CONSTRAINT_INDEX = 2
+CONSTRAINT_NUMERIC = 3
+CONSTRAINT_CONDITION = 4
+CONSTRAINT_SLICE = 5
+CONSTRAINT_FIXED = 6
+CONSTRAINT_ARRAY_ELEMENT = 7
+CONSTRAINT_ARITHMETIC = 8
+CONSTRAINT_ORDER = 9
+CONSTRAINT_BITS = 10
+CONSTRAINT_SHIFT_LHS = 11
+CONSTRAINT_TYPED_STORAGE = 12
+CONSTRAINT_TO_F32 = 13
+
+TYPE_STRUCTURE_LIMIT = 4096
+SHALLOW_TYPE_ARGUMENT_LIMIT = 16
+
+empty_type_state() = TypeState(0, EmptyTypeBindings(), [])
+
+state_next(state)
+  match state
+    TypeState(next_id, substitutions, constraints)
+      next_id
+
+state_substitutions(state)
+  match state
+    TypeState(next_id, substitutions, constraints)
+      substitutions
+
+state_constraints(state)
+  match state
+    TypeState(next_id, substitutions, constraints)
+      constraints
+
+with_substitution(state, id, value)
+  match state
+    TypeState(next_id, substitutions, constraints)
+      TypeState(next_id, put_substitution(id, value, substitutions), constraints)
+
+with_constraint(state, constraint)
+  match state
+    TypeState(next_id, substitutions, constraints)
+      TypeState(next_id, substitutions, [constraint] + constraints)
+
+fresh_type(state)
+  match state
+    TypeState(next_id, substitutions, constraints)
+      FreshType(VariableType(next_id), TypeState(next_id + 1, substitutions, constraints))
+
+type InstantiatedType
+  InstantiatedType(value: TypeNode, state: TypeState)
+
+lookup_fresh_id(id, ids, fresh)
+  if len(ids) == 0
+    -1
+  else
+    if head(ids) == id
+      head(fresh)
+    else
+      lookup_fresh_id(id, tail(ids), tail(fresh))
+
+instantiate_type_list(values, state, ids, fresh, reversed)
+  if len(values) == 0
+    InstantiatedTypeList(reverse_types(reversed, []), state, ids, fresh)
+  else
+    match instantiate_type_node(head(values), state, ids, fresh)
+      InstantiatedTypeMapped(value, next_state, next_ids, next_fresh)
+        instantiate_type_list(tail(values), next_state, next_ids, next_fresh, [value] + reversed)
+
+type InstantiatedTypeList
+  InstantiatedTypeList(values: List[TypeNode], state: TypeState, ids: List[Int], fresh: List[Int])
+
+type InstantiatedTypeMapped
+  InstantiatedTypeMapped(value: TypeNode, state: TypeState, ids: List[Int], fresh: List[Int])
+
+instantiate_type_node(value, state, ids, fresh)
+  resolved = prune_type(value, state)
+  match resolved
+    VariableType(id)
+      mapped = lookup_fresh_id(id, ids, fresh)
+      if mapped >= 0
+        InstantiatedTypeMapped(VariableType(mapped), state, ids, fresh)
+      else
+        match fresh_type(state)
+          FreshType(next, next_state)
+            match next
+              VariableType(next_id)
+                InstantiatedTypeMapped(next, next_state, [id] + ids, [next_id] + fresh)
+              NumberType()
+                abort("internal: fresh type was not a variable")
+              FixedIntType(kind)
+                abort("internal: fresh type was not a variable")
+              FloatType()
+                abort("internal: fresh type was not a variable")
+              F32Type()
+                abort("internal: fresh type was not a variable")
+              SimdType(kind)
+                abort("internal: fresh type was not a variable")
+              BoolType()
+                abort("internal: fresh type was not a variable")
+              StringType()
+                abort("internal: fresh type was not a variable")
+              ListType(element)
+                abort("internal: fresh type was not a variable")
+              ArrayType(element)
+                abort("internal: fresh type was not a variable")
+              FixedArrayType(element, length)
+                abort("internal: fresh type was not a variable")
+              FunctionType(params, result)
+                abort("internal: fresh type was not a variable")
+              NominalType(name)
+                abort("internal: fresh type was not a variable")
+              AppliedNominalType(name, args)
+                abort("internal: fresh type was not a variable")
+    NumberType()
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    FixedIntType(kind)
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    FloatType()
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    F32Type()
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    SimdType(kind)
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    BoolType()
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    StringType()
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+    ListType(element)
+      match instantiate_type_node(element, state, ids, fresh)
+        InstantiatedTypeMapped(next_element, next_state, next_ids, next_fresh)
+          InstantiatedTypeMapped(ListType(next_element), next_state, next_ids, next_fresh)
+    ArrayType(element)
+      match instantiate_type_node(element, state, ids, fresh)
+        InstantiatedTypeMapped(next_element, next_state, next_ids, next_fresh)
+          InstantiatedTypeMapped(ArrayType(next_element), next_state, next_ids, next_fresh)
+    FixedArrayType(element, length)
+      match instantiate_type_node(element, state, ids, fresh)
+        InstantiatedTypeMapped(next_element, next_state, next_ids, next_fresh)
+          InstantiatedTypeMapped(FixedArrayType(next_element, length), next_state, next_ids, next_fresh)
+    FunctionType(params, result)
+      match instantiate_type_list(params, state, ids, fresh, [])
+        InstantiatedTypeList(next_params, params_state, params_ids, params_fresh)
+          match instantiate_type_node(result, params_state, params_ids, params_fresh)
+            InstantiatedTypeMapped(next_result, result_state, result_ids, result_fresh)
+              InstantiatedTypeMapped(FunctionType(next_params, next_result), result_state, result_ids, result_fresh)
+    NominalType(name)
+      InstantiatedTypeMapped(resolved, state, ids, fresh)
+
+    AppliedNominalType(name, args)
+      match instantiate_type_list(args, state, ids, fresh, [])
+        InstantiatedTypeList(next_args, next_state, next_ids, next_fresh)
+          InstantiatedTypeMapped(AppliedNominalType(name, next_args), next_state, next_ids, next_fresh)
+
+instantiate_type(value, state)
+  match instantiate_type_node(value, state, [], [])
+    InstantiatedTypeMapped(next, next_state, ids, fresh)
+      InstantiatedType(next, next_state)
+
+fresh_type_list(count, state, reversed)
+  if count == 0
+    FreshTypeList(reverse_types(reversed, []), state)
+  else
+    match fresh_type(state)
+      FreshType(value, next_state)
+        fresh_type_list(count - 1, next_state, [value] + reversed)
+
+reverse_types(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_types(tail(input), [head(input)] + output)
+
+type_id_half(id) = id / 2
+
+type_id_bit(id)
+  half = type_id_half(id)
+  id - half * 2
+
+put_substitution(id, value, substitutions)
+  match substitutions
+    EmptyTypeBindings()
+      if id == 0
+        e = EmptyTypeBindings()
+        TypeBindingsNode8(true, value, e, e, e, e, e, e, e, e)
+      else
+        e = EmptyTypeBindings()
+        d = id & 7
+        next = id >> 3
+        child = put_substitution(next, value, e)
+        v0 = VariableType(0)
+        if d == 0
+          TypeBindingsNode8(false, v0, child, e, e, e, e, e, e, e)
+        elif d == 1
+          TypeBindingsNode8(false, v0, e, child, e, e, e, e, e, e)
+        elif d == 2
+          TypeBindingsNode8(false, v0, e, e, child, e, e, e, e, e)
+        elif d == 3
+          TypeBindingsNode8(false, v0, e, e, e, child, e, e, e, e)
+        elif d == 4
+          TypeBindingsNode8(false, v0, e, e, e, e, child, e, e, e)
+        elif d == 5
+          TypeBindingsNode8(false, v0, e, e, e, e, e, child, e, e)
+        elif d == 6
+          TypeBindingsNode8(false, v0, e, e, e, e, e, e, child, e)
+        else
+          TypeBindingsNode8(false, v0, e, e, e, e, e, e, e, child)
+    TypeBindingsNode8(present, old_value, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        TypeBindingsNode8(true, value, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next = id >> 3
+        if d == 0
+          TypeBindingsNode8(present, old_value, put_substitution(next, value, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          TypeBindingsNode8(present, old_value, c0, put_substitution(next, value, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          TypeBindingsNode8(present, old_value, c0, c1, put_substitution(next, value, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          TypeBindingsNode8(present, old_value, c0, c1, c2, put_substitution(next, value, c3), c4, c5, c6, c7)
+        elif d == 4
+          TypeBindingsNode8(present, old_value, c0, c1, c2, c3, put_substitution(next, value, c4), c5, c6, c7)
+        elif d == 5
+          TypeBindingsNode8(present, old_value, c0, c1, c2, c3, c4, put_substitution(next, value, c5), c6, c7)
+        elif d == 6
+          TypeBindingsNode8(present, old_value, c0, c1, c2, c3, c4, c5, put_substitution(next, value, c6), c7)
+        else
+          TypeBindingsNode8(present, old_value, c0, c1, c2, c3, c4, c5, c6, put_substitution(next, value, c7))
+    TypeBindingsNode(present, old_value, zero, one)
+      if id == 0
+        TypeBindingsNode(true, value, zero, one)
+      else
+        half = id >> 1
+        if (id & 1) == 0
+          TypeBindingsNode(present, old_value, put_substitution(half, value, zero), one)
+        else
+          TypeBindingsNode(present, old_value, zero, put_substitution(half, value, one))
+
+find_substitution_at(id, original_id, substitutions)
+  mut cur_id = id
+  mut cur = substitutions
+  while true
+    match cur
+      EmptyTypeBindings()
+        return VariableType(original_id)
+      TypeBindingsNode8(present, value, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return if present then value else VariableType(original_id)
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        if d < 4
+          if d < 2
+            cur = if d == 0 then c0 else c1
+          else
+            cur = if d == 2 then c2 else c3
+        else
+          if d < 6
+            cur = if d == 4 then c4 else c5
+          else
+            cur = if d == 6 then c6 else c7
+        unit
+      TypeBindingsNode(present, value, zero, one)
+        if cur_id == 0
+          return if present then value else VariableType(original_id)
+        bit = cur_id & 1
+        cur_id = cur_id >> 1
+        cur = if bit == 0 then zero else one
+        unit
+  VariableType(original_id)
+
+find_substitution(id, substitutions)
+  find_substitution_at(id, id, substitutions)
+
+type_list_has_variable(values: List[TypeNode]) -> Bool
+  mut i = 0
+  n = len(values)
+  while i < n
+    if type_has_variable(values[i])
+      return true
+    i = i + 1
+  false
+
+type_has_variable(value: TypeNode) -> Bool
+  match value
+    VariableType(id)
+      true
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(kind)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    NominalType(name)
+      false
+    ListType(element)
+      type_has_variable(element)
+    ArrayType(element)
+      type_has_variable(element)
+    FixedArrayType(element, length)
+      type_has_variable(element)
+    FunctionType(params, result)
+      type_has_variable(result) or type_list_has_variable(params)
+    AppliedNominalType(name, args)
+      type_list_has_variable(args)
+
+prune_type_list(values, state)
+  if len(values) == 0
+    []
+  else
+    [prune_type(head(values), state)] + prune_type_list(tail(values), state)
+
+prune_type(value, state)
+  match value
+    VariableType(id)
+      found = find_substitution(id, state_substitutions(state))
+      match found
+        VariableType(found_id)
+          if found_id == id
+            found
+          else
+            prune_type(found, state)
+        NumberType()
+          found
+        FixedIntType(kind)
+          found
+        FloatType()
+          found
+        F32Type()
+          found
+        SimdType(kind)
+          found
+        BoolType()
+          found
+        StringType()
+          found
+        ListType(element)
+          if type_has_variable(element) then ListType(prune_type(element, state)) else found
+        ArrayType(element)
+          if type_has_variable(element) then ArrayType(prune_type(element, state)) else found
+        FixedArrayType(element, length)
+          if type_has_variable(element) then FixedArrayType(prune_type(element, state), length) else found
+        FunctionType(params, result)
+          if type_has_variable(result) or type_list_has_variable(params) then FunctionType(prune_type_list(params, state), prune_type(result, state)) else found
+        NominalType(name)
+          found
+        AppliedNominalType(name, args)
+          if type_list_has_variable(args) then AppliedNominalType(name, prune_type_list(args, state)) else found
+    NumberType()
+      value
+    FixedIntType(kind)
+      value
+    FloatType()
+      value
+    F32Type()
+      value
+    SimdType(kind)
+      value
+    BoolType()
+      value
+    StringType()
+      value
+    ListType(element)
+      if type_has_variable(element) then ListType(prune_type(element, state)) else value
+    ArrayType(element)
+      if type_has_variable(element) then ArrayType(prune_type(element, state)) else value
+    FixedArrayType(element, length)
+      if type_has_variable(element) then FixedArrayType(prune_type(element, state), length) else value
+    FunctionType(params, result)
+      if type_has_variable(result) or type_list_has_variable(params) then FunctionType(prune_type_list(params, state), prune_type(result, state)) else value
+    NominalType(name)
+      value
+    AppliedNominalType(name, args)
+      if type_list_has_variable(args) then AppliedNominalType(name, prune_type_list(args, state)) else value
+
+type_text(value, state)
+  resolved = prune_type(value, state)
+  match resolved
+    VariableType(id)
+      "T" + number_text(id)
+    NumberType()
+      "Int"
+    FixedIntType(kind)
+      exact_width_name(kind)
+    FloatType()
+      "Float"
+    F32Type()
+      "F32"
+    SimdType(kind)
+      simd_name(kind)
+    BoolType()
+      "Bool"
+    StringType()
+      "String"
+    ListType(element)
+      "List[" + type_text(element, state) + "]"
+    ArrayType(element)
+      "Array[" + type_text(element, state) + "]"
+    FixedArrayType(element, length)
+      "FixedArray[" + type_text(element, state) + "; " + number_text(length) + "]"
+    FunctionType(params, result)
+      "(" + type_list_text(params, state, "") + ") -> " + type_text(result, state)
+    NominalType(name)
+      name
+
+    AppliedNominalType(name, args)
+      name + "[" + type_list_text(args, state, "") + "]"
+
+type_list_text(values, state, output)
+  if len(values) == 0
+    output
+  else
+    next = type_text(head(values), state)
+    if len(tail(values)) == 0
+      output + next
+    else
+      type_list_text(tail(values), state, output + next + ", ")
+
+occurs_in(id, value, state)
+  resolved = prune_type(value, state)
+  match resolved
+    VariableType(other)
+      id == other
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(kind)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      occurs_in(id, element, state)
+    ArrayType(element)
+      occurs_in(id, element, state)
+    FixedArrayType(element, length)
+      occurs_in(id, element, state)
+    FunctionType(params, result)
+      if occurs_in_list(id, params, state)
+        true
+      else
+        occurs_in(id, result, state)
+    NominalType(name)
+      false
+
+    AppliedNominalType(name, args)
+      occurs_in_list(id, args, state)
+
+occurs_in_list(id, values, state)
+  if len(values) == 0
+    false
+  else
+    if occurs_in(id, head(values), state)
+      true
+    else
+      occurs_in_list(id, tail(values), state)
+
+type_error(value_span, message) = TypeStateError(Diagnostic(message, value_span))
+
+unify_variable(id, value, state, value_span)
+  resolved = prune_type(value, state)
+  match resolved
+    VariableType(other)
+      if id == other
+        TypeStateOk(state)
+      else
+        // Always point the newer/higher id at the older/lower id. Without this,
+        // a sequence of variable-variable unifications builds a long chain.
+        if id < other
+          TypeStateOk(with_substitution(state, other, VariableType(id)))
+        else
+          TypeStateOk(with_substitution(state, id, VariableType(other)))
+    NumberType()
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    FixedIntType(kind)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    FloatType()
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    F32Type()
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    SimdType(kind)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    BoolType()
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    StringType()
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    ListType(element)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    ArrayType(element)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    FixedArrayType(element, length)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    FunctionType(params, result)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+    NominalType(name)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+
+    AppliedNominalType(name, args)
+      if occurs_in(id, resolved, state)
+        type_error(value_span, "type contains itself")
+      else
+        TypeStateOk(with_substitution(state, id, resolved))
+
+unify_type_lists(left, right, state, value_span)
+  if len(left) == 0
+    if len(right) == 0
+      TypeStateOk(state)
+    else
+      type_error(value_span, "function arity mismatch")
+  else
+    if len(right) == 0
+      type_error(value_span, "function arity mismatch")
+    else
+      match unify_equal_types(head(left), head(right), state, value_span)
+        TypeStateOk(next_state)
+          unify_type_lists(tail(left), tail(right), next_state, value_span)
+        TypeStateError(error)
+          TypeStateError(error)
+
+type_form(value)
+  match value
+    VariableType(id)
+      0
+    NumberType()
+      1
+    FloatType()
+      2
+    F32Type()
+      12
+    SimdType(kind)
+      13
+    BoolType()
+      3
+    StringType()
+      4
+    ListType(element)
+      5
+    ArrayType(element)
+      6
+    FixedArrayType(element, length)
+      10
+    FunctionType(params, result)
+      7
+    NominalType(name)
+      8
+    AppliedNominalType(name, args)
+      11
+    FixedIntType(kind)
+      9
+
+unify_mismatch(a, b, state, value_span)
+  type_error(value_span, "type mismatch: " + type_text(a, state) + " and " + type_text(b, state))
+
+unify_same_nonvariable(a, b, state, value_span)
+  if type_form(a) != type_form(b)
+    unify_mismatch(a, b, state, value_span)
+  else
+    match a
+      VariableType(id)
+        abort("internal: variable reached nonvariable unification")
+      NumberType()
+        TypeStateOk(state)
+      FixedIntType(a_kind)
+        match b
+          FixedIntType(b_kind)
+            if a_kind == b_kind
+              TypeStateOk(state)
+            else
+              unify_mismatch(a, b, state, value_span)
+          VariableType(id)
+            abort("internal: variable changed during fixed-width unification")
+          NumberType()
+            unify_mismatch(a, b, state, value_span)
+          FloatType()
+            unify_mismatch(a, b, state, value_span)
+          F32Type()
+            unify_mismatch(a, b, state, value_span)
+          SimdType(kind)
+            unify_mismatch(a, b, state, value_span)
+          BoolType()
+            unify_mismatch(a, b, state, value_span)
+          StringType()
+            unify_mismatch(a, b, state, value_span)
+          ListType(element)
+            unify_mismatch(a, b, state, value_span)
+          ArrayType(element)
+            unify_mismatch(a, b, state, value_span)
+          FixedArrayType(element, length)
+            unify_mismatch(a, b, state, value_span)
+          FunctionType(params, result)
+            unify_mismatch(a, b, state, value_span)
+          NominalType(name)
+            unify_mismatch(a, b, state, value_span)
+          AppliedNominalType(name, args)
+            unify_mismatch(a, b, state, value_span)
+      FloatType()
+        TypeStateOk(state)
+      F32Type()
+        TypeStateOk(state)
+      SimdType(a_kind)
+        match b
+          SimdType(b_kind)
+            if a_kind == b_kind
+              TypeStateOk(state)
+            else
+              unify_mismatch(a, b, state, value_span)
+          VariableType(id)
+            abort("internal: variable changed during SIMD unification")
+          _
+            unify_mismatch(a, b, state, value_span)
+      BoolType()
+        TypeStateOk(state)
+      StringType()
+        TypeStateOk(state)
+      ListType(a_element)
+        match b
+          ListType(b_element)
+            unify_equal_types(a_element, b_element, state, value_span)
+          ArrayType(element)
+            unify_mismatch(a, b, state, value_span)
+          FixedArrayType(element, length)
+            unify_mismatch(a, b, state, value_span)
+          VariableType(id)
+            abort("internal: variable changed during list unification")
+          NumberType()
+            unify_mismatch(a, b, state, value_span)
+          FixedIntType(kind)
+            unify_mismatch(a, b, state, value_span)
+          FloatType()
+            unify_mismatch(a, b, state, value_span)
+          F32Type()
+            unify_mismatch(a, b, state, value_span)
+          SimdType(kind)
+            unify_mismatch(a, b, state, value_span)
+          BoolType()
+            unify_mismatch(a, b, state, value_span)
+          StringType()
+            unify_mismatch(a, b, state, value_span)
+          FunctionType(params, result)
+            unify_mismatch(a, b, state, value_span)
+          NominalType(name)
+            unify_mismatch(a, b, state, value_span)
+          AppliedNominalType(name, args)
+            unify_mismatch(a, b, state, value_span)
+      ArrayType(a_element)
+        match b
+          ArrayType(b_element)
+            unify_equal_types(a_element, b_element, state, value_span)
+          VariableType(id)
+            abort("internal: variable changed during array unification")
+          NumberType()
+            unify_mismatch(a, b, state, value_span)
+          FixedIntType(kind)
+            unify_mismatch(a, b, state, value_span)
+          FloatType()
+            unify_mismatch(a, b, state, value_span)
+          F32Type()
+            unify_mismatch(a, b, state, value_span)
+          SimdType(kind)
+            unify_mismatch(a, b, state, value_span)
+          BoolType()
+            unify_mismatch(a, b, state, value_span)
+          StringType()
+            unify_mismatch(a, b, state, value_span)
+          ListType(element)
+            unify_mismatch(a, b, state, value_span)
+          FunctionType(params, result)
+            unify_mismatch(a, b, state, value_span)
+          NominalType(name)
+            unify_mismatch(a, b, state, value_span)
+          AppliedNominalType(name, args)
+            unify_mismatch(a, b, state, value_span)
+          FixedArrayType(element, length)
+            unify_mismatch(a, b, state, value_span)
+      FixedArrayType(a_element, a_length)
+        match b
+          FixedArrayType(b_element, b_length)
+            if a_length == b_length
+              unify_equal_types(a_element, b_element, state, value_span)
+            else
+              unify_mismatch(a, b, state, value_span)
+          VariableType(id)
+            abort("internal: variable changed during fixed-array unification")
+          NumberType()
+            unify_mismatch(a, b, state, value_span)
+          FixedIntType(kind)
+            unify_mismatch(a, b, state, value_span)
+          FloatType()
+            unify_mismatch(a, b, state, value_span)
+          F32Type()
+            unify_mismatch(a, b, state, value_span)
+          SimdType(kind)
+            unify_mismatch(a, b, state, value_span)
+          BoolType()
+            unify_mismatch(a, b, state, value_span)
+          StringType()
+            unify_mismatch(a, b, state, value_span)
+          ListType(element)
+            unify_mismatch(a, b, state, value_span)
+          ArrayType(element)
+            unify_mismatch(a, b, state, value_span)
+          FunctionType(params, result)
+            unify_mismatch(a, b, state, value_span)
+          NominalType(name)
+            unify_mismatch(a, b, state, value_span)
+          AppliedNominalType(name, args)
+            unify_mismatch(a, b, state, value_span)
+      FunctionType(a_params, a_result)
+        match b
+          FunctionType(b_params, b_result)
+            match unify_type_lists(a_params, b_params, state, value_span)
+              TypeStateOk(params_state)
+                unify_equal_types(a_result, b_result, params_state, value_span)
+              TypeStateError(error)
+                TypeStateError(error)
+          VariableType(id)
+            abort("internal: variable changed during function unification")
+          NumberType()
+            unify_mismatch(a, b, state, value_span)
+          FixedIntType(kind)
+            unify_mismatch(a, b, state, value_span)
+          FloatType()
+            unify_mismatch(a, b, state, value_span)
+          F32Type()
+            unify_mismatch(a, b, state, value_span)
+          SimdType(kind)
+            unify_mismatch(a, b, state, value_span)
+          BoolType()
+            unify_mismatch(a, b, state, value_span)
+          StringType()
+            unify_mismatch(a, b, state, value_span)
+          ListType(element)
+            unify_mismatch(a, b, state, value_span)
+          ArrayType(element)
+            unify_mismatch(a, b, state, value_span)
+          FixedArrayType(element, length)
+            unify_mismatch(a, b, state, value_span)
+          NominalType(name)
+            unify_mismatch(a, b, state, value_span)
+          AppliedNominalType(name, args)
+            unify_mismatch(a, b, state, value_span)
+      NominalType(a_name)
+        match b
+          NominalType(b_name)
+            if a_name == b_name
+              TypeStateOk(state)
+            else
+              unify_mismatch(a, b, state, value_span)
+          AppliedNominalType(b_name, b_args)
+            unify_mismatch(a, b, state, value_span)
+          VariableType(id)
+            abort("internal: variable changed during nominal unification")
+          NumberType()
+            unify_mismatch(a, b, state, value_span)
+          FixedIntType(kind)
+            unify_mismatch(a, b, state, value_span)
+          FloatType()
+            unify_mismatch(a, b, state, value_span)
+          F32Type()
+            unify_mismatch(a, b, state, value_span)
+          SimdType(kind)
+            unify_mismatch(a, b, state, value_span)
+          BoolType()
+            unify_mismatch(a, b, state, value_span)
+          StringType()
+            unify_mismatch(a, b, state, value_span)
+          ListType(element)
+            unify_mismatch(a, b, state, value_span)
+          ArrayType(element)
+            unify_mismatch(a, b, state, value_span)
+          FixedArrayType(element, length)
+            unify_mismatch(a, b, state, value_span)
+          FunctionType(params, result)
+            unify_mismatch(a, b, state, value_span)
+
+      AppliedNominalType(a_name, args)
+        unify_applied_nominals(a_name, args, b, state, value_span)
+
+unify_applied_nominals(name, args, other, state, value_span)
+  match other
+    AppliedNominalType(other_name, other_args)
+      if name != other_name or len(args) != len(other_args)
+        unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+      else
+        unify_type_lists(args, other_args, state, value_span)
+    VariableType(id)
+      unify_variable(id, AppliedNominalType(name, args), state, value_span)
+    NumberType()
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    FixedIntType(kind)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    FloatType()
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    F32Type()
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    SimdType(kind)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    BoolType()
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    StringType()
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    ListType(element)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    ArrayType(element)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    FixedArrayType(element, length)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    FunctionType(params, result)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+    NominalType(other_name)
+      unify_mismatch(AppliedNominalType(name, args), other, state, value_span)
+
+unify_nonvariable(a, b, state, value_span)
+  match b
+    NominalType(name)
+      unify_same_nonvariable(a, b, state, value_span)
+    AppliedNominalType(name, args)
+      unify_same_nonvariable(a, b, state, value_span)
+    VariableType(id)
+      unify_variable(id, a, state, value_span)
+    NumberType()
+      unify_same_nonvariable(a, b, state, value_span)
+    FixedIntType(kind)
+      unify_same_nonvariable(a, b, state, value_span)
+    FloatType()
+      unify_same_nonvariable(a, b, state, value_span)
+    F32Type()
+      unify_same_nonvariable(a, b, state, value_span)
+    SimdType(kind)
+      unify_same_nonvariable(a, b, state, value_span)
+    BoolType()
+      unify_same_nonvariable(a, b, state, value_span)
+    StringType()
+      unify_same_nonvariable(a, b, state, value_span)
+    ListType(element)
+      unify_same_nonvariable(a, b, state, value_span)
+    ArrayType(element)
+      unify_same_nonvariable(a, b, state, value_span)
+    FixedArrayType(element, length)
+      unify_same_nonvariable(a, b, state, value_span)
+    FunctionType(params, result)
+      unify_same_nonvariable(a, b, state, value_span)
+
+first_bracket_index(name, index)
+  if index >= len(name)
+    -1
+  else
+    if byte_at(name, index) == 91
+      index
+    else
+      first_bracket_index(name, index + 1)
+
+nominal_base_name(name)
+  bracket = first_bracket_index(name, 0)
+  if bracket < 0
+    name
+  else
+    name[:bracket]
+
+unit_type() = NominalType("Unit")
+never_type() = NominalType("Never")
+static_bytes_type() = NominalType("StaticBytes")
+thread_pool_type() = NominalType("ThreadPool")
+atomic_i64_type() = NominalType("AtomicI64")
+atomic_u64_type() = NominalType("AtomicU64")
+
+is_builtin_handle_nominal(name: String) -> Bool
+  name == "ThreadPool" or name == "AtomicI64" or name == "AtomicU64"
+
+is_static_bytes_nominal(value)
+  match value
+    NominalType(name)
+      name == "StaticBytes"
+    _
+      false
+
+is_never_type(value)
+  never_nominal(prune_type(value, empty_type_state()))
+
+never_nominal(value)
+  match value
+    NominalType(name)
+      name == "Never"
+    AppliedNominalType(name, args)
+      false
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(kind)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    FunctionType(params, result)
+      false
+
+// Only an entire diverging arm may disappear from a branch join.
+unify_types(left, right, state, value_span)
+  a = prune_type(left, state)
+  b = prune_type(right, state)
+  if never_nominal(a) or never_nominal(b)
+    TypeStateOk(state)
+  else
+    unify_equal_types(a, b, state, value_span)
+
+// Compare only bounded shallow shapes before pruning. Equality of the same
+// raw variable is valid even when its binding is still unresolved; no binding
+// can be inferred by assigning a type to itself. Compound arguments continue
+// through normal unification rather than walking a potentially shared tree.
+raw_atomic_arguments(values, remaining)
+  if len(values) == 0
+    true
+  else
+    if remaining <= 0
+      false
+    else
+      form = type_form(head(values))
+      if form <= 4 or form == 8 or form == 9 or form == 12 or form == 13
+        raw_atomic_arguments(tail(values), remaining - 1)
+      else
+        false
+
+same_shallow_type(left, right)
+  form = type_form(left)
+  if form <= 4 or form == 8 or form == 9 or form == 12 or form == 13
+    left == right
+  else
+    if form == 11 and raw_atomic_arguments(nominal_type_arguments(left), SHALLOW_TYPE_ARGUMENT_LIMIT)
+      left == right
+    else
+      false
+
+// Nested Never is an ordinary empty type, not permission to erase a mismatch.
+unify_equal_types(left, right, state, value_span)
+  if same_shallow_type(left, right)
+    TypeStateOk(state)
+  else
+    unify_distinct_types(left, right, state, value_span)
+
+unify_distinct_types(left, right, state, value_span)
+  a = prune_type(left, state)
+  b = prune_type(right, state)
+  match a
+    NominalType(a_name)
+      unify_nonvariable(a, b, state, value_span)
+    AppliedNominalType(a_name, args)
+      unify_nonvariable(a, b, state, value_span)
+    VariableType(id)
+      unify_variable(id, b, state, value_span)
+    NumberType()
+      unify_nonvariable(a, b, state, value_span)
+    FixedIntType(kind)
+      unify_nonvariable(a, b, state, value_span)
+    FloatType()
+      unify_nonvariable(a, b, state, value_span)
+    F32Type()
+      unify_nonvariable(a, b, state, value_span)
+    SimdType(kind)
+      unify_nonvariable(a, b, state, value_span)
+    BoolType()
+      unify_nonvariable(a, b, state, value_span)
+    StringType()
+      unify_nonvariable(a, b, state, value_span)
+    ListType(element)
+      unify_nonvariable(a, b, state, value_span)
+    ArrayType(element)
+      unify_nonvariable(a, b, state, value_span)
+    FixedArrayType(element, length)
+      unify_nonvariable(a, b, state, value_span)
+    FunctionType(params, result)
+      unify_nonvariable(a, b, state, value_span)
+
+assign_type_lists(expected, actual, state, value_span)
+  if len(expected) != len(actual)
+    type_error(value_span, "function arity mismatch")
+  else
+    if len(expected) == 0
+      TypeStateOk(state)
+    else
+      match assign_types(head(expected), head(actual), state, value_span)
+        TypeStateOk(next_state)
+          assign_type_lists(tail(expected), tail(actual), next_state, value_span)
+        TypeStateError(error)
+          TypeStateError(error)
+
+// The result precedes parameters so callable inputs can be checked in reverse.
+assign_type_parts(value)
+  match value
+    FunctionType(params, result)
+      [result] + params
+    ListType(element)
+      [element]
+    VariableType(id)
+      []
+    NumberType()
+      []
+    FixedIntType(kind)
+      []
+    FloatType()
+      []
+    F32Type()
+      []
+    SimdType(kind)
+      []
+    BoolType()
+      []
+    StringType()
+      []
+    ArrayType(element)
+      []
+    FixedArrayType(element, length)
+      []
+    NominalType(name)
+      []
+
+    AppliedNominalType(name, args)
+      []
+
+// Values flow from actual to expected. A callback must accept every input
+// promised by its expected signature, so its parameters flow the other way.
+assign_types(expected, actual, state, value_span)
+  if same_shallow_type(expected, actual)
+    TypeStateOk(state)
+  else
+    assign_distinct_types(expected, actual, state, value_span)
+
+assign_distinct_types(expected, actual, state, value_span)
+  target = prune_type(expected, state)
+  source = prune_type(actual, state)
+  if never_nominal(source)
+    TypeStateOk(state)
+  else
+    form = type_form(target)
+    if form == type_form(source) and (form == 5 or form == 7)
+      target_parts = assign_type_parts(target)
+      source_parts = assign_type_parts(source)
+      if form == 5
+        assign_types(head(target_parts), head(source_parts), state, value_span)
+      else
+        match assign_type_lists(tail(source_parts), tail(target_parts), state, value_span)
+          TypeStateOk(next_state)
+            assign_types(head(target_parts), head(source_parts), next_state, value_span)
+          TypeStateError(error)
+            TypeStateError(error)
+    else
+      unify_equal_types(target, source, state, value_span)
+
+add_type_constraint(kind, value, result, value_span, state)
+  with_constraint(state, TypeConstraint(kind, value, result, value_span))
+
+constraint_accepts_int(kind)
+  kind == CONSTRAINT_ADD or kind == CONSTRAINT_NUMERIC or kind == CONSTRAINT_ARITHMETIC or kind == CONSTRAINT_ORDER or kind == CONSTRAINT_BITS or kind == CONSTRAINT_SHIFT_LHS
+
+constraint_accepts_fixed_int(kind)
+  kind == CONSTRAINT_ADD or kind == CONSTRAINT_FIXED or kind == CONSTRAINT_ARITHMETIC or kind == CONSTRAINT_ORDER or kind == CONSTRAINT_BITS or kind == CONSTRAINT_SHIFT_LHS
+
+constraint_accepts_float(kind)
+  kind == CONSTRAINT_ADD or kind == CONSTRAINT_NUMERIC or kind == CONSTRAINT_ARITHMETIC or kind == CONSTRAINT_ORDER
+
+resolve_one_constraint(constraint, state)
+  match constraint
+    TypeConstraint(kind, value, result, value_span)
+      if kind == CONSTRAINT_TYPED_STORAGE
+        resolve_typed_storage_constraint(prune_type(value, state), state, value_span)
+      else
+        resolve_ordinary_constraint(constraint, state)
+
+// A scalar/managed value is one word. Inline arrays are deliberately rejected,
+// including small ones, rather than reinterpreted as an untraced word.
+resolve_typed_storage_constraint(value, state, value_span)
+  match value
+    VariableType(id)
+      // Abstract generic bodies are checked before concrete instantiations.
+      TypeStateOk(state)
+    FixedArrayType(element, length)
+      type_error(value_span, "typed buffers require one-word elements; inline FixedArray is unsupported")
+    NumberType()
+      TypeStateOk(state)
+    FixedIntType(width)
+      TypeStateOk(state)
+    FloatType()
+      TypeStateOk(state)
+    F32Type()
+      TypeStateOk(state)
+    SimdType(kind)
+      TypeStateOk(state)
+    BoolType()
+      TypeStateOk(state)
+    StringType()
+      TypeStateOk(state)
+    ListType(element)
+      TypeStateOk(state)
+    ArrayType(element)
+      TypeStateOk(state)
+    FunctionType(params, return_type)
+      TypeStateOk(state)
+    NominalType(name)
+      TypeStateOk(state)
+    AppliedNominalType(name, args)
+      TypeStateOk(state)
+
+resolve_ordinary_constraint(constraint, state)
+  match constraint
+    TypeConstraint(kind, value, result, value_span)
+      resolved = prune_type(value, state)
+      match resolved
+        VariableType(id)
+          if kind == CONSTRAINT_ADD
+            type_error(value_span, "cannot infer type for +")
+          else
+            if kind == CONSTRAINT_ARITHMETIC
+              type_error(value_span, "cannot infer arithmetic type")
+            else
+              if kind == CONSTRAINT_ORDER
+                type_error(value_span, "cannot infer ordered type")
+              else
+                if kind == CONSTRAINT_BITS
+                  type_error(value_span, "cannot infer bitwise type")
+                else
+                  if kind == CONSTRAINT_SHIFT_LHS
+                    type_error(value_span, "cannot infer shift left-operand type")
+                  else
+                    if kind == CONSTRAINT_INDEX
+                      type_error(value_span, "cannot infer type for indexing")
+                    else
+                      if kind == CONSTRAINT_NUMERIC
+                        type_error(value_span, "cannot infer numeric type")
+                      else
+                        if kind == CONSTRAINT_CONDITION
+                          type_error(value_span, "cannot infer condition type")
+                        else
+                          if kind == CONSTRAINT_SLICE
+                            type_error(value_span, "cannot infer type for slicing")
+                          else
+                            if kind == CONSTRAINT_FIXED
+                              type_error(value_span, "cannot infer exact-width integer type")
+                            else
+                              if kind == CONSTRAINT_ARRAY_ELEMENT
+                                type_error(value_span, "cannot infer Array element type; specify a scalar type")
+                              elif kind == CONSTRAINT_TO_F32
+                                type_error(value_span, "cannot infer F32() operand type")
+                              else
+                                type_error(value_span, "cannot infer type for sequence operation")
+        NumberType()
+          if kind == CONSTRAINT_ARRAY_ELEMENT or kind == CONSTRAINT_TO_F32
+            TypeStateOk(state)
+          else
+            if constraint_accepts_int(kind)
+              TypeStateOk(state)
+            else
+              if kind == CONSTRAINT_CONDITION
+                type_error(value_span, "condition needs Bool, got Int")
+              else
+                if kind == CONSTRAINT_FIXED
+                  type_error(value_span, "Int() needs an exact-width integer")
+                else
+                  type_error(value_span, "sequence operation needs String, List, or Array, got Int")
+        FixedIntType(fixed_kind)
+          if constraint_accepts_fixed_int(kind) or kind == CONSTRAINT_ARRAY_ELEMENT or kind == CONSTRAINT_TO_F32
+            TypeStateOk(state)
+          else
+            type_error(value_span, "operation does not accept " + exact_width_name(fixed_kind))
+        FloatType()
+          if kind == CONSTRAINT_ARRAY_ELEMENT or kind == CONSTRAINT_TO_F32
+            TypeStateOk(state)
+          else
+            if constraint_accepts_float(kind)
+              TypeStateOk(state)
+            else
+              type_error(value_span, "operation does not accept Float")
+        F32Type()
+          if kind == CONSTRAINT_ARRAY_ELEMENT or kind == CONSTRAINT_TO_F32 or kind == CONSTRAINT_FIXED
+            TypeStateOk(state)
+          else
+            if constraint_accepts_float(kind)
+              TypeStateOk(state)
+            else
+              type_error(value_span, "operation does not accept F32")
+        SimdType(simd_kind)
+          if kind == CONSTRAINT_ADD or kind == CONSTRAINT_NUMERIC or kind == CONSTRAINT_ARITHMETIC or kind == CONSTRAINT_ARRAY_ELEMENT
+            TypeStateOk(state)
+          else
+            type_error(value_span, "operation does not accept " + simd_name(simd_kind))
+        BoolType()
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            TypeStateOk(state)
+          else
+            if kind == CONSTRAINT_CONDITION
+              TypeStateOk(state)
+            else
+              type_error(value_span, "operation does not accept Bool")
+        StringType()
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got String")
+          else
+            if kind == CONSTRAINT_INDEX
+              unify_types(result, StringType(), state, value_span)
+            else
+              if kind == CONSTRAINT_ADD
+                TypeStateOk(state)
+              else
+                if kind == CONSTRAINT_SEQUENCE
+                  TypeStateOk(state)
+                else
+                  if kind == CONSTRAINT_SLICE
+                    TypeStateOk(state)
+                  else
+                    if kind == CONSTRAINT_ORDER
+                      TypeStateOk(state)
+                    else
+                      type_error(value_span, "operation does not accept String")
+        ListType(element)
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got " + type_text(resolved, state))
+          else
+            if kind == CONSTRAINT_INDEX
+              unify_types(result, element, state, value_span)
+            else
+              if kind == CONSTRAINT_ADD
+                TypeStateOk(state)
+              else
+                if kind == CONSTRAINT_SEQUENCE
+                  TypeStateOk(state)
+                else
+                  if kind == CONSTRAINT_SLICE
+                    TypeStateOk(state)
+                  else
+                    type_error(value_span, "operation does not accept " + type_text(resolved, state))
+        ArrayType(element)
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got " + type_text(resolved, state))
+          else
+            if kind == CONSTRAINT_INDEX
+              unify_types(result, element, state, value_span)
+            else
+              if kind == CONSTRAINT_SEQUENCE
+                TypeStateOk(state)
+              else
+                if kind == CONSTRAINT_SLICE
+                  type_error(value_span, "Array slicing is not implemented; use indexed access")
+                else
+                  type_error(value_span, "operation does not accept " + type_text(resolved, state))
+        FixedArrayType(element, length)
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got " + type_text(resolved, state))
+          else
+            if kind == CONSTRAINT_INDEX
+              unify_types(result, element, state, value_span)
+            else
+              if kind == CONSTRAINT_SEQUENCE
+                TypeStateOk(state)
+              else
+                if kind == CONSTRAINT_SLICE
+                  type_error(value_span, "FixedArray slicing is not implemented; use indexed access")
+                else
+                  type_error(value_span, "operation does not accept " + type_text(resolved, state))
+        FunctionType(params, function_result)
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got " + type_text(resolved, state))
+          else
+            type_error(value_span, "operation does not accept " + type_text(resolved, state))
+        NominalType(name)
+          if name == "StaticBytes"
+            if kind == CONSTRAINT_INDEX
+              unify_types(result, FixedIntType(EXACT_U8), state, value_span)
+            elif kind == CONSTRAINT_SEQUENCE
+              TypeStateOk(state)
+            elif kind == CONSTRAINT_SLICE
+              type_error(value_span, "StaticBytes slicing is not implemented; use indexed access")
+            elif kind == CONSTRAINT_ARRAY_ELEMENT
+              type_error(value_span, "Array supports scalar elements only, got StaticBytes")
+            else
+              type_error(value_span, "operation does not accept StaticBytes")
+          elif kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got " + name)
+          else
+            type_error(value_span, "operation does not accept " + name)
+
+        AppliedNominalType(name, args)
+          if kind == CONSTRAINT_ARRAY_ELEMENT
+            type_error(value_span, "Array supports scalar elements only, got " + type_text(resolved, state))
+          else
+            type_error(value_span, "operation does not accept " + type_text(resolved, state))
+
+resolve_constraint_list(constraints, state)
+  if len(constraints) == 0
+    TypeStateOk(state)
+  else
+    match resolve_one_constraint(head(constraints), state)
+      TypeStateOk(next_state)
+        resolve_constraint_list(tail(constraints), next_state)
+      TypeStateError(error)
+        TypeStateError(error)
+
+constraint_waits(constraint, state)
+  match constraint
+    TypeConstraint(kind, value, result, value_span)
+      match prune_type(value, state)
+        VariableType(id)
+          kind != CONSTRAINT_TYPED_STORAGE
+        NumberType()
+          false
+        FixedIntType(width_kind)
+          false
+        FloatType()
+          false
+        F32Type()
+          false
+        SimdType(simd_kind)
+          false
+        BoolType()
+          false
+        StringType()
+          false
+        ListType(element)
+          false
+        ArrayType(element)
+          false
+        FixedArrayType(element, length)
+          false
+        FunctionType(params, return_type)
+          false
+        NominalType(name)
+          false
+
+        AppliedNominalType(name, args)
+          false
+
+resolve_constraint_pass(pending, deferred, state, progressed)
+  if len(pending) == 0
+    if len(deferred) == 0
+      TypeStateOk(state)
+    else
+      if progressed
+        resolve_constraint_pass(deferred, [], state, false)
+      else
+        // No substitution can advance the remaining constraints. Preserve
+        // their existing specific error rather than accepting an unknown type.
+        resolve_one_constraint(head(deferred), state)
+  else
+    constraint = head(pending)
+    if constraint_waits(constraint, state)
+      resolve_constraint_pass(tail(pending), [constraint] + deferred, state, progressed)
+    else
+      match resolve_one_constraint(constraint, state)
+        TypeStateOk(next_state)
+          resolve_constraint_pass(tail(pending), deferred, next_state, true)
+        TypeStateError(error)
+          TypeStateError(error)
+
+resolve_constraints(state)
+  resolve_constraint_pass(state_constraints(state), [], state, false)
+
+// The declaration identity remains separate from its invariant type arguments.
+nominal_type_name(value)
+  match value
+    NominalType(name)
+      name
+    AppliedNominalType(name, args)
+      name
+    VariableType(id)
+      ""
+    NumberType()
+      ""
+    FixedIntType(kind)
+      ""
+    FloatType()
+      ""
+    F32Type()
+      ""
+    SimdType(kind)
+      ""
+    BoolType()
+      ""
+    StringType()
+      ""
+    ListType(element)
+      ""
+    ArrayType(element)
+      ""
+    FixedArrayType(element, length)
+      ""
+    FunctionType(params, result)
+      ""
+
+nominal_type_arguments(value)
+  match value
+    AppliedNominalType(name, args)
+      args
+    NominalType(name)
+      []
+    VariableType(id)
+      []
+    NumberType()
+      []
+    FixedIntType(kind)
+      []
+    FloatType()
+      []
+    F32Type()
+      []
+    SimdType(kind)
+      []
+    BoolType()
+      []
+    StringType()
+      []
+    ListType(element)
+      []
+    ArrayType(element)
+      []
+    FixedArrayType(element, length)
+      []
+    FunctionType(params, result)
+      []
+
+// Compare raw declaration variables before pruning: their bindings must never
+// capture an unrelated application when substituting a reusable type scheme.
+nominal_parameter_index(id, templates, index)
+  if len(templates) == 0
+    -1
+  else
+    match head(templates)
+      VariableType(template_id)
+        if id == template_id
+          index
+        else
+          nominal_parameter_index(id, tail(templates), index + 1)
+      NumberType()
+        nominal_parameter_index(id, tail(templates), index + 1)
+      FixedIntType(kind)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      FloatType()
+        nominal_parameter_index(id, tail(templates), index + 1)
+      F32Type()
+        nominal_parameter_index(id, tail(templates), index + 1)
+      SimdType(kind)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      BoolType()
+        nominal_parameter_index(id, tail(templates), index + 1)
+      StringType()
+        nominal_parameter_index(id, tail(templates), index + 1)
+      ListType(element)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      ArrayType(element)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      FixedArrayType(element, length)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      FunctionType(params, result)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      NominalType(name)
+        nominal_parameter_index(id, tail(templates), index + 1)
+      AppliedNominalType(name, args)
+        nominal_parameter_index(id, tail(templates), index + 1)
+
+substitute_nominal_types(values, templates, actual_args, state, reversed)
+  if len(values) == 0
+    reverse_types(reversed, [])
+  else
+    next = substitute_nominal_type(head(values), templates, actual_args, state)
+    substitute_nominal_types(tail(values), templates, actual_args, state, [next] + reversed)
+
+substitute_nominal_type(value: TypeNode, templates: List[TypeNode], actual_args: List[TypeNode], state: TypeState) -> TypeNode
+  match value
+    VariableType(id)
+      index = nominal_parameter_index(id, templates, 0)
+      if index < 0
+        resolved = prune_type(value, state)
+        if type_variable_id(resolved) == id
+          resolved
+        else
+          substitute_nominal_type(resolved, templates, actual_args, state)
+      else
+        prune_type(actual_args[index], state)
+    NumberType()
+      value
+    FixedIntType(kind)
+      value
+    FloatType()
+      value
+    F32Type()
+      value
+    SimdType(kind)
+      value
+    BoolType()
+      value
+    StringType()
+      value
+    ListType(element)
+      ListType(substitute_nominal_type(element, templates, actual_args, state))
+    ArrayType(element)
+      ArrayType(substitute_nominal_type(element, templates, actual_args, state))
+    FixedArrayType(element, length)
+      FixedArrayType(substitute_nominal_type(element, templates, actual_args, state), length)
+    FunctionType(params, result)
+      FunctionType(substitute_nominal_types(params, templates, actual_args, state, []), substitute_nominal_type(result, templates, actual_args, state))
+    NominalType(name)
+      value
+    AppliedNominalType(name, args)
+      AppliedNominalType(name, substitute_nominal_types(args, templates, actual_args, state, []))
+
+type_variable_id(value)
+  match value
+    VariableType(id)
+      id
+    NumberType()
+      -1
+    FixedIntType(kind)
+      -1
+    FloatType()
+      -1
+    F32Type()
+      -1
+    SimdType(kind)
+      -1
+    BoolType()
+      -1
+    StringType()
+      -1
+    ListType(element)
+      -1
+    ArrayType(element)
+      -1
+    FixedArrayType(element, length)
+      -1
+    FunctionType(params, result)
+      -1
+    NominalType(name)
+      -1
+    AppliedNominalType(name, args)
+      -1
+
+// Count before pruning or substitution can expand a shared inference graph.
+// Bound variables are followed one binding at a time, so neither a large tree
+// nor an invalid binding cycle can consume more than the requested budget.
+type_structure_pending(values: List[TypeNode], state: TypeState, remaining: Int) -> Bool
+  if len(values) == 0
+    true
+  else
+    if remaining <= 0
+      false
+    else
+      rest = tail(values)
+      next = remaining - 1
+      match head(values)
+        VariableType(id)
+          found = find_substitution(id, state_substitutions(state))
+          if type_variable_id(found) == id
+            type_structure_pending(rest, state, next)
+          else
+            type_structure_pending([found] + rest, state, next)
+        NumberType()
+          type_structure_pending(rest, state, next)
+        FixedIntType(kind)
+          type_structure_pending(rest, state, next)
+        FloatType()
+          type_structure_pending(rest, state, next)
+        F32Type()
+          type_structure_pending(rest, state, next)
+        SimdType(kind)
+          type_structure_pending(rest, state, next)
+        BoolType()
+          type_structure_pending(rest, state, next)
+        StringType()
+          type_structure_pending(rest, state, next)
+        ListType(element)
+          type_structure_pending([element] + rest, state, next)
+        ArrayType(element)
+          type_structure_pending([element] + rest, state, next)
+        FixedArrayType(element, length)
+          type_structure_pending([element] + rest, state, next)
+        FunctionType(params, result)
+          type_structure_pending(params + [result] + rest, state, next)
+        NominalType(name)
+          type_structure_pending(rest, state, next)
+        AppliedNominalType(name, args)
+          type_structure_pending(args + rest, state, next)
+
+type_structure_within_limit(value: TypeNode, state: TypeState, limit: Int) -> Bool
+  type_structure_pending([value], state, limit)
+
+type_structure_is_bounded(value: TypeNode, state: TypeState) -> Bool
+  // These leaves consume one node and have no substitutions or children.
+  // Avoid constructing a worklist for the common scalar expression types.
+  form = type_form(value)
+  if form == 1 or form == 2 or form == 3 or form == 4 or form == 8 or form == 9 or form == 12 or form == 13
+    true
+  else
+    type_structure_within_limit(value, state, TYPE_STRUCTURE_LIMIT)
+
+// Resolve the head without rebuilding children. Recursive consumers such as
+// identity keys already visit each child and must not prune it a second time.
+prune_type_head(value: TypeNode, state: TypeState) -> TypeNode
+  match value
+    VariableType(id)
+      found = find_substitution(id, state_substitutions(state))
+      if type_variable_id(found) == id
+        value
+      else
+        prune_type_head(found, state)
+    NumberType()
+      value
+    FixedIntType(kind)
+      value
+    FloatType()
+      value
+    F32Type()
+      value
+    SimdType(kind)
+      value
+    BoolType()
+      value
+    StringType()
+      value
+    ListType(element)
+      value
+    ArrayType(element)
+      value
+    FixedArrayType(element, length)
+      value
+    FunctionType(params, result)
+      value
+    NominalType(name)
+      value
+    AppliedNominalType(name, args)
+      value
+
+// Collision-safe structural identities for finite applied-type graph walks.
+type_identity_keys(values, state, output)
+  if len(values) == 0
+    output
+  else
+    type_identity_keys(tail(values), state, output + type_identity_key(head(values), state))
+
+type_identity_key(value, state)
+  match prune_type_head(value, state)
+    VariableType(id)
+      "v" + number_text(id) + ";"
+    NumberType()
+      "i;"
+    FixedIntType(kind)
+      "x" + number_text(kind) + ";"
+    FloatType()
+      "f;"
+    F32Type()
+      "r;"
+    SimdType(kind)
+      "m" + number_text(kind) + ";"
+    BoolType()
+      "b;"
+    StringType()
+      "s;"
+    ListType(element)
+      "l" + type_identity_key(element, state)
+    ArrayType(element)
+      "a" + type_identity_key(element, state)
+    FixedArrayType(element, length)
+      "z" + number_text(length) + ":" + type_identity_key(element, state)
+    FunctionType(params, result)
+      "c" + number_text(len(params)) + ":" + type_identity_keys(params, state, "") + type_identity_key(result, state)
+    NominalType(name)
+      "n" + number_text(len(name)) + ":" + name
+    AppliedNominalType(name, args)
+      "g" + number_text(len(name)) + ":" + name + number_text(len(args)) + ":" + type_identity_keys(args, state, "")

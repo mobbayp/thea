@@ -1,0 +1,447 @@
+// CPU SAT solver: two watched literals, first-UIP learning and backjumping.
+// Public lists stay immutable. Sparse indexed trees make point updates O(log n).
+export SatResult, solve
+
+class SatResult
+  satisfiable: Bool
+  assignment: List[Int]
+  decisions: Int
+  propagations: Int
+  conflicts: Int
+  learned: Int
+  backjumps: Int
+
+type IntTree
+  NoInts()
+  IntNode(value: Int, left: IntTree, right: IntTree)
+
+type WatchTree
+  NoWatches()
+  WatchNode(values: List[Int], left: WatchTree, right: WatchTree)
+
+get_int(tree: IntTree, index: Int) -> Int
+  match tree
+    NoInts()
+      0
+    IntNode(value, left, right)
+      if index == 0
+        value
+      elif index % 2 == 1
+        get_int(left, index / 2)
+      else
+        get_int(right, (index - 2) / 2)
+
+set_int(tree: IntTree, index: Int, value: Int) -> IntTree
+  match tree
+    NoInts()
+      if value == 0
+        tree
+      elif index == 0
+        IntNode(value, tree, tree)
+      elif index % 2 == 1
+        IntNode(0, set_int(tree, index / 2, value), tree)
+      else
+        IntNode(0, tree, set_int(tree, (index - 2) / 2, value))
+    IntNode(previous, left, right)
+      if index == 0
+        if previous == value then tree else IntNode(value, left, right)
+      elif index % 2 == 1
+        IntNode(previous, set_int(left, index / 2, value), right)
+      else
+        IntNode(previous, left, set_int(right, (index - 2) / 2, value))
+
+get_watches(tree: WatchTree, index: Int) -> List[Int]
+  match tree
+    NoWatches()
+      []
+    WatchNode(values, left, right)
+      if index == 0
+        values
+      elif index % 2 == 1
+        get_watches(left, index / 2)
+      else
+        get_watches(right, (index - 2) / 2)
+
+set_watches(tree: WatchTree, index: Int, values: List[Int]) -> WatchTree
+  match tree
+    NoWatches()
+      if index == 0
+        WatchNode(values, tree, tree)
+      elif index % 2 == 1
+        WatchNode([], set_watches(tree, index / 2, values), tree)
+      else
+        WatchNode([], tree, set_watches(tree, (index - 2) / 2, values))
+    WatchNode(previous, left, right)
+      if index == 0
+        WatchNode(values, left, right)
+      elif index % 2 == 1
+        WatchNode(previous, set_watches(left, index / 2, values), right)
+      else
+        WatchNode(previous, left, set_watches(right, (index - 2) / 2, values))
+
+variable(literal: Int) -> Int = (if literal < 0 then -literal else literal) - 1
+watch_key(literal: Int) -> Int = variable(literal) * 2 + (if literal < 0 then 1 else 0)
+sign(literal: Int) -> Int = if literal < 0 then -1 else 1
+
+contains(values: List[Int], value: Int) -> Bool
+  mut found = false
+  for item in values
+    if item == value
+      found = true
+  found
+
+empty_literals() -> List[Int] = []
+empty_clauses() -> List[List[Int]] = []
+
+class Normalized
+  clauses: List[List[Int]]
+  activity: IntTree
+
+normalize(variables: Int, input: List[List[Int]]) -> Normalized
+  if variables < 0
+    abort("SAT variable count cannot be negative")
+  mut clauses = empty_clauses()
+  mut activity = NoInts()
+  for source in input
+    mut clause = empty_literals()
+    mut tautology = false
+    for literal in source
+      if literal == 0 or literal < -variables or literal > variables
+        abort("SAT literal is outside 1..variables")
+      if contains(clause, -literal)
+        tautology = true
+      if not contains(clause, literal)
+        clause = [literal] + clause
+    if not tautology
+      compact = list_compact(list_reverse(clause))
+      clauses = [compact] + clauses
+      for literal in compact
+        key = variable(literal)
+        activity = set_int(activity, key, get_int(activity, key) + 1)
+  Normalized(list_compact(list_reverse(clauses)), activity)
+
+// Original clauses stay in one immutable flat list. Learned clauses append to
+// compact 32-clause chunks: copying the whole database at every conflict would
+// retain O(conflicts squared) clause references under region allocation.
+class ClauseStore
+  original: List[List[Int]]
+  chunks: List[List[List[Int]]]
+  pending: List[List[Int]]
+  count: Int
+
+empty_chunks() -> List[List[List[Int]]] = []
+
+clause_at(store: ClauseStore, id: Int) -> List[Int]
+  if id < len(store.original)
+    store.original[id]
+  else
+    offset = id - len(store.original)
+    chunk = offset / 32
+    if chunk < len(store.chunks)
+      store.chunks[chunk][offset % 32]
+    else
+      store.pending[offset % 32]
+
+append_clause(store: ClauseStore, clause: List[Int]) -> ClauseStore
+  if len(store.pending) == 32
+    ClauseStore(store.original, list_compact(store.chunks + [store.pending]), [clause], store.count + 1)
+  else
+    ClauseStore(store.original, store.chunks, list_compact(store.pending + [clause]), store.count + 1)
+
+class Solver
+  variables: Int
+  clauses: ClauseStore
+  values: IntTree
+  levels: IntTree
+  reasons: IntTree
+  phases: IntTree
+  activity: IntTree
+  watches: WatchTree
+  positions: IntTree
+  trail: List[Int]
+  pending: List[Int]
+  pending_back: List[Int]
+  level: Int
+  conflict: Int
+  decisions: Int
+  propagations: Int
+  conflicts: Int
+  learned: Int
+  backjumps: Int
+
+literal_value(values: IntTree, literal: Int) -> Int
+  get_int(values, variable(literal)) * sign(literal)
+
+watch(solver: Solver, literal: Int, clause: Int) -> Solver
+  key = watch_key(literal)
+  solver.with(watches = set_watches(solver.watches, key, [clause] + get_watches(solver.watches, key)))
+
+enqueue(solver: Solver, literal: Int, reason: Int) -> Solver
+  key = variable(literal)
+  old = literal_value(solver.values, literal)
+  if old == 1
+    solver
+  elif old == -1
+    solver.with(conflict = reason - 1)
+  else
+    solver.with(values = set_int(solver.values, key, sign(literal)), levels = set_int(solver.levels, key, solver.level), reasons = set_int(solver.reasons, key, reason), phases = set_int(solver.phases, key, sign(literal)), trail = [literal] + solver.trail, pending_back = [literal] + solver.pending_back, propagations = solver.propagations + (if reason > 0 then 1 else 0))
+
+attach(solver: Solver, id: Int) -> Solver
+  clause = clause_at(solver.clauses, id)
+  if len(clause) == 0
+    solver.with(conflict = id)
+  else
+    second = if len(clause) == 1 then 0 else 1
+    located = solver.with(positions = set_int(set_int(solver.positions, id * 2, 0), id * 2 + 1, second))
+    first_watch = watch(located, clause[0], id)
+    if len(clause) == 1
+      enqueue(first_watch, clause[0], id + 1)
+    else
+      watch(first_watch, clause[1], id)
+
+initialize(variables: Int, normalized: Normalized) -> Solver
+  empty_ints = NoInts()
+  store = ClauseStore(normalized.clauses, empty_chunks(), empty_clauses(), len(normalized.clauses))
+  mut solver = Solver(variables, store, empty_ints, empty_ints, empty_ints, empty_ints, normalized.activity, NoWatches(), empty_ints, [], [], [], 0, -1, 0, 0, 0, 0, 0)
+  mut id = 0
+  while id < solver.clauses.count and solver.conflict < 0
+    solver = attach(solver, id)
+    id = id + 1
+  solver
+
+replacement(clause: List[Int], other: Int, values: IntTree) -> Int
+  mut index = 0
+  mut selected = -1
+  while index < len(clause) and selected < 0
+    if index != other and literal_value(values, clause[index]) != -1
+      selected = index
+    index = index + 1
+  selected
+
+// Work inside one unpublished propagation state. Retaining a clause in its
+// current watch bucket needs no persistent-tree write; publish the complete
+// bucket once, and the Solver record once per propagation pass.
+propagate(solver: Solver) -> Solver
+  mut values = solver.values
+  mut levels = solver.levels
+  mut reasons = solver.reasons
+  mut phases = solver.phases
+  mut watches = solver.watches
+  mut positions = solver.positions
+  mut trail = solver.trail
+  mut pending = solver.pending
+  mut pending_back = solver.pending_back
+  mut conflict = solver.conflict
+  mut propagations = solver.propagations
+  while (len(pending) > 0 or len(pending_back) > 0) and conflict < 0
+    if len(pending) == 0
+      pending = list_reverse(pending_back)
+      pending_back = []
+    literal = head(pending)
+    pending = tail(pending)
+    false_literal = -literal
+    key = watch_key(false_literal)
+    mut watching = get_watches(watches, key)
+    mut retained = empty_literals()
+    while len(watching) > 0 and conflict < 0
+      id = head(watching)
+      watching = tail(watching)
+      clause = clause_at(solver.clauses, id)
+      first = get_int(positions, id * 2)
+      second = get_int(positions, id * 2 + 1)
+      first_false = clause[first] == false_literal
+      false_position = if first_false then first else second
+      other_position = if first_false then second else first
+      other_literal = clause[other_position]
+      if clause[false_position] != false_literal
+        abort("SAT internal stale watch")
+      if literal_value(values, other_literal) == 1
+        retained = [id] + retained
+        ()
+      else
+        candidate = replacement(clause, other_position, values)
+        if candidate >= 0
+          slot = id * 2 + (if first_false then 0 else 1)
+          positions = set_int(positions, slot, candidate)
+          moved_key = watch_key(clause[candidate])
+          watches = set_watches(watches, moved_key, [id] + get_watches(watches, moved_key))
+          ()
+        else
+          retained = [id] + retained
+          if literal_value(values, other_literal) == -1
+            conflict = id
+            ()
+          else
+            assigned = variable(other_literal)
+            assigned_sign = sign(other_literal)
+            values = set_int(values, assigned, assigned_sign)
+            levels = set_int(levels, assigned, solver.level)
+            reasons = set_int(reasons, assigned, id + 1)
+            phases = set_int(phases, assigned, assigned_sign)
+            trail = [other_literal] + trail
+            pending_back = [other_literal] + pending_back
+            propagations = propagations + 1
+            ()
+          ()
+        ()
+    // Unvisited entries survive a conflict. The visited entries retain the
+    // previous solver's reverse-on-reinsertion order, keeping search stable.
+    watches = set_watches(watches, key, watching + retained)
+  solver.with(values = values, levels = levels, reasons = reasons, phases = phases, watches = watches, positions = positions, trail = trail, pending = pending, pending_back = pending_back, conflict = conflict, propagations = propagations)
+
+class Learned
+  clause: List[Int]
+  target: Int
+  activity: IntTree
+
+// Resolve this literal's reason transitively. It is redundant when every
+// non-root antecedent is already represented in the learned clause. Reasons
+// point strictly backwards in the trail, so these dependencies are acyclic.
+// A scalar helper result releases its temporary work list and visited tree.
+redundant(solver: Solver, literal: Int, represented: IntTree) -> Bool
+  mut pending = [variable(literal)]
+  mut visited = NoInts()
+  mut valid = true
+  while len(pending) > 0 and valid
+    key = head(pending)
+    pending = tail(pending)
+    reason = get_int(solver.reasons, key)
+    if reason == 0
+      valid = false
+      ()
+    else
+      for antecedent in clause_at(solver.clauses, reason - 1)
+        parent = variable(antecedent)
+        if parent != key and get_int(solver.levels, parent) > 0 and get_int(represented, parent) == 0 and get_int(visited, parent) == 0
+          visited = set_int(visited, parent, 1)
+          pending = [parent] + pending
+      ()
+  valid
+
+analyze(solver: Solver) -> Learned
+  mut clause = clause_at(solver.clauses, solver.conflict)
+  mut seen = NoInts()
+  mut activity = solver.activity
+  mut paths = 0
+  mut trail = solver.trail
+  mut pivot = 0
+  mut resolved = false
+  mut learned = empty_literals()
+  while not resolved
+    for literal in clause
+      key = variable(literal)
+      if (pivot == 0 or key != variable(pivot)) and get_int(seen, key) == 0 and get_int(solver.levels, key) > 0
+        seen = set_int(seen, key, 1)
+        activity = set_int(activity, key, get_int(activity, key) + 1)
+        if get_int(solver.levels, key) == solver.level
+          paths = paths + 1
+          ()
+        else
+          learned = [literal] + learned
+          ()
+    if paths == 0
+      abort("SAT internal conflict has no current-level literal")
+    mut found = false
+    while len(trail) > 0 and not found
+      pivot = head(trail)
+      trail = tail(trail)
+      found = get_int(seen, variable(pivot)) == 1
+    if not found
+      abort("SAT internal implication trail exhausted")
+    seen = set_int(seen, variable(pivot), 0)
+    paths = paths - 1
+    if paths == 0
+      resolved = true
+      ()
+    else
+      reason = get_int(solver.reasons, variable(pivot))
+      if reason == 0
+        abort("SAT internal unresolved decision")
+      clause = clause_at(solver.clauses, reason - 1)
+      ()
+  mut kept = empty_literals()
+  mut target = 0
+  for literal in learned
+    if not redundant(solver, literal, seen)
+      kept = [literal] + kept
+      at_level = get_int(solver.levels, variable(literal))
+      if at_level > target
+        target = at_level
+  Learned(list_compact([-pivot] + list_reverse(kept)), target, activity)
+
+backtrack(solver: Solver, target: Int) -> Solver
+  mut values = solver.values
+  mut levels = solver.levels
+  mut reasons = solver.reasons
+  mut trail = solver.trail
+  mut removing = len(trail) > 0
+  while removing
+    key = variable(head(trail))
+    if get_int(levels, key) > target
+      values = set_int(values, key, 0)
+      levels = set_int(levels, key, 0)
+      reasons = set_int(reasons, key, 0)
+      trail = tail(trail)
+      removing = len(trail) > 0
+    else
+      removing = false
+  solver.with(values = values, levels = levels, reasons = reasons, trail = trail, pending = [], pending_back = [], level = target, conflict = -1, backjumps = solver.backjumps + (if target < solver.level - 1 then 1 else 0))
+
+choose(solver: Solver) -> Int
+  mut selected = -1
+  mut best = -1
+  mut key = 0
+  while key < solver.variables
+    if get_int(solver.values, key) == 0
+      score = get_int(solver.activity, key)
+      if score > best
+        selected = key
+        best = score
+    key = key + 1
+  if selected < 0
+    0
+  else
+    phase = get_int(solver.phases, selected)
+    (selected + 1) * (if phase == 0 then 1 else phase)
+
+result(solver: Solver, satisfiable: Bool) -> SatResult
+  mut values = empty_literals()
+  mut key = 0
+  while key < solver.variables
+    values = [get_int(solver.values, key)] + values
+    key = key + 1
+  SatResult(satisfiable, list_compact(list_reverse(values)), solver.decisions, solver.propagations, solver.conflicts, solver.learned, solver.backjumps)
+
+solve(variables: Int, clauses: List[List[Int]]) -> SatResult
+  normalized = normalize(variables, clauses)
+  mut state = initialize(variables, normalized)
+  mut finished = false
+  mut satisfiable = false
+  while not finished
+    state = propagate(state)
+    if state.conflict >= 0
+      state = state.with(conflicts = state.conflicts + 1)
+      if state.level == 0
+        finished = true
+        ()
+      else
+        learned = analyze(state)
+        state = backtrack(state, learned.target)
+        id = state.clauses.count
+        state = state.with(clauses = append_clause(state.clauses, learned.clause), activity = learned.activity, learned = state.learned + 1)
+        state = attach(state, id)
+        state = enqueue(state, learned.clause[0], id + 1)
+        ()
+      ()
+    else
+      decision = choose(state)
+      if decision == 0
+        finished = true
+        satisfiable = true
+        ()
+      else
+        state = state.with(level = state.level + 1, decisions = state.decisions + 1)
+        state = enqueue(state, decision, 0)
+        ()
+      ()
+  result(state, satisfiable)

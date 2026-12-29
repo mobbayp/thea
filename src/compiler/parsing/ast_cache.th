@@ -1,0 +1,1209 @@
+from thea.language.program.syntax import *
+from thea.language.source_location import Span
+from bytes import ByteBuffer, byte_buffer, encode_u32_le, encode_i64_le
+
+// Per-path binary AST cache (.tast) for module parsing.
+// Encodes and decodes ProgramNode losslessly (1:1 identical spans, names, and
+// structure) keyed by a 128-bit dual-FNV1a content hash + byte length.
+
+AST_CACHE_MAGIC = "TAST06\n"
+
+ast_read_u32(data: String, pos: Int) -> Int
+  byte_at(data, pos) | (byte_at(data, pos + 1) << 8) | (byte_at(data, pos + 2) << 16) | (byte_at(data, pos + 3) << 24)
+
+ast_cache_write_atomic(path: String, data: String) -> Unit
+  // Concurrent checks of identical input still need distinct staging files.
+  tmp = path + ".tmp." + number_text(c_call_i64("thea_sys_getpid", ""))
+  written = host_write_file(tmp, data)
+  if written == len(data)
+    rc = Int(c_call_i32("thea_sys_fs_rename", "ss", tmp, path))
+    if rc != 0
+      c_call_i32("thea_sys_fs_remove", "s", tmp)
+      unit
+    else
+      unit
+  else
+    c_call_i32("thea_sys_fs_remove", "s", tmp)
+    unit
+
+ast_hex_digit(n: Int) -> String
+  if n < 10 then byte_text(48 + n) else byte_text(87 + n)
+
+ast_u64_hex(v: Int) -> String
+  mut out = byte_buffer()
+  mut shift = 60
+  while shift >= 0
+    out = out.append(ast_hex_digit((v >> shift) & 15))
+    shift = shift - 4
+  out.finish()
+
+ast_hash_128_hex(text: String) -> String
+  n = len(text)
+  mut h1 = 1469598103934665603
+  mut h2 = 6364136223846793005
+  mut i = 0
+  while i < n
+    b = byte_at(text, i)
+    h1 = wrapping_mul(h1 ^ b, 1099511628211)
+    h2 = wrapping_mul(h2 ^ wrapping_add(b, i), 1442695040888963407)
+    i = i + 1
+  h1 = h1 ^ (h1 >> 33)
+  h2 = h2 ^ (h2 >> 31)
+  ast_u64_hex(h1) + ast_u64_hex(h2) + "_" + number_text(n)
+
+ast_enc_uvar(buf: ByteBuffer, value: Int) -> ByteBuffer
+  if value < 128
+    buf.append_byte(value)
+  elif value < 16384
+    buf.append(ast_short_uvar(value))
+  else
+    mut b = buf
+    mut v = value
+    while v >= 128
+      b = b.append_byte((v & 127) | 128)
+      v = v >> 7
+    b.append_byte(v)
+
+ast_enc_bool(buf: ByteBuffer, flag: Bool) -> ByteBuffer
+  buf.append_byte(if flag then 1 else 0)
+
+ast_enc_str(buf: ByteBuffer, text: String) -> ByteBuffer
+  n = len(text)
+  if n == 0
+    buf.append_byte(0)
+  elif n < 128
+    buf.append(byte_text(n) + text)
+  else
+    ast_enc_uvar(buf, n).append(text)
+
+ast_enc_str_list(buf: ByteBuffer, values: List[String]) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = ast_enc_str(b, flat[i])
+    i = i + 1
+  b
+
+ast_enc_int_list(buf: ByteBuffer, values: List[Int]) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = b.append(encode_i64_le(flat[i]))
+    i = i + 1
+  b
+
+// The caller has established that value is a nonnegative 14-bit offset.
+ast_short_uvar(value: Int) -> String
+  if value < 128 then byte_text(value) else byte_text(128 | (value & 127)) + byte_text(value >> 7)
+
+ast_enc_span(buf: ByteBuffer, s: Span, def_path: String) -> ByteBuffer
+  // A single-line default-path span needs only one builder chunk, not
+  // a separate immutable list node per byte of its tag and offsets.
+  // Keep the same TAST05 layout for all other paths and varint widths.
+  line = s.start_line
+  if s.path == def_path and line == s.end_line and (line | s.start_col | s.end_col) < 16384
+    encoded_line = ast_short_uvar(line)
+    return buf.append(byte_text(0) + encoded_line + ast_short_uvar(s.start_col) + encoded_line + ast_short_uvar(s.end_col))
+  mut b = if s.path == def_path then buf.append_byte(0) else ast_enc_str(buf.append_byte(1), s.path)
+  b = ast_enc_uvar(b, s.start_line)
+  b = ast_enc_uvar(b, s.start_col)
+  b = ast_enc_uvar(b, s.end_line)
+  ast_enc_uvar(b, s.end_col)
+
+ast_enc_opt_expr(buf: ByteBuffer, value: OptionalExpr, def_path: String) -> ByteBuffer
+  match value
+    NoExpr()
+      buf.append_byte(0)
+    SomeExpr(e)
+      ast_enc_expr(buf.append_byte(1), e, def_path)
+
+ast_enc_type_ref(buf: ByteBuffer, tr: TypeRefNode, def_path: String) -> ByteBuffer
+  match tr
+    NamedTypeRefNode(name, args, const_args, sp)
+      if len(args) == 0 and len(const_args) == 0 and len(name) < 128
+        return ast_enc_span(buf.append(byte_text(0) + byte_text(len(name)) + name + byte_text(0) + byte_text(0)), sp, def_path)
+      mut b = ast_enc_str(buf.append_byte(0), name)
+      b = ast_enc_type_refs(b, args, def_path)
+      b = ast_enc_int_list(b, const_args)
+      ast_enc_span(b, sp, def_path)
+    FunctionTypeRefNode(params, result, sp)
+      mut b = ast_enc_type_refs(buf.append_byte(1), params, def_path)
+      b = ast_enc_type_ref(b, result, def_path)
+      ast_enc_span(b, sp, def_path)
+
+ast_enc_type_refs(buf: ByteBuffer, values: List[TypeRefNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = ast_enc_type_ref(b, flat[i], def_path)
+    i = i + 1
+  b
+
+ast_enc_opt_type_ref(buf: ByteBuffer, value: OptionalTypeRef, def_path: String) -> ByteBuffer
+  match value
+    NoTypeRef()
+      buf.append_byte(0)
+    SomeTypeRef(tr)
+      ast_enc_type_ref(buf.append_byte(1), tr, def_path)
+
+ast_enc_param(buf: ByteBuffer, p: ParameterNode, def_path: String) -> ByteBuffer
+  mut b = ast_enc_str(buf, p.name)
+  b = ast_enc_opt_type_ref(b, p.type_ref, def_path)
+  b = ast_enc_opt_expr(b, p.default_value, def_path)
+  ast_enc_span(b, p.span, def_path)
+
+ast_enc_params(buf: ByteBuffer, values: List[ParameterNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = ast_enc_param(b, flat[i], def_path)
+    i = i + 1
+  b
+
+ast_enc_call_args(buf: ByteBuffer, values: List[CallArg], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    match flat[i]
+      PositionalArg(v, sp)
+        b = ast_enc_span(ast_enc_expr(b.append_byte(0), v, def_path), sp, def_path)
+      NamedArg(name, v, sp)
+        b = ast_enc_span(ast_enc_expr(ast_enc_str(b.append_byte(1), name), v, def_path), sp, def_path)
+    i = i + 1
+  b
+
+ast_enc_map_entries(buf: ByteBuffer, values: List[MapEntryNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    e = flat[i]
+    b = ast_enc_span(ast_enc_expr(ast_enc_expr(b, e.key, def_path), e.value, def_path), e.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_exprs(buf: ByteBuffer, values: List[Expr], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = ast_enc_expr(b, flat[i], def_path)
+    i = i + 1
+  b
+
+// Numeric expressions use a fixed, little-endian two's complement payload.
+ast_number_bytes(v: Int) -> String
+  low = byte_text(v & 255) + byte_text((v >> 8) & 255) + byte_text((v >> 16) & 255) + byte_text((v >> 24) & 255)
+  high = byte_text((v >> 32) & 255) + byte_text((v >> 40) & 255) + byte_text((v >> 48) & 255) + byte_text((v >> 56) & 255)
+  byte_text(0) + low + high
+
+ast_enc_expr(buf: ByteBuffer, e: Expr, def_path: String) -> ByteBuffer
+  match e
+    NumberExpr(v, sp)
+      ast_enc_span(buf.append(ast_number_bytes(v)), sp, def_path)
+    FloatExpr(t, sp)
+      ast_enc_span(ast_enc_str(buf.append_byte(1), t), sp, def_path)
+    BoolExpr(v, sp)
+      ast_enc_span(buf.append_byte(2).append_byte(v), sp, def_path)
+    StringExpr(t, sp)
+      ast_enc_span(ast_enc_str(buf.append_byte(3), t), sp, def_path)
+    ListExpr(elems, sp)
+      ast_enc_span(ast_enc_exprs(buf.append_byte(4), elems, def_path), sp, def_path)
+    NameExpr(name, sp)
+      if len(name) < 128
+        ast_enc_span(buf.append(byte_text(5) + byte_text(len(name)) + name), sp, def_path)
+      else
+        ast_enc_span(ast_enc_str(buf.append_byte(5), name), sp, def_path)
+    UnaryExpr(op, r, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_uvar(buf.append_byte(6), op), r, def_path), sp, def_path)
+    BinaryExpr(op, l, r, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_expr(ast_enc_uvar(buf.append_byte(7), op), l, def_path), r, def_path), sp, def_path)
+    CallExpr(callee, args, sp)
+      ast_enc_span(ast_enc_call_args(ast_enc_expr(buf.append_byte(8), callee, def_path), args, def_path), sp, def_path)
+    MemberExpr(t, name, sp)
+      ast_enc_span(ast_enc_str(ast_enc_expr(buf.append_byte(9), t, def_path), name), sp, def_path)
+    IndexExpr(t, idx, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_expr(buf.append_byte(10), t, def_path), idx, def_path), sp, def_path)
+    SliceExpr(t, st, en, sp)
+      ast_enc_span(ast_enc_opt_expr(ast_enc_opt_expr(ast_enc_expr(buf.append_byte(11), t, def_path), st, def_path), en, def_path), sp, def_path)
+    ConditionalExpr(c, t, f, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_expr(ast_enc_expr(buf.append_byte(12), c, def_path), t, def_path), f, def_path), sp, def_path)
+    TypeAssertExpr(v, tr, sp)
+      ast_enc_span(ast_enc_type_ref(ast_enc_expr(buf.append_byte(13), v, def_path), tr, def_path), sp, def_path)
+    FStringExpr(parts, sp)
+      ast_enc_span(ast_enc_exprs(buf.append_byte(14), parts, def_path), sp, def_path)
+    LambdaExpr(params, res, body, sp)
+      ast_enc_span(ast_enc_stmts(ast_enc_opt_type_ref(ast_enc_params(buf.append_byte(15), params, def_path), res, def_path), body, def_path), sp, def_path)
+    TryExpr(v, sp)
+      ast_enc_span(ast_enc_expr(buf.append_byte(16), v, def_path), sp, def_path)
+    MapLiteralExpr(entries, sp)
+      ast_enc_span(ast_enc_map_entries(buf.append_byte(17), entries, def_path), sp, def_path)
+    SetLiteralExpr(elems, sp)
+      ast_enc_span(ast_enc_exprs(buf.append_byte(18), elems, def_path), sp, def_path)
+
+ast_enc_fields(buf: ByteBuffer, values: List[FieldNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    f = flat[i]
+    b = ast_enc_span(ast_enc_opt_expr(ast_enc_bool(ast_enc_type_ref(ast_enc_str(b, f.name), f.type_ref, def_path), f.is_private), f.default_value, def_path), f.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_variants(buf: ByteBuffer, values: List[VariantNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    v = flat[i]
+    b = ast_enc_span(ast_enc_fields(ast_enc_str(b, v.name), v.fields, def_path), v.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_pattern(buf: ByteBuffer, p: PatternNode, def_path: String) -> ByteBuffer
+  match p
+    WildcardPattern(sp)
+      ast_enc_span(buf.append_byte(0), sp, def_path)
+    BindPattern(name, sp)
+      ast_enc_span(ast_enc_str(buf.append_byte(1), name), sp, def_path)
+    LiteralPattern(v, sp)
+      ast_enc_span(ast_enc_expr(buf.append_byte(2), v, def_path), sp, def_path)
+    TuplePattern(elems, sp)
+      ast_enc_span(ast_enc_patterns(buf.append_byte(3), elems, def_path), sp, def_path)
+    VariantPattern(name, args, sp)
+      ast_enc_span(ast_enc_patterns(ast_enc_str(buf.append_byte(4), name), args, def_path), sp, def_path)
+    OrPattern(alts, sp)
+      ast_enc_span(ast_enc_patterns(buf.append_byte(5), alts, def_path), sp, def_path)
+    RangePattern(lo, hi, inc, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_expr(ast_enc_expr(buf.append_byte(6), lo, def_path), hi, def_path), inc), sp, def_path)
+
+ast_enc_patterns(buf: ByteBuffer, values: List[PatternNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = ast_enc_pattern(b, flat[i], def_path)
+    i = i + 1
+  b
+
+ast_enc_arms(buf: ByteBuffer, values: List[MatchArmNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    a = flat[i]
+    b = ast_enc_span(ast_enc_stmts(ast_enc_opt_expr(ast_enc_pattern(b, a.pattern, def_path), a.guard, def_path), a.body, def_path), a.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_class_methods(buf: ByteBuffer, values: List[ClassMethodNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    m = flat[i]
+    b = ast_enc_span(ast_enc_bool(ast_enc_stmts(ast_enc_opt_type_ref(ast_enc_params(ast_enc_str(b, m.name), m.params, def_path), m.result, def_path), m.body, def_path), m.is_private), m.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_bounds(buf: ByteBuffer, values: List[TypeBoundNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    tb = flat[i]
+    b = ast_enc_span(ast_enc_str_list(ast_enc_str(b, tb.param), tb.traits), tb.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_trait_methods(buf: ByteBuffer, values: List[TraitMethodNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    m = flat[i]
+    b = ast_enc_span(ast_enc_bool(ast_enc_stmts(ast_enc_opt_type_ref(ast_enc_params(ast_enc_str(b, m.name), m.params, def_path), m.result, def_path), m.body, def_path), m.has_default), m.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_stmts(buf: ByteBuffer, values: List[Stmt], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    b = ast_enc_stmt(b, flat[i], def_path)
+    i = i + 1
+  b
+
+ast_enc_stmt(buf: ByteBuffer, s: Stmt, def_path: String) -> ByteBuffer
+  match s
+    BindStmt(name, v, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_str(buf.append_byte(0), name), v, def_path), sp, def_path)
+    FunctionStmt(name, params, res, body, sp)
+      ast_enc_span(ast_enc_stmts(ast_enc_opt_type_ref(ast_enc_params(ast_enc_str(buf.append_byte(1), name), params, def_path), res, def_path), body, def_path), sp, def_path)
+    ExprStmt(v, sp)
+      ast_enc_span(ast_enc_expr(buf.append_byte(2), v, def_path), sp, def_path)
+    IfStmt(cond, body, alt, elif_b, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_stmts(ast_enc_stmts(ast_enc_expr(buf.append_byte(3), cond, def_path), body, def_path), alt, def_path), elif_b), sp, def_path)
+    TypeStmt(name, variants, layout, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_variants(ast_enc_str(buf.append_byte(4), name), variants, def_path), layout), sp, def_path)
+    ClassStmt(name, fields, methods, layout, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_class_methods(ast_enc_fields(ast_enc_str(buf.append_byte(5), name), fields, def_path), methods, def_path), layout), sp, def_path)
+    MethodStmt(owner, name, params, res, body, priv, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_stmts(ast_enc_opt_type_ref(ast_enc_params(ast_enc_str(ast_enc_str(buf.append_byte(6), owner), name), params, def_path), res, def_path), body, def_path), priv), sp, def_path)
+    MatchStmt(target, arms, sp)
+      ast_enc_span(ast_enc_arms(ast_enc_expr(buf.append_byte(7), target, def_path), arms, def_path), sp, def_path)
+    MutBindStmt(name, v, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_str(buf.append_byte(8), name), v, def_path), sp, def_path)
+    AssignStmt(name, v, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_str(buf.append_byte(9), name), v, def_path), sp, def_path)
+    ForStmt(name, seq, body, sp)
+      ast_enc_span(ast_enc_stmts(ast_enc_expr(ast_enc_str(buf.append_byte(10), name), seq, def_path), body, def_path), sp, def_path)
+    WhileStmt(cond, body, sp)
+      ast_enc_span(ast_enc_stmts(ast_enc_expr(buf.append_byte(11), cond, def_path), body, def_path), sp, def_path)
+    TypeAliasStmt(name, tp, tr, sp)
+      ast_enc_span(ast_enc_type_ref(ast_enc_str_list(ast_enc_str(buf.append_byte(12), name), tp), tr, def_path), sp, def_path)
+    GenericTypeStmt(name, tp, bd, variants, layout, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_variants(ast_enc_bounds(ast_enc_str_list(ast_enc_str(buf.append_byte(13), name), tp), bd, def_path), variants, def_path), layout), sp, def_path)
+    GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+      ast_enc_span(ast_enc_stmts(ast_enc_opt_type_ref(ast_enc_params(ast_enc_bounds(ast_enc_str_list(ast_enc_str(buf.append_byte(14), name), tp), bd, def_path), params, def_path), res, def_path), body, def_path), sp, def_path)
+    GenericClassStmt(name, tp, bd, fields, methods, layout, sp)
+      ast_enc_span(ast_enc_bool(ast_enc_class_methods(ast_enc_fields(ast_enc_bounds(ast_enc_str_list(ast_enc_str(buf.append_byte(15), name), tp), bd, def_path), fields, def_path), methods, def_path), layout), sp, def_path)
+    TupleBindStmt(names, v, sp)
+      ast_enc_span(ast_enc_expr(ast_enc_str_list(buf.append_byte(16), names), v, def_path), sp, def_path)
+    ReturnStmt(v, sp)
+      ast_enc_span(ast_enc_opt_expr(buf.append_byte(17), v, def_path), sp, def_path)
+    BreakStmt(sp)
+      ast_enc_span(buf.append_byte(18), sp, def_path)
+    ContinueStmt(sp)
+      ast_enc_span(buf.append_byte(19), sp, def_path)
+    TraitStmt(name, methods, sp)
+      ast_enc_span(ast_enc_trait_methods(ast_enc_str(buf.append_byte(20), name), methods, def_path), sp, def_path)
+    ImplStmt(tp, bd, tname, target, methods, sp)
+      ast_enc_span(ast_enc_class_methods(ast_enc_type_ref(ast_enc_str(ast_enc_bounds(ast_enc_str_list(buf.append_byte(21), tp), bd, def_path), tname), target, def_path), methods, def_path), sp, def_path)
+
+ast_enc_imports(buf: ByteBuffer, values: List[ImportNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    imp = flat[i]
+    b = ast_enc_str(b, imp.module)
+    match imp.mode
+      ImportNamespace(alias)
+        b = ast_enc_str(b.append_byte(0), alias)
+      ImportNames(names)
+        fn_flat = list_compact(names)
+        nn = len(fn_flat)
+        mode_tag = if imp.reexport then 2 else 1
+        b = ast_enc_uvar(b.append_byte(mode_tag), nn)
+        mut j = 0
+        while j < nn
+          nm = fn_flat[j]
+          b = ast_enc_span(ast_enc_str(ast_enc_str(b, nm.source), nm.local), nm.span, def_path)
+          j = j + 1
+    b = ast_enc_span(b, imp.span, def_path)
+    i = i + 1
+  b
+
+ast_enc_exports(buf: ByteBuffer, values: List[ExportNode], def_path: String) -> ByteBuffer
+  flat = list_compact(values)
+  n = len(flat)
+  mut b = ast_enc_uvar(buf, n)
+  mut i = 0
+  while i < n
+    ex = flat[i]
+    b = ast_enc_span(ast_enc_str(ast_enc_bool(ast_enc_str(b, ex.name), ex.opaque), ex.extern_c), ex.span, def_path)
+    i = i + 1
+  b
+
+encode_program_ast(program: ProgramNode, path: String, source_hash: String) -> String
+  mut b = byte_buffer()
+  b = ast_enc_str(b, path)
+  b = ast_enc_str(b, source_hash)
+  b = ast_enc_imports(b, program.imports, path)
+  b = ast_enc_exports(b, program.exports, path)
+  b = ast_enc_uvar(b, len(program.sections))
+  for section in program.sections
+    b = ast_enc_bool(b, section.is_public)
+    b = ast_enc_span(b, section.span, path)
+    b = ast_enc_uvar(b, section.first_statement)
+  b = ast_enc_stmts(b, program.statements, path)
+  payload = b.finish()
+  checksum = ast_hash_128_hex(payload)
+  byte_buffer().append(AST_CACHE_MAGIC).append(encode_u32_le(len(payload))).append(encode_u32_le(len(checksum))).append(checksum).append(payload).finish()
+
+// --- Decoder ---
+
+class AstDecInt
+  value: Int
+  pos: Int
+
+class AstDecStr
+  value: String
+  pos: Int
+
+class AstDecSpan
+  value: Span
+  pos: Int
+
+class AstDecStrs
+  value: List[String]
+  pos: Int
+
+class AstDecInts
+  value: List[Int]
+  pos: Int
+
+class AstDecTypeRef
+  value: TypeRefNode
+  pos: Int
+
+class AstDecTypeRefs
+  value: List[TypeRefNode]
+  pos: Int
+
+class AstDecOptTypeRef
+  value: OptionalTypeRef
+  pos: Int
+
+class AstDecOptExpr
+  value: OptionalExpr
+  pos: Int
+
+class AstDecExpr
+  value: Expr
+  pos: Int
+
+class AstDecExprs
+  value: List[Expr]
+  pos: Int
+
+class AstDecCallArgs
+  value: List[CallArg]
+  pos: Int
+
+class AstDecMapEntries
+  value: List[MapEntryNode]
+  pos: Int
+
+class AstDecParams
+  value: List[ParameterNode]
+  pos: Int
+
+class AstDecFields
+  value: List[FieldNode]
+  pos: Int
+
+class AstDecVariants
+  value: List[VariantNode]
+  pos: Int
+
+class AstDecPattern
+  value: PatternNode
+  pos: Int
+
+class AstDecPatterns
+  value: List[PatternNode]
+  pos: Int
+
+class AstDecArms
+  value: List[MatchArmNode]
+  pos: Int
+
+class AstDecClassMethods
+  value: List[ClassMethodNode]
+  pos: Int
+
+class AstDecBounds
+  value: List[TypeBoundNode]
+  pos: Int
+
+class AstDecTraitMethods
+  value: List[TraitMethodNode]
+  pos: Int
+
+class AstDecStmt
+  value: Stmt
+  pos: Int
+
+class AstDecStmts
+  value: List[Stmt]
+  pos: Int
+
+class AstDecImports
+  value: List[ImportNode]
+  pos: Int
+
+class AstDecExports
+  value: List[ExportNode]
+  pos: Int
+
+ast_dec_uvar(data: String, pos: Int) -> AstDecInt
+  b0 = byte_at(data, pos)
+  if b0 < 128
+    AstDecInt(b0, pos + 1)
+  else
+    mut res = b0 & 127
+    mut shift = 7
+    mut p = pos + 1
+    while true
+      b = byte_at(data, p)
+      p = p + 1
+      res = res | ((b & 127) << shift)
+      if b < 128
+        return AstDecInt(res, p)
+      shift = shift + 7
+    AstDecInt(res, p)
+
+ast_dec_i64(data: String, pos: Int) -> AstDecInt
+  v = byte_at(data, pos) | (byte_at(data, pos + 1) << 8) | (byte_at(data, pos + 2) << 16) | (byte_at(data, pos + 3) << 24) | (byte_at(data, pos + 4) << 32) | (byte_at(data, pos + 5) << 40) | (byte_at(data, pos + 6) << 48) | (byte_at(data, pos + 7) << 56)
+  AstDecInt(v, pos + 8)
+
+ast_dec_str(data: String, pos: Int) -> AstDecStr
+  l = ast_dec_uvar(data, pos)
+  if l.value == 0
+    AstDecStr("", l.pos)
+  else
+    AstDecStr(data[l.pos:l.pos + l.value], l.pos + l.value)
+
+ast_dec_str_list(data: String, pos: Int) -> AstDecStrs
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[String] = []
+  mut i = 0
+  while i < cnt.value
+    s = ast_dec_str(data, p)
+    rev = [s.value] + rev
+    p = s.pos
+    i = i + 1
+  AstDecStrs(list_reverse(rev), p)
+
+ast_dec_int_list(data: String, pos: Int) -> AstDecInts
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[Int] = []
+  mut i = 0
+  while i < cnt.value
+    v = ast_dec_i64(data, p)
+    rev = [v.value] + rev
+    p = v.pos
+    i = i + 1
+  AstDecInts(list_reverse(rev), p)
+
+ast_dec_span(data: String, pos: Int, def_path: String) -> AstDecSpan
+  tag = byte_at(data, pos)
+  // Common default-path spans; keep the general decoder for wider offsets.
+  if tag == 0 and len(data) - pos >= 5
+    a = byte_at(data, pos + 1)
+    b = byte_at(data, pos + 2)
+    c = byte_at(data, pos + 3)
+    d = byte_at(data, pos + 4)
+    if (a | b | c | d) < 128
+      return AstDecSpan(Span(def_path, a, b, c, d), pos + 5)
+    // Two-byte lines and one-byte columns (a:b, c, d:e, f).
+    if a >= 128 and d >= 128 and (b | c) < 128 and len(data) - pos >= 7
+      e = byte_at(data, pos + 5)
+      f = byte_at(data, pos + 6)
+      if (e | f) < 128
+        return AstDecSpan(Span(def_path, (a & 127) | (b << 7), c, (d & 127) | (e << 7), f), pos + 7)
+  mut p = pos + 1
+  mut sp_path = def_path
+  if tag != 0
+    ps = ast_dec_str(data, p)
+    sp_path = ps.value
+    p = ps.pos
+  sl = ast_dec_uvar(data, p)
+  sc = ast_dec_uvar(data, sl.pos)
+  el = ast_dec_uvar(data, sc.pos)
+  ec = ast_dec_uvar(data, el.pos)
+  AstDecSpan(Span(sp_path, sl.value, sc.value, el.value, ec.value), ec.pos)
+
+ast_dec_type_ref(data: String, pos: Int, def_path: String) -> AstDecTypeRef
+  tag = byte_at(data, pos)
+  if tag == 0
+    nm = ast_dec_str(data, pos + 1)
+    args = ast_dec_type_refs(data, nm.pos, def_path)
+    cargs = ast_dec_int_list(data, args.pos)
+    sp = ast_dec_span(data, cargs.pos, def_path)
+    AstDecTypeRef(NamedTypeRefNode(nm.value, args.value, cargs.value, sp.value), sp.pos)
+  else
+    ps = ast_dec_type_refs(data, pos + 1, def_path)
+    res = ast_dec_type_ref(data, ps.pos, def_path)
+    sp = ast_dec_span(data, res.pos, def_path)
+    AstDecTypeRef(FunctionTypeRefNode(ps.value, res.value, sp.value), sp.pos)
+
+ast_dec_type_refs(data: String, pos: Int, def_path: String) -> AstDecTypeRefs
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[TypeRefNode] = []
+  mut i = 0
+  while i < cnt.value
+    tr = ast_dec_type_ref(data, p, def_path)
+    rev = [tr.value] + rev
+    p = tr.pos
+    i = i + 1
+  AstDecTypeRefs(list_reverse(rev), p)
+
+ast_dec_opt_type_ref(data: String, pos: Int, def_path: String) -> AstDecOptTypeRef
+  if byte_at(data, pos) == 0
+    AstDecOptTypeRef(NoTypeRef(), pos + 1)
+  else
+    tr = ast_dec_type_ref(data, pos + 1, def_path)
+    AstDecOptTypeRef(SomeTypeRef(tr.value), tr.pos)
+
+ast_dec_opt_expr(data: String, pos: Int, def_path: String) -> AstDecOptExpr
+  if byte_at(data, pos) == 0
+    AstDecOptExpr(NoExpr(), pos + 1)
+  else
+    e = ast_dec_expr(data, pos + 1, def_path)
+    AstDecOptExpr(SomeExpr(e.value), e.pos)
+
+ast_dec_params(data: String, pos: Int, def_path: String) -> AstDecParams
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[ParameterNode] = []
+  mut i = 0
+  while i < cnt.value
+    nm = ast_dec_str(data, p)
+    tr = ast_dec_opt_type_ref(data, nm.pos, def_path)
+    dv = ast_dec_opt_expr(data, tr.pos, def_path)
+    sp = ast_dec_span(data, dv.pos, def_path)
+    rev = [ParameterNode(nm.value, tr.value, dv.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecParams(list_reverse(rev), p)
+
+ast_dec_call_args(data: String, pos: Int, def_path: String) -> AstDecCallArgs
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[CallArg] = []
+  mut i = 0
+  while i < cnt.value
+    tag = byte_at(data, p)
+    if tag == 0
+      v = ast_dec_expr(data, p + 1, def_path)
+      sp = ast_dec_span(data, v.pos, def_path)
+      rev = [PositionalArg(v.value, sp.value)] + rev
+      p = sp.pos
+    else
+      nm = ast_dec_str(data, p + 1)
+      v = ast_dec_expr(data, nm.pos, def_path)
+      sp = ast_dec_span(data, v.pos, def_path)
+      rev = [NamedArg(nm.value, v.value, sp.value)] + rev
+      p = sp.pos
+    i = i + 1
+  AstDecCallArgs(list_reverse(rev), p)
+
+ast_dec_map_entries(data: String, pos: Int, def_path: String) -> AstDecMapEntries
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[MapEntryNode] = []
+  mut i = 0
+  while i < cnt.value
+    k = ast_dec_expr(data, p, def_path)
+    v = ast_dec_expr(data, k.pos, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    rev = [MapEntryNode(k.value, v.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecMapEntries(list_reverse(rev), p)
+
+ast_dec_exprs(data: String, pos: Int, def_path: String) -> AstDecExprs
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[Expr] = []
+  mut i = 0
+  while i < cnt.value
+    e = ast_dec_expr(data, p, def_path)
+    rev = [e.value] + rev
+    p = e.pos
+    i = i + 1
+  AstDecExprs(list_reverse(rev), p)
+
+ast_dec_expr(data: String, pos: Int, def_path: String) -> AstDecExpr
+  tag = byte_at(data, pos)
+  p = pos + 1
+  if tag == 5
+    nm = ast_dec_str(data, p)
+    sp = ast_dec_span(data, nm.pos, def_path)
+    AstDecExpr(NameExpr(nm.value, sp.value), sp.pos)
+  elif tag == 8
+    callee = ast_dec_expr(data, p, def_path)
+    args = ast_dec_call_args(data, callee.pos, def_path)
+    sp = ast_dec_span(data, args.pos, def_path)
+    AstDecExpr(CallExpr(callee.value, args.value, sp.value), sp.pos)
+  elif tag == 7
+    op = ast_dec_uvar(data, p)
+    l = ast_dec_expr(data, op.pos, def_path)
+    r = ast_dec_expr(data, l.pos, def_path)
+    sp = ast_dec_span(data, r.pos, def_path)
+    AstDecExpr(BinaryExpr(op.value, l.value, r.value, sp.value), sp.pos)
+  elif tag == 0
+    v = ast_dec_i64(data, p)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecExpr(NumberExpr(v.value, sp.value), sp.pos)
+  elif tag == 3
+    t = ast_dec_str(data, p)
+    sp = ast_dec_span(data, t.pos, def_path)
+    AstDecExpr(StringExpr(t.value, sp.value), sp.pos)
+  elif tag == 9
+    t = ast_dec_expr(data, p, def_path)
+    nm = ast_dec_str(data, t.pos)
+    sp = ast_dec_span(data, nm.pos, def_path)
+    AstDecExpr(MemberExpr(t.value, nm.value, sp.value), sp.pos)
+  elif tag == 4
+    elems = ast_dec_exprs(data, p, def_path)
+    sp = ast_dec_span(data, elems.pos, def_path)
+    AstDecExpr(ListExpr(elems.value, sp.value), sp.pos)
+  elif tag == 2
+    v = byte_at(data, p)
+    sp = ast_dec_span(data, p + 1, def_path)
+    AstDecExpr(BoolExpr(v, sp.value), sp.pos)
+  elif tag == 6
+    op = ast_dec_uvar(data, p)
+    r = ast_dec_expr(data, op.pos, def_path)
+    sp = ast_dec_span(data, r.pos, def_path)
+    AstDecExpr(UnaryExpr(op.value, r.value, sp.value), sp.pos)
+  elif tag == 10
+    t = ast_dec_expr(data, p, def_path)
+    idx = ast_dec_expr(data, t.pos, def_path)
+    sp = ast_dec_span(data, idx.pos, def_path)
+    AstDecExpr(IndexExpr(t.value, idx.value, sp.value), sp.pos)
+  elif tag == 12
+    c = ast_dec_expr(data, p, def_path)
+    t = ast_dec_expr(data, c.pos, def_path)
+    f = ast_dec_expr(data, t.pos, def_path)
+    sp = ast_dec_span(data, f.pos, def_path)
+    AstDecExpr(ConditionalExpr(c.value, t.value, f.value, sp.value), sp.pos)
+  elif tag == 11
+    t = ast_dec_expr(data, p, def_path)
+    st = ast_dec_opt_expr(data, t.pos, def_path)
+    en = ast_dec_opt_expr(data, st.pos, def_path)
+    sp = ast_dec_span(data, en.pos, def_path)
+    AstDecExpr(SliceExpr(t.value, st.value, en.value, sp.value), sp.pos)
+  elif tag == 1
+    t = ast_dec_str(data, p)
+    sp = ast_dec_span(data, t.pos, def_path)
+    AstDecExpr(FloatExpr(t.value, sp.value), sp.pos)
+  elif tag == 13
+    v = ast_dec_expr(data, p, def_path)
+    tr = ast_dec_type_ref(data, v.pos, def_path)
+    sp = ast_dec_span(data, tr.pos, def_path)
+    AstDecExpr(TypeAssertExpr(v.value, tr.value, sp.value), sp.pos)
+  elif tag == 14
+    parts = ast_dec_exprs(data, p, def_path)
+    sp = ast_dec_span(data, parts.pos, def_path)
+    AstDecExpr(FStringExpr(parts.value, sp.value), sp.pos)
+  elif tag == 15
+    ps = ast_dec_params(data, p, def_path)
+    res = ast_dec_opt_type_ref(data, ps.pos, def_path)
+    body = ast_dec_stmts(data, res.pos, def_path)
+    sp = ast_dec_span(data, body.pos, def_path)
+    AstDecExpr(LambdaExpr(ps.value, res.value, body.value, sp.value), sp.pos)
+  elif tag == 16
+    v = ast_dec_expr(data, p, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecExpr(TryExpr(v.value, sp.value), sp.pos)
+  elif tag == 17
+    ents = ast_dec_map_entries(data, p, def_path)
+    sp = ast_dec_span(data, ents.pos, def_path)
+    AstDecExpr(MapLiteralExpr(ents.value, sp.value), sp.pos)
+  else
+    elems = ast_dec_exprs(data, p, def_path)
+    sp = ast_dec_span(data, elems.pos, def_path)
+    AstDecExpr(SetLiteralExpr(elems.value, sp.value), sp.pos)
+
+ast_dec_fields(data: String, pos: Int, def_path: String) -> AstDecFields
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[FieldNode] = []
+  mut i = 0
+  while i < cnt.value
+    nm = ast_dec_str(data, p)
+    tr = ast_dec_type_ref(data, nm.pos, def_path)
+    priv = byte_at(data, tr.pos) != 0
+    dv = ast_dec_opt_expr(data, tr.pos + 1, def_path)
+    sp = ast_dec_span(data, dv.pos, def_path)
+    rev = [FieldNode(nm.value, tr.value, priv, dv.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecFields(list_reverse(rev), p)
+
+ast_dec_variants(data: String, pos: Int, def_path: String) -> AstDecVariants
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[VariantNode] = []
+  mut i = 0
+  while i < cnt.value
+    nm = ast_dec_str(data, p)
+    fs = ast_dec_fields(data, nm.pos, def_path)
+    sp = ast_dec_span(data, fs.pos, def_path)
+    rev = [VariantNode(nm.value, fs.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecVariants(list_reverse(rev), p)
+
+ast_dec_pattern(data: String, pos: Int, def_path: String) -> AstDecPattern
+  tag = byte_at(data, pos)
+  p = pos + 1
+  if tag == 0
+    sp = ast_dec_span(data, p, def_path)
+    AstDecPattern(WildcardPattern(sp.value), sp.pos)
+  elif tag == 1
+    nm = ast_dec_str(data, p)
+    sp = ast_dec_span(data, nm.pos, def_path)
+    AstDecPattern(BindPattern(nm.value, sp.value), sp.pos)
+  elif tag == 2
+    v = ast_dec_expr(data, p, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecPattern(LiteralPattern(v.value, sp.value), sp.pos)
+  elif tag == 3
+    elems = ast_dec_patterns(data, p, def_path)
+    sp = ast_dec_span(data, elems.pos, def_path)
+    AstDecPattern(TuplePattern(elems.value, sp.value), sp.pos)
+  elif tag == 4
+    nm = ast_dec_str(data, p)
+    args = ast_dec_patterns(data, nm.pos, def_path)
+    sp = ast_dec_span(data, args.pos, def_path)
+    AstDecPattern(VariantPattern(nm.value, args.value, sp.value), sp.pos)
+  elif tag == 5
+    alts = ast_dec_patterns(data, p, def_path)
+    sp = ast_dec_span(data, alts.pos, def_path)
+    AstDecPattern(OrPattern(alts.value, sp.value), sp.pos)
+  else
+    lo = ast_dec_expr(data, p, def_path)
+    hi = ast_dec_expr(data, lo.pos, def_path)
+    inc = byte_at(data, hi.pos) != 0
+    sp = ast_dec_span(data, hi.pos + 1, def_path)
+    AstDecPattern(RangePattern(lo.value, hi.value, inc, sp.value), sp.pos)
+
+ast_dec_patterns(data: String, pos: Int, def_path: String) -> AstDecPatterns
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[PatternNode] = []
+  mut i = 0
+  while i < cnt.value
+    pat = ast_dec_pattern(data, p, def_path)
+    rev = [pat.value] + rev
+    p = pat.pos
+    i = i + 1
+  AstDecPatterns(list_reverse(rev), p)
+
+ast_dec_arms(data: String, pos: Int, def_path: String) -> AstDecArms
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[MatchArmNode] = []
+  mut i = 0
+  while i < cnt.value
+    pat = ast_dec_pattern(data, p, def_path)
+    gd = ast_dec_opt_expr(data, pat.pos, def_path)
+    body = ast_dec_stmts(data, gd.pos, def_path)
+    sp = ast_dec_span(data, body.pos, def_path)
+    rev = [MatchArmNode(pat.value, gd.value, body.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecArms(list_reverse(rev), p)
+
+ast_dec_class_methods(data: String, pos: Int, def_path: String) -> AstDecClassMethods
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[ClassMethodNode] = []
+  mut i = 0
+  while i < cnt.value
+    nm = ast_dec_str(data, p)
+    ps = ast_dec_params(data, nm.pos, def_path)
+    res = ast_dec_opt_type_ref(data, ps.pos, def_path)
+    body = ast_dec_stmts(data, res.pos, def_path)
+    priv = byte_at(data, body.pos) != 0
+    sp = ast_dec_span(data, body.pos + 1, def_path)
+    rev = [ClassMethodNode(nm.value, ps.value, res.value, body.value, priv, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecClassMethods(list_reverse(rev), p)
+
+ast_dec_bounds(data: String, pos: Int, def_path: String) -> AstDecBounds
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[TypeBoundNode] = []
+  mut i = 0
+  while i < cnt.value
+    pm = ast_dec_str(data, p)
+    ts = ast_dec_str_list(data, pm.pos)
+    sp = ast_dec_span(data, ts.pos, def_path)
+    rev = [TypeBoundNode(pm.value, ts.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecBounds(list_reverse(rev), p)
+
+ast_dec_trait_methods(data: String, pos: Int, def_path: String) -> AstDecTraitMethods
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[TraitMethodNode] = []
+  mut i = 0
+  while i < cnt.value
+    nm = ast_dec_str(data, p)
+    ps = ast_dec_params(data, nm.pos, def_path)
+    res = ast_dec_opt_type_ref(data, ps.pos, def_path)
+    body = ast_dec_stmts(data, res.pos, def_path)
+    hd = byte_at(data, body.pos) != 0
+    sp = ast_dec_span(data, body.pos + 1, def_path)
+    rev = [TraitMethodNode(nm.value, ps.value, res.value, body.value, hd, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecTraitMethods(list_reverse(rev), p)
+
+ast_dec_stmts(data: String, pos: Int, def_path: String) -> AstDecStmts
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[Stmt] = []
+  mut i = 0
+  while i < cnt.value
+    st = ast_dec_stmt(data, p, def_path)
+    rev = [st.value] + rev
+    p = st.pos
+    i = i + 1
+  AstDecStmts(list_reverse(rev), p)
+
+ast_dec_stmt(data: String, pos: Int, def_path: String) -> AstDecStmt
+  tag = byte_at(data, pos)
+  p = pos + 1
+  if tag == 0
+    nm = ast_dec_str(data, p)
+    v = ast_dec_expr(data, nm.pos, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecStmt(BindStmt(nm.value, v.value, sp.value), sp.pos)
+  elif tag == 2
+    v = ast_dec_expr(data, p, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecStmt(ExprStmt(v.value, sp.value), sp.pos)
+  elif tag == 1
+    nm = ast_dec_str(data, p)
+    ps = ast_dec_params(data, nm.pos, def_path)
+    res = ast_dec_opt_type_ref(data, ps.pos, def_path)
+    body = ast_dec_stmts(data, res.pos, def_path)
+    sp = ast_dec_span(data, body.pos, def_path)
+    AstDecStmt(FunctionStmt(nm.value, ps.value, res.value, body.value, sp.value), sp.pos)
+  elif tag == 3
+    cond = ast_dec_expr(data, p, def_path)
+    body = ast_dec_stmts(data, cond.pos, def_path)
+    alt = ast_dec_stmts(data, body.pos, def_path)
+    elif_b = byte_at(data, alt.pos) != 0
+    sp = ast_dec_span(data, alt.pos + 1, def_path)
+    AstDecStmt(IfStmt(cond.value, body.value, alt.value, elif_b, sp.value), sp.pos)
+  elif tag == 7
+    target = ast_dec_expr(data, p, def_path)
+    arms = ast_dec_arms(data, target.pos, def_path)
+    sp = ast_dec_span(data, arms.pos, def_path)
+    AstDecStmt(MatchStmt(target.value, arms.value, sp.value), sp.pos)
+  elif tag == 8
+    nm = ast_dec_str(data, p)
+    v = ast_dec_expr(data, nm.pos, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecStmt(MutBindStmt(nm.value, v.value, sp.value), sp.pos)
+  elif tag == 9
+    nm = ast_dec_str(data, p)
+    v = ast_dec_expr(data, nm.pos, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecStmt(AssignStmt(nm.value, v.value, sp.value), sp.pos)
+  elif tag == 11
+    cond = ast_dec_expr(data, p, def_path)
+    body = ast_dec_stmts(data, cond.pos, def_path)
+    sp = ast_dec_span(data, body.pos, def_path)
+    AstDecStmt(WhileStmt(cond.value, body.value, sp.value), sp.pos)
+  elif tag == 17
+    v = ast_dec_opt_expr(data, p, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecStmt(ReturnStmt(v.value, sp.value), sp.pos)
+  elif tag == 4
+    nm = ast_dec_str(data, p)
+    vs = ast_dec_variants(data, nm.pos, def_path)
+    lay = byte_at(data, vs.pos) != 0
+    sp = ast_dec_span(data, vs.pos + 1, def_path)
+    AstDecStmt(TypeStmt(nm.value, vs.value, lay, sp.value), sp.pos)
+  elif tag == 5
+    nm = ast_dec_str(data, p)
+    fs = ast_dec_fields(data, nm.pos, def_path)
+    ms = ast_dec_class_methods(data, fs.pos, def_path)
+    lay = byte_at(data, ms.pos) != 0
+    sp = ast_dec_span(data, ms.pos + 1, def_path)
+    AstDecStmt(ClassStmt(nm.value, fs.value, ms.value, lay, sp.value), sp.pos)
+  elif tag == 6
+    ow = ast_dec_str(data, p)
+    nm = ast_dec_str(data, ow.pos)
+    ps = ast_dec_params(data, nm.pos, def_path)
+    res = ast_dec_opt_type_ref(data, ps.pos, def_path)
+    body = ast_dec_stmts(data, res.pos, def_path)
+    priv = byte_at(data, body.pos) != 0
+    sp = ast_dec_span(data, body.pos + 1, def_path)
+    AstDecStmt(MethodStmt(ow.value, nm.value, ps.value, res.value, body.value, priv, sp.value), sp.pos)
+  elif tag == 10
+    nm = ast_dec_str(data, p)
+    seq = ast_dec_expr(data, nm.pos, def_path)
+    body = ast_dec_stmts(data, seq.pos, def_path)
+    sp = ast_dec_span(data, body.pos, def_path)
+    AstDecStmt(ForStmt(nm.value, seq.value, body.value, sp.value), sp.pos)
+  elif tag == 12
+    nm = ast_dec_str(data, p)
+    tp = ast_dec_str_list(data, nm.pos)
+    tr = ast_dec_type_ref(data, tp.pos, def_path)
+    sp = ast_dec_span(data, tr.pos, def_path)
+    AstDecStmt(TypeAliasStmt(nm.value, tp.value, tr.value, sp.value), sp.pos)
+  elif tag == 13
+    nm = ast_dec_str(data, p)
+    tp = ast_dec_str_list(data, nm.pos)
+    bd = ast_dec_bounds(data, tp.pos, def_path)
+    vs = ast_dec_variants(data, bd.pos, def_path)
+    lay = byte_at(data, vs.pos) != 0
+    sp = ast_dec_span(data, vs.pos + 1, def_path)
+    AstDecStmt(GenericTypeStmt(nm.value, tp.value, bd.value, vs.value, lay, sp.value), sp.pos)
+  elif tag == 14
+    nm = ast_dec_str(data, p)
+    tp = ast_dec_str_list(data, nm.pos)
+    bd = ast_dec_bounds(data, tp.pos, def_path)
+    ps = ast_dec_params(data, bd.pos, def_path)
+    res = ast_dec_opt_type_ref(data, ps.pos, def_path)
+    body = ast_dec_stmts(data, res.pos, def_path)
+    sp = ast_dec_span(data, body.pos, def_path)
+    AstDecStmt(GenericFunctionStmt(nm.value, tp.value, bd.value, ps.value, res.value, body.value, sp.value), sp.pos)
+  elif tag == 15
+    nm = ast_dec_str(data, p)
+    tp = ast_dec_str_list(data, nm.pos)
+    bd = ast_dec_bounds(data, tp.pos, def_path)
+    fs = ast_dec_fields(data, bd.pos, def_path)
+    ms = ast_dec_class_methods(data, fs.pos, def_path)
+    lay = byte_at(data, ms.pos) != 0
+    sp = ast_dec_span(data, ms.pos + 1, def_path)
+    AstDecStmt(GenericClassStmt(nm.value, tp.value, bd.value, fs.value, ms.value, lay, sp.value), sp.pos)
+  elif tag == 16
+    nms = ast_dec_str_list(data, p)
+    v = ast_dec_expr(data, nms.pos, def_path)
+    sp = ast_dec_span(data, v.pos, def_path)
+    AstDecStmt(TupleBindStmt(nms.value, v.value, sp.value), sp.pos)
+  elif tag == 18
+    sp = ast_dec_span(data, p, def_path)
+    AstDecStmt(BreakStmt(sp.value), sp.pos)
+  elif tag == 19
+    sp = ast_dec_span(data, p, def_path)
+    AstDecStmt(ContinueStmt(sp.value), sp.pos)
+  elif tag == 20
+    nm = ast_dec_str(data, p)
+    ms = ast_dec_trait_methods(data, nm.pos, def_path)
+    sp = ast_dec_span(data, ms.pos, def_path)
+    AstDecStmt(TraitStmt(nm.value, ms.value, sp.value), sp.pos)
+  else
+    tp = ast_dec_str_list(data, p)
+    bd = ast_dec_bounds(data, tp.pos, def_path)
+    tn = ast_dec_str(data, bd.pos)
+    tg = ast_dec_type_ref(data, tn.pos, def_path)
+    ms = ast_dec_class_methods(data, tg.pos, def_path)
+    sp = ast_dec_span(data, ms.pos, def_path)
+    AstDecStmt(ImplStmt(tp.value, bd.value, tn.value, tg.value, ms.value, sp.value), sp.pos)
+
+ast_dec_imports(data: String, pos: Int, def_path: String) -> AstDecImports
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[ImportNode] = []
+  mut i = 0
+  while i < cnt.value
+    mod = ast_dec_str(data, p)
+    mtag = byte_at(data, mod.pos)
+    mut mode: ImportMode = ImportNamespace("")
+    if mtag == 0
+      al = ast_dec_str(data, mod.pos + 1)
+      mode = ImportNamespace(al.value)
+      p = al.pos
+    else
+      ncnt = ast_dec_uvar(data, mod.pos + 1)
+      p = ncnt.pos
+      mut nrev: List[ImportName] = []
+      mut j = 0
+      while j < ncnt.value
+        src = ast_dec_str(data, p)
+        loc = ast_dec_str(data, src.pos)
+        nsp = ast_dec_span(data, loc.pos, def_path)
+        nrev = [ImportName(src.value, loc.value, nsp.value)] + nrev
+        p = nsp.pos
+        j = j + 1
+      mode = ImportNames(list_reverse(nrev))
+    sp = ast_dec_span(data, p, def_path)
+    rev = [ImportNode(mod.value, mode, sp.value, mtag == 2)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecImports(list_reverse(rev), p)
+
+ast_dec_exports(data: String, pos: Int, def_path: String) -> AstDecExports
+  cnt = ast_dec_uvar(data, pos)
+  mut p = cnt.pos
+  mut rev: List[ExportNode] = []
+  mut i = 0
+  while i < cnt.value
+    nm = ast_dec_str(data, p)
+    op = byte_at(data, nm.pos) != 0
+    ec = ast_dec_str(data, nm.pos + 1)
+    sp = ast_dec_span(data, ec.pos, def_path)
+    rev = [ExportNode(nm.value, op, ec.value, sp.value)] + rev
+    p = sp.pos
+    i = i + 1
+  AstDecExports(list_reverse(rev), p)
+
+decode_program_ast(data: String, expected_path: String, expected_hash: String) -> List[ProgramNode]
+  dlen = len(data)
+  mlen = len(AST_CACHE_MAGIC)
+  if dlen < mlen + 8 or data[:mlen] != AST_CACHE_MAGIC
+    return []
+  payload_len = ast_read_u32(data, mlen)
+  hash_len = ast_read_u32(data, mlen + 4)
+  header_end = mlen + 8 + hash_len
+  if payload_len <= 0 or hash_len <= 0 or hash_len > 128 or header_end > dlen or header_end + payload_len != dlen
+    return []
+  expected_checksum = data[mlen + 8:header_end]
+  payload = data[header_end:dlen]
+  if ast_hash_128_hex(payload) != expected_checksum
+    return []
+  hp = ast_dec_str(payload, 0)
+  if hp.value != expected_path
+    return []
+  hh = ast_dec_str(payload, hp.pos)
+  if hh.value != expected_hash
+    return []
+  imps = ast_dec_imports(payload, hh.pos, expected_path)
+  exps = ast_dec_exports(payload, imps.pos, expected_path)
+  count = ast_dec_uvar(payload, exps.pos)
+  mut pos = count.pos
+  mut sections: List[VisibilitySection] = []
+  for i in 0..count.value
+    visible = byte_at(payload, pos) != 0
+    start = ast_dec_span(payload, pos + 1, expected_path)
+    index = ast_dec_uvar(payload, start.pos)
+    sections = [VisibilitySection(visible, start.value, index.value)] + sections
+    pos = index.pos
+  stmts = ast_dec_stmts(payload, pos, expected_path)
+  if stmts.pos != len(payload)
+    return []
+  [ProgramNode(imps.value, exps.value, stmts.value, list_reverse(sections))]
+
+ast_cache_file_path(cache_dir: String, key_hash: String) -> String
+  cache_dir + "ast_v1_" + key_hash + ".tast"

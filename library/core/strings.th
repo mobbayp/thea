@@ -1,0 +1,1140 @@
+// Byte-oriented operations: offsets and lengths count bytes.
+from bytes import byte_buffer, chunked_buffer
+from option import Result, Ok, Err
+
+private
+class Suffix
+  last: Int
+  period: Int
+
+class Search
+  needle: String
+  cut: Int
+  period: Int
+  memory: Int
+  reversed: Bool
+
+search_byte(value: String, index: Int, reversed: Bool) -> Int
+  byte_at(value, if reversed then len(value) - 1 - index else index)
+
+// Crochemore/Perrin Two-Way critical factorization, with no lookup table or
+// reversed String allocation. Search comparison work is linear; storage O(1).
+maximal_suffix(needle: String, reversed: Bool, opposite: Bool) -> Suffix
+  mut previous = -1
+  mut candidate = 0
+  mut matched = 1
+  mut period = 1
+  while candidate + matched < len(needle)
+    left = search_byte(needle, previous + matched, reversed)
+    right = search_byte(needle, candidate + matched, reversed)
+    if left == right
+      if matched == period
+        candidate = candidate + period
+        matched = 1
+      else
+        matched = matched + 1
+    elif (left > right and not opposite) or (left < right and opposite)
+      candidate = candidate + matched
+      matched = 1
+      period = candidate - previous
+    else
+      previous = candidate
+      candidate = candidate + 1
+      matched = 1
+      period = 1
+  Suffix(previous, period)
+
+prefix_periodic(needle: String, cut: Int, period: Int, reversed: Bool) -> Bool
+  mut index = 0
+  mut matches = true
+  while index < cut and matches
+    if period + index >= len(needle)
+      matches = false
+    elif search_byte(needle, index, reversed) != search_byte(needle, period + index, reversed)
+      matches = false
+    index = index + 1
+  matches
+
+search_plan(needle: String, reversed: Bool) -> Search
+  forward = maximal_suffix(needle, reversed, false)
+  opposite = maximal_suffix(needle, reversed, true)
+  chosen = if opposite.last > forward.last then opposite else forward
+  cut = chosen.last + 1
+  if prefix_periodic(needle, cut, chosen.period, reversed)
+    Search(needle, cut, chosen.period, len(needle) - chosen.period, reversed)
+  else
+    right = len(needle) - chosen.last - 1
+    period = (if chosen.last > right then chosen.last else right) + 1
+    Search(needle, cut, period, 0, reversed)
+
+search_from(text: String, plan: Search, start: Int) -> Int
+  mut at = start
+  mut memory = 0
+  mut answer = -1
+  length = len(plan.needle)
+  while at <= len(text) - length and answer < 0
+    mut index = if plan.cut > memory then plan.cut else memory
+    while index < length and search_byte(plan.needle, index, plan.reversed) == search_byte(text, at + index, plan.reversed)
+      index = index + 1
+    if index < length
+      at = at + index - plan.cut + 1
+      memory = 0
+    else
+      index = plan.cut
+      while index > memory and search_byte(plan.needle, index - 1, plan.reversed) == search_byte(text, at + index - 1, plan.reversed)
+        index = index - 1
+      if index <= memory
+        answer = at
+      else
+        at = at + plan.period
+        memory = plan.memory
+  answer
+
+// Short delimiters are common in paths and tabular data. A direct byte loop
+// avoids factorization, plan allocations, and per-byte helper call overhead.
+search_short(text: String, needle: String, start: Int, backwards: Bool) -> Int
+  width = len(needle)
+  first = byte_at(needle, 0)
+  second = if width == 2 then byte_at(needle, 1) else 0
+  mut at = start
+  mut answer = -1
+  while at >= 0 and at <= len(text) - width and answer < 0
+    if byte_at(text, at) == first and (width == 1 or byte_at(text, at + 1) == second)
+      answer = at
+    else
+      at = at + (if backwards then -1 else 1)
+  answer
+
+split_short(text: String, delimiter: String, maximum: Int) -> List[String]
+  width = len(delimiter)
+  first = byte_at(delimiter, 0)
+  second = if width == 2 then byte_at(delimiter, 1) else 0
+  mut at = 0
+  mut start = 0
+  mut splits = 0
+  mut parts = []
+  while at <= len(text) - width and (maximum < 0 or splits < maximum)
+    if byte_at(text, at) == first and (width == 1 or byte_at(text, at + 1) == second)
+      parts = [text[start:at]] + parts
+      at = at + width
+      start = at
+      splits = splits + 1
+    else
+      at = at + 1
+  reverse_parts([text[start:]] + parts, [])
+
+public
+starts_with(text: String, prefix: String) -> Bool
+  mut index = 0
+  mut matches = len(prefix) <= len(text)
+  while matches and index < len(prefix)
+    matches = byte_at(text, index) == byte_at(prefix, index)
+    index = index + 1
+  matches
+
+ends_with(text: String, suffix: String) -> Bool
+  mut index = 0
+  mut matches = len(suffix) <= len(text)
+  while matches and index < len(suffix)
+    matches = byte_at(text, len(text) - len(suffix) + index) == byte_at(suffix, index)
+    index = index + 1
+  matches
+
+// Negative start counts back from the end. A start beyond len has no match,
+// even for an empty needle. A missing match returns -1.
+find_from(text: String, needle: String, start: Int) -> Int
+  relative = if start < 0 then len(text) + start else start
+  at = if relative < 0 then 0 else relative
+  if at > len(text) or len(needle) > len(text) - at
+    -1
+  elif len(needle) == 0
+    at
+  elif len(needle) <= 2
+    search_short(text, needle, at, false)
+  else
+    search_from(text, search_plan(needle, false), at)
+
+find(text: String, needle: String) -> Int = find_from(text, needle, 0)
+
+rfind(text: String, needle: String) -> Int
+  if len(needle) == 0
+    len(text)
+  elif len(needle) > len(text)
+    -1
+  elif len(needle) <= 2
+    search_short(text, needle, len(text) - len(needle), true)
+  else
+    reversed = search_from(text, search_plan(needle, true), 0)
+    if reversed < 0 then -1 else len(text) - len(needle) - reversed
+
+contains(text: String, needle: String) -> Bool = find(text, needle) >= 0
+
+private
+reverse_parts(parts: List[String], output: List[String]) -> List[String]
+  if len(parts) == 0 then output else reverse_parts(tail(parts), [head(parts)] + output)
+
+public
+// Preserve the original contract: empty delimiters leave text intact;
+// non-overlapping matches retain empty fields, including a trailing field.
+split_limit(text: String, delimiter: String, maximum: Int) -> List[String]
+  if len(delimiter) == 0 or maximum == 0 or len(delimiter) > len(text)
+    [text]
+  elif len(delimiter) <= 2
+    split_short(text, delimiter, maximum)
+  else
+    plan = search_plan(delimiter, false)
+    mut start = 0
+    mut parts = []
+    mut splits = 0
+    mut done = false
+    while not done
+      if maximum >= 0 and splits >= maximum
+        done = true
+        ()
+      else
+        found = search_from(text, plan, start)
+        if found < 0
+          done = true
+          ()
+        else
+          parts = [text[start:found]] + parts
+          start = found + len(delimiter)
+          splits = splits + 1
+          ()
+    reverse_parts([text[start:]] + parts, [])
+
+split(text: String, delimiter: String) -> List[String] = split_limit(text, delimiter, -1)
+
+// Split LF and CRLF terminators. Preserve bare CR and interior empty lines.
+// Unlike split(), a final terminator does not add a phantom line.
+lines_crlf(text: String) -> List[String]
+  mut reversed: List[String] = []
+  mut start = 0
+  for i in 0..len(text)
+    if byte_at(text, i) == 10
+      end = if i > start and byte_at(text, i - 1) == 13 then i - 1 else i
+      reversed = [text[start:end]] + reversed
+      start = i + 1
+  if start < len(text)
+    reversed = [text[start:]] + reversed
+  list_reverse(reversed)
+
+lines(text: String) -> List[String] = lines_crlf(text)
+
+trim_prefix(text: String, prefix: String) -> String
+  if starts_with(text, prefix) then text[len(prefix):] else text
+
+trim_suffix(text: String, suffix: String) -> String
+  if ends_with(text, suffix) then text[:len(text) - len(suffix)] else text
+
+// Replace at most maximum non-overlapping matches. A negative limit is
+// unlimited. An empty needle matches each byte boundary including EOF.
+replace_n(text: String, needle: String, replacement: String, maximum: Int) -> String
+  if maximum == 0
+    return text
+  mut result = byte_buffer()
+  mut start = 0
+  mut count = 0
+  if len(needle) == 0
+    result = result.append(replacement)
+    count = 1
+    while start < len(text) and (maximum < 0 or count < maximum)
+      result = result.append(text[start:start + 1]).append(replacement)
+      start += 1
+      count += 1
+  else
+    plan = search_plan(needle, false)
+    while maximum < 0 or count < maximum
+      found = search_from(text, plan, start)
+      if found < 0
+        break
+      result = result.append(text[start:found]).append(replacement)
+      start = found + len(needle)
+      count += 1
+  result.append(text[start:]).finish()
+
+replace(text: String, needle: String, replacement: String) -> String
+  replace_n(text, needle, replacement, -1)
+
+join(values: List[String], delimiter: String) -> String
+  mut result = byte_buffer()
+  mut first = true
+  for value in values
+    if first
+      first = false
+      ()
+    else
+      result = result.append(delimiter)
+      ()
+    result = result.append(value)
+  result.finish()
+
+repeat(text: String, repetitions: Int) -> String
+  if repetitions <= 0 or len(text) == 0
+    ""
+  else
+    if repetitions > 9223372036854775807 / len(text)
+      abort("String repetition length overflow")
+    mut remaining = repetitions
+    mut piece = text
+    mut result = byte_buffer()
+    while remaining > 0
+      if remaining % 2 == 1
+        result = result.append(piece)
+      remaining = remaining / 2
+      if remaining > 0
+        piece = piece + piece
+    result.finish()
+
+// Width is in bytes. Never truncate existing text or split a fill character.
+pad_left(text: String, width: Int, fill: String = " ") -> String
+  if len(fill) != 1
+    abort("pad_left requires a single fill byte")
+  if width <= len(text) then text else repeat(fill, width - len(text)) + text
+
+pad_right(text: String, width: Int, fill: String = " ") -> String
+  if len(fill) != 1
+    abort("pad_right requires a single fill byte")
+  if width <= len(text) then text else text + repeat(fill, width - len(text))
+
+count(text: String, needle: String) -> Int
+  if len(needle) == 0
+    len(text) + 1
+  else
+    plan = search_plan(needle, false)
+    mut total = 0
+    mut start = 0
+    mut done = false
+    while not done
+      found = search_from(text, plan, start)
+      if found < 0
+        done = true
+        ()
+      else
+        total = total + 1
+        start = found + len(needle)
+        ()
+    total
+
+private
+space(value: Int) -> Bool = value == 32 or (value >= 9 and value <= 13)
+
+left_edge(text: String, at: Int) -> Int
+  if at == len(text) or not space(byte_at(text, at)) then at else left_edge(text, at + 1)
+
+right_edge(text: String, end: Int, start: Int) -> Int
+  if end == start or not space(byte_at(text, end - 1)) then end else right_edge(text, end - 1, start)
+
+public
+trim_left(text: String) -> String = text[left_edge(text, 0):]
+trim_right(text: String) -> String = text[:right_edge(text, len(text), 0)]
+
+// ASCII whitespace only; retain the original trim behavior.
+trim(text: String) -> String
+  start = left_edge(text, 0)
+  text[start:right_edge(text, len(text), start)]
+
+// ============================================================================
+// Unicode: Strict UTF-8, Case Folding, NFC/NFD Normalization, Grapheme Clusters
+// ============================================================================
+
+is_valid_utf8(text: String) -> Bool
+  n = len(text)
+  mut i = 0
+  while i < n
+    b0 = byte_at(text, i)
+    if b0 < 128
+      i = i + 1
+    elif b0 >= 194 and b0 <= 223
+      if i + 1 >= n
+        return false
+      b1 = byte_at(text, i + 1)
+      if (b1 & 192) != 128
+        return false
+      i = i + 2
+    elif b0 >= 224 and b0 <= 239
+      if i + 2 >= n
+        return false
+      b1 = byte_at(text, i + 1)
+      b2 = byte_at(text, i + 2)
+      if (b1 & 192) != 128 or (b2 & 192) != 128
+        return false
+      if b0 == 224 and b1 < 160
+        return false
+      if b0 == 237 and b1 >= 160
+        return false
+      i = i + 3
+    elif b0 >= 240 and b0 <= 244
+      if i + 3 >= n
+        return false
+      b1 = byte_at(text, i + 1)
+      b2 = byte_at(text, i + 2)
+      b3 = byte_at(text, i + 3)
+      if (b1 & 192) != 128 or (b2 & 192) != 128 or (b3 & 192) != 128
+        return false
+      if b0 == 240 and b1 < 144
+        return false
+      if b0 == 244 and b1 > 143
+        return false
+      i = i + 4
+    else
+      return false
+  true
+
+utf8_encode_scalar(cp: Int) -> String
+  if cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343)
+    abort("invalid Unicode scalar value")
+  if cp < 128
+    byte_text(cp)
+  elif cp < 2048
+    byte_text(192 | (cp >> 6)) + byte_text(128 | (cp & 63))
+  elif cp < 65536
+    byte_text(224 | (cp >> 12)) + byte_text(128 | ((cp >> 6) & 63)) + byte_text(128 | (cp & 63))
+  else
+    byte_text(240 | (cp >> 18)) + byte_text(128 | ((cp >> 12) & 63)) + byte_text(128 | ((cp >> 6) & 63)) + byte_text(128 | (cp & 63))
+
+// Error coordinates count input bytes, not code points or UTF-16 units.
+class UnicodeError
+  offset: Int
+  message: String
+
+private
+utf16_unit_to_bytes(word: Int, little: Bool) -> String
+  low = byte_text(word & 255)
+  high = byte_text(word >> 8)
+  if little then low + high else high + low
+
+utf16_unit_from_bytes(data: String, at: Int, little: Bool) -> Int
+  first = byte_at(data, at)
+  second = byte_at(data, at + 1)
+  if little then first | (second << 8) else (first << 8) | second
+
+utf8_to_utf16(text: String, little: Bool) -> Result[String, UnicodeError]
+  mut out = chunked_buffer()
+  mut at = 0
+  while at < len(text)
+    scalar = scan_utf8_scalar(text, at)
+    cp = scalar.0
+    if cp < 0
+      return Err(UnicodeError(at, "invalid UTF-8 sequence"))
+    if cp < 65536
+      out = out.append(utf16_unit_to_bytes(cp, little))
+    else
+      suffix = cp - 65536
+      out = out.append(utf16_unit_to_bytes(55296 | (suffix >> 10), little) + utf16_unit_to_bytes(56320 | (suffix & 1023), little))
+    at = scalar.1
+  Ok(out.finish())
+
+utf16_to_utf8(data: String, little: Bool) -> Result[String, UnicodeError]
+  n = len(data)
+  mut out = chunked_buffer()
+  mut at = 0
+  while at < n
+    if n - at < 2
+      return Err(UnicodeError(at, "incomplete UTF-16 code unit"))
+    hi = utf16_unit_from_bytes(data, at, little)
+    if hi >= 56320 and hi <= 57343
+      return Err(UnicodeError(at, "unpaired UTF-16 low surrogate"))
+    elif hi >= 55296 and hi <= 56319
+      if n - at < 4
+        return Err(UnicodeError(at, "incomplete UTF-16 surrogate pair"))
+      lo = utf16_unit_from_bytes(data, at + 2, little)
+      if lo < 56320 or lo > 57343
+        return Err(UnicodeError(at, "unpaired UTF-16 high surrogate"))
+      cp = 65536 + (((hi - 55296) << 10) | (lo - 56320))
+      out = out.append(utf8_encode_scalar(cp))
+      at = at + 4
+    else
+      out = out.append(utf8_encode_scalar(hi))
+      at = at + 2
+  Ok(out.finish())
+
+public
+// Fixed-endian raw bytes: no BOM handling, terminator, or Unicode normalization.
+utf8_to_utf16le(text: String) -> Result[String, UnicodeError] = utf8_to_utf16(text, true)
+utf8_to_utf16be(text: String) -> Result[String, UnicodeError] = utf8_to_utf16(text, false)
+utf16le_to_utf8(data: String) -> Result[String, UnicodeError] = utf16_to_utf8(data, true)
+utf16be_to_utf8(data: String) -> Result[String, UnicodeError] = utf16_to_utf8(data, false)
+
+utf8_char_count(text: String) -> Int = scalar_count(text)
+
+utf8_chars(text: String) -> List[String]
+  mut out: List[String] = []
+  for cp in scalars(text)
+    out = [utf8_encode_scalar(cp)] + out
+  list_reverse(out)
+
+private
+unicode_lower_cp(cp: Int) -> Int
+  if cp >= 65 and cp <= 90
+    cp + 32
+  elif (cp >= 192 and cp <= 214) or (cp >= 216 and cp <= 222)
+    cp + 32
+  elif cp == 7838
+    223
+  elif cp >= 256 and cp <= 310 and (cp % 2 == 0)
+    cp + 1
+  elif cp >= 313 and cp <= 327 and (cp % 2 == 1)
+    cp + 1
+  elif cp >= 330 and cp <= 374 and (cp % 2 == 0)
+    cp + 1
+  elif cp == 376
+    255
+  elif cp >= 377 and cp <= 381 and (cp % 2 == 1)
+    cp + 1
+  elif (cp >= 913 and cp <= 929) or (cp >= 931 and cp <= 939)
+    cp + 32
+  elif cp >= 1040 and cp <= 1071
+    cp + 32
+  elif cp >= 1024 and cp <= 1039
+    cp + 80
+  else
+    cp
+
+unicode_upper_cp(cp: Int) -> Int
+  if cp >= 97 and cp <= 122
+    cp - 32
+  elif (cp >= 224 and cp <= 246) or (cp >= 248 and cp <= 254)
+    cp - 32
+  elif cp == 255
+    376
+  elif cp == 305 // dotless i
+    73
+  elif cp == 383 // long s
+    83
+  elif cp >= 257 and cp <= 311 and (cp % 2 == 1)
+    cp - 1
+  elif cp >= 314 and cp <= 328 and (cp % 2 == 0)
+    cp - 1
+  elif cp >= 331 and cp <= 375 and (cp % 2 == 1)
+    cp - 1
+  elif cp >= 378 and cp <= 382 and (cp % 2 == 0)
+    cp - 1
+  elif (cp >= 945 and cp <= 961) or (cp >= 963 and cp <= 971)
+    cp - 32
+  elif cp == 962
+    931
+  elif cp >= 1072 and cp <= 1103
+    cp - 32
+  elif cp >= 1104 and cp <= 1119
+    cp - 80
+  else
+    cp
+
+unicode_lower_text(cp: Int) -> String
+  // U+0130 expands to i and COMBINING DOT ABOVE in the default mapping.
+  if cp == 304 then "i" + utf8_encode_scalar(775) else utf8_encode_scalar(unicode_lower_cp(cp))
+
+public
+to_lower_unicode(text: String) -> String
+  mut out = byte_buffer()
+  for cp in scalars(text)
+    out = out.append(unicode_lower_text(cp))
+  out.finish()
+
+to_upper_unicode(text: String) -> String
+  mut out = byte_buffer()
+  for cp in scalars(text)
+    if cp == 223
+      out = out.append("SS")
+    elif cp == 329 // ŉ expands to modifier letter apostrophe and N
+      out = out.append(utf8_encode_scalar(700)).append("N")
+    else
+      out = out.append(utf8_encode_scalar(unicode_upper_cp(cp)))
+  out.finish()
+
+case_fold_unicode(text: String) -> String
+  mut out = byte_buffer()
+  for cp in scalars(text)
+    if cp == 223 or cp == 7838
+      out = out.append("ss")
+    elif cp == 329
+      out = out.append(utf8_encode_scalar(700)).append("n")
+    elif cp == 383
+      out = out.append("s")
+    elif cp == 962
+      out = out.append(utf8_encode_scalar(963))
+    else
+      out = out.append(unicode_lower_text(cp))
+  out.finish()
+
+private
+// Canonical combining classes in the Combining Diacritical Marks block.
+// U+034F is a starter and separates runs.
+unicode_ccc(cp: Int) -> Int
+  if cp < 768 or cp > 879 or cp == 847
+    return 0
+  if cp == 789 or cp == 794 or cp == 856
+    return 232
+  if cp == 795
+    return 216
+  if cp == 801 or cp == 802 or cp == 807 or cp == 808
+    return 202
+  if cp >= 820 and cp <= 824
+    return 1
+  if (cp >= 790 and cp <= 828) or (cp >= 839 and cp <= 841) or cp == 845 or cp == 846
+    return 220
+  if (cp >= 851 and cp <= 854) or cp == 857 or cp == 858
+    return 220
+  if cp == 837
+    return 240
+  if cp >= 860 and cp <= 866
+    return if cp == 860 or cp == 863 or cp == 866 then 233 else 234
+  230
+
+// Canonical decomposition table for Latin-1 / common accented letters + Hangul algorithmic NFD
+unicode_decomp_pair(cp: Int) -> (Int, Int)
+  match cp
+    192
+      (65, 768)
+    193
+      (65, 769)
+    194
+      (65, 770)
+    195
+      (65, 771)
+    196
+      (65, 776)
+    197
+      (65, 778)
+    199
+      (67, 807)
+    200
+      (69, 768)
+    201
+      (69, 769)
+    202
+      (69, 770)
+    203
+      (69, 776)
+    204
+      (73, 768)
+    205
+      (73, 769)
+    206
+      (73, 770)
+    207
+      (73, 776)
+    209
+      (78, 771)
+    210
+      (79, 768)
+    211
+      (79, 769)
+    212
+      (79, 770)
+    213
+      (79, 771)
+    214
+      (79, 776)
+    217
+      (85, 768)
+    218
+      (85, 769)
+    219
+      (85, 770)
+    220
+      (85, 776)
+    221
+      (89, 769)
+    224
+      (97, 768)
+    225
+      (97, 769)
+    226
+      (97, 770)
+    227
+      (97, 771)
+    228
+      (97, 776)
+    229
+      (97, 778)
+    231
+      (99, 807)
+    232
+      (101, 768)
+    233
+      (101, 769)
+    234
+      (101, 770)
+    235
+      (101, 776)
+    236
+      (105, 768)
+    237
+      (105, 769)
+    238
+      (105, 770)
+    239
+      (105, 776)
+    241
+      (110, 771)
+    242
+      (111, 768)
+    243
+      (111, 769)
+    244
+      (111, 770)
+    245
+      (111, 771)
+    246
+      (111, 776)
+    249
+      (117, 768)
+    250
+      (117, 769)
+    251
+      (117, 770)
+    252
+      (117, 776)
+    253
+      (121, 769)
+    255
+      (121, 776)
+    376
+      (89, 776)
+    510
+      (216, 769)
+    511
+      (248, 769)
+    552
+      (69, 807)
+    553
+      (101, 807)
+    832
+      (768, -1)
+    833
+      (769, -1)
+    835
+      (787, -1)
+    836
+      (776, 769)
+    _
+      (cp, -1)
+
+unicode_compose_pair(base: Int, mark: Int) -> Int
+  if base >= 4352 and base <= 4370 and mark >= 4449 and mark <= 4469
+    return 44032 + ((base - 4352) * 21 + (mark - 4449)) * 28
+  if base >= 44032 and base <= 55203 and ((base - 44032) % 28 == 0) and mark >= 4520 and mark <= 4546
+    return base + (mark - 4519)
+  if base == 65
+    if mark == 768 then 192 elif mark == 769 then 193 elif mark == 770 then 194 elif mark == 771 then 195 elif mark == 776 then 196 elif mark == 778 then 197 else -1
+  elif base == 67 and mark == 807
+    199
+  elif base == 69
+    if mark == 768 then 200 elif mark == 769 then 201 elif mark == 770 then 202 elif mark == 776 then 203 elif mark == 807 then 552 else -1
+  elif base == 73
+    if mark == 768 then 204 elif mark == 769 then 205 elif mark == 770 then 206 elif mark == 776 then 207 else -1
+  elif base == 78 and mark == 771
+    209
+  elif base == 79
+    if mark == 768 then 210 elif mark == 769 then 211 elif mark == 770 then 212 elif mark == 771 then 213 elif mark == 776 then 214 else -1
+  elif base == 85
+    if mark == 768 then 217 elif mark == 769 then 218 elif mark == 770 then 219 elif mark == 776 then 220 else -1
+  elif base == 89
+    if mark == 769 then 221 elif mark == 776 then 376 else -1
+  elif base == 97
+    if mark == 768 then 224 elif mark == 769 then 225 elif mark == 770 then 226 elif mark == 771 then 227 elif mark == 776 then 228 elif mark == 778 then 229 else -1
+  elif base == 99 and mark == 807
+    231
+  elif base == 101
+    if mark == 768 then 232 elif mark == 769 then 233 elif mark == 770 then 234 elif mark == 776 then 235 elif mark == 807 then 553 else -1
+  elif base == 105
+    if mark == 768 then 236 elif mark == 769 then 237 elif mark == 770 then 238 elif mark == 776 then 239 else -1
+  elif base == 110 and mark == 771
+    241
+  elif base == 111
+    if mark == 768 then 242 elif mark == 769 then 243 elif mark == 770 then 244 elif mark == 771 then 245 elif mark == 776 then 246 else -1
+  elif base == 117
+    if mark == 768 then 249 elif mark == 769 then 250 elif mark == 770 then 251 elif mark == 776 then 252 else -1
+  elif base == 121
+    if mark == 769 then 253 elif mark == 776 then 255 else -1
+  elif base == 216 and mark == 769
+    510
+  elif base == 248 and mark == 769
+    511
+  else
+    -1
+
+// Emit each distinct class in order, preserving order within a class.
+// Combining classes fit in one byte. Avoid copying the list for every swap.
+sort_combining_run(run: List[Int]) -> List[Int]
+  if len(run) <= 1
+    return run
+  mut current = 0
+  mut rev: List[Int] = []
+  while current < 256
+    mut next = 256
+    for cp in run
+      rank = unicode_ccc(cp)
+      if rank == current
+        rev = [cp] + rev
+      elif rank > current and rank < next
+        next = rank
+    current = next
+  list_reverse(rev)
+
+nfd_scalars(text: String) -> List[Int]
+  mut raw: List[Int] = []
+  for cp in scalars(text)
+    if cp >= 44032 and cp <= 55203
+      s_idx = cp - 44032
+      l_part = 4352 + s_idx / 588
+      v_part = 4449 + (s_idx % 588) / 28
+      t_idx = s_idx % 28
+      raw = [v_part, l_part] + raw
+      if t_idx > 0
+        raw = [4519 + t_idx] + raw
+      unit
+    else
+      p = unicode_decomp_pair(cp)
+      if p.1 >= 0
+        raw = [p.1, p.0] + raw
+      else
+        raw = [p.0] + raw
+      unit
+  seq = list_reverse(raw)
+  mut out: List[Int] = []
+  mut run: List[Int] = []
+  for cp in seq
+    if unicode_ccc(cp) == 0
+      if len(run) > 0
+        for m in sort_combining_run(list_reverse(run))
+          out = [m] + out
+        run = []
+      out = [cp] + out
+      unit
+    else
+      run = [cp] + run
+      unit
+  if len(run) > 0
+    for m in sort_combining_run(list_reverse(run))
+      out = [m] + out
+  list_reverse(out)
+
+encode_scalar_list(cps: List[Int]) -> String
+  mut out = byte_buffer()
+  for cp in cps
+    out = out.append(utf8_encode_scalar(cp))
+  out.finish()
+
+public
+normalize_nfd(text: String) -> String = encode_scalar_list(nfd_scalars(text))
+
+normalize_nfc(text: String) -> String
+  cps = list_compact(nfd_scalars(text))
+  n = len(cps)
+  mut out: List[Int] = []
+  // Leading non-starters are already ordered by NFD. They cannot compose
+  // with a later starter and must survive even if the run ends the string.
+  mut i = 0
+  while i < n and unicode_ccc(cps[i]) != 0
+    out = [cps[i]] + out
+    i += 1
+  if i == n
+    return encode_scalar_list(cps)
+  mut starter = cps[i]
+  mut pending: List[Int] = []
+  mut last_ccc = 0
+  i += 1
+  while i < n
+    cp = cps[i]
+    ccc = unicode_ccc(cp)
+    composed = if last_ccc < ccc or last_ccc == 0 then unicode_compose_pair(starter, cp) else -1
+    if composed >= 0
+      starter = composed
+    elif ccc == 0
+      out = pending + [starter] + out
+      pending = []
+      starter = cp
+      last_ccc = 0
+    else
+      pending = [cp] + pending
+      last_ccc = ccc
+    i += 1
+  encode_scalar_list(list_reverse(pending + [starter] + out))
+
+private
+// Default extended grapheme clusters, UAX #29 revision 47 (Unicode 17.0.0).
+// GCB: low four bits; Indic_Conjunct_Break: bits 4–5; Extended_Pictographic: bit 6.
+GB_CR = 1
+GB_LF = 2
+GB_CONTROL = 3
+GB_EXTEND = 4
+GB_ZWJ = 5
+GB_RI = 6
+GB_PREPEND = 7
+GB_SPACING = 8
+GB_L = 9
+GB_V = 10
+GB_T = 11
+GB_LV = 12
+GB_LVT = 13
+GB_INDIC_CONSONANT = 1
+GB_INDIC_EXTEND = 2
+GB_INDIC_LINKER = 3
+
+// Ten base-64 digits per sorted non-default interval: four each for the start
+// and exclusive end, two for the combined property. Hangul syllables are
+// derived arithmetically rather than storing 798 one-off LV/LVT intervals.
+// Sources: https://www.unicode.org/Public/17.0.0/ucd/
+// auxiliary/GraphemeBreakProperty.txt, DerivedCoreProperties.txt, emoji/emoji-data.txt.
+// Version-pinned data files: © 2025 Unicode®, Inc.
+// The optional conformance gate rebuilds and verifies these records from the pinned data.
+// UNICODE LICENSE V3
+//
+// COPYRIGHT AND PERMISSION NOTICE
+//
+// Copyright © 1991-2026 Unicode, Inc.
+//
+// NOTICE TO USER: Carefully read the following legal agreement. BY
+// DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+// SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+// TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+// DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of data files and any associated documentation (the "Data Files") or
+// software and any associated documentation (the "Software") to deal in the
+// Data Files or Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, and/or sell
+// copies of the Data Files or Software, and to permit persons to whom the
+// Data Files or Software are furnished to do so, provided that either (a)
+// this copyright and permission notice appear with all copies of the Data
+// Files or Software, or (b) this copyright and permission notice appear in
+// associated Documentation.
+//
+// THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+// KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+// THIRD PARTY RIGHTS.
+//
+// IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+// BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+// OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+// WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+// ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+// FILES OR SOFTWARE.
+//
+// Except as contained in this notice, the name of a copyright holder shall
+// not be used in advertising or otherwise to promote the sale, use or other
+// dealings in these Data Files or Software without prior written
+// authorization of the copyright holder.
+GRAPHEME_PROPERTY_DATA = "0000000A03000A000B02000B000D03000D000E01000E000W03001-002W03002f002g10002j002k03002k002l1000C000Dm0a00I300IA0a00MH00M_0a00M-00N00a00N100N30a00N400N60a00N700N80a00O000O60700OG00OR0a00OS00OT0300PB00PW0a00Pm00Pn0a00RM00RT0a00RT00RU0700RV00Rb0a00Rd00Rf0a00Rg00Rk0a00SF00SG0700SH00SI0a00Sm00TB0a00Uc00Un0a00Vh00Vq0a00Vz00V_0a00WM00WQ0a00WR00Wa0a00Wb00We0a00Wf00Wk0a00XP00XS0a00YG00YI0700YN00YW0a00ZA00ZY0a00ZY00ZZ0700ZZ00a30a00a300a40800aL00aw0G00aw00ax0a00ax00ay0800ay00az0a00a_00b10800b100b90a00b900bD0800bD00bE0q00bE00bG0800bH00bO0a00bO00bW0G00bY00ba0a00bu00c00G00c100c20a00c200c40800cL00cf0G00cg00cn0G00co00cp0G00cs00cw0G00cy00cz0a00c_00c-0a00c-00d10800d100d50a00d700d90800dB00dD0800dD00dE0q00dN00dO0a00dS00dU0G00dV00dW0G00dY00da0a00dm00do0G00d_00d-0a00e100e30a00e300e40800ey00ez0a00e_00f10800f100f30a00f700f90a00fB00fE0a00fH00fI0a00fm00fo0a00fr00fs0a00g100g30a00g300g40800gL00gf0G00gg00gn0G00go00gq0G00gr00gw0G00gy00gz0a00g_00h10800h100h60a00h700h90a00h900hA0800hB00hD0800hD00hE0q00hY00ha0a00hv00hw0G00hw00i00a00i100i20a00i200i40800iL00if0G00ig00in0G00io00iq0G00ir00iw0G00iy00iz0a00i_00j00a00j000j10800j100j50a00j700j90800jB00jD0800jD00jE0q00jL00jO0a00jS00jU0G00jV00jW0G00jY00ja0a00jn00jo0G00k200k30a00k_00k-0a00k-00l00800l000l10a00l100l30800l600l90800lA00lD0800lD00lE0a00lN00lO0a00m000m10a00m100m40800m400m50a00mL00mf0G00mg00mw0G00my00mz0a00m_00n10a00n100n50800n600n90a00nA00nD0a00nD00nE0q00nL00nN0a00nO00nR0G00nY00na0a00o100o20a00o200o40800oy00oz0a00o_00o-0800o-00p10a00p100p20800p200p30a00p300p50800p600p90a00pA00pE0a00pL00pN0a00pY00pa0a00pp00pq0800q000q20a00q200q40800qL00qx0G00qx00qz0a00q_00q-0a00q-00r10800r100r50a00r600r90800rA00rD0800rD00rE0q00rE00rF0700rN00rO0a00rY00ra0a00s100s20a00s200s40800tA00tB0a00tF00tG0a00tG00tI0800tI00tL0a00tM00tN0a00tO00tV0800tV00tW0a00to00tq0800un00uo0a00up00uq0800uq00ux0a00v700vF0a00wn00wo0a00wp00wq0800wq00wz0a00x800xF0a00yO00yQ0a00yr00ys0a00yt00yu0a00yv00yw0a00y_00z00800zn00z-0a00z-00_00800_000_50a00_600_80a00_D00_O0a00_P00_z0a00-600-70a0100010h0G010j010n0a010n010o08010o010u0a010v010w0q010w010x0a010x010z08010z010-0a010-01100G011G011M0G011M011O08011O011Q0a011Q011U0G011U011X0a011X011Y0G011b011d0G011k011n0G011n011r0a011r01220G012201230a0124012508012501270a012D012E0a012E012F0G012T012U0a0140015W09015W016e0A016e01800B01DT01DW0a01SI01SM0a01So01Sr0a01TI01TK0a01To01Tq0a01U001Uq0G01Uq01Us0a01Us01Ut0801Ut01U_0a01U_01V60801V601V70a01V701V90801V901VI0a01VI01VJ0q01VJ01VK0a01VT01VU0a01WB01WE0a01WE01WF0301WF01WG0a01Y501Y70a01Yf01Yg0a01aW01aZ0a01aZ01ad0801ad01af0a01af01ai0801am01ao0801ao01ap0a01ap01av0801av01ay0a01eN01eP0a01eP01eR0801eR01eS0a01eW01fL0G01fL01fM0801fM01fN0a01fN01fO0801fO01fV0a01fW01fX0q01fY01fZ0a01fb01fj0a01fj01fp0801fp01fz0a01f-01g00a01gm01hU0a01hW01hi0a01i001i40a01i401i50801iB01iD0G01iJ01iq0G01iq01i_0a01i_01j20801j201j40a01j401j50q01j501jD0G01jh01jq0a01k001k20a01k201k30801k301kX0G01kX01kY0801kY01kc0a01kc01ke0801ke01kh0a01kh01ki0q01ki01kk0a01kk01km0G01kx01k_0G01lc01ld0a01ld01le0801le01lg0a01lg01lj0801lj01lk0a01lk01ll0801ll01lq0a01ma01mi0801mi01mq0a01mq01ms0801ms01mu0a01pG01pJ0a01pK01pX0a01pX01pY0801pY01pf0a01pj01pk0a01pq01pr0a01pt01pu0801pu01pw0a01t001u00a020B020C03020C020D04020D020E0b020E020G03020e020l03020y020z100219021A10021W021m03023G023n0a024Y024Z10024v024w10026K026Q10026f026h1002CQ02CS1002Ce02Cf1002FF02FG1002Ff02Fq1002Fu02Fx1002J202J31002Mg02Mi1002Ms02Mt1002N002N11002Nx02N-1002O002O51002OE02OF1002OH02OI1002OK02OM1002OO02OP1002OT02OU1002OW02OX1002OY02Oa1002Oc02Od1002Og02Oh1002Ok02Om1002Ou02Ox1002P002P11002P202P31002P802PK1002PV02PX1002PZ02Pa1002Pb02Pd1002Pe02Pf1002Px02Py1002P_02Q01002QI02QO1002QP02QQ1002QR02QT1002QW02QY1002Qd02Qe1002Qg02Qi1002Qm02Qo1002Qz02Q-1002R402R61002R802R91002RE02RG1002RH02RI1002RJ02RL1002Rf02Rh1002Rm02Rs1002Rt02Rx1002Rz02R_1002S202S31002S502S61002S802SE1002SF02SG1002SI02SJ1002SK02SL1002SM02SN1002ST02SU1002SX02SY1002Se02Sf1002Sp02Sr1002T402T51002T702T81002TC02TD1002TE02TF1002TJ02TM1002TN02TO1002TZ02Tb1002UL02UO1002UX02UY1002Um02Un1002U-02V01002aq02as1002i502i81002iR02iT1002jG02jH1002jL02jM1002pl02po0a02r-02s00a02tW02u00a030g030m0a030m030n10030z030_10032P032R0a03AN03AO1003AP03AQ100APl0APp0a0APq0AP_0a0AQU0AQW0a0ARm0ARo0a0AW20AW30a0AW60AW70a0AWB0AWC0a0AWZ0AWb080AWb0AWd0a0AWd0AWe080AWi0AWj0a0AY00AY2080AYq0AZ4080AZ40AZ60a0AZW0AZo0a0AZ-0Aa00a0Aac0Aak0a0Ab70AbI0a0AbI0AbJ080AbJ0AbK0a0AbW0Abz090Ac00Ac30a0Ac30Ac4080Ac90AcC0G0AcF0Acp0G0Acp0Acq0a0Acq0Acs080Acs0Acw0a0Acw0Acy080Acy0Ac_0a0Ac_0Ad0080Ad00Ad10q0AdW0Adb0G0Adb0Adc0a0Add0Adm0G0Adw0Ad-0G0Aef0Ael0a0Ael0Aen080Aen0Aep0a0Aep0Aer080Aer0Aet0a0Af30Af40a0AfC0AfD0a0AfD0AfE080AfW0Afm0G0Afn0Afq0G0Afw0Afx0G0Afy0Afz0a0Af_0Ag00G0Agm0Agn0a0Ago0Agr0a0Agt0Agv0a0Ag_0Ah00a0Ah10Ah20a0AhW0Ahh0G0Ahh0Ahi080Ahi0Ahk0a0Ahk0Ahm080Ahr0Ahs080Ahs0Aht0q0Al00AlR0G0AlZ0Alb080Alb0Alc0a0Alc0Ale080Ale0Alf0a0Alf0Alh080Ali0Alj080Alj0Alk0a0DUm0DV70A0DVB0DVy0B0FiU0FiV0a0Fu00FuG0a0FuW0Fum0a0Fx-0Fy0030F_U0F_W0a0F-m0F-y030G7z0G7_0a0GBW0GBX0a0GDs0GDx0a0Ge00Ge10G0Ge10Ge40a0Ge50Ge70a0GeC0GeG0a0GeG0GeK0G0GeL0GeO0G0GeP0Ges0G0Geu0Gex0a0Ge-0Gf00q0Ghb0Ghd0a0Gqa0Gqe0a0Grf0Grk0a0Gwh0Gwj0a0Gxw0Gy00a0Gz60GzH0a0G_20G_60a0H000H01080H010H020a0H020H03080H0u0H170a0H1m0H1n0a0H1p0H1r0a0H1-0H220a0H220H23080H2m0H2p080H2p0H2t0a0H2t0H2v080H2v0H2x0a0H2z0H2_070H320H330a0H3D0H3E070H400H430a0H430H4d0G0H4d0H4i0a0H4i0H4j080H4j0H4p0a0H4p0H4q0q0H4q0H4r0a0H540H550G0H550H57080H570H580G0H5p0H5q0a0H600H620a0H620H63080H6p0H6s080H6s0H6-0a0H6-0H70080H700H710a0H720H74070H790H7D0a0H7E0H7F080H7F0H7G0a0H8i0H8l080H8l0H8o0a0H8o0H8q080H8q0H8u0a0H8_0H8-0a0H910H920a0HBV0HBW0a0HBW0HBZ080HBZ0HBh0a0HC00HC20a0HC20HC4080HCx0HCz0a0HC_0HC-0a0HC-0HD0080HD00HD10a0HD10HD5080HD70HD9080HDB0HDD080HDD0HDE0a0HDN0HDO0a0HDY0HDa080HDc0HDj0a0HDm0HDr0a0HE00HEA0G0HEB0HEC0G0HEE0HEF0G0HEG0HEs0G0HEu0HEv0a0HEv0HEx080HEx0HF10a0HF20HF30a0HF50HF60a0HF70HFA0a0HFA0HFB080HFC0HFE080HFE0HFG0a0HFG0HFH0q0HFH0HFI070HFI0HFJ0a0HFX0HFZ0a0HGr0HGu080HGu0HH00a0HH00HH2080HH20HH50a0HH50HH6080HH60HH70a0HHU0HHV0a0HIm0HIn0a0HIn0HIp080HIp0HIv0a0HIv0HIw080HIw0HIx0a0HIx0HIz080HIz0HI_0a0HI_0HI-080HI-0HJ10a0HJ10HJ2080HJ20HJ40a0HMl0HMm0a0HMm0HMo080HMo0HMs0a0HMu0HMy080HMy0HM_0a0HM_0HM-080HM-0HN10a0HNS0HNU0a0HOm0HOp080HOp0HOx0a0HOx0HOz080HOz0HO_0a0HO_0HO-080HO-0HP10a0HQh0HQi0a0HQi0HQj080HQj0HQk0a0HQk0HQm080HQm0HQu0a0HST0HSU0a0HSU0HSV080HSV0HSW0a0HSY0HSc0a0HSc0HSd080HSd0HSi0a0HWi0HWl080HWl0HWu0a0HWu0HWv080HWv0HWx0a0Ha00Ha70G0Ha90HaA0G0HaC0HaK0G0HaL0HaN0G0HaO0Ham0G0Ham0Han0a0Han0Has080Hat0Hav080Hax0Ha_0a0Ha_0Ha-0q0Ha-0Hb0070Hb00Hb1080Hb10Hb2070Hb20Hb3080Hb30Hb40a0HdH0HdK080HdK0HdO0a0HdQ0HdS0a0HdS0HdW080HdW0HdX0a0Hda0Hdb080He00He10G0He10HeB0a0HeB0Hep0G0Hep0Hev0a0Hev0Hew080Hex0He-0a0Hf70Hf80q0HfG0HfH0G0HfH0HfN0a0HfN0HfP080HfP0HfS0a0HfS0Hg40G0Hg40HgA070HgA0HgN0a0HgN0HgO080HgO0HgP0a0HgP0HgQ0q0HjW0HjX0a0HjX0HjY080HjY0Hjb0a0Hjb0Hjc080Hjc0Hjd0a0Hjd0Hje080Hml0Hmm080Hmm0Hmt0a0Hmu0Hm_0a0Hm_0Hm-080Hm-0Hn00a0HoI0Hoe0a0Hof0Hog080Hog0Hon0a0Hon0Hoo080Hoo0Hoq0a0Hoq0Hor080Hor0Hot0a0Hqn0Hqt0a0Hqw0Hqx0a0Hqy0Hq_0a0Hq-0Hr60a0Hr60Hr7070Hr70Hr80a0HsA0HsF080HsG0HsI0a0HsJ0HsL080HsL0HsM0a0HsM0HsN080HsN0HsO0a0Hxp0Hxr0a0Hxr0Hxt080Hy00Hy20a0Hy20Hy3070Hy30Hy4080Hy40HyH0G0HyI0Hyq0G0Hyq0Hys080Hys0Hyx0a0Hy_0Hz0080Hz00Hz20a0Hz20Hz30q0HzQ0HzR0a0JGm0JH0030JH00JH10a0JH70JHM0a0M4U0M4g0a0M4g0M4j080M4j0M4m0a0Mhm0Mhr0a0Mim0Mit0a0MrZ0Mra0A0Mrd0Mrh0A0MzF0MzG0a0MzH0M_8080M_F0M_J0a0M-a0M-b0a0M-m0M-o0a0RoT0RoV0a0RoW0Roa030Sy00Syk0a0Sym0Sz70a0T5b0T5g0a0T5j0T5p0a0T5p0T5x030T5x0T630a0T650T6C0a0T6g0T6k0a0T920T950a0Te00Tet0a0Tex0Tfj0a0Tfr0Tfs0a0Tg40Tg50a0TgR0TgW0a0TgX0Tgm0a0U000U070a0U080U0P0a0U0R0U0Y0a0U0Z0U0b0a0U0c0U0h0a0U2F0U2G0a0U4m0U4t0a0UAk0UAl0a0UBi0UBm0a0UJi0UJm0a0UNk0UNm0a0URZ0URa0a0URc0URd0a0URk0URm0a0URr0URs0a0UZG0UZN0a0Ub40UbB0a0V040V05100V0i0V0m100V2K0V2W100V2l0V2n100V300V31100V3F0V3H100V3s0V40100V5m0V5o100V5_0V60100V6E0V6F100V6H0V6R100V6k0V7c100V7c0V80060V810V8G100V8Q0V8R100V8l0V8m100V8o0V8x100V8y0V90100V990V9W100V9c0VCY100VCa0VEK100VEM0VEO100VEP0VES100VEU0VFn100VFp0VFs100VFt0VFx100VFx0VG00a0VG00VJ_100VJ-0VK_100VL90VLF100VLG0VLe100VLl0VLn100VLp0VLx100VM70VM8100VMA0VME100VMG0VMH100VML0VMN100VMa0VMc100VMe0VMf100VMn0VMp100VMy0VMz100VN20VN5100VNH0VNK100VNS0VNV100VNX0VNY100VNZ0VNa100VNe0VNf100VNl0VNm100VNp0VNq100VNw0VPG100VQ00VR6100VRB0VRJ100VRL0VRc100VRf0VRg100VRh0VRn100VRp0VS0100VVQ0VW0100VWC0VWG100VX80VXG100VXQ0VXW100VY80VYG100VYk0VYm100VYy0VZ0100VZ20VZG100VZP0Va0100VaC0Vax100Vay0Vb6100Vb70Ve0100VfO0VfW100Vfk0Vi0100Vm00V-_103W003W0W033W0W3W200a3W203W40033W403W7m0a3W7m3X0003"
+
+grapheme_digit(text: String, at: Int) -> Int
+  b = byte_at(text, at)
+  if b == 45 then 63 elif b <= 57 then b - 48 elif b <= 90 then b - 55 elif b == 95 then 62 else b - 61
+
+grapheme_code(text: String, at: Int) -> Int
+  (grapheme_digit(text, at) << 18) | (grapheme_digit(text, at + 1) << 12) | (grapheme_digit(text, at + 2) << 6) | grapheme_digit(text, at + 3)
+
+grapheme_props(cp: Int) -> Int
+  if cp < 0
+    return GB_CONTROL
+  if cp < 128
+    return if cp == 13 then GB_CR elif cp == 10 then GB_LF elif cp < 32 or cp == 127 then GB_CONTROL else 0
+  if cp >= 44032 and cp <= 55203
+    return if (cp - 44032) % 28 == 0 then GB_LV else GB_LVT
+  mut low = 0
+  mut high = len(GRAPHEME_PROPERTY_DATA) / 10
+  while low < high
+    mid = (low + high) / 2
+    off = mid * 10
+    if cp < grapheme_code(GRAPHEME_PROPERTY_DATA, off)
+      high = mid
+    elif cp >= grapheme_code(GRAPHEME_PROPERTY_DATA, off + 4)
+      low = mid + 1
+    else
+      return (grapheme_digit(GRAPHEME_PROPERTY_DATA, off + 8) << 6) | grapheme_digit(GRAPHEME_PROPERTY_DATA, off + 9)
+  0
+
+grapheme_cont(b: Int) -> Bool = (b & 192) == 128
+
+// Return a negative code point and advance one byte on malformed UTF-8.
+// Grapheme APIs treat each such byte as a Control; transcoding reports its offset.
+scan_utf8_scalar(text: String, at: Int) -> (Int, Int)
+  n = len(text)
+  a = byte_at(text, at)
+  if a < 128
+    return (a, at + 1)
+  if at + 1 < n
+    b = byte_at(text, at + 1)
+    if a >= 194 and a <= 223 and grapheme_cont(b)
+      return (((a & 31) << 6) | (b & 63), at + 2)
+    if at + 2 < n
+      c = byte_at(text, at + 2)
+      if a >= 224 and a <= 239 and grapheme_cont(b) and grapheme_cont(c) and (a != 224 or b >= 160) and (a != 237 or b < 160)
+        return (((a & 15) << 12) | ((b & 63) << 6) | (c & 63), at + 3)
+      if at + 3 < n and a >= 240 and a <= 244 and grapheme_cont(b) and grapheme_cont(c) and (a != 240 or b >= 144) and (a != 244 or b <= 143)
+        d = byte_at(text, at + 3)
+        if grapheme_cont(d)
+          return (((a & 7) << 18) | ((b & 63) << 12) | ((c & 63) << 6) | (d & 63), at + 4)
+  (-1, at + 1)
+
+grapheme_scalar_start(text: String, at: Int) -> Int
+  if not grapheme_cont(byte_at(text, at))
+    return at
+  mut p = at
+  while p > 0 and at - p < 3 and grapheme_cont(byte_at(text, p))
+    p = p - 1
+  if p < at and scan_utf8_scalar(text, p).1 > at then p else at
+
+// Return -1 when context rules (GB9c, GB11, GB12/13) must still be considered;
+// otherwise 0 means no break and 1 means a mandatory break (GB4/GB5).
+grapheme_local_rule(p: Int, c: Int) -> Int
+  if p == GB_CR and c == GB_LF
+    return 0
+  if (p > 0 and p <= GB_CONTROL) or (c > 0 and c <= GB_CONTROL)
+    return 1
+  if p == GB_L and (c == GB_L or c == GB_V or c == GB_LV or c == GB_LVT)
+    return 0
+  if (p == GB_LV or p == GB_V) and (c == GB_V or c == GB_T)
+    return 0
+  if (p == GB_LVT or p == GB_T) and c == GB_T
+    return 0
+  if c == GB_EXTEND or c == GB_ZWJ or c == GB_SPACING or p == GB_PREPEND
+    return 0
+  -1
+
+grapheme_props_at(text: String, at: Int) -> Int = grapheme_props(scan_utf8_scalar(text, at).0)
+
+grapheme_indic_join(text: String, prior: Int) -> Bool
+  mut p = prior
+  mut found_linker = false
+  while true
+    kind = (grapheme_props_at(text, p) >> 4) & 3
+    if kind == GB_INDIC_CONSONANT
+      return found_linker
+    if kind != GB_INDIC_EXTEND and kind != GB_INDIC_LINKER
+      return false
+    found_linker = found_linker or kind == GB_INDIC_LINKER
+    if p == 0
+      return false
+    p = grapheme_scalar_start(text, p - 1)
+  false
+
+grapheme_emoji_join(text: String, zwj: Int) -> Bool
+  mut p = zwj
+  while p > 0
+    p = grapheme_scalar_start(text, p - 1)
+    props = grapheme_props_at(text, p)
+    if (props & 64) != 0
+      return true
+    if (props & 15) != GB_EXTEND
+      return false
+  false
+
+grapheme_ri_join(text: String, prior: Int) -> Bool
+  // Every RI scalar is four bytes. Inspecting preceding contiguous RIs
+  // needs no arbitrary look-behind or segmentation of the rest of the line.
+  mut p = prior - 4
+  mut odd = true
+  while p >= 0
+    if byte_at(text, p) != 240 or byte_at(text, p + 1) != 159 or byte_at(text, p + 2) != 135
+      break
+    last = byte_at(text, p + 3)
+    if last < 166 or last > 191
+      break
+    odd = not odd
+    p = p - 4
+  odd
+
+grapheme_break_at(text: String, at: Int) -> Bool
+  // at is a scalar edge, or a malformed single-byte edge.
+  if at <= 0 or at >= len(text)
+    return true
+  ascii_before = byte_at(text, at - 1)
+  ascii_at = byte_at(text, at)
+  if ascii_before < 128 and ascii_at < 128
+    return ascii_before != 13 or ascii_at != 10
+  prior = grapheme_scalar_start(text, at - 1)
+  pp = grapheme_props_at(text, prior)
+  cp = grapheme_props_at(text, at)
+  p = pp & 15
+  c = cp & 15
+  decision = grapheme_local_rule(p, c)
+  if decision >= 0
+    return decision == 1
+  if ((cp >> 4) & 3) == GB_INDIC_CONSONANT and (((pp >> 4) & 3) == GB_INDIC_EXTEND or ((pp >> 4) & 3) == GB_INDIC_LINKER) and grapheme_indic_join(text, prior)
+    return false
+  if (cp & 64) != 0 and p == GB_ZWJ and grapheme_emoji_join(text, prior)
+    return false
+  if c == GB_RI and p == GB_RI and grapheme_ri_join(text, prior)
+    return false
+  true
+
+public
+// Clamp to [0, len(text)]. The directional forms move strictly backward or
+// forward unless already at the corresponding end. Floor/ceil are inclusive.
+grapheme_floor_boundary(text: String, at: Int) -> Int
+  if at <= 0
+    return 0
+  if at >= len(text)
+    return len(text)
+  mut p = grapheme_scalar_start(text, at)
+  while p > 0 and not grapheme_break_at(text, p)
+    p = grapheme_scalar_start(text, p - 1)
+  p
+
+grapheme_prev_boundary(text: String, at: Int) -> Int
+  if at <= 0
+    return 0
+  grapheme_floor_boundary(text, (if at > len(text) then len(text) else at) - 1)
+
+grapheme_next_boundary(text: String, at: Int) -> Int
+  n = len(text)
+  if n == 0 or at >= n
+    return n
+  mut p = if at < 0 then 0 else at
+  p = scan_utf8_scalar(text, grapheme_scalar_start(text, p)).1
+  while p < n and not grapheme_break_at(text, p)
+    p = scan_utf8_scalar(text, p).1
+  p
+
+grapheme_ceil_boundary(text: String, at: Int) -> Int
+  if at <= 0
+    return 0
+  if at >= len(text)
+    return len(text)
+  if grapheme_scalar_start(text, at) == at and grapheme_break_at(text, at)
+    return at
+  grapheme_next_boundary(text, at)
+
+// A single forward pass with bounded context state; no rescans for long flag,
+// Indic-linker or emoji runs. Returns [0] for empty input.
+grapheme_boundaries(text: String) -> List[Int]
+  n = len(text)
+  if n == 0
+    return [0]
+  mut rev: List[Int] = [0]
+  mut p = 0
+  mut prior = 0
+  mut ri_odd = false
+  mut indic = 0
+  mut emoji = 0
+  while p < n
+    scalar = scan_utf8_scalar(text, p)
+    props = grapheme_props(scalar.0)
+    c = props & 15
+    ic = (props >> 4) & 3
+    ep = (props & 64) != 0
+    if p > 0
+      decision = grapheme_local_rule(prior, c)
+      if decision == 1 or (decision < 0 and not (ic == GB_INDIC_CONSONANT and indic == 2) and not (ep and emoji == 2) and not (c == GB_RI and ri_odd))
+        rev = [p] + rev
+    ri_odd = c == GB_RI and not ri_odd
+    indic = if ic == GB_INDIC_CONSONANT then 1 elif ic == GB_INDIC_LINKER and indic > 0 then 2 elif ic == GB_INDIC_EXTEND then indic else 0
+    emoji = if ep or (c == GB_EXTEND and emoji == 1) then 1 elif c == GB_ZWJ and emoji == 1 then 2 else 0
+    prior = c
+    p = scalar.1
+  list_reverse([n] + rev)
+
+grapheme_clusters(text: String) -> List[String]
+  mut rev: List[String] = []
+  mut start = 0
+  for stop in grapheme_boundaries(text)
+    if stop > start
+      rev = [text[start:stop]] + rev
+      start = stop
+  list_reverse(rev)

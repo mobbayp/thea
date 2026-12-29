@@ -1,0 +1,67 @@
+from thea.compiler.parsing.parser import *
+from thea.compiler.parsing.parse_results import *
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.ir.lower import lower_checked_program
+from thea.compiler.ir.dead_strip import strip_unused_imported_ir_functions
+from thea.compiler.ir.optimizer import *
+from thea.compiler.ir.flow_analysis import *
+from thea.language.source_location import Diagnostic
+
+count_escape_shape(escapes: List[FlowEscape], wanted: Int, count: Int) -> Int
+  if len(escapes) == 0
+    count
+  else
+    match head(escapes)
+      FlowEscape(function_id, result_id, ownership, shape, leaf)
+        if shape == wanted
+          count_escape_shape(tail(escapes), wanted, count + 1)
+        else
+          count_escape_shape(tail(escapes), wanted, count)
+
+has_escape(escapes: List[FlowEscape], wanted_ownership: Int, wanted_shape: Int, wanted_leaf: Bool) -> Bool
+  if len(escapes) == 0
+    false
+  else
+    match head(escapes)
+      FlowEscape(function_id, result_id, ownership, shape, leaf)
+        if ownership == wanted_ownership and shape == wanted_shape and leaf == wanted_leaf
+          true
+        else
+          has_escape(tail(escapes), wanted_ownership, wanted_shape, wanted_leaf)
+
+escape_ids_are_ordered(escapes: List[FlowEscape]) -> Bool
+  if len(escapes) == 0
+    true
+  else
+    match head(escapes)
+      FlowEscape(function_id, result_id, ownership, shape, leaf)
+        result_id < function_id and escape_ids_are_ordered(tail(escapes))
+
+run_escape_analysis_test()
+  source = "fresh() -> Array[Float] = Array([1.0, 2.0])\nidentity(values: Array[Float]) -> Array[Float] = values\nchoose(flag: Bool) -> String\n  if flag\n    \"left\"\n  else\n    \"right\"\nscalar() -> Int = 7\nprint(scalar())\n"
+  match parse_source(source, "escape-analysis-test.thea")
+    ParseOk(program)
+      match typecheck_program(program)
+        CheckOk(checked)
+          ir = lower_checked_program(checked)
+          stripped = strip_unused_imported_ir_functions(ir)
+          match optimize_ir_program(stripped)
+            OptimizationResult(optimized, rewrites)
+              match analyze_flow(optimized)
+                FlowProgram(flow_source, values, lifetimes, escapes, pure_values, effectful_values, parallel_values, unique_values)
+                  print(len(escapes) == 3)
+                  print(count_escape_shape(escapes, FLOW_SHAPE_ARRAY, 0) == 2)
+                  print(count_escape_shape(escapes, FLOW_SHAPE_STRING, 0) == 1)
+                  print(has_escape(escapes, FLOW_OWN_UNIQUE, FLOW_SHAPE_ARRAY, false))
+                  print(has_escape(escapes, FLOW_OWN_BORROWED, FLOW_SHAPE_ARRAY, false))
+                  print(has_escape(escapes, FLOW_OWN_OWNED, FLOW_SHAPE_STRING, true))
+                  print(escape_ids_are_ordered(escapes))
+        CheckError(error)
+          match error
+            Diagnostic(message, error_span)
+              abort(message)
+    ParseError(error)
+      abort("unexpected escape-analysis parse failure")
+
+run_escape_analysis_test()

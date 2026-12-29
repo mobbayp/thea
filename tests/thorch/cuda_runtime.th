@@ -1,0 +1,207 @@
+// Hardware is required by default. --ptx only emits the test kernel.
+import cuda
+from bytes import encode_u32_le
+from option import Result, Ok, Err
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(value)
+      value
+    Err(e)
+      abort(e)
+
+reject[T](r: Result[T, String]) -> Unit
+  match r
+    Ok(_)
+      abort("invalid CUDA operation succeeded")
+    Err(_)
+      unit
+
+ramp(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  stride = cuda.float_arg(0)
+  if t.x < n
+    value = cuda.load_u32(0, t.x)
+    cuda.store_u32(1, t.x, value + trunc_to_int(Float(t.x) * stride))
+  unit
+
+check_bytes(dev: cuda.Device) -> Unit
+  a = must(cuda.alloc(dev, 16, "u8"))
+  b = must(cuda.alloc(dev, 4, "f32"))
+  if cuda.buffer_length(a) != 16 or cuda.buffer_length(b) != 16
+    abort("buffer_length must report bytes")
+  must(cuda.upload_bytes(dev, a, "abcdefghijklmno!"))
+  must(cuda.fill_buffer(dev, b, 0, 16, 46))
+  must(cuda.copy_buffer(dev, a, 1, b, 3, 5))
+  must(cuda.copy_buffer(dev, b, 3, b, 9, 5))
+  must(cuda.fill_buffer(dev, b, 15, 1, 255))
+  must(cuda.fill_buffer(dev, b, 16, 0, 0))
+  must(cuda.copy_buffer(dev, b, 16, a, 16, 0))
+  reject(cuda.fill_buffer(dev, a, 1, 16, 1))
+  reject(cuda.fill_buffer(dev, a, -1, 1, 0))
+  reject(cuda.fill_buffer(dev, a, 1, 1, 256))
+  reject(cuda.fill_buffer(dev, a, 1, 1, -1))
+  reject(cuda.copy_buffer(dev, a, 8, b, 0, 9))
+  reject(cuda.copy_buffer(dev, b, 0, a, 8, 9))
+  reject(cuda.copy_buffer(dev, a, 0, b, 0, -1))
+  reject(cuda.copy_buffer(dev, a, 1, b, 0, 9223372036854775807))
+  reject(cuda.copy_buffer(dev, a, 0, a, 4, 8))
+  reject(cuda.copy_buffer(dev, a, 4, a, 0, 8))
+  result = must(cuda.download_bytes(dev, b))
+  if result[:15] != "...bcdef.bcdef." or byte_at(result, 15) != 255
+    abort("partial device copy or fill mismatch")
+  must(cuda.zero_buffer(dev, b))
+  raw = must(cuda.download_bytes(dev, b))
+  for i in 0..16
+    if byte_at(raw, i) != 0
+      abort("CUDA zero did not clear every byte")
+  cuda.close_buffer(dev, b)
+  cuda.close_buffer(dev, a)
+  print("PASS CUDA device copy, fill, zero and bounds")
+
+check_streams(dev: cuda.Device) -> Unit
+  n = 257
+  producer = must(cuda.open_stream(dev))
+  consumer = must(cuda.open_stream(dev))
+  reject(cuda.close_stream(cuda.default_stream(dev)))
+  k = must(cuda.load_kernel(dev, cuda.kernel(ramp)))
+  a = must(cuda.alloc(dev, n, "u32"))
+  b = must(cuda.alloc(dev, n, "u32"))
+  c = must(cuda.alloc(dev, n, "u32"))
+  grid = cuda.dim3(3, 1, 1)
+  block = cuda.dim3(128, 1, 1)
+  reject(cuda.submit(producer, k, grid, block, [a, b], [n]))
+  start = must(cuda.record_event(producer))
+  must(cuda.fill_buffer_async(producer, a, 0, n * 4, 3))
+  first = must(cuda.submit(producer, k, grid, block, [a, b], [n], [2.0]))
+  // Poll may report either completion or CUDA_ERROR_NOT_READY.
+  initial = must(cuda.ready(first))
+  must(cuda.stream_wait_event(consumer, first))
+  must(cuda.zero_buffer_async(consumer, c))
+  must(cuda.copy_buffer_async(consumer, b, 0, c, 0, n * 4))
+  last = must(cuda.submit(consumer, k, grid, block, [c, a], [n], [3.0]))
+  must(cuda.wait(last))
+  if not must(cuda.ready(first)) or not must(cuda.ready(last))
+    abort("CUDA event dependency did not complete")
+  ms = must(cuda.elapsed_ms(start, last))
+  if not (ms >= 0.0 and ms - ms == 0.0)
+    abort("invalid GPU timing")
+  raw = must(cuda.download_bytes(dev, a))
+  for i in 0..n
+    if raw[i * 4:i * 4 + 4] != encode_u32_le(50529027 + i * 5)
+      abort("CUDA stream order or argument mismatch at " + number_text(i))
+  must(cuda.stream_sync(consumer))
+  for event in [last, first, start]
+    must(cuda.close_event(event))
+  must(cuda.close_stream(consumer))
+  must(cuda.close_stream(producer))
+  cuda.close_buffer(dev, c)
+  cuda.close_buffer(dev, b)
+  cuda.close_buffer(dev, a)
+  cuda.close_kernel(dev, k)
+  print("PASS CUDA stream order, dependency and event timing ms=" + float_text(ms))
+
+// A host-side argument error must discard earlier captured operations and
+// leave the stream ready for another capture.
+invalid_record(s: cuda.Stream, a: cuda.Buffer) -> Result[Unit, String]
+  cuda.zero_buffer_async(s, a)?
+  cuda.fill_buffer_async(s, a, 0, 17, 1)
+
+check_graphs(dev: cuda.Device) -> Unit
+  s = must(cuda.open_stream(dev))
+  a = must(cuda.alloc(dev, 2, "f64"))
+  b = must(cuda.alloc(dev, 4, "f32"))
+  reject(cuda.upload_f64(dev, b, Array([1.0, 2.0])))
+  reject(cuda.upload_f64(dev, a, Array([1.0])))
+  reject(cuda.download_f64(dev, b))
+  must(cuda.upload_f64(dev, a, Array([-1.25, 0.03125])))
+  must(cuda.sync(dev))
+  reject(cuda.begin_capture(cuda.default_stream(dev)))
+  reject(cuda.capture(s, |stream| invalid_record(stream, a)))
+  must(cuda.begin_capture(s))
+  must(cuda.zero_buffer_async(s, a))
+  must(cuda.cancel_capture(s))
+  must(cuda.begin_capture(s))
+  must(cuda.zero_buffer_async(s, b))
+  must(cuda.copy_buffer_async(s, a, 0, b, 8, 8))
+  graph = must(cuda.end_capture(s))
+  // Replay on a different stream in the same context.
+  target = cuda.default_stream(dev)
+  must(cuda.launch_graph(target, graph))
+  must(cuda.stream_sync(target))
+  raw = must(cuda.download_bytes(dev, a))
+  out = must(cuda.download_bytes(dev, b))
+  if must(cuda.download_f64(dev, a))[0] != -1.25 or out[:8] != encode_u32_le(0) + encode_u32_le(0) or out[8:] != raw[:8]
+    abort("CUDA graph discard, fill or device copy mismatch")
+  must(cuda.close_graph(graph))
+  must(cuda.close_stream(s))
+  cuda.close_buffer(dev, b)
+  cuda.close_buffer(dev, a)
+  print("PASS CUDA graph cancellation, memory operations and FP64 transfers")
+
+// Enqueue dependent operations, dropping the old input before its kernel
+// completes. Only the final readback needs to wait for the whole chain.
+check_ordered() -> Unit
+  dev = must(cuda.open_ordered(0))
+  ordered = cuda.ordered_allocations(dev)
+  k = must(cuda.load_kernel(dev, cuda.kernel(ramp)))
+  n = 257
+  grid = cuda.dim3(3, 1, 1)
+  block = cuda.dim3(128, 1, 1)
+  reject(cuda.alloc(dev, 9223372036854775807, "f32"))
+  mut x = must(cuda.alloc(dev, n, "u32"))
+  must(cuda.fill_buffer(dev, x, 0, n * 4, 1))
+  if ordered
+    other = must(cuda.open_stream(dev))
+    reject(cuda.begin_capture(other))
+    y = must(cuda.alloc(dev, n, "u32"))
+    reject(cuda.zero_buffer_async(other, y))
+    reject(cuda.copy_buffer_async(other, x, 0, y, 0, n * 4))
+    reject(cuda.launch_on_stream(other, k, grid, block, [x, y], [n], [2.0]))
+    must(cuda.close_stream(other))
+    cuda.close_buffer(dev, y)
+  steps = 48
+  for i in 0..steps
+    next = must(cuda.alloc(dev, n, "u32"))
+    must(cuda.launch_with_floats(dev, k, grid, block, [x, next], [n], [2.0]))
+    cuda.close_buffer(dev, x)
+    x = next
+  raw = must(cuda.download_bytes(dev, x))
+  for i in 0..n
+    if raw[i * 4:i * 4 + 4] != encode_u32_le(16843009 + i * 2 * steps)
+      abort("CUDA default stream allocation order mismatch")
+  cuda.close_buffer(dev, x)
+  cuda.close_kernel(dev, k)
+  // Grow the live set and free in allocation order. Leave the final
+  // allocation to the ordered context's teardown for leak checking.
+  mut live: List[cuda.Buffer] = []
+  for i in 0..40
+    live = live + [must(cuda.alloc(dev, 1024 + i, "f32"))]
+  for i in 0..len(live)
+    if not ordered or i < len(live) - 1
+      cuda.close_buffer(dev, live[i])
+  must(cuda.sync(dev))
+  cuda.close(dev)
+  mode = if ordered then "cuMemAllocAsync" else "legacy fallback"
+  print("PASS CUDA default stream allocation " + mode)
+
+main() -> Unit
+  args = arguments()
+  if len(args) == 1 and args[0] == "--ptx"
+    print(cuda.ptx(ramp))
+    return unit
+  dev = must(cuda.open(0))
+  if cuda.ordered_allocations(dev)
+    abort("cuda.open unexpectedly enabled stream-ordered allocations")
+  info = must(cuda.device_info(dev))
+  if len(info) == 0
+    abort("empty CUDA device info")
+  print("CUDA device " + info)
+  check_bytes(dev)
+  check_streams(dev)
+  check_graphs(dev)
+  cuda.close(dev)
+  check_ordered()
+  print("PASS CUDA runtime")
+
+main()

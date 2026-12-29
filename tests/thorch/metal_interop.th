@@ -1,0 +1,81 @@
+// Generate synthetic MiniGPT data on Apple Silicon, or consume a state
+// trained by CUDA and compare its predictions on the same fixed sequence.
+import metal
+import thorch.backend_metal as tm
+from thorch.safetensors import save_safetensors, load_safetensors, get_named_tensor
+from thorch.tensor import Tensor, t_argmax_last, tensor_1d, randn_seeded
+from option import Result, Ok, Err
+from io import exists
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(v)
+      v
+    Err(e)
+      abort(e)
+
+as_tensor(ids: List[Int]) -> Tensor
+  mut data: List[Float] = []
+  for x in ids
+    data = data + [Float(x)]
+  tensor_1d(data)
+
+emit_mlp(q: metal.Queue, path: String) -> Unit
+  m = tm.metal_mlp_init(q, 4, 16, 3, 2026, false, true)
+  initial = tm.metal_mlp_state_dict(m)
+  x = randn_seeded([4, 4], 201)
+  y = randn_seeded([4, 3], 202)
+  before = tm.metal_mlp_forward(m, x)
+  xb = metal.upload_f32(x.data)
+  yb = metal.upload_f32(y.data)
+  step = tm.metal_mlp_train_step_mse(m, xb, yb, 4, 0.003, 0.01, 0.2)
+  after = tm.metal_mlp_forward(step.mlp, x)
+  updated = tm.metal_mlp_state_dict(step.mlp, "updated")
+  data = [("input", x), ("target", y), ("before", before), ("after", after), ("loss", tensor_1d([step.loss]))]
+  must(save_safetensors(path, initial + updated + data, "F32"))
+  cx = metal.close_buffer(xb)
+  cy = metal.close_buffer(yb)
+  tm.metal_mlp_close(step.mlp)
+  print("PASS Metal MLP fixture, six tensors and clipped step")
+
+main() -> Unit
+  args = arguments()
+  if len(args) != 2 or (args[0] != "--emit" and args[0] != "--verify")
+    abort("usage: metal-interop --emit NEW_PREFIX | --verify CUDA_PREFIX")
+  path = args[1]
+  if args[0] == "--emit" and (exists(path) or exists(path + ".ref") or exists(path + ".mlp"))
+    abort("fixture needs a new path")
+  q = tm.metal_queue()
+  model = tm.metal_gpt_init(q, 16, 32, 4, 2, 64, 2, 24, 2026)
+  x = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+  y = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+  if args[0] == "--emit"
+    emit_mlp(q, path + ".mlp")
+    must(save_safetensors(path, tm.metal_gpt_state_dict(model), "F32"))
+    logits = tm.metal_gpt_forward(model, x)
+    sampled = tm.metal_gpt_generate(model, [1, 2, 3], 8, 0.8, 61)
+    step = tm.metal_gpt_train_step(model, x, y, 0.002, 0.01, 0.2)
+    after = tm.metal_gpt_forward(step.model, x)
+    must(save_safetensors(path + ".ref", [("logits", logits), ("sample", as_tensor(sampled)), ("after", after), ("loss", tensor_1d([step.loss]))], "F32"))
+    tm.metal_gpt_close(step.model)
+    print("PASS Metal MiniGPT fixture, 21 tensors, sampled sequence and clipped step")
+  else
+    state = must(load_safetensors(path))
+    loaded = must(tm.metal_gpt_load_state_dict(model, state))
+    actual = tm.metal_gpt_forward(loaded, x)
+    tokens = tm.metal_gpt_generate(loaded, [1, 2, 3], 12)
+    tm.metal_gpt_close(loaded)
+    expected = must(get_named_tensor(must(load_safetensors(path + ".ref")), "logits"))
+    if actual.shape != expected.shape or t_argmax_last(actual) != y or tokens != [1] + y
+      abort("Metal failed to reproduce the CUDA-trained sequence")
+    mut error = 0.0
+    for i in 0..actual.numel
+      d = abs_float(actual.data[i] - expected.data[i])
+      if not (d < 0.0005)
+        abort("CUDA -> Metal logit mismatch " + float_text(d))
+      if d > error
+        error = d
+    print("PASS CUDA -> Metal MiniGPT, 21 tensors, all 14 predictions and 12 generated tokens, max logit error " + float_text(error))
+  tm.metal_close_queue(q)
+
+main()

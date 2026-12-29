@@ -1,0 +1,66 @@
+// Regression test: non-allocating functions omit the entry root-map setup, so
+// back-edge loop polls MUST also be omitted in both macOS AArch64 and Linux
+// x86_64 codegen. Previously, `len`/`byte_at`/`return` inside a loop caused
+// `native_nonalloc_stmts` and `loop_effects` to disagree, emitting a GC poll
+// behind an uninitialized `[fp-8]` root-map slot (SIGSEGV / exit 139).
+longer(a: String, b: String) -> Bool
+  mut i = 0
+  while i < 2
+    if len(a) > len(b)
+      return true
+    i = i + 1
+  false
+
+ascii_less(a: String, b: String) -> Bool
+  la = len(a)
+  lb = len(b)
+  lim = if la < lb then la else lb
+  mut i = 0
+  while i < lim
+    ca = byte_at(a, i)
+    cb = byte_at(b, i)
+    if ca != cb
+      return ca < cb
+    i = i + 1
+  la < lb
+
+insert_sorted(sorted: List[String], item: String) -> List[String]
+  mut before: List[String] = []
+  mut after: List[String] = []
+  mut placed = false
+  for y in sorted
+    if not placed and ascii_less(item, y)
+      before = [item] + before
+      placed = true
+    if placed
+      after = [y] + after
+    else
+      before = [y] + before
+  if not placed
+    before = [item] + before
+  mut out = list_reverse(after)
+  for b in before
+    out = [b] + out
+  out
+
+main() -> Int
+  mut hits = 0
+  mut k = 0
+  while k < 200000
+    s = number_text(k)
+    if longer("abc", s)
+      hits = hits + 1
+    k = k + 1
+  print(number_text(hits))
+
+  mut xs: List[String] = []
+  mut j = 0
+  while j < 180
+    xs = insert_sorted(xs, "item_" + number_text((j * 73 + 19) % 180))
+    j = j + 1
+  print(number_text(len(xs)))
+  print(xs[0])
+  print(xs[len(xs) - 1])
+  0
+
+exit(main())

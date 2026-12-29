@@ -1,0 +1,1148 @@
+// Pure-Thea NVIDIA CUDA High-Level Neural Network & Compute Library (`import cuda_nn`).
+// Built explicitly on top of `import cuda` and `import cuda_tensor` (explicit vendor GPU boundary).
+// Mirrors `library/metal/metal_nn.th` with an identical Language v2 ergonomic API (`mut self`, `defer`, `Result`).
+import cuda
+import cuda_tensor as ct
+from option import Result, Ok, Err
+
+private
+
+MAX_TENSOR_ELEMS = 1073741824
+
+checked_mul_elems(a: Int, b: Int, ctx: String) -> Result[Int, String]
+  if a <= 0 or b <= 0
+    return Err(ctx + ": dimensions must be positive")
+  if a > MAX_TENSOR_ELEMS / b
+    return Err(ctx + ": shape product overflows safe tensor element limit")
+  Ok(a * b)
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else (a + b - 1) / b
+
+is_finite_f(x: Float) -> Bool
+  x == x and (x - x) == 0.0
+
+validate_adamw(opt: AdamW, ctx: String) -> Result[Unit, String]
+  if not is_finite_f(opt.lr) or opt.lr < 0.0
+    return Err(ctx + ": lr must be finite and >= 0")
+  if not is_finite_f(opt.weight_decay) or opt.weight_decay < 0.0
+    return Err(ctx + ": weight_decay must be finite and >= 0")
+  if not is_finite_f(opt.beta1) or opt.beta1 < 0.0 or opt.beta1 >= 1.0
+    return Err(ctx + ": beta1 must be finite in [0, 1)")
+  if not is_finite_f(opt.beta2) or opt.beta2 < 0.0 or opt.beta2 >= 1.0
+    return Err(ctx + ": beta2 must be finite in [0, 1)")
+  if not is_finite_f(opt.eps) or opt.eps <= 0.0
+    return Err(ctx + ": eps must be finite and > 0")
+  Ok(unit)
+
+CUDA_BATCH_DEPTHS = array_filled(16, 0)
+
+cuda_supports_mma_sm80(cc: String) -> Bool
+  if len(cc) < 5 or cc[0:3] != "sm_"
+    return false
+  if len(cc) >= 6
+    return true
+  d = cc[3:4]
+  d == "8" or d == "9"
+
+finish_tensor(t: ct.Tensor, res: Result[Unit, String]) -> Result[ct.Tensor, String]
+  match res
+    Ok(_)
+      Ok(t)
+    Err(e)
+      t.free()
+      Err(e)
+
+free_tensor_if(cond: Bool, t: ct.Tensor) -> Unit
+  if cond
+    t.free()
+  unit
+
+free_rmsnorm_if(cond: Bool, n: RMSNorm) -> Unit
+  if cond
+    n.free()
+  unit
+
+free_linear_if(cond: Bool, l: LinearLayer) -> Unit
+  if cond
+    l.free()
+  unit
+
+free_sdpa_if(cond: Bool, a: ScaledDotProductAttention) -> Unit
+  if cond
+    a.free()
+  unit
+
+free_u32_if(cond: Bool, b: cuda.GpuU32) -> Unit
+  if cond
+    b.free()
+  unit
+
+// --- Fused CUDA C Kernels (compiled once per Device via NVRTC & cached in cuda_bridge.c) ---
+
+CU_RMSNORM_FWD = "extern \"C\" __global__ void thea_nn_rmsnorm_fwd(const float *x, const float *w, float *out, float *inv_rms, long long rows, long long cols, double eps_d) {\n  long long row = blockIdx.x;\n  if (row >= rows) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  const float *xr = x + row * cols;\n  float *yr = out + row * cols;\n  float ss = 0.0f;\n  for (long long j = tid; j < cols; j += blockDim.x) { float v = xr[j]; ss = fmaf(v, v, ss); }\n  smem[tid] = ss;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float r = 1.0f / sqrtf(smem[0] / (float)cols + (float)eps_d);\n  if (tid == 0) inv_rms[row] = r;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    yr[j] = xr[j] * r * w[j];\n  }\n}\n"
+
+CU_RMSNORM_BWD_DX = "extern \"C\" __global__ void thea_nn_rmsnorm_bwd_dx(const float *x, const float *w, const float *inv_rms, const float *dy, float *dx, long long rows, long long cols) {\n  long long row = blockIdx.x;\n  if (row >= rows) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  const float *xr = x + row * cols;\n  const float *dyr = dy + row * cols;\n  float *dxr = dx + row * cols;\n  float r = inv_rms[row];\n  float acc = 0.0f;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    float xn = xr[j] * r;\n    acc = fmaf(dyr[j] * w[j], xn, acc);\n  }\n  smem[tid] = acc;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float mean_dot = smem[0] / (float)cols;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    float xn = xr[j] * r;\n    dxr[j] = r * (dyr[j] * w[j] - xn * mean_dot);\n  }\n}\n"
+
+CU_RMSNORM_BWD_DW = "extern \"C\" __global__ void thea_nn_rmsnorm_bwd_dw(const float *x, const float *inv_rms, const float *dy, float *dw, long long rows, long long cols) {\n  long long col = blockIdx.x;\n  if (col >= cols) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  float acc = 0.0f;\n  for (long long r = tid; r < rows; r += blockDim.x) {\n    long long idx = r * cols + col;\n    acc = fmaf(dy[idx], x[idx] * inv_rms[r], acc);\n  }\n  smem[tid] = acc;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  if (tid == 0) dw[col] = smem[0];\n}\n"
+
+CU_SILU_FWD = "extern \"C\" __global__ void thea_nn_silu_fwd(const float *x, float *out, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float v = x[i];\n    float e = expf(-fabsf(v));\n    float s = ((v >= 0.0f) ? 1.0f : e) / (1.0f + e);\n    out[i] = v * s;\n  }\n}\n"
+
+CU_SILU_BWD = "extern \"C\" __global__ void thea_nn_silu_bwd(const float *x, const float *dy, float *dx, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float v = x[i];\n    float e = expf(-fabsf(v));\n    float s = ((v >= 0.0f) ? 1.0f : e) / (1.0f + e);\n    float dsilu = s * (1.0f + v * (1.0f - s));\n    dx[i] = dy[i] * dsilu;\n  }\n}\n"
+
+CU_PACK_HEADS = "extern \"C\" __global__ void thea_nn_pack_heads(const float *src, float *dst, long long B, long long T, long long H, long long D) {\n  long long total = B * T * H * D;\n  long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (idx >= total) return;\n  long long d = idx % D;\n  long long tmp = idx / D;\n  long long h = tmp % H;\n  tmp /= H;\n  long long t = tmp % T;\n  long long b = tmp / T;\n  long long out_idx = (((b * H + h) * T + t) * D) + d;\n  dst[out_idx] = src[idx];\n}\n"
+
+CU_UNPACK_HEADS = "extern \"C\" __global__ void thea_nn_unpack_heads(const float *src, float *dst, long long B, long long T, long long H, long long D) {\n  long long total = B * T * H * D;\n  long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (idx >= total) return;\n  long long d = idx % D;\n  long long tmp = idx / D;\n  long long t = tmp % T;\n  tmp /= T;\n  long long h = tmp % H;\n  long long b = tmp / H;\n  long long out_idx = (((b * T + t) * H + h) * D) + d;\n  dst[out_idx] = src[idx];\n}\n"
+
+// Arbitrary-T Scaled Dot-Product Attention Forward (causal & non-causal, handles non-power-of-2 T!)
+CU_SDPA_FWD = "extern \"C\" __global__ void thea_nn_sdpa_fwd(const float *Q, const float *K, const float *V, float *O, float *P, long long BH, long long T, long long D, long long causal) {\n  long long i = blockIdx.x;\n  long long bh = blockIdx.y;\n  if (i >= T || bh >= BH) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  long long k_lim = (causal != 0) ? (i + 1) : T;\n  float scale = 1.0f / sqrtf((float)D);\n  const float *qi = Q + (bh * T + i) * D;\n  const float *kb = K + bh * T * D;\n  const float *vb = V + bh * T * D;\n  float *pi = P + (bh * T + i) * T;\n  float *oi = O + (bh * T + i) * D;\n  float lmax = -3.402823466e+38f;\n  for (long long j = tid; j < k_lim; j += blockDim.x) {\n    const float *kj = kb + j * D;\n    float dot = 0.0f;\n    for (long long d = 0; d < D; ++d) dot = fmaf(qi[d], kj[d], dot);\n    float sc = dot * scale;\n    pi[j] = sc;\n    if (sc > lmax) lmax = sc;\n  }\n  for (long long j = k_lim + tid; j < T; j += blockDim.x) pi[j] = 0.0f;\n  smem[tid] = lmax;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s && smem[tid + s] > smem[tid]) smem[tid] = smem[tid + s];\n    __syncthreads();\n  }\n  float rmax = smem[0];\n  __syncthreads();\n  float lsum = 0.0f;\n  for (long long j = tid; j < k_lim; j += blockDim.x) {\n    float e = expf(pi[j] - rmax);\n    pi[j] = e;\n    lsum += e;\n  }\n  smem[tid] = lsum;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float inv_sum = 1.0f / (smem[0] + 1e-12f);\n  for (long long j = tid; j < k_lim; j += blockDim.x) pi[j] *= inv_sum;\n  __syncthreads();\n  for (long long d = tid; d < D; d += blockDim.x) {\n    float acc = 0.0f;\n    for (long long j = 0; j < k_lim; ++j) acc = fmaf(pi[j], vb[j * D + d], acc);\n    oi[d] = acc;\n  }\n}\n"
+
+// Exact SDPA Backward Part 1: computes dS[bh, i, j] and dQ[bh, i, d] (zero atomicAdd!)
+CU_SDPA_BWD_DS_DQ = "extern \"C\" __global__ void thea_nn_sdpa_bwd_ds_dq(const float *K, const float *V, const float *O, const float *P, const float *dO, float *dS, float *dQ, long long BH, long long T, long long D, long long causal) {\n  long long i = blockIdx.x;\n  long long bh = blockIdx.y;\n  if (i >= T || bh >= BH) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  long long k_lim = (causal != 0) ? (i + 1) : T;\n  float scale = 1.0f / sqrtf((float)D);\n  const float *doi = dO + (bh * T + i) * D;\n  const float *oi = O + (bh * T + i) * D;\n  const float *pi = P + (bh * T + i) * T;\n  const float *kb = K + bh * T * D;\n  const float *vb = V + bh * T * D;\n  float *dsi = dS + (bh * T + i) * T;\n  float *dqi = dQ + (bh * T + i) * D;\n  float ldot = 0.0f;\n  for (long long d = tid; d < D; d += blockDim.x) ldot = fmaf(doi[d], oi[d], ldot);\n  smem[tid] = ldot;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float Di = smem[0];\n  __syncthreads();\n  for (long long j = tid; j < k_lim; j += blockDim.x) {\n    const float *vj = vb + j * D;\n    float dp = 0.0f;\n    for (long long d = 0; d < D; ++d) dp = fmaf(doi[d], vj[d], dp);\n    dsi[j] = pi[j] * (dp - Di) * scale;\n  }\n  for (long long j = k_lim + tid; j < T; j += blockDim.x) dsi[j] = 0.0f;\n  __syncthreads();\n  for (long long d = tid; d < D; d += blockDim.x) {\n    float acc = 0.0f;\n    for (long long j = 0; j < k_lim; ++j) acc = fmaf(dsi[j], kb[j * D + d], acc);\n    dqi[d] = acc;\n  }\n}\n"
+
+// Exact SDPA Backward Part 2: computes dK[bh, j, d] and dV[bh, j, d] (zero atomicAdd!)
+CU_SDPA_BWD_DK_DV = "extern \"C\" __global__ void thea_nn_sdpa_bwd_dk_dv(const float *Q, const float *P, const float *dS, const float *dO, float *dK, float *dV, long long BH, long long T, long long D, long long causal) {\n  long long j = blockIdx.x;\n  long long bh = blockIdx.y;\n  if (j >= T || bh >= BH) return;\n  unsigned int tid = threadIdx.x;\n  long long i_start = (causal != 0) ? j : 0;\n  const float *qb = Q + bh * T * D;\n  const float *dob = dO + bh * T * D;\n  const float *pb = P + bh * T * T;\n  const float *dsb = dS + bh * T * T;\n  float *dkj = dK + (bh * T + j) * D;\n  float *dvj = dV + (bh * T + j) * D;\n  for (long long d = tid; d < D; d += blockDim.x) {\n    float ak = 0.0f;\n    float av = 0.0f;\n    for (long long i = i_start; i < T; ++i) {\n      ak = fmaf(dsb[i * T + j], qb[i * D + d], ak);\n      av = fmaf(pb[i * T + j], dob[i * D + d], av);\n    }\n    dkj[d] = ak;\n    dvj[d] = av;\n  }\n}\n"
+
+// Fused Decoupled AdamW Kernel (Loshchilov & Hutter 2019)
+CU_ADAMW = "extern \"C\" __global__ void thea_nn_adamw(float *param, const float *grad, float *m, float *v, long long n, double lr_d, double b1_d, double b2_d, double eps_d, double wd_d, double bc1_d, double bc2_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    float p = param[i];\n    float g = grad[i];\n    float b1 = (float)b1_d;\n    float b2 = (float)b2_d;\n    float lr = (float)lr_d;\n    float mi = b1 * m[i] + (1.0f - b1) * g;\n    float vi = b2 * v[i] + (1.0f - b2) * g * g;\n    m[i] = mi;\n    v[i] = vi;\n    float mhat = mi / (float)bc1_d;\n    float vhat = vi / (float)bc2_d;\n    param[i] = p * (1.0f - lr * (float)wd_d) - lr * mhat / (sqrtf(vhat) + (float)eps_d);\n  }\n}\n"
+
+// --- O(T)-Memory Dao FlashAttention-2 Kernels (1 <= D <= 64, arbitrary T, zero atomics!) ---
+
+CU_FLASH_FWD_LSE = "extern \"C\" __global__ void thea_nn_flash_fwd_lse(const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V, float * __restrict__ O, float * __restrict__ L, long long BH, long long T, long long D, long long causal) {\n  long long q_base = (long long)blockIdx.x * 32;\n  long long bh = (long long)blockIdx.y;\n  int tid = threadIdx.x;\n  if (q_base >= T || bh >= BH) return;\n  __shared__ float smem[5216];\n  float *Qs = smem;\n  float *KVs = smem + 2048;\n  float *Ss = smem + 4096;\n  float *Ms = smem + 5120;\n  float *Ls = smem + 5152;\n  float *As = smem + 5184;\n  long long head_off = bh * T * D;\n  for (int idx = tid; idx < 2048; idx += 256) {\n    int r = idx >> 6, d = idx & 63;\n    long long qi = q_base + r;\n    Qs[idx] = (qi < T && d < D) ? Q[head_off + qi * D + d] : 0.0f;\n  }\n  if (tid < 32) { Ms[tid] = -1.0e30f; Ls[tid] = 0.0f; As[tid] = 0.0f; }\n  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f, o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;\n  int d_col = tid & 63, r_sub = tid >> 6, s_row = tid >> 3, s_col0 = (tid & 7) << 2;\n  float scale = 1.0f / sqrtf((float)D);\n  __syncthreads();\n  long long kv_lim = (causal != 0 && (q_base + 32) < T) ? (q_base + 32) : T;\n  for (long long kv_base = 0; kv_base < kv_lim; kv_base += 32) {\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int c = idx >> 6, d = idx & 63;\n      long long kj = kv_base + c;\n      KVs[idx] = (kj < T && d < D) ? K[head_off + kj * D + d] : 0.0f;\n    }\n    __syncthreads();\n    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;\n    const float *qr = Qs + s_row * 64;\n    const float *k0 = KVs + s_col0 * 64;\n    for (int dd = 0; dd < (int)D; ++dd) {\n      float qv = qr[dd];\n      dot0 = fmaf(qv, k0[dd], dot0); dot1 = fmaf(qv, k0[64 + dd], dot1);\n      dot2 = fmaf(qv, k0[128 + dd], dot2); dot3 = fmaf(qv, k0[192 + dd], dot3);\n    }\n    long long qi_s = q_base + s_row;\n    float *so = Ss + s_row * 32 + s_col0;\n    long long c0 = kv_base + s_col0;\n    so[0] = (qi_s < T && (c0+0) < T && (causal == 0 || (c0+0) <= qi_s)) ? dot0 * scale : -1.0e30f;\n    so[1] = (qi_s < T && (c0+1) < T && (causal == 0 || (c0+1) <= qi_s)) ? dot1 * scale : -1.0e30f;\n    so[2] = (qi_s < T && (c0+2) < T && (causal == 0 || (c0+2) <= qi_s)) ? dot2 * scale : -1.0e30f;\n    so[3] = (qi_s < T && (c0+3) < T && (causal == 0 || (c0+3) <= qi_s)) ? dot3 * scale : -1.0e30f;\n    __syncthreads();\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int c = idx >> 6, d = idx & 63;\n      long long vj = kv_base + c;\n      KVs[idx] = (vj < T && d < D) ? V[head_off + vj * D + d] : 0.0f;\n    }\n    if (tid < 32) {\n      float m_old = Ms[tid], l_old = Ls[tid];\n      float *sr = Ss + tid * 32;\n      float m_tile = -1.0e30f;\n      for (int cc = 0; cc < 32; ++cc) if (sr[cc] > m_tile) m_tile = sr[cc];\n      float m_new = (m_tile > m_old) ? m_tile : m_old;\n      float alpha = (m_old > -1.0e29f && m_new > -1.0e29f) ? expf(m_old - m_new) : 0.0f;\n      float l_tile = 0.0f;\n      for (int cc = 0; cc < 32; ++cc) {\n        float p = (sr[cc] > -1.0e29f) ? expf(sr[cc] - m_new) : 0.0f;\n        sr[cc] = p; l_tile += p;\n      }\n      Ms[tid] = m_new; Ls[tid] = l_old * alpha + l_tile; As[tid] = alpha;\n    }\n    __syncthreads();\n    o0 *= As[r_sub]; o1 *= As[r_sub + 4]; o2 *= As[r_sub + 8]; o3 *= As[r_sub + 12];\n    o4 *= As[r_sub + 16]; o5 *= As[r_sub + 20]; o6 *= As[r_sub + 24]; o7 *= As[r_sub + 28];\n    const float *p0 = Ss + (r_sub + 0) * 32, *p1 = Ss + (r_sub + 4) * 32;\n    const float *p2 = Ss + (r_sub + 8) * 32, *p3 = Ss + (r_sub + 12) * 32;\n    const float *p4 = Ss + (r_sub + 16) * 32, *p5 = Ss + (r_sub + 20) * 32;\n    const float *p6 = Ss + (r_sub + 24) * 32, *p7 = Ss + (r_sub + 28) * 32;\n    for (int ck = 0; ck < 32; ++ck) {\n      float vv = KVs[ck * 64 + d_col];\n      o0 = fmaf(p0[ck], vv, o0); o1 = fmaf(p1[ck], vv, o1);\n      o2 = fmaf(p2[ck], vv, o2); o3 = fmaf(p3[ck], vv, o3);\n      o4 = fmaf(p4[ck], vv, o4); o5 = fmaf(p5[ck], vv, o5);\n      o6 = fmaf(p6[ck], vv, o6); o7 = fmaf(p7[ck], vv, o7);\n    }\n    __syncthreads();\n  }\n  if (tid < 32 && (q_base + tid) < T) L[bh * T + q_base + tid] = Ms[tid] + logf(Ls[tid]);\n  if (d_col < D) {\n    float ov[8] = {o0, o1, o2, o3, o4, o5, o6, o7};\n    for (int k = 0; k < 8; ++k) {\n      int rk = r_sub + k * 4; long long qi = q_base + rk;\n      if (qi < T) { float lk = Ls[rk]; O[head_off + qi * D + d_col] = (lk > 0.0f) ? (ov[k] / lk) : 0.0f; }\n    }\n  }\n}\n"
+
+CU_FLASH_PRE_D = "extern \"C\" __global__ void thea_nn_flash_pre_d(const float *O, const float *dO, float *D_vec, long long rows, long long D) {\n  long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (r >= rows) return;\n  long long base = r * D;\n  float acc = 0.0f;\n  for (long long d = 0; d < D; ++d) acc = fmaf(dO[base + d], O[base + d], acc);\n  D_vec[r] = acc;\n}\n"
+
+CU_FLASH_BWD_DK_DV = "extern \"C\" __global__ void thea_nn_flash_bwd_dk_dv(const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V, const float * __restrict__ dO, const float * __restrict__ L, const float * __restrict__ Dv, float * __restrict__ dK, float * __restrict__ dV, long long BH, long long T, long long D, long long causal) {\n  long long j_base = (long long)blockIdx.x * 32;\n  long long bh = (long long)blockIdx.y;\n  int tid = threadIdx.x;\n  if (j_base >= T || bh >= BH) return;\n  __shared__ float smem[7232];\n  float *Ks = smem, *Vs = smem + 2048, *QTs = smem + 4096, *Ps = smem + 6144, *Ls = smem + 7168, *Ds = smem + 7200;\n  long long head_off = bh * T * D, vec_off = bh * T;\n  for (int idx = tid; idx < 2048; idx += 256) {\n    int c = idx >> 6, d = idx & 63; long long kj = j_base + c;\n    Ks[idx] = (kj < T && d < D) ? K[head_off + kj * D + d] : 0.0f;\n    Vs[idx] = (kj < T && d < D) ? V[head_off + kj * D + d] : 0.0f;\n  }\n  float dk0 = 0.0f, dk1 = 0.0f, dk2 = 0.0f, dk3 = 0.0f, dk4 = 0.0f, dk5 = 0.0f, dk6 = 0.0f, dk7 = 0.0f;\n  float dv0 = 0.0f, dv1 = 0.0f, dv2 = 0.0f, dv3 = 0.0f, dv4 = 0.0f, dv5 = 0.0f, dv6 = 0.0f, dv7 = 0.0f;\n  int d_col = tid & 63, c_sub = tid >> 6, s_row = tid >> 3, s_col0 = (tid & 7) << 2;\n  float scale = 1.0f / sqrtf((float)D);\n  __syncthreads();\n  long long i_start = (causal != 0) ? j_base : 0;\n  for (long long i_base = i_start; i_base < T; i_base += 32) {\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int r = idx >> 6, d = idx & 63; long long qi = i_base + r;\n      QTs[idx] = (qi < T && d < D) ? Q[head_off + qi * D + d] : 0.0f;\n    }\n    if (tid < 32) {\n      long long qv = i_base + tid;\n      Ls[tid] = (qv < T) ? L[vec_off + qv] : 0.0f;\n      Ds[tid] = (qv < T) ? Dv[vec_off + qv] : 0.0f;\n    }\n    __syncthreads();\n    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;\n    const float *qr = QTs + s_row * 64, *k0 = Ks + s_col0 * 64;\n    for (int dd = 0; dd < (int)D; ++dd) {\n      float qv = qr[dd];\n      dot0 = fmaf(qv, k0[dd], dot0); dot1 = fmaf(qv, k0[64 + dd], dot1);\n      dot2 = fmaf(qv, k0[128 + dd], dot2); dot3 = fmaf(qv, k0[192 + dd], dot3);\n    }\n    long long qi_s = i_base + s_row; float li = Ls[s_row]; float *po = Ps + s_row * 32 + s_col0; long long j0 = j_base + s_col0;\n    po[0] = (qi_s < T && (j0+0) < T && (causal == 0 || (j0+0) <= qi_s)) ? expf(dot0 * scale - li) : 0.0f;\n    po[1] = (qi_s < T && (j0+1) < T && (causal == 0 || (j0+1) <= qi_s)) ? expf(dot1 * scale - li) : 0.0f;\n    po[2] = (qi_s < T && (j0+2) < T && (causal == 0 || (j0+2) <= qi_s)) ? expf(dot2 * scale - li) : 0.0f;\n    po[3] = (qi_s < T && (j0+3) < T && (causal == 0 || (j0+3) <= qi_s)) ? expf(dot3 * scale - li) : 0.0f;\n    __syncthreads();\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int r = idx >> 6, d = idx & 63; long long qi = i_base + r;\n      QTs[idx] = (qi < T && d < D) ? dO[head_off + qi * D + d] : 0.0f;\n    }\n    __syncthreads();\n    for (int rr = 0; rr < 32; ++rr) {\n      float dov = QTs[rr * 64 + d_col]; const float *pr = Ps + rr * 32 + c_sub;\n      dv0 = fmaf(pr[0], dov, dv0); dv1 = fmaf(pr[4], dov, dv1); dv2 = fmaf(pr[8], dov, dv2); dv3 = fmaf(pr[12], dov, dv3);\n      dv4 = fmaf(pr[16], dov, dv4); dv5 = fmaf(pr[20], dov, dv5); dv6 = fmaf(pr[24], dov, dv6); dv7 = fmaf(pr[28], dov, dv7);\n    }\n    __syncthreads();\n    float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;\n    const float *dor = QTs + s_row * 64, *v0 = Vs + s_col0 * 64;\n    for (int dd = 0; dd < (int)D; ++dd) {\n      float dov = dor[dd];\n      dp0 = fmaf(dov, v0[dd], dp0); dp1 = fmaf(dov, v0[64 + dd], dp1);\n      dp2 = fmaf(dov, v0[128 + dd], dp2); dp3 = fmaf(dov, v0[192 + dd], dp3);\n    }\n    float di = Ds[s_row];\n    po[0] *= (dp0 - di) * scale; po[1] *= (dp1 - di) * scale; po[2] *= (dp2 - di) * scale; po[3] *= (dp3 - di) * scale;\n    __syncthreads();\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int r = idx >> 6, d = idx & 63; long long qi = i_base + r;\n      QTs[idx] = (qi < T && d < D) ? Q[head_off + qi * D + d] : 0.0f;\n    }\n    __syncthreads();\n    for (int rr = 0; rr < 32; ++rr) {\n      float qv = QTs[rr * 64 + d_col]; const float *dsr = Ps + rr * 32 + c_sub;\n      dk0 = fmaf(dsr[0], qv, dk0); dk1 = fmaf(dsr[4], qv, dk1); dk2 = fmaf(dsr[8], qv, dk2); dk3 = fmaf(dsr[12], qv, dk3);\n      dk4 = fmaf(dsr[16], qv, dk4); dk5 = fmaf(dsr[20], qv, dk5); dk6 = fmaf(dsr[24], qv, dk6); dk7 = fmaf(dsr[28], qv, dk7);\n    }\n    __syncthreads();\n  }\n  if (d_col < D) {\n    float dkv[8] = {dk0, dk1, dk2, dk3, dk4, dk5, dk6, dk7};\n    float dvv[8] = {dv0, dv1, dv2, dv3, dv4, dv5, dv6, dv7};\n    for (int k = 0; k < 8; ++k) {\n      long long cj = j_base + c_sub + k * 4;\n      if (cj < T) { dK[head_off + cj * D + d_col] = dkv[k]; dV[head_off + cj * D + d_col] = dvv[k]; }\n    }\n  }\n}\n"
+
+CU_FLASH_BWD_DQ = "extern \"C\" __global__ void thea_nn_flash_bwd_dq(const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V, const float * __restrict__ dO, const float * __restrict__ L, const float * __restrict__ Dv, float * __restrict__ dQ, long long BH, long long T, long long D, long long causal) {\n  long long i_base = (long long)blockIdx.x * 32;\n  long long bh = (long long)blockIdx.y;\n  int tid = threadIdx.x;\n  if (i_base >= T || bh >= BH) return;\n  __shared__ float smem[7232];\n  float *Qs = smem, *dOs = smem + 2048, *KVs = smem + 4096, *Ps = smem + 6144, *Ls = smem + 7168, *Ds = smem + 7200;\n  long long head_off = bh * T * D, vec_off = bh * T;\n  for (int idx = tid; idx < 2048; idx += 256) {\n    int r = idx >> 6, d = idx & 63; long long qi = i_base + r;\n    Qs[idx] = (qi < T && d < D) ? Q[head_off + qi * D + d] : 0.0f;\n    dOs[idx] = (qi < T && d < D) ? dO[head_off + qi * D + d] : 0.0f;\n  }\n  if (tid < 32) {\n    long long qv = i_base + tid;\n    Ls[tid] = (qv < T) ? L[vec_off + qv] : 0.0f;\n    Ds[tid] = (qv < T) ? Dv[vec_off + qv] : 0.0f;\n  }\n  float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f, dq4 = 0.0f, dq5 = 0.0f, dq6 = 0.0f, dq7 = 0.0f;\n  int d_col = tid & 63, r_sub = tid >> 6, s_row = tid >> 3, s_col0 = (tid & 7) << 2;\n  float scale = 1.0f / sqrtf((float)D);\n  __syncthreads();\n  long long j_lim = (causal != 0 && (i_base + 32) < T) ? (i_base + 32) : T;\n  for (long long j_base = 0; j_base < j_lim; j_base += 32) {\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int c = idx >> 6, d = idx & 63; long long kj = j_base + c;\n      KVs[idx] = (kj < T && d < D) ? K[head_off + kj * D + d] : 0.0f;\n    }\n    __syncthreads();\n    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;\n    const float *qr = Qs + s_row * 64, *k0 = KVs + s_col0 * 64;\n    for (int dd = 0; dd < (int)D; ++dd) {\n      float qv = qr[dd];\n      dot0 = fmaf(qv, k0[dd], dot0); dot1 = fmaf(qv, k0[64 + dd], dot1);\n      dot2 = fmaf(qv, k0[128 + dd], dot2); dot3 = fmaf(qv, k0[192 + dd], dot3);\n    }\n    long long qi_s = i_base + s_row; float li = Ls[s_row]; float *po = Ps + s_row * 32 + s_col0; long long j0 = j_base + s_col0;\n    po[0] = (qi_s < T && (j0+0) < T && (causal == 0 || (j0+0) <= qi_s)) ? expf(dot0 * scale - li) : 0.0f;\n    po[1] = (qi_s < T && (j0+1) < T && (causal == 0 || (j0+1) <= qi_s)) ? expf(dot1 * scale - li) : 0.0f;\n    po[2] = (qi_s < T && (j0+2) < T && (causal == 0 || (j0+2) <= qi_s)) ? expf(dot2 * scale - li) : 0.0f;\n    po[3] = (qi_s < T && (j0+3) < T && (causal == 0 || (j0+3) <= qi_s)) ? expf(dot3 * scale - li) : 0.0f;\n    __syncthreads();\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int c = idx >> 6, d = idx & 63; long long vj = j_base + c;\n      KVs[idx] = (vj < T && d < D) ? V[head_off + vj * D + d] : 0.0f;\n    }\n    __syncthreads();\n    float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;\n    const float *dor = dOs + s_row * 64, *v0 = KVs + s_col0 * 64;\n    for (int dd = 0; dd < (int)D; ++dd) {\n      float dov = dor[dd];\n      dp0 = fmaf(dov, v0[dd], dp0); dp1 = fmaf(dov, v0[64 + dd], dp1);\n      dp2 = fmaf(dov, v0[128 + dd], dp2); dp3 = fmaf(dov, v0[192 + dd], dp3);\n    }\n    float di = Ds[s_row];\n    po[0] *= (dp0 - di) * scale; po[1] *= (dp1 - di) * scale; po[2] *= (dp2 - di) * scale; po[3] *= (dp3 - di) * scale;\n    __syncthreads();\n    for (int idx = tid; idx < 2048; idx += 256) {\n      int c = idx >> 6, d = idx & 63; long long kj = j_base + c;\n      KVs[idx] = (kj < T && d < D) ? K[head_off + kj * D + d] : 0.0f;\n    }\n    __syncthreads();\n    const float *p0 = Ps + (r_sub + 0) * 32, *p1 = Ps + (r_sub + 4) * 32;\n    const float *p2 = Ps + (r_sub + 8) * 32, *p3 = Ps + (r_sub + 12) * 32;\n    const float *p4 = Ps + (r_sub + 16) * 32, *p5 = Ps + (r_sub + 20) * 32;\n    const float *p6 = Ps + (r_sub + 24) * 32, *p7 = Ps + (r_sub + 28) * 32;\n    for (int ck = 0; ck < 32; ++ck) {\n      float kv = KVs[ck * 64 + d_col];\n      dq0 = fmaf(p0[ck], kv, dq0); dq1 = fmaf(p1[ck], kv, dq1);\n      dq2 = fmaf(p2[ck], kv, dq2); dq3 = fmaf(p3[ck], kv, dq3);\n      dq4 = fmaf(p4[ck], kv, dq4); dq5 = fmaf(p5[ck], kv, dq5);\n      dq6 = fmaf(p6[ck], kv, dq6); dq7 = fmaf(p7[ck], kv, dq7);\n    }\n    __syncthreads();\n  }\n  if (d_col < D) {\n    float dqv[8] = {dq0, dq1, dq2, dq3, dq4, dq5, dq6, dq7};\n    for (int k = 0; k < 8; ++k) {\n      long long qi = i_base + r_sub + k * 4;\n      if (qi < T) dQ[head_off + qi * D + d_col] = dqv[k];\n    }\n  }\n}\n"
+
+// --- Hardware Tensor-Core FP16->FP32 GEMM (sm_80+, zero external headers, zero cuBLAS!) ---
+
+CU_F32_TO_F16 = "extern \"C\" __global__ void thea_nn_f32_to_f16(const float *src, unsigned short *dst, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) {\n    unsigned short h;\n    asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(src[i]));\n    dst[i] = h;\n  }\n}\n"
+
+CU_TC_MMA_FP16_GEMM = "static __device__ __forceinline__ unsigned int smem_u32(const void *p) {\n  unsigned int r;\n  asm(\"{ .reg .u64 u; cvta.to.shared.u64 u, %1; cvt.u32.u64 %0, u; }\" : \"=r\"(r) : \"l\"(p));\n  return r;\n}\nextern \"C\" __global__ void thea_nn_tc_mma_fp16_gemm(const unsigned short * __restrict__ A, const unsigned short * __restrict__ B, float * __restrict__ C, long long M, long long N, long long K) {\n  __shared__ __align__(16) unsigned short As[2][128][40];\n  __shared__ __align__(16) unsigned short Bs[2][32][136];\n  int tid = threadIdx.x; int warp = tid >> 5; int lane = tid & 31;\n  int by = blockIdx.y * 128; int bx = blockIdx.x * 128;\n  int wm = (warp >> 1) * 32; int wn = (warp & 1) * 64;\n  if (M <= 0L || N <= 0L || K <= 0L || (M & 127L) != 0L || (N & 127L) != 0L || (K & 31L) != 0L || by >= M || bx >= N) return;\n  float c[2][8][4];\n  #pragma unroll\n  for (int i = 0; i < 2; ++i) {\n    #pragma unroll\n    for (int j = 0; j < 8; ++j) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.0f;\n  }\n  int a_r0 = tid >> 2, a_c0 = (tid & 3) << 3;\n  int a_r1 = (tid + 256) >> 2, a_c1 = ((tid + 256) & 3) << 3;\n  int b_r0 = tid >> 4, b_c0 = (tid & 15) << 3;\n  int b_r1 = (tid + 256) >> 4, b_c1 = ((tid + 256) & 15) << 3;\n  {\n    unsigned int sa0 = smem_u32(&As[0][a_r0][a_c0]);\n    unsigned int sa1 = smem_u32(&As[0][a_r1][a_c1]);\n    unsigned int sb0 = smem_u32(&Bs[0][b_r0][b_c0]);\n    unsigned int sb1 = smem_u32(&Bs[0][b_r1][b_c1]);\n    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sa0), \"l\"(A + (long long)(by + a_r0) * K + a_c0));\n    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sa1), \"l\"(A + (long long)(by + a_r1) * K + a_c1));\n    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sb0), \"l\"(B + (long long)b_r0 * N + bx + b_c0));\n    asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sb1), \"l\"(B + (long long)b_r1 * N + bx + b_c1));\n    asm volatile(\"cp.async.commit_group;\\n\" ::);\n  }\n  int num_tiles = (int)(K >> 5);\n  int cur = 0;\n  for (int tile = 0; tile < num_tiles; ++tile) {\n    int nxt = cur ^ 1;\n    if (tile + 1 < num_tiles) {\n      long long kt_n = (long long)(tile + 1) << 5;\n      unsigned int sa0 = smem_u32(&As[nxt][a_r0][a_c0]);\n      unsigned int sa1 = smem_u32(&As[nxt][a_r1][a_c1]);\n      unsigned int sb0 = smem_u32(&Bs[nxt][b_r0][b_c0]);\n      unsigned int sb1 = smem_u32(&Bs[nxt][b_r1][b_c1]);\n      asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sa0), \"l\"(A + (long long)(by + a_r0) * K + kt_n + a_c0));\n      asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sa1), \"l\"(A + (long long)(by + a_r1) * K + kt_n + a_c1));\n      asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sb0), \"l\"(B + (kt_n + b_r0) * N + bx + b_c0));\n      asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\\n\" :: \"r\"(sb1), \"l\"(B + (kt_n + b_r1) * N + bx + b_c1));\n      asm volatile(\"cp.async.commit_group;\\n\" ::);\n      asm volatile(\"cp.async.wait_group 1;\\n\" ::);\n    } else {\n      asm volatile(\"cp.async.wait_group 0;\\n\" ::);\n    }\n    __syncthreads();\n    #pragma unroll\n    for (int kk = 0; kk < 32; kk += 16) {\n      unsigned int a_reg[2][4]; unsigned int b_reg[4][4];\n      #pragma unroll\n      for (int mi = 0; mi < 2; ++mi) {\n        unsigned int addr = smem_u32(&As[cur][wm + mi * 16 + (lane & 15)][kk + ((lane >> 4) << 3)]);\n        asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(a_reg[mi][0]), \"=r\"(a_reg[mi][1]), \"=r\"(a_reg[mi][2]), \"=r\"(a_reg[mi][3]) : \"r\"(addr));\n      }\n      #pragma unroll\n      for (int ni = 0; ni < 4; ++ni) {\n        unsigned int addr = smem_u32(&Bs[cur][kk + (lane & 15)][wn + ni * 16 + ((lane >> 4) << 3)]);\n        asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b_reg[ni][0]), \"=r\"(b_reg[ni][1]), \"=r\"(b_reg[ni][2]), \"=r\"(b_reg[ni][3]) : \"r\"(addr));\n      }\n      #pragma unroll\n      for (int mi = 0; mi < 2; ++mi) {\n        #pragma unroll\n        for (int ni = 0; ni < 4; ++ni) {\n          asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(c[mi][ni*2+0][0]), \"+f\"(c[mi][ni*2+0][1]), \"+f\"(c[mi][ni*2+0][2]), \"+f\"(c[mi][ni*2+0][3]) : \"r\"(a_reg[mi][0]), \"r\"(a_reg[mi][1]), \"r\"(a_reg[mi][2]), \"r\"(a_reg[mi][3]), \"r\"(b_reg[ni][0]), \"r\"(b_reg[ni][1]));\n          asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(c[mi][ni*2+1][0]), \"+f\"(c[mi][ni*2+1][1]), \"+f\"(c[mi][ni*2+1][2]), \"+f\"(c[mi][ni*2+1][3]) : \"r\"(a_reg[mi][0]), \"r\"(a_reg[mi][1]), \"r\"(a_reg[mi][2]), \"r\"(a_reg[mi][3]), \"r\"(b_reg[ni][2]), \"r\"(b_reg[ni][3]));\n        }\n      }\n    }\n    __syncthreads();\n    cur = nxt;\n  }\n  int grp = lane >> 2; int tig = (lane & 3) << 1;\n  #pragma unroll\n  for (int mi = 0; mi < 2; ++mi) {\n    long long r0 = (long long)(by + wm + mi * 16 + grp); long long r1 = r0 + 8;\n    #pragma unroll\n    for (int nj = 0; nj < 8; ++nj) {\n      long long col = (long long)(bx + wn + nj * 8 + tig);\n      C[r0 * N + col + 0] = c[mi][nj][0]; C[r0 * N + col + 1] = c[mi][nj][1];\n      C[r1 * N + col + 0] = c[mi][nj][2]; C[r1 * N + col + 1] = c[mi][nj][3];\n    }\n  }\n}\n"
+
+public
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+// Cross-platform live CUDA VRAM query delegated to cuda.vram_info(dev).
+vram_info(dev: cuda.Device) -> Result[VramInfo, String]
+  info = cuda.vram_info(dev)?
+  Ok(VramInfo(info.free_bytes, info.total_bytes, info.used_bytes))
+
+// Reentrant stream-batch API mirroring metal_nn (CUDA launches are async on default_stream; outer end syncs)
+step_batch_begin(dev: cuda.Device) -> Result[Int, String]
+  slot = dev.id()
+  if slot < 0 or slot >= 16
+    return Err("cuda_nn.step_batch_begin: device id out of supported 0..15 range")
+  d = CUDA_BATCH_DEPTHS[slot] + 1
+  array_write(CUDA_BATCH_DEPTHS, slot, d)
+  Ok(d)
+
+step_batch_end(dev: cuda.Device) -> Result[Int, String]
+  slot = dev.id()
+  if slot < 0 or slot >= 16
+    return Err("cuda_nn.step_batch_end: device id out of supported 0..15 range")
+  cur = CUDA_BATCH_DEPTHS[slot]
+  if cur <= 0
+    return Err("cuda_nn.step_batch_end called with no active batch")
+  d = cur - 1
+  array_write(CUDA_BATCH_DEPTHS, slot, d)
+  if d == 0
+    cuda.sync(dev)?
+  Ok(d)
+
+batch_begin(dev: cuda.Device) -> Result[Int, String]
+  step_batch_begin(dev)
+
+batch_end(dev: cuda.Device) -> Result[Int, String]
+  step_batch_end(dev)
+
+batch_depth(dev: cuda.Device) -> Int
+  slot = dev.id()
+  if slot < 0 or slot >= 16 then 0 else CUDA_BATCH_DEPTHS[slot]
+
+// --- Elementwise Residual Add, SiLU, GELU ---
+
+add_into(dev: cuda.Device, a: ct.Tensor, b: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+  if a.numel() != b.numel() or out.numel() != a.numel()
+    return Err("cuda_nn.add shape mismatch")
+  cuda.vec_add(dev, a.gpu_buf(), b.gpu_buf(), out.gpu_buf())
+
+add(dev: cuda.Device, a: ct.Tensor, b: ct.Tensor) -> Result[ct.Tensor, String]
+  out = ct.zeros(dev, a.rows(), a.cols())?
+  finish_tensor(out, add_into(dev, a, b, out))
+
+silu_into(dev: cuda.Device, x: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if out.numel() != n
+    return Err("cuda_nn.silu shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_nn_silu_fwd", CU_SILU_FWD)?
+  cuda.launch_1d(dev, k, n, [x.gpu_buf().raw(), out.gpu_buf().raw()], [n])
+
+silu(dev: cuda.Device, x: ct.Tensor) -> Result[ct.Tensor, String]
+  out = ct.zeros(dev, x.rows(), x.cols())?
+  finish_tensor(out, silu_into(dev, x, out))
+
+silu_backward_into(dev: cuda.Device, x: ct.Tensor, dy: ct.Tensor, dx: ct.Tensor) -> Result[Unit, String]
+  n = x.numel()
+  if dy.numel() != n or dx.numel() != n
+    return Err("cuda_nn.silu_backward shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_nn_silu_bwd", CU_SILU_BWD)?
+  cuda.launch_1d(dev, k, n, [x.gpu_buf().raw(), dy.gpu_buf().raw(), dx.gpu_buf().raw()], [n])
+
+silu_backward(dev: cuda.Device, x: ct.Tensor, dy: ct.Tensor) -> Result[ct.Tensor, String]
+  dx = ct.zeros(dev, x.rows(), x.cols())?
+  finish_tensor(dx, silu_backward_into(dev, x, dy, dx))
+
+gelu_into(dev: cuda.Device, x: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+  ct.gelu_into(dev, x, out)
+
+gelu(dev: cuda.Device, x: ct.Tensor) -> Result[ct.Tensor, String]
+  ct.gelu(dev, x)
+
+gelu_backward_into(dev: cuda.Device, x: ct.Tensor, dy: ct.Tensor, dx: ct.Tensor) -> Result[Unit, String]
+  ct.gelu_backward_into(dev, x, dy, dx)
+
+gelu_backward(dev: cuda.Device, x: ct.Tensor, dy: ct.Tensor) -> Result[ct.Tensor, String]
+  ct.gelu_backward(dev, x, dy)
+
+// --- Decoupled AdamW Optimizer (Language v2 `mut self`!) ---
+
+class AdamW
+  lr: Float
+  weight_decay: Float
+  beta1: Float
+  beta2: Float
+  eps: Float
+  step_num: Int
+
+  next_step(mut self) -> Int
+    self.step_num += 1
+    self.step_num
+
+  set_lr(mut self, new_lr: Float) -> Unit
+    self.lr = new_lr
+    unit
+
+adamw(lr: Float = 0.001, weight_decay: Float = 0.01, beta1: Float = 0.9, beta2: Float = 0.999, eps: Float = 0.00000001) -> AdamW
+  AdamW(lr, weight_decay, beta1, beta2, eps, 0)
+
+class AdamWState
+  dev: cuda.Device
+  m: cuda.GpuF32
+  v: cuda.GpuF32
+  k_adamw: cuda.Kernel
+  step_num: Int
+
+  steps(self) -> Int = self.step_num
+
+  step(mut self, opt: AdamW, param: ct.Tensor, grad: ct.Tensor, apply_wd: Bool = true) -> Result[Unit, String]
+    n = param.numel()
+    if grad.numel() != n or self.m.length() != n
+      return Err("cuda_nn.AdamWState.step shape mismatch")
+    validate_adamw(opt, "cuda_nn.AdamWState.step")?
+    next_s = self.step_num + 1
+    bc1 = 1.0 - pow(opt.beta1, Float(next_s))
+    bc2 = 1.0 - pow(opt.beta2, Float(next_s))
+    wd = if apply_wd then opt.weight_decay else 0.0
+    cuda.launch_1d(self.dev, self.k_adamw, n, [param.gpu_buf().raw(), grad.gpu_buf().raw(), self.m.raw(), self.v.raw()], [n], [opt.lr, opt.beta1, opt.beta2, opt.eps, wd, bc1, bc2])?
+    self.step_num = next_s
+    Ok(unit)
+
+  free(self) -> Unit
+    self.m.free()
+    self.v.free()
+
+adamw_state(dev: cuda.Device, param: ct.Tensor) -> Result[AdamWState, String]
+  n = param.numel()
+  if n <= 0
+    return Err("cuda_nn.adamw_state requires non-empty param tensor")
+  k_aw = cuda.compile_cuda_c(dev, "thea_nn_adamw", CU_ADAMW)?
+  m = cuda.f32_zeros(dev, n)?
+  v = match cuda.f32_zeros(dev, n)
+    Ok(vv)
+      vv
+    Err(e)
+      m.free()
+      return Err(e)
+  Ok(AdamWState(dev, m, v, k_aw, 0))
+
+// --- Fused RMSNorm Layer (Forward + Backward + AdamW Step) ---
+
+class RMSNorm
+  dev: cuda.Device
+  dim: Int
+  eps: Float
+  weight: ct.Tensor
+  dweight: ct.Tensor
+  opt_w: AdamWState
+  k_fwd: cuda.Kernel
+  k_bwd_dx: cuda.Kernel
+  k_bwd_dw: cuda.Kernel
+
+  forward_into(self, x: ct.Tensor, out: ct.Tensor, inv_rms: ct.Tensor) -> Result[Unit, String]
+    if x.cols() != self.dim or out.rows() != x.rows() or out.cols() != self.dim or inv_rms.numel() != x.rows()
+      return Err("cuda_nn.RMSNorm.forward_into shape mismatch")
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_fwd, cuda.Dim3(x.rows(), 1, 1), cuda.Dim3(256, 1, 1), [x.gpu_buf().raw(), self.weight.gpu_buf().raw(), out.gpu_buf().raw(), inv_rms.gpu_buf().raw()], [x.rows(), self.dim], [self.eps], 0)
+
+  forward(self, x: ct.Tensor) -> Result[ct.Tensor, String]
+    if x.cols() != self.dim
+      return Err("cuda_nn.RMSNorm.forward shape mismatch")
+    out = ct.zeros(self.dev, x.rows(), self.dim)?
+    inv_rms = match ct.zeros(self.dev, x.rows(), 1)
+      Ok(r)
+        r
+      Err(e)
+        out.free()
+        return Err(e)
+    defer inv_rms.free()
+    finish_tensor(out, self.forward_into(x, out, inv_rms))
+
+  backward_into(self, x: ct.Tensor, inv_rms: ct.Tensor, dy: ct.Tensor, dx: ct.Tensor) -> Result[Unit, String]
+    rows = x.rows()
+    if x.cols() != self.dim or dy.rows() != rows or dy.cols() != self.dim or dx.rows() != rows or dx.cols() != self.dim or inv_rms.numel() != rows
+      return Err("cuda_nn.RMSNorm.backward_into shape mismatch")
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_bwd_dw, cuda.Dim3(self.dim, 1, 1), cuda.Dim3(256, 1, 1), [x.gpu_buf().raw(), inv_rms.gpu_buf().raw(), dy.gpu_buf().raw(), self.dweight.gpu_buf().raw()], [rows, self.dim], [], 0)?
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_bwd_dx, cuda.Dim3(rows, 1, 1), cuda.Dim3(256, 1, 1), [x.gpu_buf().raw(), self.weight.gpu_buf().raw(), inv_rms.gpu_buf().raw(), dy.gpu_buf().raw(), dx.gpu_buf().raw()], [rows, self.dim], [], 0)
+
+  backward(self, x: ct.Tensor, dy: ct.Tensor) -> Result[ct.Tensor, String]
+    if x.cols() != self.dim or dy.rows() != x.rows() or dy.cols() != self.dim
+      return Err("cuda_nn.RMSNorm.backward shape mismatch")
+    out_tmp = ct.zeros(self.dev, x.rows(), self.dim)?
+    defer out_tmp.free()
+    inv_rms = match ct.zeros(self.dev, x.rows(), 1)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    defer inv_rms.free()
+    match self.forward_into(x, out_tmp, inv_rms)
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+    dx = match ct.zeros(self.dev, x.rows(), self.dim)
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    finish_tensor(dx, self.backward_into(x, inv_rms, dy, dx))
+
+  step(mut self, opt: AdamW) -> Result[Unit, String]
+    self.opt_w.step(opt, self.weight, self.dweight, false)
+
+  free(self) -> Unit
+    self.weight.free()
+    self.dweight.free()
+    self.opt_w.free()
+
+rmsnorm(dev: cuda.Device, dim: Int, eps: Float = 0.000001) -> Result[RMSNorm, String]
+  if dim <= 0 or dim > MAX_TENSOR_ELEMS
+    return Err("cuda_nn.rmsnorm requires positive dim within safe tensor limits")
+  if not is_finite_f(eps) or eps <= 0.0
+    return Err("cuda_nn.rmsnorm requires finite eps > 0")
+  kf = cuda.compile_cuda_c(dev, "thea_nn_rmsnorm_fwd", CU_RMSNORM_FWD)?
+  kdx = cuda.compile_cuda_c(dev, "thea_nn_rmsnorm_bwd_dx", CU_RMSNORM_BWD_DX)?
+  kdw = cuda.compile_cuda_c(dev, "thea_nn_rmsnorm_bwd_dw", CU_RMSNORM_BWD_DW)?
+  w = ct.ones(dev, 1, dim)?
+  dw = match ct.zeros(dev, 1, dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      return Err(e)
+  ow = match adamw_state(dev, w)
+    Ok(s)
+      s
+    Err(e)
+      w.free()
+      dw.free()
+      return Err(e)
+  Ok(RMSNorm(dev, dim, eps, w, dw, ow, kf, kdx, kdw))
+
+// --- Scaled Dot-Product Attention (Causal & Non-Causal, Arbitrary Non-Power-of-2 seq_len!) ---
+
+pack_heads_into(dev: cuda.Device, src: ct.Tensor, dst: ct.Tensor, b: Int, t: Int, h: Int, d: Int) -> Result[Unit, String]
+  bt = checked_mul_elems(b, t, "cuda_nn.pack_heads")?
+  hd = checked_mul_elems(h, d, "cuda_nn.pack_heads")?
+  total = checked_mul_elems(bt, hd, "cuda_nn.pack_heads")?
+  if src.numel() != total or dst.numel() != total
+    return Err("cuda_nn.pack_heads shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_nn_pack_heads", CU_PACK_HEADS)?
+  cuda.launch_1d(dev, k, total, [src.gpu_buf().raw(), dst.gpu_buf().raw()], [b, t, h, d])
+
+unpack_heads_into(dev: cuda.Device, src: ct.Tensor, dst: ct.Tensor, b: Int, t: Int, h: Int, d: Int) -> Result[Unit, String]
+  bt = checked_mul_elems(b, t, "cuda_nn.unpack_heads")?
+  hd = checked_mul_elems(h, d, "cuda_nn.unpack_heads")?
+  total = checked_mul_elems(bt, hd, "cuda_nn.unpack_heads")?
+  if src.numel() != total or dst.numel() != total
+    return Err("cuda_nn.unpack_heads shape mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_nn_unpack_heads", CU_UNPACK_HEADS)?
+  cuda.launch_1d(dev, k, total, [src.gpu_buf().raw(), dst.gpu_buf().raw()], [b, t, h, d])
+
+class ScaledDotProductAttention
+  dev: cuda.Device
+  bh: Int
+  seq_len: Int
+  head_dim: Int
+  causal: Bool
+  probs: ct.Tensor
+  ds_buf: ct.Tensor
+  k_fwd: cuda.Kernel
+  k_bwd1: cuda.Kernel
+  k_bwd2: cuda.Kernel
+
+  forward_into(self, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+    rows = self.bh * self.seq_len
+    if q.rows() != rows or q.cols() != self.head_dim or k_mat.rows() != rows or k_mat.cols() != self.head_dim or v.rows() != rows or v.cols() != self.head_dim or out.rows() != rows or out.cols() != self.head_dim
+      return Err("cuda_nn.ScaledDotProductAttention.forward_into shape mismatch")
+    cf = if self.causal then 1 else 0
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_fwd, cuda.Dim3(self.seq_len, self.bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), out.gpu_buf().raw(), self.probs.gpu_buf().raw()], [self.bh, self.seq_len, self.head_dim, cf], [], 0)
+
+  forward(self, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor) -> Result[ct.Tensor, String]
+    rows = self.bh * self.seq_len
+    if q.rows() != rows or q.cols() != self.head_dim or k_mat.rows() != rows or k_mat.cols() != self.head_dim or v.rows() != rows or v.cols() != self.head_dim
+      return Err("cuda_nn.ScaledDotProductAttention.forward shape mismatch")
+    out = ct.zeros(self.dev, rows, self.head_dim)?
+    finish_tensor(out, self.forward_into(q, k_mat, v, out))
+
+  backward_into(self, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor, out: ct.Tensor, dout: ct.Tensor, dq: ct.Tensor, dk: ct.Tensor, dv: ct.Tensor) -> Result[Unit, String]
+    rows = self.bh * self.seq_len
+    if q.rows() != rows or q.cols() != self.head_dim or k_mat.rows() != rows or k_mat.cols() != self.head_dim or v.rows() != rows or v.cols() != self.head_dim or out.rows() != rows or out.cols() != self.head_dim or dout.rows() != rows or dout.cols() != self.head_dim or dq.rows() != rows or dq.cols() != self.head_dim or dk.rows() != rows or dk.cols() != self.head_dim or dv.rows() != rows or dv.cols() != self.head_dim
+      return Err("cuda_nn.ScaledDotProductAttention.backward_into shape mismatch")
+    cf = if self.causal then 1 else 0
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_bwd1, cuda.Dim3(self.seq_len, self.bh, 1), cuda.Dim3(256, 1, 1), [k_mat.gpu_buf().raw(), v.gpu_buf().raw(), out.gpu_buf().raw(), self.probs.gpu_buf().raw(), dout.gpu_buf().raw(), self.ds_buf.gpu_buf().raw(), dq.gpu_buf().raw()], [self.bh, self.seq_len, self.head_dim, cf], [], 0)?
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_bwd2, cuda.Dim3(self.seq_len, self.bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), self.probs.gpu_buf().raw(), self.ds_buf.gpu_buf().raw(), dout.gpu_buf().raw(), dk.gpu_buf().raw(), dv.gpu_buf().raw()], [self.bh, self.seq_len, self.head_dim, cf], [], 0)
+
+  free(self) -> Unit
+    self.probs.free()
+    self.ds_buf.free()
+
+sdpa(dev: cuda.Device, bh: Int, seq_len: Int, head_dim: Int, causal: Bool = true) -> Result[ScaledDotProductAttention, String]
+  if bh <= 0 or seq_len <= 0 or head_dim <= 0
+    return Err("cuda_nn.sdpa requires positive dimensions")
+  bh_t = checked_mul_elems(bh, seq_len, "cuda_nn.sdpa")?
+  _ = checked_mul_elems(bh_t, seq_len, "cuda_nn.sdpa")?
+  _ = checked_mul_elems(bh_t, head_dim, "cuda_nn.sdpa")?
+  kf = cuda.compile_cuda_c(dev, "thea_nn_sdpa_fwd", CU_SDPA_FWD)?
+  k1 = cuda.compile_cuda_c(dev, "thea_nn_sdpa_bwd_ds_dq", CU_SDPA_BWD_DS_DQ)?
+  k2 = cuda.compile_cuda_c(dev, "thea_nn_sdpa_bwd_dk_dv", CU_SDPA_BWD_DK_DV)?
+  probs = ct.zeros(dev, bh_t, seq_len)?
+  ds = match ct.zeros(dev, bh_t, seq_len)
+    Ok(t)
+      t
+    Err(e)
+      probs.free()
+      return Err(e)
+  Ok(ScaledDotProductAttention(dev, bh, seq_len, head_dim, causal, probs, ds, kf, k1, k2))
+
+// --- Ergonomic LinearLayer (with AdamW `mut self` step!) ---
+
+class LinearLayer
+  dev: cuda.Device
+  in_dim: Int
+  out_dim: Int
+  w: ct.Tensor
+  b: ct.Tensor
+  dw: ct.Tensor
+  db: ct.Tensor
+  opt_w: AdamWState
+  opt_b: AdamWState
+
+  forward_into(self, x: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+    if x.cols() != self.in_dim or out.rows() != x.rows() or out.cols() != self.out_dim
+      return Err("cuda_nn.LinearLayer.forward_into shape mismatch")
+    ct.matmul_into(self.dev, x, self.w, out)?
+    ct.add_bias_into(self.dev, out, self.b, out)
+
+  forward(self, x: ct.Tensor) -> Result[ct.Tensor, String]
+    if x.cols() != self.in_dim
+      return Err("cuda_nn.LinearLayer.forward shape mismatch")
+    out = ct.zeros(self.dev, x.rows(), self.out_dim)?
+    finish_tensor(out, self.forward_into(x, out))
+
+  backward_into(self, x: ct.Tensor, dy: ct.Tensor, dx: ct.Tensor) -> Result[Unit, String]
+    if x.cols() != self.in_dim or dy.rows() != x.rows() or dy.cols() != self.out_dim or dx.rows() != x.rows() or dx.cols() != self.in_dim
+      return Err("cuda_nn.LinearLayer.backward_into shape mismatch")
+    ct.matmul_at_b_into(self.dev, x, dy, self.dw)?
+    ct.bias_grad_into(self.dev, dy, self.db)?
+    ct.matmul_a_bt_into(self.dev, dy, self.w, dx)
+
+  backward_params_into(self, x: ct.Tensor, dy: ct.Tensor) -> Result[Unit, String]
+    if x.cols() != self.in_dim or dy.rows() != x.rows() or dy.cols() != self.out_dim
+      return Err("cuda_nn.LinearLayer.backward_params_into shape mismatch")
+    ct.matmul_at_b_into(self.dev, x, dy, self.dw)?
+    ct.bias_grad_into(self.dev, dy, self.db)
+
+  step(mut self, opt: AdamW) -> Result[Unit, String]
+    self.opt_w.step(opt, self.w, self.dw, true)?
+    self.opt_b.step(opt, self.b, self.db, false)
+
+  free(self) -> Unit
+    self.w.free()
+    self.b.free()
+    self.dw.free()
+    self.db.free()
+    self.opt_w.free()
+    self.opt_b.free()
+
+linear(dev: cuda.Device, in_dim: Int, out_dim: Int, seed: Int, init_scale: Float = 0.0) -> Result[LinearLayer, String]
+  _ = checked_mul_elems(in_dim, out_dim, "cuda_nn.linear")?
+  if not is_finite_f(init_scale) or init_scale < 0.0
+    return Err("cuda_nn.linear requires finite init_scale >= 0")
+  sc = if init_scale > 0.0 then init_scale else sqrt(2.0 / Float(in_dim))
+  w = ct.randn_seeded(dev, in_dim, out_dim, seed, sc)?
+  b = match ct.zeros(dev, 1, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      return Err(e)
+  dw = match ct.zeros(dev, in_dim, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      b.free()
+      return Err(e)
+  db = match ct.zeros(dev, 1, out_dim)
+    Ok(t)
+      t
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      return Err(e)
+  ow = match adamw_state(dev, w)
+    Ok(s)
+      s
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      db.free()
+      return Err(e)
+  ob = match adamw_state(dev, b)
+    Ok(s)
+      s
+    Err(e)
+      w.free()
+      b.free()
+      dw.free()
+      db.free()
+      ow.free()
+      return Err(e)
+  Ok(LinearLayer(dev, in_dim, out_dim, w, b, dw, db, ow, ob))
+
+// --- Full Pre-RMSNorm Residual Transformer Block (Attention + SiLU MLP) ---
+// Zero per-step allocations! All activations & grad scratch owned cleanly inside the block.
+
+class ResidualBlock
+  dev: cuda.Device
+  batch: Int
+  seq_len: Int
+  d_model: Int
+  n_heads: Int
+  head_dim: Int
+  d_ff: Int
+  norm1: RMSNorm
+  q_proj: LinearLayer
+  k_proj: LinearLayer
+  v_proj: LinearLayer
+  o_proj: LinearLayer
+  attn: ScaledDotProductAttention
+  norm2: RMSNorm
+  fc1: LinearLayer
+  fc2: LinearLayer
+  // Reusable activation & backward scratch (zero allocation inside training loops!)
+  x_n1: ct.Tensor
+  inv_r1: ct.Tensor
+  q_flat: ct.Tensor
+  k_flat: ct.Tensor
+  v_flat: ct.Tensor
+  q_h: ct.Tensor
+  k_h: ct.Tensor
+  v_h: ct.Tensor
+  ao_h: ct.Tensor
+  ao_flat: ct.Tensor
+  attn_proj: ct.Tensor
+  mid: ct.Tensor
+  x_n2: ct.Tensor
+  inv_r2: ct.Tensor
+  ff_pre: ct.Tensor
+  ff_act: ct.Tensor
+  ff_out: ct.Tensor
+  d_ff_act: ct.Tensor
+  d_ff_pre: ct.Tensor
+  d_xn2: ct.Tensor
+  d_mid: ct.Tensor
+  d_ao_flat: ct.Tensor
+  d_ao_h: ct.Tensor
+  d_qh: ct.Tensor
+  d_kh: ct.Tensor
+  d_vh: ct.Tensor
+  d_qflat: ct.Tensor
+  d_kflat: ct.Tensor
+  d_vflat: ct.Tensor
+  d_xn1: ct.Tensor
+  d_tmp: ct.Tensor
+  k_pack: cuda.Kernel
+  k_unpack: cuda.Kernel
+
+  forward_into(self, x: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+    n_tok = self.batch * self.seq_len
+    if x.rows() != n_tok or x.cols() != self.d_model or out.rows() != n_tok or out.cols() != self.d_model
+      return Err("cuda_nn.ResidualBlock.forward_into shape mismatch")
+    total_el = n_tok * self.d_model
+    // 1. Pre-RMSNorm + Multi-Head Attention + Residual
+    self.norm1.forward_into(x, self.x_n1, self.inv_r1)?
+    self.q_proj.forward_into(self.x_n1, self.q_flat)?
+    self.k_proj.forward_into(self.x_n1, self.k_flat)?
+    self.v_proj.forward_into(self.x_n1, self.v_flat)?
+    cuda.launch_1d(self.dev, self.k_pack, total_el, [self.q_flat.gpu_buf().raw(), self.q_h.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    cuda.launch_1d(self.dev, self.k_pack, total_el, [self.k_flat.gpu_buf().raw(), self.k_h.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    cuda.launch_1d(self.dev, self.k_pack, total_el, [self.v_flat.gpu_buf().raw(), self.v_h.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    self.attn.forward_into(self.q_h, self.k_h, self.v_h, self.ao_h)?
+    cuda.launch_1d(self.dev, self.k_unpack, total_el, [self.ao_h.gpu_buf().raw(), self.ao_flat.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    self.o_proj.forward_into(self.ao_flat, self.attn_proj)?
+    add_into(self.dev, x, self.attn_proj, self.mid)?
+    // 2. Pre-RMSNorm + SiLU MLP + Residual
+    self.norm2.forward_into(self.mid, self.x_n2, self.inv_r2)?
+    self.fc1.forward_into(self.x_n2, self.ff_pre)?
+    silu_into(self.dev, self.ff_pre, self.ff_act)?
+    self.fc2.forward_into(self.ff_act, self.ff_out)?
+    add_into(self.dev, self.mid, self.ff_out, out)
+
+  forward(self, x: ct.Tensor) -> Result[ct.Tensor, String]
+    out = ct.zeros(self.dev, self.batch * self.seq_len, self.d_model)?
+    finish_tensor(out, self.forward_into(x, out))
+
+  backward_into(self, x: ct.Tensor, dout: ct.Tensor, dx: ct.Tensor) -> Result[Unit, String]
+    n_tok = self.batch * self.seq_len
+    if x.rows() != n_tok or x.cols() != self.d_model or dout.rows() != n_tok or dout.cols() != self.d_model or dx.rows() != n_tok or dx.cols() != self.d_model
+      return Err("cuda_nn.ResidualBlock.backward_into shape mismatch")
+    // 1. Backprop MLP branch + residual skip into d_mid
+    self.fc2.backward_into(self.ff_act, dout, self.d_ff_act)?
+    silu_backward_into(self.dev, self.ff_pre, self.d_ff_act, self.d_ff_pre)?
+    self.fc1.backward_into(self.x_n2, self.d_ff_pre, self.d_xn2)?
+    self.norm2.backward_into(self.mid, self.inv_r2, self.d_xn2, self.d_tmp)?
+    add_into(self.dev, dout, self.d_tmp, self.d_mid)?
+    // 2. Backprop Attention branch + residual skip into dx
+    self.o_proj.backward_into(self.ao_flat, self.d_mid, self.d_ao_flat)?
+    total_el = n_tok * self.d_model
+    cuda.launch_1d(self.dev, self.k_pack, total_el, [self.d_ao_flat.gpu_buf().raw(), self.d_ao_h.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    self.attn.backward_into(self.q_h, self.k_h, self.v_h, self.ao_h, self.d_ao_h, self.d_qh, self.d_kh, self.d_vh)?
+    cuda.launch_1d(self.dev, self.k_unpack, total_el, [self.d_qh.gpu_buf().raw(), self.d_qflat.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    cuda.launch_1d(self.dev, self.k_unpack, total_el, [self.d_kh.gpu_buf().raw(), self.d_kflat.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    cuda.launch_1d(self.dev, self.k_unpack, total_el, [self.d_vh.gpu_buf().raw(), self.d_vflat.gpu_buf().raw()], [self.batch, self.seq_len, self.n_heads, self.head_dim])?
+    self.q_proj.backward_into(self.x_n1, self.d_qflat, self.d_xn1)?
+    self.k_proj.backward_into(self.x_n1, self.d_kflat, self.d_tmp)?
+    add_into(self.dev, self.d_xn1, self.d_tmp, self.d_xn1)?
+    self.v_proj.backward_into(self.x_n1, self.d_vflat, self.d_tmp)?
+    add_into(self.dev, self.d_xn1, self.d_tmp, self.d_xn1)?
+    self.norm1.backward_into(x, self.inv_r1, self.d_xn1, self.d_tmp)?
+    add_into(self.dev, self.d_mid, self.d_tmp, dx)
+
+  step(mut self, opt: AdamW) -> Result[Unit, String]
+    self.norm1.step(opt)?
+    self.q_proj.step(opt)?
+    self.k_proj.step(opt)?
+    self.v_proj.step(opt)?
+    self.o_proj.step(opt)?
+    self.norm2.step(opt)?
+    self.fc1.step(opt)?
+    self.fc2.step(opt)
+
+  free(self) -> Unit
+    self.norm1.free()
+    self.q_proj.free()
+    self.k_proj.free()
+    self.v_proj.free()
+    self.o_proj.free()
+    self.attn.free()
+    self.norm2.free()
+    self.fc1.free()
+    self.fc2.free()
+    self.x_n1.free()
+    self.inv_r1.free()
+    self.q_flat.free()
+    self.k_flat.free()
+    self.v_flat.free()
+    self.q_h.free()
+    self.k_h.free()
+    self.v_h.free()
+    self.ao_h.free()
+    self.ao_flat.free()
+    self.attn_proj.free()
+    self.mid.free()
+    self.x_n2.free()
+    self.inv_r2.free()
+    self.ff_pre.free()
+    self.ff_act.free()
+    self.ff_out.free()
+    self.d_ff_act.free()
+    self.d_ff_pre.free()
+    self.d_xn2.free()
+    self.d_mid.free()
+    self.d_ao_flat.free()
+    self.d_ao_h.free()
+    self.d_qh.free()
+    self.d_kh.free()
+    self.d_vh.free()
+    self.d_qflat.free()
+    self.d_kflat.free()
+    self.d_vflat.free()
+    self.d_xn1.free()
+    self.d_tmp.free()
+
+residual_block(dev: cuda.Device, batch: Int, seq_len: Int, d_model: Int, n_heads: Int, d_ff: Int, causal: Bool = true, seed: Int = 1001) -> Result[ResidualBlock, String]
+  if batch <= 0 or seq_len <= 0 or d_model <= 0 or n_heads <= 0 or d_ff <= 0
+    return Err("cuda_nn.residual_block requires positive dimensions")
+  if (d_model % n_heads) != 0
+    return Err("cuda_nn.residual_block requires d_model divisible by n_heads")
+  head_dim = d_model / n_heads
+  n_tok = checked_mul_elems(batch, seq_len, "cuda_nn.residual_block")?
+  bh = checked_mul_elems(batch, n_heads, "cuda_nn.residual_block")?
+  bh_t = checked_mul_elems(bh, seq_len, "cuda_nn.residual_block")?
+  _ = checked_mul_elems(bh_t, seq_len, "cuda_nn.residual_block")?
+  _ = checked_mul_elems(bh_t, head_dim, "cuda_nn.residual_block")?
+  _ = checked_mul_elems(n_tok, d_model, "cuda_nn.residual_block")?
+  _ = checked_mul_elems(n_tok, d_ff, "cuda_nn.residual_block")?
+  _ = checked_mul_elems(d_model, d_model, "cuda_nn.residual_block")?
+  _ = checked_mul_elems(d_model, d_ff, "cuda_nn.residual_block")?
+  sc_attn = 1.0 / sqrt(Float(d_model))
+  sc_proj = 0.5 / sqrt(Float(d_model))
+  sc_ff2 = 0.5 / sqrt(Float(d_ff))
+
+  mut keep = false
+  norm1 = rmsnorm(dev, d_model, 0.000001)?
+  defer free_rmsnorm_if(not keep, norm1)
+  q_proj = match linear(dev, d_model, d_model, seed + 1, sc_attn)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_linear_if(not keep, q_proj)
+  k_proj = match linear(dev, d_model, d_model, seed + 2, sc_attn)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_linear_if(not keep, k_proj)
+  v_proj = match linear(dev, d_model, d_model, seed + 3, sc_attn)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_linear_if(not keep, v_proj)
+  o_proj = match linear(dev, d_model, d_model, seed + 4, sc_proj)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_linear_if(not keep, o_proj)
+  attn = match sdpa(dev, bh, seq_len, head_dim, causal)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_sdpa_if(not keep, attn)
+  norm2 = match rmsnorm(dev, d_model, 0.000001)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_rmsnorm_if(not keep, norm2)
+  fc1 = match linear(dev, d_model, d_ff, seed + 5, sqrt(2.0 / Float(d_model)))
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_linear_if(not keep, fc1)
+  fc2 = match linear(dev, d_ff, d_model, seed + 6, sc_ff2)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_linear_if(not keep, fc2)
+
+  x_n1 = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, x_n1)
+  inv_r1 = match ct.zeros(dev, n_tok, 1)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, inv_r1)
+  q_flat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, q_flat)
+  k_flat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, k_flat)
+  v_flat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, v_flat)
+  q_h = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, q_h)
+  k_h = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, k_h)
+  v_h = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, v_h)
+  ao_h = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, ao_h)
+  ao_flat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, ao_flat)
+  attn_proj = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, attn_proj)
+  mid = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, mid)
+  x_n2 = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, x_n2)
+  inv_r2 = match ct.zeros(dev, n_tok, 1)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, inv_r2)
+  ff_pre = match ct.zeros(dev, n_tok, d_ff)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, ff_pre)
+  ff_act = match ct.zeros(dev, n_tok, d_ff)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, ff_act)
+  ff_out = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, ff_out)
+  d_ff_act = match ct.zeros(dev, n_tok, d_ff)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_ff_act)
+  d_ff_pre = match ct.zeros(dev, n_tok, d_ff)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_ff_pre)
+  d_xn2 = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_xn2)
+  d_mid = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_mid)
+  d_ao_flat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_ao_flat)
+  d_ao_h = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_ao_h)
+  d_qh = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_qh)
+  d_kh = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_kh)
+  d_vh = match ct.zeros(dev, bh * seq_len, head_dim)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_vh)
+  d_qflat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_qflat)
+  d_kflat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_kflat)
+  d_vflat = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_vflat)
+  d_xn1 = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_xn1)
+  d_tmp = match ct.zeros(dev, n_tok, d_model)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_tmp)
+  k_pack = match cuda.compile_cuda_c(dev, "thea_nn_pack_heads", CU_PACK_HEADS)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_unpack = match cuda.compile_cuda_c(dev, "thea_nn_unpack_heads", CU_UNPACK_HEADS)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+
+  keep = true
+  Ok(ResidualBlock(dev, batch, seq_len, d_model, n_heads, head_dim, d_ff, norm1, q_proj, k_proj, v_proj, o_proj, attn, norm2, fc1, fc2, x_n1, inv_r1, q_flat, k_flat, v_flat, q_h, k_h, v_h, ao_h, ao_flat, attn_proj, mid, x_n2, inv_r2, ff_pre, ff_act, ff_out, d_ff_act, d_ff_pre, d_xn2, d_mid, d_ao_flat, d_ao_h, d_qh, d_kh, d_vh, d_qflat, d_kflat, d_vflat, d_xn1, d_tmp, k_pack, k_unpack))
+
+// --- O(T)-Memory Dao FlashAttention-2 (Forward + Backward, 1 <= head_dim <= 64, ZERO atomics!) ---
+
+flash_attention_fwd_into(dev: cuda.Device, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor, out: ct.Tensor, lse: ct.Tensor, bh: Int, seq_len: Int, head_dim: Int, causal: Bool = true) -> Result[Unit, String]
+  if bh <= 0 or seq_len <= 0 or head_dim <= 0 or head_dim > 64
+    return Err("cuda_nn.flash_attention_fwd_into requires positive bh/seq_len and 1 <= head_dim <= 64")
+  rows = checked_mul_elems(bh, seq_len, "cuda_nn.flash_attention_fwd_into")?
+  _ = checked_mul_elems(rows, head_dim, "cuda_nn.flash_attention_fwd_into")?
+  if q.rows() != rows or q.cols() != head_dim or k_mat.rows() != rows or k_mat.cols() != head_dim or v.rows() != rows or v.cols() != head_dim or out.rows() != rows or out.cols() != head_dim or lse.numel() != rows
+    return Err("cuda_nn.flash_attention_fwd_into shape mismatch")
+  kf = cuda.compile_cuda_c(dev, "thea_nn_flash_fwd_lse", CU_FLASH_FWD_LSE)?
+  cf = if causal then 1 else 0
+  gx = ceil_div(seq_len, 32)
+  cuda.launch_on_stream(cuda.default_stream(dev), kf, cuda.Dim3(gx, bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), out.gpu_buf().raw(), lse.gpu_buf().raw()], [bh, seq_len, head_dim, cf], [], 0)
+
+flash_attention_bwd_into(dev: cuda.Device, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor, out: ct.Tensor, dout: ct.Tensor, lse: ct.Tensor, d_vec: ct.Tensor, dq: ct.Tensor, dk: ct.Tensor, dv: ct.Tensor, bh: Int, seq_len: Int, head_dim: Int, causal: Bool = true) -> Result[Unit, String]
+  if bh <= 0 or seq_len <= 0 or head_dim <= 0 or head_dim > 64
+    return Err("cuda_nn.flash_attention_bwd_into requires positive bh/seq_len and 1 <= head_dim <= 64")
+  rows = checked_mul_elems(bh, seq_len, "cuda_nn.flash_attention_bwd_into")?
+  _ = checked_mul_elems(rows, head_dim, "cuda_nn.flash_attention_bwd_into")?
+  if q.rows() != rows or q.cols() != head_dim or k_mat.rows() != rows or k_mat.cols() != head_dim or v.rows() != rows or v.cols() != head_dim or out.rows() != rows or out.cols() != head_dim or dout.rows() != rows or dout.cols() != head_dim or dq.rows() != rows or dq.cols() != head_dim or dk.rows() != rows or dk.cols() != head_dim or dv.rows() != rows or dv.cols() != head_dim or lse.numel() != rows or d_vec.numel() != rows
+    return Err("cuda_nn.flash_attention_bwd_into shape mismatch")
+  kp = cuda.compile_cuda_c(dev, "thea_nn_flash_pre_d", CU_FLASH_PRE_D)?
+  kb_kv = cuda.compile_cuda_c(dev, "thea_nn_flash_bwd_dk_dv", CU_FLASH_BWD_DK_DV)?
+  kb_q = cuda.compile_cuda_c(dev, "thea_nn_flash_bwd_dq", CU_FLASH_BWD_DQ)?
+  cf = if causal then 1 else 0
+  gx = ceil_div(seq_len, 32)
+  st = cuda.default_stream(dev)
+  cuda.launch_1d(dev, kp, rows, [out.gpu_buf().raw(), dout.gpu_buf().raw(), d_vec.gpu_buf().raw()], [rows, head_dim])?
+  cuda.launch_on_stream(st, kb_kv, cuda.Dim3(gx, bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), dout.gpu_buf().raw(), lse.gpu_buf().raw(), d_vec.gpu_buf().raw(), dk.gpu_buf().raw(), dv.gpu_buf().raw()], [bh, seq_len, head_dim, cf], [], 0)?
+  cuda.launch_on_stream(st, kb_q, cuda.Dim3(gx, bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), dout.gpu_buf().raw(), lse.gpu_buf().raw(), d_vec.gpu_buf().raw(), dq.gpu_buf().raw()], [bh, seq_len, head_dim, cf], [], 0)
+
+class FlashAttention
+  dev: cuda.Device
+  bh: Int
+  seq_len: Int
+  head_dim: Int
+  causal: Bool
+  lse: ct.Tensor
+  d_vec: ct.Tensor
+  k_fwd: cuda.Kernel
+  k_pre_d: cuda.Kernel
+  k_bwd_kv: cuda.Kernel
+  k_bwd_q: cuda.Kernel
+
+  forward_into(self, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+    rows = self.bh * self.seq_len
+    if q.rows() != rows or q.cols() != self.head_dim or k_mat.rows() != rows or k_mat.cols() != self.head_dim or v.rows() != rows or v.cols() != self.head_dim or out.rows() != rows or out.cols() != self.head_dim
+      return Err("cuda_nn.FlashAttention.forward_into shape mismatch")
+    cf = if self.causal then 1 else 0
+    gx = ceil_div(self.seq_len, 32)
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_fwd, cuda.Dim3(gx, self.bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), out.gpu_buf().raw(), self.lse.gpu_buf().raw()], [self.bh, self.seq_len, self.head_dim, cf], [], 0)
+
+  forward(self, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor) -> Result[ct.Tensor, String]
+    rows = self.bh * self.seq_len
+    if q.rows() != rows or q.cols() != self.head_dim or k_mat.rows() != rows or k_mat.cols() != self.head_dim or v.rows() != rows or v.cols() != self.head_dim
+      return Err("cuda_nn.FlashAttention.forward shape mismatch")
+    out = ct.zeros(self.dev, rows, self.head_dim)?
+    finish_tensor(out, self.forward_into(q, k_mat, v, out))
+
+  backward_into(self, q: ct.Tensor, k_mat: ct.Tensor, v: ct.Tensor, out: ct.Tensor, dout: ct.Tensor, dq: ct.Tensor, dk: ct.Tensor, dv: ct.Tensor) -> Result[Unit, String]
+    rows = self.bh * self.seq_len
+    if q.rows() != rows or q.cols() != self.head_dim or k_mat.rows() != rows or k_mat.cols() != self.head_dim or v.rows() != rows or v.cols() != self.head_dim or out.rows() != rows or out.cols() != self.head_dim or dout.rows() != rows or dout.cols() != self.head_dim or dq.rows() != rows or dq.cols() != self.head_dim or dk.rows() != rows or dk.cols() != self.head_dim or dv.rows() != rows or dv.cols() != self.head_dim
+      return Err("cuda_nn.FlashAttention.backward_into shape mismatch")
+    cf = if self.causal then 1 else 0
+    gx = ceil_div(self.seq_len, 32)
+    st = cuda.default_stream(self.dev)
+    cuda.launch_1d(self.dev, self.k_pre_d, rows, [out.gpu_buf().raw(), dout.gpu_buf().raw(), self.d_vec.gpu_buf().raw()], [rows, self.head_dim])?
+    cuda.launch_on_stream(st, self.k_bwd_kv, cuda.Dim3(gx, self.bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), dout.gpu_buf().raw(), self.lse.gpu_buf().raw(), self.d_vec.gpu_buf().raw(), dk.gpu_buf().raw(), dv.gpu_buf().raw()], [self.bh, self.seq_len, self.head_dim, cf], [], 0)?
+    cuda.launch_on_stream(st, self.k_bwd_q, cuda.Dim3(gx, self.bh, 1), cuda.Dim3(256, 1, 1), [q.gpu_buf().raw(), k_mat.gpu_buf().raw(), v.gpu_buf().raw(), dout.gpu_buf().raw(), self.lse.gpu_buf().raw(), self.d_vec.gpu_buf().raw(), dq.gpu_buf().raw()], [self.bh, self.seq_len, self.head_dim, cf], [], 0)
+
+  free(self) -> Unit
+    self.lse.free()
+    self.d_vec.free()
+
+flash_attention(dev: cuda.Device, bh: Int, seq_len: Int, head_dim: Int, causal: Bool = true) -> Result[FlashAttention, String]
+  if bh <= 0 or seq_len <= 0 or head_dim <= 0 or head_dim > 64
+    return Err("cuda_nn.flash_attention requires positive bh/seq_len and 1 <= head_dim <= 64")
+  rows = checked_mul_elems(bh, seq_len, "cuda_nn.flash_attention")?
+  _ = checked_mul_elems(rows, head_dim, "cuda_nn.flash_attention")?
+  kf = cuda.compile_cuda_c(dev, "thea_nn_flash_fwd_lse", CU_FLASH_FWD_LSE)?
+  kp = cuda.compile_cuda_c(dev, "thea_nn_flash_pre_d", CU_FLASH_PRE_D)?
+  kb_kv = cuda.compile_cuda_c(dev, "thea_nn_flash_bwd_dk_dv", CU_FLASH_BWD_DK_DV)?
+  kb_q = cuda.compile_cuda_c(dev, "thea_nn_flash_bwd_dq", CU_FLASH_BWD_DQ)?
+  mut keep = false
+  lse = ct.zeros(dev, rows, 1)?
+  defer free_tensor_if(not keep, lse)
+  d_vec = match ct.zeros(dev, rows, 1)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  defer free_tensor_if(not keep, d_vec)
+  keep = true
+  Ok(FlashAttention(dev, bh, seq_len, head_dim, causal, lse, d_vec, kf, kp, kb_kv, kb_q))
+
+// --- Hardware Tensor-Core FP16->FP32 Matrix Multiplication (`mma.sync.aligned.m16n8k16`) ---
+
+class TensorCoreMatmul
+  dev: cuda.Device
+  m: Int
+  n: Int
+  k: Int
+  a_f16: cuda.GpuU32
+  b_f16: cuda.GpuU32
+  k_cvt: cuda.Kernel
+  k_mma: cuda.Kernel
+
+  load_a(self, a: ct.Tensor) -> Result[Unit, String]
+    if a.rows() != self.m or a.cols() != self.k
+      return Err("cuda_nn.TensorCoreMatmul.load_a shape mismatch")
+    elems = self.m * self.k
+    cuda.launch_1d(self.dev, self.k_cvt, elems, [a.gpu_buf().raw(), self.a_f16.raw()], [elems])
+
+  load_b(self, b: ct.Tensor) -> Result[Unit, String]
+    if b.rows() != self.k or b.cols() != self.n
+      return Err("cuda_nn.TensorCoreMatmul.load_b shape mismatch")
+    elems = self.k * self.n
+    cuda.launch_1d(self.dev, self.k_cvt, elems, [b.gpu_buf().raw(), self.b_f16.raw()], [elems])
+
+  run_into(self, out: ct.Tensor) -> Result[Unit, String]
+    if out.rows() != self.m or out.cols() != self.n
+      return Err("cuda_nn.TensorCoreMatmul.run_into shape mismatch")
+    cuda.launch_on_stream(cuda.default_stream(self.dev), self.k_mma, cuda.Dim3(self.n / 128, self.m / 128, 1), cuda.Dim3(256, 1, 1), [self.a_f16.raw(), self.b_f16.raw(), out.gpu_buf().raw()], [self.m, self.n, self.k], [], 0)
+
+  matmul_into(self, a: ct.Tensor, b: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+    if a.rows() != self.m or a.cols() != self.k or b.rows() != self.k or b.cols() != self.n or out.rows() != self.m or out.cols() != self.n
+      return Err("cuda_nn.TensorCoreMatmul.matmul_into shape mismatch")
+    self.load_a(a)?
+    self.load_b(b)?
+    self.run_into(out)
+
+  free(self) -> Unit
+    self.a_f16.free()
+    self.b_f16.free()
+
+tensorcore_matmul(dev: cuda.Device, m: Int, n: Int, k: Int) -> Result[TensorCoreMatmul, String]
+  if m <= 0 or n <= 0 or k <= 0
+    return Err("cuda_nn.tensorcore_matmul requires positive dimensions")
+  if (m % 128) != 0 or (n % 128) != 0 or (k % 32) != 0
+    return Err("cuda_nn.tensorcore_matmul requires M and N divisible by 128 and K divisible by 32")
+  mk = checked_mul_elems(m, k, "cuda_nn.tensorcore_matmul")?
+  kn = checked_mul_elems(k, n, "cuda_nn.tensorcore_matmul")?
+  _ = checked_mul_elems(m, n, "cuda_nn.tensorcore_matmul")?
+  if not cuda_supports_mma_sm80(dev.cc())
+    return Err("cuda_nn.tensorcore_matmul requires sm_80+ GPU, got " + dev.cc())
+  k_cvt = cuda.compile_cuda_c(dev, "thea_nn_f32_to_f16", CU_F32_TO_F16)?
+  k_mma = cuda.compile_cuda_c(dev, "thea_nn_tc_mma_fp16_gemm", CU_TC_MMA_FP16_GEMM)?
+  mut keep = false
+  a_h = cuda.u32_zeros(dev, mk / 2)?
+  defer free_u32_if(not keep, a_h)
+  b_h = match cuda.u32_zeros(dev, kn / 2)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, b_h)
+  keep = true
+  Ok(TensorCoreMatmul(dev, m, n, k, a_h, b_h, k_cvt, k_mma))
+
+// Ergonomic 1-line FP16->FP32 Tensor-Core GEMM with automatic fallback to cuBLAS for unaligned shapes
+matmul_fp16_tensorcore_into(dev: cuda.Device, a: ct.Tensor, b: ct.Tensor, out: ct.Tensor) -> Result[Unit, String]
+  m = a.rows()
+  k = a.cols()
+  n = b.cols()
+  if m <= 0 or k <= 0 or n <= 0 or b.rows() != k or out.rows() != m or out.cols() != n
+    return Err("cuda_nn.matmul_fp16_tensorcore_into shape mismatch")
+  if (m % 128) != 0 or (n % 128) != 0 or (k % 32) != 0 or not cuda_supports_mma_sm80(dev.cc())
+    return ct.matmul_into(dev, a, b, out)
+  tc = tensorcore_matmul(dev, m, n, k)?
+  defer tc.free()
+  match tc.matmul_into(a, b, out)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)

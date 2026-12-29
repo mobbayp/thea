@@ -1,0 +1,200 @@
+from syntax import Term, Var, Sym, Num, Fun, Atom, Binding
+
+export Unify, UnifyOk, UnifyFail, unify, unify_atom, apply_term, apply_atom, deref
+export ground_term, ground_atom, term_vars, atom_vars, visible_vars, lookup_binding, atom_depth
+
+type Unify
+  UnifyOk(subst: List[Binding])
+  UnifyFail()
+
+type OptionalTerm
+  NoTerm()
+  SomeTerm(value: Term)
+
+lookup_from(subst: List[Binding], name: String) -> OptionalTerm
+  if len(subst) == 0
+    NoTerm()
+  else
+    item = head(subst)
+    if item.name == name then SomeTerm(item.value) else lookup_from(tail(subst), name)
+
+lookup_binding(subst: List[Binding], name: String) -> OptionalTerm = lookup_from(subst, name)
+
+deref(term: Term, subst: List[Binding]) -> Term
+  match term
+    Var(name)
+      match lookup_from(subst, name)
+        NoTerm()
+          term
+        SomeTerm(value)
+          deref(value, subst)
+    Sym(name)
+      term
+    Num(value)
+      term
+    Fun(name, args)
+      term
+
+occurs_list(name: String, args: List[Term], subst: List[Binding]) -> Bool
+  len(args) > 0 and (occurs(name, head(args), subst) or occurs_list(name, tail(args), subst))
+
+occurs(name: String, term: Term, subst: List[Binding]) -> Bool
+  match deref(term, subst)
+    Var(other)
+      other == name
+    Sym(symbol)
+      false
+    Num(value)
+      false
+    Fun(fun, args)
+      occurs_list(name, args, subst)
+
+unify_pair(left: List[Term], right: List[Term], subst: List[Binding]) -> Unify
+  if len(left) == 0
+    UnifyOk(subst)
+  else
+    match unify(head(left), head(right), subst)
+      UnifyFail()
+        UnifyFail()
+      UnifyOk(next)
+        unify_pair(tail(left), tail(right), next)
+
+bind_var(name: String, term: Term, subst: List[Binding]) -> Unify
+  match deref(term, subst)
+    Var(other)
+      if name == other then UnifyOk(subst) else UnifyOk([Binding(name, Var(other))] + subst)
+    Sym(symbol)
+      UnifyOk([Binding(name, term)] + subst)
+    Num(value)
+      UnifyOk([Binding(name, term)] + subst)
+    Fun(fun, args)
+      if occurs(name, term, subst) then UnifyFail() else UnifyOk([Binding(name, term)] + subst)
+
+unify(left: Term, right: Term, subst: List[Binding]) -> Unify
+  a = deref(left, subst)
+  b = deref(right, subst)
+  match a
+    Var(left_name)
+      bind_var(left_name, b, subst)
+    Sym(left_symbol)
+      match b
+        Var(right_name)
+          bind_var(right_name, a, subst)
+        Sym(right_symbol)
+          if left_symbol == right_symbol then UnifyOk(subst) else UnifyFail()
+        Num(value)
+          UnifyFail()
+        Fun(fun, args)
+          UnifyFail()
+    Num(left_value)
+      match b
+        Var(right_name)
+          bind_var(right_name, a, subst)
+        Sym(symbol)
+          UnifyFail()
+        Num(right_value)
+          if left_value == right_value then UnifyOk(subst) else UnifyFail()
+        Fun(fun, args)
+          UnifyFail()
+    Fun(left_fun, left_args)
+      match b
+        Var(right_name)
+          bind_var(right_name, a, subst)
+        Sym(symbol)
+          UnifyFail()
+        Num(value)
+          UnifyFail()
+        Fun(right_fun, right_args)
+          if left_fun != right_fun or len(left_args) != len(right_args) then UnifyFail() else unify_pair(left_args, right_args, subst)
+
+unify_atom(pattern: Atom, fact: Atom, subst: List[Binding]) -> Unify
+  if pattern.name != fact.name or len(pattern.args) != len(fact.args)
+    UnifyFail()
+  else
+    unify_pair(pattern.args, fact.args, subst)
+
+apply_list(args: List[Term], subst: List[Binding], output: List[Term]) -> List[Term]
+  if len(args) == 0
+    list_reverse(output)
+  else
+    apply_list(tail(args), subst, [apply_term(head(args), subst)] + output)
+
+apply_term(term: Term, subst: List[Binding]) -> Term
+  match deref(term, subst)
+    Var(name)
+      Var(name)
+    Sym(name)
+      Sym(name)
+    Num(value)
+      Num(value)
+    Fun(name, args)
+      Fun(name, apply_list(args, subst, []))
+
+apply_atom(atom: Atom, subst: List[Binding]) -> Atom
+  Atom(atom.name, apply_list(atom.args, subst, []))
+
+ground_list(args: List[Term]) -> Bool
+  len(args) == 0 or (ground_term(head(args)) and ground_list(tail(args)))
+
+ground_term(term: Term) -> Bool
+  match term
+    Var(name)
+      false
+    Sym(name)
+      true
+    Num(value)
+      true
+    Fun(name, args)
+      ground_list(args)
+
+ground_atom(atom: Atom) -> Bool = ground_list(atom.args)
+
+max_int(left: Int, right: Int) -> Int = if left > right then left else right
+
+term_depth_list(args: List[Term], best: Int) -> Int
+  if len(args) == 0 then best else term_depth_list(tail(args), max_int(best, term_depth(head(args))))
+
+term_depth(term: Term) -> Int
+  match term
+    Var(name)
+      0
+    Sym(name)
+      0
+    Num(value)
+      0
+    Fun(name, args)
+      1 + term_depth_list(args, 0)
+
+atom_depth(atom: Atom) -> Int = term_depth_list(atom.args, 0)
+
+push_var(name: String, names: List[String]) -> List[String]
+  if len(name) >= 2 and name[0] == "_" and name[1] == "#"
+    names
+  else
+    if has_var(names, name) then names else [name] + names
+
+has_var(names: List[String], name: String) -> Bool
+  len(names) > 0 and (head(names) == name or has_var(tail(names), name))
+
+collect_term_vars(term: Term, names: List[String]) -> List[String]
+  match term
+    Var(name)
+      push_var(name, names)
+    Sym(name)
+      names
+    Num(value)
+      names
+    Fun(name, args)
+      collect_term_list(args, names)
+
+collect_term_list(args: List[Term], names: List[String]) -> List[String]
+  if len(args) == 0 then names else collect_term_list(tail(args), collect_term_vars(head(args), names))
+
+collect_atom_vars(atom: Atom, names: List[String]) -> List[String] = collect_term_list(atom.args, names)
+
+collect_atom_list(atoms: List[Atom], names: List[String]) -> List[String]
+  if len(atoms) == 0 then names else collect_atom_list(tail(atoms), collect_atom_vars(head(atoms), names))
+
+term_vars(term: Term) -> List[String] = collect_term_vars(term, [])
+atom_vars(atom: Atom) -> List[String] = collect_atom_vars(atom, [])
+visible_vars(atoms: List[Atom]) -> List[String] = collect_atom_list(atoms, [])

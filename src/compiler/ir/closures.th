@@ -1,0 +1,603 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.checker_context import string_member
+from thea.compiler.analysis.checked_syntax import NameType, LayoutInfo, ordinary_layout_info
+from thea.compiler.analysis.type_system import *
+from thea.language.program.exact_width import EXACT_U8
+from thea.language.source_location import Span
+
+// Closure conversion runs after type inference and nominal specialization.
+// Every environment is an ordinary traced record with a private entry field.
+class ClosureReplacement
+  name: String
+  value: IrExpr
+
+class ClosureContext
+  environment: List[NameType]
+  replacements: List[ClosureReplacement]
+  functions: List[IrStmt]
+  next: Int
+
+class ClosureExpression
+  value: IrExpr
+  context: ClosureContext
+
+class ClosureExpressions
+  values: List[IrExpr]
+  context: ClosureContext
+
+class ClosureNamedValues
+  values: List[IrNamedValue]
+  context: ClosureContext
+
+class ClosureOptional
+  value: IrOptionalExpr
+  context: ClosureContext
+
+class ClosureStatements
+  values: List[IrStmt]
+  context: ClosureContext
+
+class ClosureArms
+  values: List[IrMatchArm]
+  context: ClosureContext
+
+closure_environment_type() = NominalType("<closure environment>")
+closure_environment_name() = "<closure environment>"
+
+closure_replace(name: String, original: IrExpr, replacements: List[ClosureReplacement]) -> IrExpr
+  if len(replacements) == 0
+    original
+  elif head(replacements).name == name
+    head(replacements).value
+  else
+    closure_replace(name, original, tail(replacements))
+
+closure_parameters(names: List[String], types: List[TypeNode], output: List[NameType]) -> List[NameType]
+  if len(names) == 0
+    output
+  else
+    closure_parameters(tail(names), tail(types), output + [NameType(head(names), head(types), false)])
+
+closure_signature_params(value_type: TypeNode) -> List[TypeNode]
+  match value_type
+    FunctionType(params, result)
+      params
+    VariableType(id)
+      []
+    NumberType()
+      []
+    FixedIntType(kind)
+      []
+    FloatType()
+      []
+    F32Type()
+      []
+    SimdType(sk)
+      []
+    BoolType()
+      []
+    StringType()
+      []
+    ListType(element)
+      []
+    ArrayType(element)
+      []
+    FixedArrayType(element, length)
+      []
+    NominalType(name)
+      []
+    AppliedNominalType(name, args)
+      []
+
+closure_entry_type(value_type: TypeNode) -> TypeNode
+  match value_type
+    FunctionType(params, result)
+      FunctionType(params + [closure_environment_type()], result)
+    VariableType(id)
+      abort("internal: closure signature is not callable")
+    NumberType()
+      abort("internal: closure signature is not callable")
+    FixedIntType(kind)
+      abort("internal: closure signature is not callable")
+    FloatType()
+      abort("internal: closure signature is not callable")
+    F32Type()
+      abort("internal: closure signature is not callable")
+    SimdType(sk)
+      abort("internal: closure signature is not callable")
+    BoolType()
+      abort("internal: closure signature is not callable")
+    StringType()
+      abort("internal: closure signature is not callable")
+    ListType(element)
+      abort("internal: closure signature is not callable")
+    ArrayType(element)
+      abort("internal: closure signature is not callable")
+    FixedArrayType(element, length)
+      abort("internal: closure signature is not callable")
+    NominalType(name)
+      abort("internal: closure signature is not callable")
+    AppliedNominalType(name, args)
+      abort("internal: closure signature is not callable")
+
+closure_capture_replacements(captures: List[NameType], index: Int, value_span: Span, output: List[ClosureReplacement]) -> List[ClosureReplacement]
+  if len(captures) == 0
+    output
+  else
+    item = head(captures)
+    target = IrName(closure_environment_name(), closure_environment_type(), value_span)
+    storage_type = closure_capture_storage_type(item.value_type)
+    field = IrFieldAccess(target, index, item.name, ordinary_layout_info(), storage_type, value_span)
+    restored = if storage_type == item.value_type then field else IrFieldAccess(field, 0, "bytes", closure_capture_storage_layout(item.value_type), item.value_type, value_span)
+    closure_capture_replacements(tail(captures), index + 1, value_span, output + [ClosureReplacement(item.name, restored)])
+
+closure_capture_names(captures: List[NameType]) -> List[String]
+  if len(captures) == 0 then [] else [head(captures).name] + closure_capture_names(tail(captures))
+
+closure_capture_values(captures: List[NameType], index: Int, value_span: Span, context: ClosureContext) -> List[IrNamedValue]
+  if len(captures) == 0
+    []
+  else
+    item = head(captures)
+    value = closure_replace(item.name, IrName(item.name, item.value_type, value_span), context.replacements)
+    storage_type = closure_capture_storage_type(item.value_type)
+    boxed = if storage_type == item.value_type then value else IrRecordBuild(NoIrExpr(), "<closure bytes>", "<closure bytes>", ["bytes"], [IrNamedValue("bytes", 0, value, value_span)], closure_capture_storage_layout(item.value_type), storage_type, value_span)
+    [IrNamedValue(item.name, index, boxed, value_span)] + closure_capture_values(tail(captures), index + 1, value_span, context)
+
+closure_selected_captures(environment: List[NameType], params: List[String], references: List[String], output: List[NameType]) -> List[NameType]
+  if len(environment) == 0
+    output
+  else
+    item = head(environment)
+    if string_member(item.name, params) or not string_member(item.name, references)
+      closure_selected_captures(tail(environment), params, references, output)
+    else
+      closure_selected_captures(tail(environment), params, references, output + [item])
+
+closure_make_record(symbol: String, signature: TypeNode, captures: List[NameType], value_span: Span, context: ClosureContext) -> IrExpr
+  entry_type = closure_entry_type(signature)
+  entry = IrNamedValue("<entry>", 0, IrName(symbol, entry_type, value_span), value_span)
+  fields = [entry] + closure_capture_values(captures, 1, value_span, context)
+  IrRecordBuild(NoIrExpr(), "<closure>", symbol, ["<entry>"] + closure_capture_names(captures), fields, ordinary_layout_info(), signature, value_span)
+
+closure_convert_nested(name: String, params: List[String], body: List[IrStmt], signature: TypeNode, value_span: Span, context: ClosureContext) -> ClosureStatements
+  captures = closure_selected_captures(context.environment, params, closure_references_statements(body, []), [])
+  symbol = "@closure:" + number_text(context.next) + ":" + name
+  replacements = closure_capture_replacements(captures, 1, value_span, [])
+  self_value = IrName(closure_environment_name(), signature, value_span)
+  scoped = closure_parameters(params, closure_signature_params(signature), captures + [NameType(name, signature, false)])
+  inner = ClosureContext(scoped, [ClosureReplacement(name, self_value)] + replacements, context.functions, context.next + 1)
+  converted = closure_convert_statements(body, inner, false, [])
+  lifted = IrFunction(symbol, params + [closure_environment_name()], converted.values, closure_entry_type(signature), false, value_span)
+  next = context.with(functions = converted.context.functions + [lifted], next = converted.context.next)
+  value = closure_make_record(symbol, signature, captures, value_span, context)
+  statement = IrBind(name, value, signature, value_span)
+  ClosureStatements([statement], next.with(environment = [NameType(name, signature, false)] + context.environment))
+
+closure_convert_exprs(values: List[IrExpr], context: ClosureContext, output: List[IrExpr]) -> ClosureExpressions
+  if len(values) == 0
+    ClosureExpressions(output, context)
+  else
+    item = closure_convert_expr(head(values), context)
+    closure_convert_exprs(tail(values), item.context, output + [item.value])
+
+closure_convert_optional(value: IrOptionalExpr, context: ClosureContext) -> ClosureOptional
+  match value
+    NoIrExpr()
+      ClosureOptional(value, context)
+    SomeIrExpr(expression)
+      item = closure_convert_expr(expression, context)
+      ClosureOptional(SomeIrExpr(item.value), item.context)
+
+closure_convert_named(values: List[IrNamedValue], context: ClosureContext, output: List[IrNamedValue]) -> ClosureNamedValues
+  if len(values) == 0
+    ClosureNamedValues(output, context)
+  else
+    field = head(values)
+    item = closure_convert_expr(field.value, context)
+    closure_convert_named(tail(values), item.context, output + [field.with(value = item.value)])
+
+closure_convert_bound_method(record: IrExpr, context: ClosureContext) -> ClosureExpression
+  match record
+    IrRecordBuild(base, marker, method, names, values, layout, signature, value_span)
+      receiver = head(values).value
+      receiver_type = ir_expr_type(receiver)
+      symbol = "@closure:bound:" + number_text(context.next) + ":" + method
+      params = closure_signature_params(signature)
+      arg_names = closure_argument_names(params, 0)
+      args = closure_argument_values(params, 0, value_span)
+      target = IrName(closure_environment_name(), closure_environment_type(), value_span)
+      captured = IrFieldAccess(target, 1, "self", ordinary_layout_info(), receiver_type, value_span)
+      method_type = closure_prepend_receiver(signature, receiver_type)
+      call = IrCall(IrName(method, method_type, value_span), [captured] + args, closure_result_type(signature), value_span)
+      body = [IrExprStmt(call, closure_result_type(signature), value_span)]
+      lifted = IrFunction(symbol, arg_names + [closure_environment_name()], body, closure_entry_type(signature), false, value_span)
+      entry = IrNamedValue("<entry>", 0, IrName(symbol, closure_entry_type(signature), value_span), value_span)
+      self_field = IrNamedValue("self", 1, receiver, value_span)
+      value = IrRecordBuild(NoIrExpr(), "<closure>", symbol, ["<entry>", "self"], [entry, self_field], ordinary_layout_info(), signature, value_span)
+      ClosureExpression(value, context.with(functions = context.functions + [lifted], next = context.next + 1))
+    IrNumber(number, value_type, value_span)
+      ClosureExpression(record, context)
+    IrFloat(text, value_type, value_span)
+      ClosureExpression(record, context)
+    IrBool(flag, value_type, value_span)
+      ClosureExpression(record, context)
+    IrString(text, value_type, value_span)
+      ClosureExpression(record, context)
+    IrList(elements, value_type, value_span)
+      ClosureExpression(record, context)
+    IrName(name, value_type, value_span)
+      ClosureExpression(record, context)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      ClosureExpression(record, context)
+    IrUnary(op, right, value_type, value_span)
+      ClosureExpression(record, context)
+    IrBinary(op, left, right, value_type, value_span)
+      ClosureExpression(record, context)
+    IrCall(callee, args, value_type, value_span)
+      ClosureExpression(record, context)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      ClosureExpression(record, context)
+    IrIndex(sequence, target, index, value_type, value_span)
+      ClosureExpression(record, context)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      ClosureExpression(record, context)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      ClosureExpression(record, context)
+    IrBlockExpr(body, value_type, value_span)
+      ClosureExpression(record, context)
+
+closure_argument_names(types: List[TypeNode], index: Int) -> List[String]
+  if len(types) == 0 then [] else ["<closure argument " + number_text(index) + ">"] + closure_argument_names(tail(types), index + 1)
+
+closure_argument_values(types: List[TypeNode], index: Int, value_span: Span) -> List[IrExpr]
+  if len(types) == 0 then [] else [IrName("<closure argument " + number_text(index) + ">", head(types), value_span)] + closure_argument_values(tail(types), index + 1, value_span)
+
+closure_prepend_receiver(signature: TypeNode, receiver: TypeNode) -> TypeNode
+  FunctionType([receiver] + closure_signature_params(signature), closure_result_type(signature))
+
+closure_result_type(signature: TypeNode) -> TypeNode
+  match signature
+    FunctionType(params, result)
+      result
+    VariableType(id)
+      abort("internal: closure signature is not callable")
+    NumberType()
+      abort("internal: closure signature is not callable")
+    FixedIntType(kind)
+      abort("internal: closure signature is not callable")
+    FloatType()
+      abort("internal: closure signature is not callable")
+    F32Type()
+      abort("internal: closure signature is not callable")
+    SimdType(sk)
+      abort("internal: closure signature is not callable")
+    BoolType()
+      abort("internal: closure signature is not callable")
+    StringType()
+      abort("internal: closure signature is not callable")
+    ListType(element)
+      abort("internal: closure signature is not callable")
+    ArrayType(element)
+      abort("internal: closure signature is not callable")
+    FixedArrayType(element, length)
+      abort("internal: closure signature is not callable")
+    NominalType(name)
+      abort("internal: closure signature is not callable")
+    AppliedNominalType(name, args)
+      abort("internal: closure signature is not callable")
+
+closure_convert_expr(value: IrExpr, context: ClosureContext) -> ClosureExpression
+  match value
+    IrNumber(number, value_type, value_span)
+      ClosureExpression(value, context)
+    IrFloat(text, value_type, value_span)
+      ClosureExpression(value, context)
+    IrBool(flag, value_type, value_span)
+      ClosureExpression(value, context)
+    IrString(text, value_type, value_span)
+      ClosureExpression(value, context)
+    IrList(elements, value_type, value_span)
+      part_elements = closure_convert_exprs(elements, context, [])
+      ClosureExpression(IrList(part_elements.values, value_type, value_span), part_elements.context)
+    IrName(name, value_type, value_span)
+      ClosureExpression(closure_replace(name, value, context.replacements), context)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      ClosureExpression(value, context)
+    IrUnary(op, right, value_type, value_span)
+      part_right = closure_convert_expr(right, context)
+      ClosureExpression(IrUnary(op, part_right.value, value_type, value_span), part_right.context)
+    IrBinary(op, left, right, value_type, value_span)
+      part_left = closure_convert_expr(left, context)
+      part_right = closure_convert_expr(right, part_left.context)
+      ClosureExpression(IrBinary(op, part_left.value, part_right.value, value_type, value_span), part_right.context)
+    IrCall(callee, args, value_type, value_span)
+      part_callee = closure_convert_expr(callee, context)
+      part_args = closure_convert_exprs(args, part_callee.context, [])
+      ClosureExpression(IrCall(part_callee.value, part_args.values, value_type, value_span), part_args.context)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      part_base = closure_convert_optional(base, context)
+      part_values = closure_convert_named(values, part_base.context, [])
+      rebuilt = IrRecordBuild(part_base.value, type_name, name, field_names, part_values.values, layout, value_type, value_span)
+      if type_name == "<bound method>"
+        closure_convert_bound_method(rebuilt, part_values.context)
+      else
+        ClosureExpression(rebuilt, part_values.context)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      part_target = closure_convert_expr(target, context)
+      ClosureExpression(IrFieldAccess(part_target.value, index, name, layout, value_type, value_span), part_target.context)
+    IrIndex(sequence, target, index, value_type, value_span)
+      part_target = closure_convert_expr(target, context)
+      part_index = closure_convert_expr(index, part_target.context)
+      ClosureExpression(IrIndex(sequence, part_target.value, part_index.value, value_type, value_span), part_index.context)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      part_target = closure_convert_expr(target, context)
+      part_start = closure_convert_optional(start, part_target.context)
+      part_end = closure_convert_optional(end, part_start.context)
+      ClosureExpression(IrSlice(sequence, part_target.value, part_start.value, part_end.value, value_type, value_span), part_end.context)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      part_condition = closure_convert_expr(condition, context)
+      part_consequent = closure_convert_expr(consequent, part_condition.context)
+      part_alternative = closure_convert_expr(alternative, part_consequent.context)
+      ClosureExpression(IrConditional(part_condition.value, part_consequent.value, part_alternative.value, value_type, value_span), part_alternative.context)
+    IrBlockExpr(body, value_type, value_span)
+      converted = closure_convert_statements(body, context, false, [])
+      next = context.with(functions = converted.context.functions, next = converted.context.next)
+      ClosureExpression(IrBlockExpr(converted.values, value_type, value_span), next)
+
+closure_convert_arms(values: List[IrMatchArm], context: ClosureContext, output: List[IrMatchArm]) -> ClosureArms
+  if len(values) == 0
+    ClosureArms(output, context)
+  else
+    arm = head(values)
+    names = closure_fields_environment(arm.bindings, arm.variant.fields, context.environment)
+    converted = closure_convert_statements(arm.body, context.with(environment = names), false, [])
+    next = context.with(functions = converted.context.functions, next = converted.context.next)
+    closure_convert_arms(tail(values), next, output + [arm.with(body = converted.values)])
+
+closure_fields_environment(names: List[String], fields: List[IrField], environment: List[NameType]) -> List[NameType]
+  if len(names) == 0
+    environment
+  else
+    closure_fields_environment(tail(names), tail(fields), [NameType(head(names), head(fields).value_type, false)] + environment)
+
+closure_convert_statements(values: List[IrStmt], context: ClosureContext, top_level: Bool, output: List[IrStmt]) -> ClosureStatements
+  if len(values) == 0
+    ClosureStatements(output, context)
+  else
+    item = closure_convert_statement(head(values), context, top_level)
+    closure_convert_statements(tail(values), item.context, top_level, output + item.values)
+
+closure_convert_statement(statement: IrStmt, context: ClosureContext, top_level: Bool) -> ClosureStatements
+  match statement
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      if not top_level
+        closure_convert_nested(name, params, body, value_type, value_span, context)
+      else
+        environment = closure_parameters(params, closure_signature_params(value_type), [])
+        inner = context.with(environment = environment, replacements = [])
+        converted = closure_convert_statements(body, inner, false, [])
+        value = IrFunction(name, params, converted.values, value_type, fn_no_alloc, value_span)
+        ClosureStatements([value], context.with(functions = converted.context.functions, next = converted.context.next))
+    IrBind(name, expression, value_type, value_span)
+      part = closure_convert_expr(expression, context)
+      next = if top_level then part.context else part.context.with(environment = [NameType(name, value_type, false)] + part.context.environment)
+      ClosureStatements([IrBind(name, part.value, value_type, value_span)], next)
+    IrAssign(name, expression, value_type, value_span)
+      part = closure_convert_expr(expression, context)
+      ClosureStatements([IrAssign(name, part.value, value_type, value_span)], part.context)
+    IrExprStmt(expression, value_type, value_span)
+      part = closure_convert_expr(expression, context)
+      ClosureStatements([IrExprStmt(part.value, value_type, value_span)], part.context)
+    IrIf(condition, body, alternative, value_type, value_span)
+      part = closure_convert_expr(condition, context)
+      first = closure_convert_statements(body, part.context, false, [])
+      ready = part.context.with(functions = first.context.functions, next = first.context.next)
+      second = closure_convert_statements(alternative, ready, false, [])
+      next = ready.with(functions = second.context.functions, next = second.context.next)
+      ClosureStatements([IrIf(part.value, first.values, second.values, value_type, value_span)], next)
+    IrWhile(condition, body, value_type, value_span)
+      part = closure_convert_expr(condition, context)
+      converted = closure_convert_statements(body, part.context, false, [])
+      next = part.context.with(functions = converted.context.functions, next = converted.context.next)
+      ClosureStatements([IrWhile(part.value, converted.values, value_type, value_span)], next)
+    IrMatch(target, arms, value_type, value_span)
+      part = closure_convert_expr(target, context)
+      converted = closure_convert_arms(arms, part.context, [])
+      ClosureStatements([IrMatch(part.value, converted.values, value_type, value_span)], converted.context)
+    IrType(name, variants, layout, value_type, value_span)
+      ClosureStatements([statement], context)
+    IrReturn(expression, value_type, value_span)
+      part = closure_convert_expr(expression, context)
+      ClosureStatements([IrReturn(part.value, value_type, value_span)], part.context)
+    IrBreak(value_type, value_span)
+      ClosureStatements([statement], context)
+    IrContinue(value_type, value_span)
+      ClosureStatements([statement], context)
+
+convert_closures(program: IrProgram) -> IrProgram
+  match program
+    IrProgram(statements, state)
+      converted = closure_convert_statements(statements, ClosureContext([], [], [], 0), true, [])
+      IrProgram(converted.values + converted.context.functions, state)
+
+closure_references_exprs(values, dependencies)
+  if len(values) == 0
+    dependencies
+  else
+    next = closure_references_expr(head(values), dependencies)
+    closure_references_exprs(tail(values), next)
+
+closure_references_optional(value, dependencies)
+  match value
+    NoIrExpr()
+      dependencies
+    SomeIrExpr(expression)
+      closure_references_expr(expression, dependencies)
+
+closure_references_named_values(values, dependencies)
+  if len(values) == 0
+    dependencies
+  else
+    match head(values)
+      IrNamedValue(name, index, value, value_span)
+        next = closure_references_expr(value, dependencies)
+        closure_references_named_values(tail(values), next)
+
+closure_references_expr(value, dependencies)
+  match value
+    IrNumber(number, value_type, value_span)
+      dependencies
+    IrFloat(text, value_type, value_span)
+      dependencies
+    IrBool(flag, value_type, value_span)
+      dependencies
+    IrString(text, value_type, value_span)
+      dependencies
+    IrList(elements, value_type, value_span)
+      closure_references_exprs(elements, dependencies)
+    IrName(name, value_type, value_span)
+      (if string_member(name, dependencies) then dependencies else dependencies + [name])
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      dependencies
+    IrUnary(op, right, value_type, value_span)
+      closure_references_expr(right, dependencies)
+    IrBinary(op, left, right, value_type, value_span)
+      after_left = closure_references_expr(left, dependencies)
+      closure_references_expr(right, after_left)
+    IrCall(callee, args, value_type, value_span)
+      after_callee = closure_references_expr(callee, dependencies)
+      closure_references_exprs(args, after_callee)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      after_base = closure_references_optional(base, dependencies)
+      closure_references_named_values(values, after_base)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      closure_references_expr(target, dependencies)
+    IrIndex(sequence, target, index, value_type, value_span)
+      after_target = closure_references_expr(target, dependencies)
+      closure_references_expr(index, after_target)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      after_target = closure_references_expr(target, dependencies)
+      after_start = closure_references_optional(start, after_target)
+      closure_references_optional(end, after_start)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      after_condition = closure_references_expr(condition, dependencies)
+      after_consequent = closure_references_expr(consequent, after_condition)
+      closure_references_expr(alternative, after_consequent)
+    IrBlockExpr(body, value_type, value_span)
+      closure_references_statements(body, dependencies)
+
+closure_references_arms(values, dependencies)
+  if len(values) == 0
+    dependencies
+  else
+    match head(values)
+      IrMatchArm(variant, bindings, body, arm_span)
+        next = closure_references_statements(body, dependencies)
+        closure_references_arms(tail(values), next)
+
+closure_references_statement(statement, dependencies)
+  match statement
+    IrBind(name, value, value_type, statement_span)
+      closure_references_expr(value, dependencies)
+    IrFunction(name, params, body, value_type, fn_no_alloc, statement_span)
+      closure_references_statements(body, dependencies)
+    IrExprStmt(value, value_type, statement_span)
+      closure_references_expr(value, dependencies)
+    IrIf(condition, body, alternative, value_type, statement_span)
+      after_condition = closure_references_expr(condition, dependencies)
+      after_body = closure_references_statements(body, after_condition)
+      closure_references_statements(alternative, after_body)
+    IrType(name, variants, layout, value_type, statement_span)
+      dependencies
+    IrMatch(target, arms, value_type, statement_span)
+      after_target = closure_references_expr(target, dependencies)
+      closure_references_arms(arms, after_target)
+    IrAssign(name, value, value_type, statement_span)
+      closure_references_expr(value, dependencies)
+    IrWhile(condition, body, value_type, statement_span)
+      closure_references_statements(body, closure_references_expr(condition, dependencies))
+    IrReturn(value, value_type, statement_span)
+      closure_references_expr(value, dependencies)
+    IrBreak(value_type, statement_span)
+      dependencies
+    IrContinue(value_type, statement_span)
+      dependencies
+
+closure_references_statements(values, dependencies)
+  if len(values) == 0
+    dependencies
+  else
+    next = closure_references_statement(head(values), dependencies)
+    closure_references_statements(tail(values), next)
+
+// Bounded inline byte values are copied into a pointer-free environment box.
+// The compiler-private address never escapes into source; reading a capture
+// restores the value using the same checked aggregate-location contract.
+closure_capture_storage_type(value_type: TypeNode) -> TypeNode
+  match value_type
+    FixedArrayType(element, length)
+      if element == FixedIntType(EXACT_U8)
+        NominalType("<closure bytes>")
+      else
+        value_type
+    VariableType(id)
+      value_type
+    NumberType()
+      value_type
+    FixedIntType(kind)
+      value_type
+    FloatType()
+      value_type
+    F32Type()
+      value_type
+    SimdType(sk)
+      value_type
+    BoolType()
+      value_type
+    StringType()
+      value_type
+    ListType(element)
+      value_type
+    ArrayType(element)
+      value_type
+    FunctionType(params, result)
+      value_type
+    NominalType(name)
+      value_type
+    AppliedNominalType(name, args)
+      value_type
+
+closure_capture_storage_layout(value_type: TypeNode) -> LayoutInfo
+  match value_type
+    FixedArrayType(element, length)
+      if element == FixedIntType(EXACT_U8)
+        LayoutInfo(true, [0], [length], [length], length, 1)
+      else
+        ordinary_layout_info()
+    VariableType(id)
+      ordinary_layout_info()
+    NumberType()
+      ordinary_layout_info()
+    FixedIntType(kind)
+      ordinary_layout_info()
+    FloatType()
+      ordinary_layout_info()
+    F32Type()
+      ordinary_layout_info()
+    SimdType(sk)
+      ordinary_layout_info()
+    BoolType()
+      ordinary_layout_info()
+    StringType()
+      ordinary_layout_info()
+    ListType(element)
+      ordinary_layout_info()
+    ArrayType(element)
+      ordinary_layout_info()
+    FunctionType(params, result)
+      ordinary_layout_info()
+    NominalType(name)
+      ordinary_layout_info()
+    AppliedNominalType(name, args)
+      ordinary_layout_info()

@@ -1,0 +1,40 @@
+import stdlib
+from threads import start
+from memory import owned_buffer, configure_gc, collect
+from owned_buffer import OwnedBuffer, BufferSlice, with_buffer, with_slice, buffer_stats
+
+worker(payload: U64) -> U64
+  budget = configure_gc(1, 64)
+  fill(owner: OwnedBuffer) -> Int
+    owner.fill(U8(Int(payload)))
+    read(view: BufferSlice) -> Int
+      collected = collect()
+      mut index = 0
+      mut checksum = 0
+      while index < view.length()
+        checksum = checksum + Int(view.at(index))
+        index = index + 1
+      checksum
+    with_slice(owner, 0, 8, read)
+  mut index = 0
+  mut checksum = 0
+  while index < 32
+    checksum = checksum + with_buffer(8, fill)
+    index = index + 1
+  U64(checksum)
+
+work() -> Int
+  entry = c_thread_entry(worker)
+  workers = [start(entry, U64(1)), start(entry, U64(2)), start(entry, U64(3)), start(entry, U64(4)), start(entry, U64(5)), start(entry, U64(6)), start(entry, U64(7)), start(entry, U64(8))]
+  mut index = 0
+  mut checksum = U64(0)
+  while index < len(workers)
+    checksum = checksum + workers[index].join()
+    workers[index].close()
+    index = index + 1
+  print(checksum)
+  print(buffer_stats().live_buffers)
+  print(buffer_stats().live_bytes)
+  print(buffer_stats().live_borrows)
+  0
+work()

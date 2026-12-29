@@ -1,0 +1,214 @@
+// Retained Two-Pass Hit-Test, Automatic Focus Traversal, Nested Scroll Isolation,
+// and Native macOS NSAccessibility / VoiceOver Scene Registry (v5).
+//
+// Architecture (GPUI / SwiftUI pattern):
+//   - Widgets emit lightweight HitNode descriptors during layout/paint (with explicit z_layer:
+//     0 = base UI, 100 = floating popups/dropdowns/tooltips, 200 = Layer-2 modals/overlays).
+//   - At frame start, `scene_resolve` resolves the topmost pointer hit (highest z_layer, breaking
+//     ties by latest paint order), innermost scroll target, and active focus-traversal order
+//     (modal-trapped whenever a modal z_layer is open).
+//   - Eliminates immediate-mode draw-order click-through (e.g., an open dropdown overlapping
+//     widgets painted BEFORE it), enables automatic Tab/Shift+Tab focus without manual ID lists,
+//     isolates nested scroll views, and populates macOS VoiceOver accessibility trees automatically.
+
+from bytes import byte_buffer
+from ui.style import Rect, rect, rect_contains
+from ui.transform import Xform2D, xform_apply_x, xform_apply_y, xform_inv_apply_x, xform_inv_apply_y
+
+public
+Z_LAYER_BASE = 0
+Z_LAYER_POPUP = 100
+Z_LAYER_MODAL = 200
+
+class HitNode
+  id: String
+  bounds: Rect
+  clip: Rect
+  z_layer: Int
+  order: Int
+  focusable: Bool
+  scrollable: Bool
+  blocks_pointer: Bool
+  role: String
+  label: String
+  value: String
+  xform: Xform2D
+  clip_xform: Xform2D
+
+class RetainedScene
+  nodes: List[HitNode]
+  focus_order: List[String]
+  modal_active: Bool
+  top_hit_id: String
+  top_hit_z: Int
+  top_scroll_id: String
+
+scene_empty() -> RetainedScene
+  RetainedScene([], [], false, "", -1000, "")
+
+private
+modal_floor(modal_active: Bool) -> Int
+  if modal_active then Z_LAYER_MODAL else Z_LAYER_BASE
+
+scene_focus_order(nodes: List[HitNode], modal_active: Bool) -> List[String]
+  min_z = modal_floor(modal_active)
+  mut reverse_ids: List[String] = []
+  for nd in nodes
+    if nd.focusable and nd.id != "" and nd.z_layer >= min_z
+      reverse_ids = [nd.id] + reverse_ids
+  list_compact(list_reverse(reverse_ids))
+
+public
+scene_build(nodes_rev: List[HitNode], modal_active: Bool = false) -> RetainedScene
+  ordered = list_compact(list_reverse(nodes_rev))
+  mut has_modal = modal_active
+  if not has_modal
+    for nd in ordered
+      if nd.z_layer >= Z_LAYER_MODAL
+        has_modal = true
+        break
+  RetainedScene(ordered, scene_focus_order(ordered, has_modal), has_modal, "", -1000, "")
+
+// Merges a lower layer's scene with an upper overlay. A modal can emit no nodes
+// (for example, a loading scrim); its focus scope must still survive the merge.
+scene_merge(lower: RetainedScene, upper: RetainedScene) -> RetainedScene
+  if len(upper.nodes) == 0 and not upper.modal_active
+    return lower
+  if len(lower.nodes) == 0 and not lower.modal_active
+    return upper
+  merged_nodes = list_compact(lower.nodes + upper.nodes)
+  has_modal = lower.modal_active or upper.modal_active
+  // If the upper scene adds only a modal scope, retain the pointer/scroll
+  // resolution from the lower scene as before.
+  top = if len(upper.nodes) == 0 then lower else upper
+  RetainedScene(merged_nodes, scene_focus_order(merged_nodes, has_modal), has_modal, top.top_hit_id, top.top_hit_z, top.top_scroll_id)
+
+// Top-down Z-order pointer & nested-scroll resolution against (mx, my).
+scene_resolve(sc: RetainedScene, mx: Float, my: Float) -> RetainedScene
+  n = len(sc.nodes)
+  if n == 0
+    return RetainedScene(sc.nodes, sc.focus_order, sc.modal_active, "", -1000, "")
+  mut best_id = ""
+  mut best_z = -1000
+  mut best_order = -1
+  mut scroll_id = ""
+  mut scroll_z = -1000
+  mut scroll_order = -1
+  mut i = 0
+  while i < n
+    nd = sc.nodes[i]
+    cx = xform_inv_apply_x(nd.clip_xform, mx, my)
+    cy = xform_inv_apply_y(nd.clip_xform, mx, my)
+    lx = xform_inv_apply_x(nd.xform, mx, my)
+    ly = xform_inv_apply_y(nd.xform, mx, my)
+    if rect_contains(nd.clip, cx, cy) and rect_contains(nd.bounds, lx, ly)
+      if nd.blocks_pointer
+        if nd.z_layer > best_z or (nd.z_layer == best_z and nd.order >= best_order)
+          best_id = nd.id
+          best_z = nd.z_layer
+          best_order = nd.order
+      if nd.scrollable
+        if nd.z_layer > scroll_z or (nd.z_layer == scroll_z and nd.order >= scroll_order)
+          scroll_id = nd.id
+          scroll_z = nd.z_layer
+          scroll_order = nd.order
+    i = i + 1
+  RetainedScene(sc.nodes, sc.focus_order, sc.modal_active, best_id, best_z, scroll_id)
+
+// Returns true iff a widget with (id, z_layer) is NOT occluded by a higher-Z or later-painted blocking node.
+scene_hit_allows(sc: RetainedScene, id: String, z_layer: Int) -> Bool
+  if len(sc.nodes) == 0 or sc.top_hit_id == ""
+    return true
+  if id != ""
+    if sc.top_hit_id == id
+      return true
+    // Allow compound child IDs prefixed by `id + ":"` (e.g. tabs/dropdown items) to remain interactive!
+    pref = id + ":"
+    if len(sc.top_hit_id) >= len(pref) and sc.top_hit_id[0:len(pref)] == pref
+      return true
+  if sc.top_hit_z > z_layer
+    return false
+  if id != "" and sc.top_hit_id != id and sc.top_hit_z >= z_layer
+    return false
+  true
+
+// Innermost nested scroll isolation: only the innermost hovered scroll container consumes scroll deltas!
+scene_scroll_allows(sc: RetainedScene, id: String) -> Bool
+  if len(sc.nodes) == 0 or sc.top_scroll_id == ""
+    return true
+  sc.top_scroll_id == id
+
+// Automatic Tab / Shift+Tab focus traversal using the retained focus order (modal-trapped when modal_active!).
+scene_cycle_focus(sc: RetainedScene, current_focus: String, reverse: Bool) -> String
+  n = len(sc.focus_order)
+  if n == 0
+    return if sc.modal_active then "" else current_focus
+  mut idx = -1
+  mut i = 0
+  while i < n
+    if sc.focus_order[i] == current_focus
+      idx = i
+      break
+    i = i + 1
+  next_idx = if idx < 0 then (if reverse then n - 1 else 0) else if reverse then (idx - 1 + n) % n else (idx + 1) % n
+  sc.focus_order[next_idx]
+
+private
+clean_ax_field(s: String) -> String
+  n = len(s)
+  mut out = byte_buffer()
+  mut i = 0
+  while i < n
+    c = byte_at(s, i)
+    if c != 9 and c != 10 and c != 13 and c != 0
+      out = out.append_byte(c)
+    i = i + 1
+  out.finish()
+
+fmin2(a: Float, b: Float) -> Float
+  if a < b then a else b
+
+fmax2(a: Float, b: Float) -> Float
+  if a > b then a else b
+
+public
+xform_bounds_aabb(xf: Xform2D, r: Rect) -> Rect
+  x0 = r.x
+  y0 = r.y
+  x1 = r.x + r.w
+  y1 = r.y + r.h
+  px0 = xform_apply_x(xf, x0, y0)
+  py0 = xform_apply_y(xf, x0, y0)
+  px1 = xform_apply_x(xf, x1, y0)
+  py1 = xform_apply_y(xf, x1, y0)
+  px2 = xform_apply_x(xf, x0, y1)
+  py2 = xform_apply_y(xf, x0, y1)
+  px3 = xform_apply_x(xf, x1, y1)
+  py3 = xform_apply_y(xf, x1, y1)
+  min_x = fmin2(fmin2(px0, px1), fmin2(px2, px3))
+  min_y = fmin2(fmin2(py0, py1), fmin2(py2, py3))
+  max_x = fmax2(fmax2(px0, px1), fmax2(px2, px3))
+  max_y = fmax2(fmax2(py0, py1), fmax2(py2, py3))
+  Rect(min_x, min_y, max_x - min_x, max_y - min_y)
+
+// Serializes all interactive/semantic scene nodes into the AppKit NSAccessibility tree format:
+//   id\trole\tlabel\tvalue\tx\ty\tw\th\tfocused\n
+scene_accessibility_spec(sc: RetainedScene, focused_id: String) -> String
+  if len(sc.nodes) == 0
+    return ""
+  mut out = byte_buffer()
+  for nd in sc.nodes
+    // Do not expose background actions to assistive technology while modal.
+    if nd.id != "" and nd.role != "" and nd.bounds.w > 0.0 and nd.bounds.h > 0.0 and (not sc.modal_active or nd.z_layer >= Z_LAYER_MODAL)
+      sb = xform_bounds_aabb(nd.xform, nd.bounds)
+      foc = if nd.id == focused_id then "1" else "0"
+      out = out.append(clean_ax_field(nd.id)).append("\t")
+      out = out.append(clean_ax_field(nd.role)).append("\t")
+      out = out.append(clean_ax_field(nd.label)).append("\t")
+      out = out.append(clean_ax_field(nd.value)).append("\t")
+      out = out.append(float_text(sb.x)).append("\t")
+      out = out.append(float_text(sb.y)).append("\t")
+      out = out.append(float_text(sb.w)).append("\t")
+      out = out.append(float_text(sb.h)).append("\t")
+      out = out.append(foc).append("\n")
+  out.finish()

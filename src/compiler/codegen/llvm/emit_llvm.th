@@ -1,0 +1,3537 @@
+// Unified, target-portable, unboxed LLVM 23 opaque-pointer (ptr) IR backend.
+// Emits strict IEEE-754 Tier-A deterministic IR with direct SSA locals, fastcc
+// internal calling conventions, TBAA / invariant.load / range / branch-weight
+// metadata, and optional CodeView (.pdb) / DWARF v5 debug info.
+from bytes import byte_buffer
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.llvm.llvm_builtins import *
+from thea.compiler.codegen.llvm.llvm_debug import *
+from thea.compiler.codegen.llvm.llvm_ffi import *
+from thea.compiler.codegen.llvm.llvm_gather import *
+from thea.compiler.codegen.llvm.llvm_loop_opt import *
+from thea.compiler.codegen.llvm.llvm_runtime import *
+from thea.compiler.codegen.llvm.llvm_types import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.builtins import *
+from thea.language.program.exact_width import *
+from thea.language.program.simd import *
+from thea.language.program.tokens import *
+from thea.language.source_location import Diagnostic, Span
+
+// --- Mutability Pre-Scan for Direct SSA Locals & Parameters ---
+
+ll_scan_assigned_opt(opt: IrOptionalExpr, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match opt
+    NoIrExpr()
+      acc
+    SomeIrExpr(v)
+      ll_scan_assigned_expr(v, acc)
+
+ll_scan_assigned_expr(expr: IrExpr, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match expr
+    IrUnary(_, right, _, _)
+      ll_scan_assigned_expr(right, acc)
+    IrBinary(_, left, right, _, _)
+      ll_scan_assigned_expr(right, ll_scan_assigned_expr(left, acc))
+    IrCall(callee, args, _, _)
+      mut cur = ll_scan_assigned_expr(callee, acc)
+      for a in args
+        cur = ll_scan_assigned_expr(a, cur)
+      cur
+    IrList(elems, _, _)
+      mut cur = acc
+      for e in elems
+        cur = ll_scan_assigned_expr(e, cur)
+      cur
+    IrRecordBuild(base, _, _, _, values, _, _, _)
+      mut cur = ll_scan_assigned_opt(base, acc)
+      for nv in values
+        cur = ll_scan_assigned_expr(nv.value, cur)
+      cur
+    IrFieldAccess(target, _, _, _, _, _)
+      ll_scan_assigned_expr(target, acc)
+    IrIndex(_, target, index, _, _)
+      ll_scan_assigned_expr(index, ll_scan_assigned_expr(target, acc))
+    IrSlice(_, target, s, e, _, _)
+      ll_scan_assigned_opt(e, ll_scan_assigned_opt(s, ll_scan_assigned_expr(target, acc)))
+    IrConditional(c, y, n, _, _)
+      ll_scan_assigned_expr(n, ll_scan_assigned_expr(y, ll_scan_assigned_expr(c, acc)))
+    IrBlockExpr(body, _, _)
+      ll_scan_assigned_stmts(body, acc)
+    _
+      acc
+
+ll_scan_assigned_stmts(stmts: List[IrStmt], acc: LlvmIdxTrie) -> LlvmIdxTrie
+  mut cur = acc
+  for st in stmts
+    match st
+      IrAssign(name, val, _, _)
+        if llvm_idx_lookup(name, cur) < 0
+          cur = llvm_idx_put(name, 1, cur)
+        cur = ll_scan_assigned_expr(val, cur)
+        unit
+      IrBind(_, val, _, _)
+        cur = ll_scan_assigned_expr(val, cur)
+        unit
+      IrExprStmt(val, _, _)
+        cur = ll_scan_assigned_expr(val, cur)
+        unit
+      IrIf(cond, body, alt, _, _)
+        cur = ll_scan_assigned_stmts(alt, ll_scan_assigned_stmts(body, ll_scan_assigned_expr(cond, cur)))
+        unit
+      IrMatch(target, arms, _, _)
+        cur = ll_scan_assigned_expr(target, cur)
+        for arm in arms
+          cur = ll_scan_assigned_stmts(arm.body, cur)
+        unit
+      IrWhile(cond, body, _, _)
+        cur = ll_scan_assigned_stmts(body, ll_scan_assigned_expr(cond, cur))
+        unit
+      IrReturn(val, _, _)
+        cur = ll_scan_assigned_expr(val, cur)
+        unit
+      _
+        unit
+  cur
+
+// --- Unboxed Value Enum Flattened Field Pack / Unpack Helpers ---
+
+ll_ve_insert_field(ve: LlvmValueEnumInfo, cur_val: String, val: String, val_ty: String, ft: TypeNode, slots: List[Int], slot_pos: Int, st: LlvmFnState) -> (String, Int, LlvmFnState)
+  state = st.mod.state
+  resolved = prune_type(ft, state)
+  match resolved
+    NominalType(n)
+      if n == "Unit"
+        return (cur_val, slot_pos, st)
+      vs_hit = llvm_lookup_value_struct_in(n, st.mod)
+      if len(vs_hit) > 0
+        vs = head(vs_hit)
+        mut cur = cur_val
+        mut pos = slot_pos
+        mut s = st
+        mut fi = 0
+        while fi < len(vs.field_types)
+          sub_ty = vs.field_ll_tys[fi]
+          sub_reg = "%ve_ex_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + sub_reg + " = extractvalue " + vs.ll_name + " " + val + ", " + number_text(fi) + "\n")
+          ins = ll_ve_insert_field(ve, cur, sub_reg, sub_ty, vs.field_types[fi], slots, pos, s)
+          cur = ins.0
+          pos = ins.1
+          s = ins.2
+          fi = fi + 1
+        return (cur, pos, s)
+      ve_sub = llvm_lookup_value_enum_in(n, st.mod)
+      if len(ve_sub) > 0
+        sub_ve = head(ve_sub)
+        mut cur = cur_val
+        mut pos = slot_pos
+        mut s = st
+        total_leaves = 1 + len(sub_ve.slot_ll_tys)
+        mut li = 0
+        while li < total_leaves
+          lty = if li == 0 then "i64" else sub_ve.slot_ll_tys[li - 1]
+          sub_reg = "%ve_ex_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + sub_reg + " = extractvalue " + sub_ve.ll_name + " " + val + ", " + number_text(li) + "\n")
+          dst_slot = slots[pos]
+          nxt = "%ve_in_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + nxt + " = insertvalue " + ve.ll_name + " " + cur + ", " + lty + " " + sub_reg + ", " + number_text(dst_slot) + "\n")
+          cur = nxt
+          pos = pos + 1
+          li = li + 1
+        return (cur, pos, s)
+      unit
+    _
+      unit
+  dst_slot = slots[slot_pos]
+  slot_ty = ve.slot_ll_tys[dst_slot - 1]
+  ca = ll_coerce(val, val_ty, slot_ty, llvm_is_unsigned_type(resolved, state), st)
+  mut s = ca.st
+  nxt = "%ve_in_" + number_text(s.next_id)
+  s = ll_emit(s.with(next_id = s.next_id + 1), "  " + nxt + " = insertvalue " + ve.ll_name + " " + cur_val + ", " + slot_ty + " " + ca.val + ", " + number_text(dst_slot) + "\n")
+  (nxt, slot_pos + 1, s)
+
+ll_ve_extract_field(ve: LlvmValueEnumInfo, enum_val: String, ft: TypeNode, slots: List[Int], slot_pos: Int, st: LlvmFnState) -> (LlvmExprRes, Int)
+  state = st.mod.state
+  resolved = prune_type(ft, state)
+  match resolved
+    NominalType(n)
+      if n == "Unit"
+        return (LlvmExprRes("0", "i64", st), slot_pos)
+      vs_hit = llvm_lookup_value_struct_in(n, st.mod)
+      if len(vs_hit) > 0
+        vs = head(vs_hit)
+        mut cur = "zeroinitializer"
+        mut pos = slot_pos
+        mut s = st
+        mut fi = 0
+        while fi < len(vs.field_types)
+          sub_ty = vs.field_ll_tys[fi]
+          ext = ll_ve_extract_field(ve, enum_val, vs.field_types[fi], slots, pos, s)
+          pos = ext.1
+          ca = ll_coerce(ext.0.val, ext.0.ll_ty, sub_ty, llvm_is_unsigned_type(vs.field_types[fi], state), ext.0.st)
+          s = ca.st
+          nxt = "%ve_vs_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + nxt + " = insertvalue " + vs.ll_name + " " + cur + ", " + sub_ty + " " + ca.val + ", " + number_text(fi) + "\n")
+          cur = nxt
+          fi = fi + 1
+        return (LlvmExprRes(cur, vs.ll_name, s), pos)
+      ve_sub = llvm_lookup_value_enum_in(n, st.mod)
+      if len(ve_sub) > 0
+        sub_ve = head(ve_sub)
+        mut cur = "zeroinitializer"
+        mut pos = slot_pos
+        mut s = st
+        total_leaves = 1 + len(sub_ve.slot_ll_tys)
+        mut li = 0
+        while li < total_leaves
+          lty = if li == 0 then "i64" else sub_ve.slot_ll_tys[li - 1]
+          src_slot = slots[pos]
+          ext_reg = "%ve_ef_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + ext_reg + " = extractvalue " + ve.ll_name + " " + enum_val + ", " + number_text(src_slot) + "\n")
+          nxt = "%ve_se_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + nxt + " = insertvalue " + sub_ve.ll_name + " " + cur + ", " + lty + " " + ext_reg + ", " + number_text(li) + "\n")
+          cur = nxt
+          pos = pos + 1
+          li = li + 1
+        return (LlvmExprRes(cur, sub_ve.ll_name, s), pos)
+      unit
+    _
+      unit
+  src_slot = slots[slot_pos]
+  slot_ty = ve.slot_ll_tys[src_slot - 1]
+  reg = "%ve_ef_" + number_text(st.next_id)
+  s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = extractvalue " + ve.ll_name + " " + enum_val + ", " + number_text(src_slot) + "\n")
+  (LlvmExprRes(reg, slot_ty, s1), slot_pos + 1)
+
+// Field-by-field aggregate slot store/load so LLVM SROA splits every struct/enum
+// field into independent scalar SSA registers without un-splittable aggregate PHIs.
+ll_store_slot_val(val: String, slot: String, ll_ty: String, vt: TypeNode, st: LlvmFnState) -> LlvmFnState
+  resolved = prune_type(vt, st.mod.state)
+  match resolved
+    NominalType(n)
+      vs_hit = llvm_lookup_value_struct_in(n, st.mod)
+      if len(vs_hit) > 0
+        vs = head(vs_hit)
+        mut s = st
+        mut fi = 0
+        while fi < len(vs.field_ll_tys)
+          fty = vs.field_ll_tys[fi]
+          id_s = number_text(s.next_id)
+          s = s.with(next_id = s.next_id + 1)
+          fv = "%sfv_" + id_s
+          fp = "%sfp_" + id_s
+          s = ll_emit(s, "  " + fv + " = extractvalue " + vs.ll_name + " " + val + ", " + number_text(fi) + "\n")
+          s = ll_emit(s, "  " + fp + " = getelementptr inbounds " + vs.ll_name + ", ptr " + slot + ", i32 0, i32 " + number_text(fi) + "\n")
+          s = ll_store_slot_val(fv, fp, fty, vs.field_types[fi], s)
+          fi = fi + 1
+        return s
+      ve_hit = llvm_lookup_value_enum_in(n, st.mod)
+      if len(ve_hit) > 0
+        ve = head(ve_hit)
+        mut s = st
+        total = 1 + len(ve.slot_ll_tys)
+        mut si = 0
+        while si < total
+          sty = if si == 0 then "i64" else ve.slot_ll_tys[si - 1]
+          id_s = number_text(s.next_id)
+          s = s.with(next_id = s.next_id + 1)
+          fv = "%efv_" + id_s
+          fp = "%efp_" + id_s
+          s = ll_emit(s, "  " + fv + " = extractvalue " + ve.ll_name + " " + val + ", " + number_text(si) + "\n")
+          s = ll_emit(s, "  " + fp + " = getelementptr inbounds " + ve.ll_name + ", ptr " + slot + ", i32 0, i32 " + number_text(si) + "\n")
+          s = ll_emit(s, "  store " + sty + " " + fv + ", ptr " + fp + "\n")
+          si = si + 1
+        return s
+      unit
+    _
+      unit
+  ll_emit(st, "  store " + ll_ty + " " + val + ", ptr " + slot + "\n")
+
+ll_load_slot_val(slot: String, ll_ty: String, vt: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  resolved = prune_type(vt, st.mod.state)
+  match resolved
+    NominalType(n)
+      vs_hit = llvm_lookup_value_struct_in(n, st.mod)
+      if len(vs_hit) > 0
+        vs = head(vs_hit)
+        mut s = st
+        mut cur = "zeroinitializer"
+        mut fi = 0
+        while fi < len(vs.field_ll_tys)
+          fty = vs.field_ll_tys[fi]
+          id_s = number_text(s.next_id)
+          s = s.with(next_id = s.next_id + 1)
+          fp = "%lfp_" + id_s
+          s = ll_emit(s, "  " + fp + " = getelementptr inbounds " + vs.ll_name + ", ptr " + slot + ", i32 0, i32 " + number_text(fi) + "\n")
+          lv = ll_load_slot_val(fp, fty, vs.field_types[fi], s)
+          s = lv.st
+          nxt = "%lfs_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + nxt + " = insertvalue " + vs.ll_name + " " + cur + ", " + fty + " " + lv.val + ", " + number_text(fi) + "\n")
+          cur = nxt
+          fi = fi + 1
+        return LlvmExprRes(cur, vs.ll_name, s)
+      ve_hit = llvm_lookup_value_enum_in(n, st.mod)
+      if len(ve_hit) > 0
+        ve = head(ve_hit)
+        mut s = st
+        mut cur = "zeroinitializer"
+        total = 1 + len(ve.slot_ll_tys)
+        mut si = 0
+        while si < total
+          sty = if si == 0 then "i64" else ve.slot_ll_tys[si - 1]
+          id_s = number_text(s.next_id)
+          s = s.with(next_id = s.next_id + 1)
+          fp = "%efp_" + id_s
+          lv = "%efl_" + id_s
+          nxt = "%efs_" + id_s
+          s = ll_emit(s, "  " + fp + " = getelementptr inbounds " + ve.ll_name + ", ptr " + slot + ", i32 0, i32 " + number_text(si) + "\n")
+          s = ll_emit(s, "  " + lv + " = load " + sty + ", ptr " + fp + "\n")
+          s = ll_emit(s, "  " + nxt + " = insertvalue " + ve.ll_name + " " + cur + ", " + sty + " " + lv + ", " + number_text(si) + "\n")
+          cur = nxt
+          si = si + 1
+        return LlvmExprRes(cur, ve.ll_name, s)
+      unit
+    _
+      unit
+  reg = "%lv" + number_text(st.next_id)
+  s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = load " + ll_ty + ", ptr " + slot + "\n")
+  LlvmExprRes(reg, ll_ty, s1)
+
+// --- Closure Thunk Emission (fastcc nounwind) ---
+
+ll_make_func_closure(name: String, sig: LlvmFuncSig, st: LlvmFnState) -> LlvmExprRes
+  clos_sym = "@thea_clos_fn_" + llvm_mangle(name)
+  thunk_sym = "@thea_thunk_fn_" + llvm_mangle(name)
+  mut s = st
+  if not ll_has_thunk(clos_sym, s)
+    ret_ty = ll_ty_of(sig.ret_type, s.mod)
+    mut param_decl = byte_buffer()
+    mut call_args = byte_buffer()
+    mut i = 0
+    for pt in sig.param_types
+      pty = ll_ty_of(pt, s.mod)
+      if i > 0
+        param_decl = param_decl.append(", ")
+        call_args = call_args.append(", ")
+      aname = "%a" + number_text(i)
+      param_decl = param_decl.append(pty).append(" ").append(aname)
+      call_args = call_args.append(pty).append(" ").append(aname)
+      i = i + 1
+    if i > 0
+      param_decl = param_decl.append(", ")
+    param_decl = param_decl.append("ptr %_env")
+    mut code = byte_buffer()
+    code = code.append("define internal fastcc ").append(ret_ty).append(" ").append(thunk_sym)
+    code = code.append("(").append(param_decl.finish()).append(") nounwind uwtable {\nentry:\n")
+    code = code.append("  %r = tail call fastcc ").append(ret_ty).append(" ").append(llvm_fn_sym(name))
+    code = code.append("(").append(call_args.finish()).append(")\n")
+    code = code.append("  ret ").append(ret_ty).append(" %r\n}\n")
+    code = code.append(clos_sym).append(" = private constant { i64, i64, ptr } { i64 0, i64 1, ptr ").append(thunk_sym).append(" }, align 8\n")
+    s = ll_add_thunk(s, clos_sym, code.finish())
+  LlvmExprRes(clos_sym, "ptr", s)
+
+ll_make_ctor_closure(type_name: String, ctor_name: String, field_names: List[String], vt: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  key = llvm_variant_key(type_name, ctor_name)
+  tag = llvm_find_variant_tag_in(key, st.mod)
+  clos_sym = "@thea_clos_ctor_" + llvm_mangle(key)
+  thunk_sym = "@thea_thunk_ctor_" + llvm_mangle(key)
+  mut s = st
+  if not ll_has_thunk(clos_sym, s)
+    state = s.mod.state
+    resolved = prune_type(vt, state)
+    ptypes = match resolved
+      FunctionType(ps, _)
+        ps
+      _
+        []
+    nfields = len(field_names)
+    vs_hit = llvm_lookup_value_struct_in(type_name, s.mod)
+    ve_hit = llvm_lookup_value_enum_in(type_name, s.mod)
+    mut param_decl = byte_buffer()
+    mut i = 0
+    for pt in ptypes
+      pty = ll_ty_of(pt, s.mod)
+      if i > 0
+        param_decl = param_decl.append(", ")
+      param_decl = param_decl.append(pty).append(" %a").append(number_text(i))
+      i = i + 1
+    if i > 0
+      param_decl = param_decl.append(", ")
+    param_decl = param_decl.append("ptr %_env")
+    mut body = byte_buffer()
+    if len(vs_hit) > 0
+      vs = head(vs_hit)
+      body = body.append("define internal fastcc ").append(vs.ll_name).append(" ").append(thunk_sym).append("(").append(param_decl.finish()).append(") nounwind uwtable {\nentry:\n")
+      mut cur_v = "zeroinitializer"
+      mut j = 0
+      for pt in ptypes
+        pty = ll_ty_of(pt, s.mod)
+        nxt = "%vs_" + number_text(j)
+        body = body.append("  ").append(nxt).append(" = insertvalue ").append(vs.ll_name).append(" ").append(cur_v).append(", ").append(pty).append(" %a").append(number_text(j)).append(", ").append(number_text(j)).append("\n")
+        cur_v = nxt
+        j = j + 1
+      body = body.append("  ret ").append(vs.ll_name).append(" ").append(cur_v).append("\n}\n")
+    elif len(ve_hit) > 0
+      ve = head(ve_hit)
+      vev = head(llvm_lookup_value_enum_variant(ve, ctor_name))
+      mut sub_st = LlvmFnState(s.mod, [], [], 0, "entry", LlvmLocalEmpty(), LlvmIdxEmpty(), [], ve.ll_name, NominalType(type_name), "", "", false, 0, false, [], LlvmIdxEmpty(), ll_dbg_disabled(), -1, "", -1, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+      mut cur_v = "%ve_t_0"
+      sub_st = ll_emit(sub_st.with(next_id = 1), "  " + cur_v + " = insertvalue " + ve.ll_name + " zeroinitializer, i64 " + number_text(vev.tag_idx) + ", 0\n")
+      mut j = 0
+      for pt in ptypes
+        pty = ll_ty_of(pt, s.mod)
+        ins = ll_ve_insert_field(ve, cur_v, "%a" + number_text(j), pty, vev.field_types[j], vev.field_slots, vev.field_slot_starts[j], sub_st)
+        cur_v = ins.0
+        sub_st = ins.2
+        j = j + 1
+      body = body.append("define internal fastcc ").append(ve.ll_name).append(" ").append(thunk_sym).append("(").append(param_decl.finish()).append(") nounwind uwtable {\nentry:\n")
+      body = body.append(ll_join_rev(sub_st.allocas_rev))
+      body = body.append(ll_join_rev(sub_st.code_rev))
+      body = body.append("  ret ").append(ve.ll_name).append(" ").append(cur_v).append("\n}\n")
+    else
+      body = body.append("define internal fastcc ptr ").append(thunk_sym).append("(").append(param_decl.finish()).append(") nounwind uwtable {\nentry:\n")
+      body = body.append("  %obj = call ptr @thea_ll_alloc_obj(i64 ").append(number_text(tag)).append(", i64 ").append(number_text(nfields)).append(")\n")
+      mut j = 0
+      for pt in ptypes
+        pty = ll_ty_of(pt, s.mod)
+        an = "%a" + number_text(j)
+        pk_name = "%pk_" + number_text(j)
+        js = number_text(j)
+        if ll_is_direct_slot_ty(pty)
+          body = body.append("  %s_").append(js).append(" = getelementptr inbounds i64, ptr %obj, i64 ").append(number_text(2 + j)).append("\n")
+          body = body.append("  store ").append(pty).append(" ").append(an).append(", ptr %s_").append(js).append(", align 8").append(LL_MD_OBJ_FIELD).append("\n")
+        elif pty == "float"
+          body = body.append("  %pkf_").append(js).append(" = bitcast float ").append(an).append(" to i32\n")
+          body = body.append("  ").append(pk_name).append(" = zext i32 %pkf_").append(js).append(" to i64\n")
+          body = body.append("  %s_").append(js).append(" = getelementptr inbounds i64, ptr %obj, i64 ").append(number_text(2 + j)).append("\n")
+          body = body.append("  store i64 ").append(pk_name).append(", ptr %s_").append(js).append(", align 8").append(LL_MD_OBJ_FIELD).append("\n")
+        elif llvm_is_aggregate_or_vec(pty)
+          body = body.append("  %szp_").append(js).append(" = getelementptr ").append(pty).append(", ptr null, i64 1\n")
+          body = body.append("  %sz_").append(js).append(" = ptrtoint ptr %szp_").append(js).append(" to i64\n")
+          body = body.append("  %bx_").append(js).append(" = call ptr @thea_ll_alloc(i64 %sz_").append(js).append(")\n")
+          body = body.append("  store ").append(pty).append(" ").append(an).append(", ptr %bx_").append(js).append("\n")
+          body = body.append("  ").append(pk_name).append(" = ptrtoint ptr %bx_").append(js).append(" to i64\n")
+          body = body.append("  %s_").append(js).append(" = getelementptr inbounds i64, ptr %obj, i64 ").append(number_text(2 + j)).append("\n")
+          body = body.append("  store i64 ").append(pk_name).append(", ptr %s_").append(js).append(", align 8").append(LL_MD_OBJ_FIELD).append("\n")
+        else
+          body = body.append("  ").append(pk_name).append(" = zext ").append(pty).append(" ").append(an).append(" to i64\n")
+          body = body.append("  %s_").append(js).append(" = getelementptr inbounds i64, ptr %obj, i64 ").append(number_text(2 + j)).append("\n")
+          body = body.append("  store i64 ").append(pk_name).append(", ptr %s_").append(js).append(", align 8").append(LL_MD_OBJ_FIELD).append("\n")
+        j = j + 1
+      body = body.append("  ret ptr %obj\n}\n")
+    body = body.append(clos_sym).append(" = private constant { i64, i64, ptr } { i64 0, i64 1, ptr ").append(thunk_sym).append(" }, align 8\n")
+    s = ll_add_thunk(s, clos_sym, body.finish())
+  LlvmExprRes(clos_sym, "ptr", s)
+
+ll_make_builtin_closure(name: String, vt: TypeNode, span: Span, st: LlvmFnState) -> LlvmExprRes
+  state = st.mod.state
+  resolved = prune_type(vt, state)
+  sig_key = llvm_mangle(name + ":" + type_text(resolved, state))
+  clos_sym = "@thea_clos_bi_" + sig_key
+  thunk_sym = "@thea_thunk_bi_" + sig_key
+  mut s = st
+  if not ll_has_thunk(clos_sym, s)
+    match resolved
+      FunctionType(ptypes, rtype)
+        ret_ty = ll_ty_of(rtype, s.mod)
+        mut param_decl = byte_buffer()
+        mut synth_args: List[IrExpr] = []
+        mut synth_locals = LlvmLocalEmpty()
+        mut i = 0
+        for pt in ptypes
+          pty = ll_ty_of(pt, s.mod)
+          if i > 0
+            param_decl = param_decl.append(", ")
+          an = "%a" + number_text(i)
+          pn = "__bi_a" + number_text(i)
+          param_decl = param_decl.append(pty).append(" ").append(an)
+          synth_locals = ll_local_put(LlvmLocal(pn, an, pty, pt, true), synth_locals)
+          synth_args = synth_args + [IrName(pn, pt, span)]
+          i = i + 1
+        if i > 0
+          param_decl = param_decl.append(", ")
+        param_decl = param_decl.append("ptr %_env")
+        sub_st = LlvmFnState(s.mod, [], [], 0, "entry", synth_locals, LlvmIdxEmpty(), [], ret_ty, rtype, "", "", false, 0, false, s.thunks_rev, s.thunk_idx, ll_dbg_disabled(), -1, "", -1, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+        res = ll_emit_builtin_call(name, synth_args, rtype, span, sub_st)
+        final_r = if res.st.terminated then res else ll_coerce(res.val, res.ll_ty, ret_ty, llvm_is_unsigned_type(rtype, state), res.st)
+        s_end = if final_r.st.terminated then final_r.st else ll_emit(final_r.st, "  ret " + ret_ty + " " + final_r.val + "\n")
+        mut code = byte_buffer()
+        code = code.append("define internal fastcc ").append(ret_ty).append(" ").append(thunk_sym)
+        code = code.append("(").append(param_decl.finish()).append(") nounwind uwtable {\nentry:\n")
+        code = code.append(ll_join_rev(s_end.allocas_rev))
+        code = code.append(ll_join_rev(s_end.code_rev))
+        code = code.append("}\n")
+        code = code.append(clos_sym).append(" = private constant { i64, i64, ptr } { i64 0, i64 1, ptr ").append(thunk_sym).append(" }, align 8\n")
+        s = ll_add_thunk(s.with(thunks_rev = s_end.thunks_rev, thunk_idx = s_end.thunk_idx), clos_sym, code.finish())
+        unit
+      _
+        unit
+  LlvmExprRes(clos_sym, "ptr", s)
+
+// --- Expression List Helper ---
+
+ll_emit_expr_list(exprs: List[IrExpr], st: LlvmFnState) -> LlvmExprListRes
+  mut cur = st
+  mut vals_rev: List[String] = []
+  mut tys_rev: List[String] = []
+  for expr in exprs
+    if cur.terminated
+      t = ll_ty_of(ir_expr_type(expr), cur.mod)
+      vals_rev = [llvm_zero_value(t)] + vals_rev
+      tys_rev = [t] + tys_rev
+    else
+      r = ll_emit_expr(expr, cur)
+      cur = r.st
+      vals_rev = [r.val] + vals_rev
+      tys_rev = [r.ll_ty] + tys_rev
+  LlvmExprListRes(list_reverse(vals_rev), list_reverse(tys_rev), cur)
+
+// --- Builtin & FFI Call Dispatcher (Evaluates Args, Delegates Acyclically) ---
+
+ll_emit_builtin_call(name: String, args: List[IrExpr], ret_node: TypeNode, span: Span, st: LlvmFnState) -> LlvmExprRes
+  if name == "@llvm_fn_attr"
+    return LlvmExprRes("0", "i64", st)
+  // 1. C FFI, callback & memory intrinsics
+  if thea_c_ffi_name(name)
+    ev = ll_emit_expr_list(args[2:], st)
+    return ll_emit_c_direct_call_ev(name, args, ev, ret_node)
+  if thea_c_indirect_name(name)
+    fp_res = ll_emit_expr(args[0], st)
+    if fp_res.st.terminated
+      rty = llvm_type_of(ret_node, st.mod.state)
+      return LlvmExprRes(llvm_zero_value(rty), rty, fp_res.st)
+    ev = ll_emit_expr_list(args[2:], fp_res.st)
+    return ll_emit_c_indirect_call_ev(name, args, fp_res, ev, ret_node)
+  if thea_c_memory_name(name)
+    ev = ll_emit_expr_list(args, st)
+    return ll_emit_c_memory_ev(name, ev, ret_node)
+  if name == "c_callback"
+    return ll_emit_c_callback(args, st)
+  if name == "c_thread_entry"
+    return ll_emit_c_thread_entry(args, st)
+
+  // 2. Engine SIMD, Atomics, ThreadPool & Stack Arrays
+  if thea_simd_builtin_name(name)
+    ev = ll_emit_expr_list(args, st)
+    return ll_emit_simd_call_ev(name, args, ev, ret_node)
+  if thea_atomic_builtin_name(name)
+    ev = ll_emit_expr_list(args, st)
+    return ll_emit_atomic_call_ev(name, ev, ret_node)
+  if thea_thread_pool_builtin_name(name)
+    if name == "thread_pool_hardware_threads" or name == "thread_pool_default" or name == "thread_pool_create" or name == "thread_pool_destroy" or name == "thread_pool_size"
+      ev = ll_emit_expr_list(args, st)
+      return ll_emit_thread_pool_simple_ev(name, ev, ret_node)
+    // parallel_for[_ctx] / parallel_reduce_*[_ctx]
+    nlen = len(name)
+    has_ctx = nlen > 4 and name[nlen - 4:] == "_ctx"
+    base_n = if has_ctx then 5 else 4
+    has_pool = len(args) == base_n + 1
+    off = if has_pool then 1 else 0
+    mut s = st
+    mut pool_val = "null"
+    if has_pool
+      pr = ll_emit_expr(args[0], s)
+      if pr.st.terminated
+        rty = ll_ty_of(ret_node, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, pr.st)
+      pool_val = pr.val
+      s = pr.st
+    sr = ll_emit_expr(args[off], s)
+    if sr.st.terminated
+      rty = ll_ty_of(ret_node, st.mod)
+      return LlvmExprRes(llvm_zero_value(rty), rty, sr.st)
+    er = ll_emit_expr(args[off + 1], sr.st)
+    if er.st.terminated
+      rty = ll_ty_of(ret_node, st.mod)
+      return LlvmExprRes(llvm_zero_value(rty), rty, er.st)
+    cr = ll_emit_expr(args[off + 2], er.st)
+    if cr.st.terminated
+      rty = ll_ty_of(ret_node, st.mod)
+      return LlvmExprRes(llvm_zero_value(rty), rty, cr.st)
+    s = cr.st
+    mut ctx_val = "0"
+    mut ctx_ty = "i64"
+    if has_ctx
+      xr = ll_emit_expr(args[off + 3], s)
+      if xr.st.terminated
+        rty = ll_ty_of(ret_node, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, xr.st)
+      ctx_val = xr.val
+      ctx_ty = xr.ll_ty
+      s = xr.st
+    worker_expr = args[off + (if has_ctx then 4 else 3)]
+    direct_wname = match worker_expr
+      IrName(wn, _, _)
+        if len(ll_lookup_local(wn, s.locals)) == 0 and (not llvm_has_global_in(wn, s.mod)) and len(llvm_lookup_func_in(wn, s.mod)) > 0
+          wn
+        else
+          ""
+      _
+        ""
+    mut worker_val = "null"
+    if direct_wname == ""
+      wr = ll_emit_expr(worker_expr, s)
+      if wr.st.terminated
+        rty = ll_ty_of(ret_node, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, wr.st)
+      worker_val = wr.val
+      s = wr.st
+    return ll_emit_thread_pool_dispatch_ev(name, has_ctx, pool_val, sr.val, sr.ll_ty, er.val, er.ll_ty, cr.val, cr.ll_ty, ctx_val, ctx_ty, direct_wname, worker_val, s)
+  if name == "stack_array"
+    ev = ll_emit_expr_list(args, st)
+    return ll_emit_stack_array_ev(args, ev, ret_node)
+
+  // 3. static_bytes literal (no evaluation of literal string)
+  if name == "static_bytes"
+    txt = match args[0]
+      IrString(v, _, _)
+        v
+      _
+        ""
+    sid = llvm_find_string_id_in(txt, st.mod)
+    return LlvmExprRes("@.str." + number_text(sid), "ptr", st)
+
+  // 4. All other builtins (eagerly evaluated arguments)
+  ev = ll_emit_expr_list(args, st)
+  ll_emit_builtin_ev(name, args, ev, ret_node)
+
+// --- Structural Equality Emission ---
+
+// IEEE-754 NaN is never equal to itself, so containers/nominals that may
+// transitively contain Float/F32/float-SIMD values cannot short-circuit a == b
+// by pointer identity.
+ll_type_may_contain_float(vt: TypeNode, mod: LlvmModuleInfo, visited: LlvmIdxTrie) -> Bool
+  resolved = prune_type(vt, mod.state)
+  match resolved
+    FloatType()
+      true
+    F32Type()
+      true
+    SimdType(sk)
+      simd_is_float(sk)
+    ListType(elem)
+      ll_type_may_contain_float(elem, mod, visited)
+    ArrayType(elem)
+      ll_type_may_contain_float(elem, mod, visited)
+    FixedArrayType(elem, _)
+      ll_type_may_contain_float(elem, mod, visited)
+    NominalType(name)
+      if llvm_idx_lookup(name, visited) >= 0
+        false
+      else
+        next_vis = llvm_idx_put(name, 1, visited)
+        td_hit = llvm_lookup_type_def_in(name, mod)
+        if len(td_hit) == 0
+          false
+        else
+          td = head(td_hit)
+          for v in td.variants
+            for fld in v.fields
+              if ll_type_may_contain_float(fld.value_type, mod, next_vis)
+                return true
+          false
+    AppliedNominalType(name, args)
+      for arg in args
+        if ll_type_may_contain_float(arg, mod, visited)
+          return true
+      if llvm_idx_lookup(name, visited) >= 0
+        false
+      else
+        next_vis = llvm_idx_put(name, 1, visited)
+        td_hit = llvm_lookup_type_def_in(name, mod)
+        if len(td_hit) == 0
+          false
+        else
+          td = head(td_hit)
+          for v in td.variants
+            for fld in v.fields
+              if ll_type_may_contain_float(fld.value_type, mod, next_vis)
+                return true
+          false
+    VariableType(_)
+      true
+    _
+      false
+
+ll_emit_eq_values(lval: String, lty: String, rval: String, rty: String, vt: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  state = st.mod.state
+  resolved = prune_type(vt, state)
+  match resolved
+    NominalType(name)
+      if name == "Unit"
+        LlvmExprRes("true", "i1", st)
+      else
+        vs_hit = llvm_lookup_value_struct_in(name, st.mod)
+        if len(vs_hit) > 0
+          vs = head(vs_hit)
+          eq_fn = "@thea_ll_eq_nom_" + llvm_mangle(name)
+          reg = "%eq" + number_text(st.next_id)
+          s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = call fastcc i1 " + eq_fn + "(" + vs.ll_name + " " + lval + ", " + vs.ll_name + " " + rval + ")\n")
+          LlvmExprRes(reg, "i1", s1)
+        else
+          ve_hit = llvm_lookup_value_enum_in(name, st.mod)
+          if len(ve_hit) > 0
+            ve = head(ve_hit)
+            eq_fn = "@thea_ll_eq_nom_" + llvm_mangle(name)
+            reg = "%eq" + number_text(st.next_id)
+            s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = call fastcc i1 " + eq_fn + "(" + ve.ll_name + " " + lval + ", " + ve.ll_name + " " + rval + ")\n")
+            LlvmExprRes(reg, "i1", s1)
+          else
+            found_td = llvm_lookup_type_def_in(name, st.mod)
+            if len(found_td) > 0
+              eq_fn = "@thea_ll_eq_nom_" + llvm_mangle(name)
+              reg = "%eq" + number_text(st.next_id)
+              s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = call fastcc i1 " + eq_fn + "(ptr " + lval + ", ptr " + rval + ")\n")
+              LlvmExprRes(reg, "i1", s1)
+            else
+              reg = "%eq" + number_text(st.next_id)
+              s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = icmp eq ptr " + lval + ", " + rval + "\n")
+              LlvmExprRes(reg, "i1", s1)
+    AppliedNominalType(name, _)
+      found_td = llvm_lookup_type_def_in(name, st.mod)
+      if len(found_td) > 0
+        eq_fn = "@thea_ll_eq_nom_" + llvm_mangle(name)
+        reg = "%eq" + number_text(st.next_id)
+        s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = call fastcc i1 " + eq_fn + "(ptr " + lval + ", ptr " + rval + ")\n")
+        LlvmExprRes(reg, "i1", s1)
+      else
+        reg = "%eq" + number_text(st.next_id)
+        s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = icmp eq ptr " + lval + ", " + rval + "\n")
+        LlvmExprRes(reg, "i1", s1)
+    SimdType(sk)
+      lanes = simd_lanes(sk)
+      vty = llvm_simd_type_str(sk)
+      ity = "i" + number_text(lanes)
+      id_s = number_text(st.next_id)
+      s1 = st.with(next_id = st.next_id + 1)
+      cmp_op = if simd_is_float(sk) then "fcmp oeq" else "icmp eq"
+      s2 = ll_emit(s1, "  %veq_v_" + id_s + " = " + cmp_op + " " + vty + " " + lval + ", " + rval + "\n")
+      s3 = ll_emit(s2, "  %veq_m_" + id_s + " = bitcast <" + number_text(lanes) + " x i1> %veq_v_" + id_s + " to " + ity + "\n")
+      s4 = ll_emit(s3, "  %veq_r_" + id_s + " = icmp eq " + ity + " %veq_m_" + id_s + ", -1\n")
+      LlvmExprRes("%veq_r_" + id_s, "i1", s4)
+    StringType()
+      ll_emit_str_eq_fast(lval, rval, st)
+    ArrayType(_)
+      r1 = "%eq" + number_text(st.next_id)
+      r2 = "%eq" + number_text(st.next_id + 1)
+      s1 = st.with(next_id = st.next_id + 2)
+      s2 = ll_emit(s1, "  " + r1 + " = call i32 @thea_ll_array_eq(ptr " + lval + ", ptr " + rval + ")\n")
+      s3 = ll_emit(s2, "  " + r2 + " = icmp ne i32 " + r1 + ", 0\n")
+      LlvmExprRes(r2, "i1", s3)
+    FixedArrayType(elem, _)
+      ll_emit_eq_values(lval, lty, rval, rty, ListType(elem), st)
+    ListType(elem)
+      // Zero-alloca SSA phi loop for pointer/length/element-by-element list equality
+      id_s = number_text(st.next_id)
+      mut s = st.with(next_id = st.next_id + 1)
+      entry_bb = s.cur_label
+      lbl_lchk = "leq_lchk_" + id_s
+      lbl_init = "leq_init_" + id_s
+      lbl_loop = "leq_loop_" + id_s
+      lbl_body = "leq_body_" + id_s
+      lbl_fail = "leq_fail_" + id_s
+      lbl_next = "leq_next_" + id_s
+      lbl_done = "leq_done_" + id_s
+      can_short = not ll_type_may_contain_float(elem, s.mod, LlvmIdxEmpty())
+      if can_short
+        s = ll_emit(s, "  %leq_same_" + id_s + " = icmp eq ptr " + lval + ", " + rval + "\n")
+        s = ll_emit(s, "  br i1 %leq_same_" + id_s + ", label %" + lbl_done + ", label %" + lbl_lchk + "\n")
+      else
+        s = ll_emit(s, "  br label %" + lbl_lchk + "\n")
+      s = ll_emit_label(s, lbl_lchk)
+      l_len = "%leq_la_" + id_s
+      r_len = "%leq_lb_" + id_s
+      s = ll_emit(s, "  " + l_len + " = load i64, ptr " + lval + ", align 8" + LL_MD_INVARIANT_LEN + "\n")
+      s = ll_emit(s, "  " + r_len + " = load i64, ptr " + rval + ", align 8" + LL_MD_INVARIANT_LEN + "\n")
+      s = ll_emit(s, "  %leq_le_" + id_s + " = icmp eq i64 " + l_len + ", " + r_len + "\n")
+      s = ll_emit(s, "  br i1 %leq_le_" + id_s + ", label %" + lbl_init + ", label %" + lbl_done + "\n")
+      s = ll_emit_label(s, lbl_init)
+      s = ll_emit(s, "  %leq_pa_" + id_s + " = call fastcc ptr @thea_ll_list_data_fast(ptr " + lval + ")\n")
+      s = ll_emit(s, "  %leq_pb_" + id_s + " = call fastcc ptr @thea_ll_list_data_fast(ptr " + rval + ")\n")
+      s = ll_emit(s, "  br label %" + lbl_loop + "\n")
+      s = ll_emit_label(s, lbl_loop)
+      s = ll_emit_raw(s, "  %leq_iv_" + id_s + " = phi i64 [ 0, %" + lbl_init + " ], [ %leq_inext_" + id_s + ", %" + lbl_next + " ]\n")
+      s = ll_emit(s, "  %leq_more_" + id_s + " = icmp slt i64 %leq_iv_" + id_s + ", " + l_len + "\n")
+      s = ll_emit(s, "  br i1 %leq_more_" + id_s + ", label %" + lbl_body + ", label %" + lbl_done + "\n")
+      s = ll_emit_label(s, lbl_body)
+      ety = ll_ty_of(elem, s.mod)
+      s = ll_emit(s, "  %leq_ea_p_" + id_s + " = getelementptr inbounds i64, ptr %leq_pa_" + id_s + ", i64 %leq_iv_" + id_s + "\n")
+      s = ll_emit(s, "  %leq_eb_p_" + id_s + " = getelementptr inbounds i64, ptr %leq_pb_" + id_s + ", i64 %leq_iv_" + id_s + "\n")
+      if ll_is_direct_slot_ty(ety)
+        s = ll_emit(s, "  %leq_ea_" + id_s + " = load " + ety + ", ptr %leq_ea_p_" + id_s + ", align 8" + LL_MD_LIST_DATA + "\n")
+        s = ll_emit(s, "  %leq_eb_" + id_s + " = load " + ety + ", ptr %leq_eb_p_" + id_s + ", align 8" + LL_MD_LIST_DATA + "\n")
+        eeq = ll_emit_eq_values("%leq_ea_" + id_s, ety, "%leq_eb_" + id_s, ety, elem, s)
+        s = eeq.st
+        s = ll_emit(s, "  br i1 " + eeq.val + ", label %" + lbl_next + ", label %" + lbl_fail + "\n")
+      else
+        s = ll_emit(s, "  %leq_ea_raw_" + id_s + " = load i64, ptr %leq_ea_p_" + id_s + ", align 8" + LL_MD_LIST_DATA + "\n")
+        s = ll_emit(s, "  %leq_eb_raw_" + id_s + " = load i64, ptr %leq_eb_p_" + id_s + ", align 8" + LL_MD_LIST_DATA + "\n")
+        ua = ll_unpack_slot("%leq_ea_raw_" + id_s, ety, s)
+        ub = ll_unpack_slot("%leq_eb_raw_" + id_s, ety, ua.st)
+        eeq = ll_emit_eq_values(ua.val, ety, ub.val, ety, elem, ub.st)
+        s = eeq.st
+        s = ll_emit(s, "  br i1 " + eeq.val + ", label %" + lbl_next + ", label %" + lbl_fail + "\n")
+      s = ll_emit_label(s, lbl_fail)
+      s = ll_emit(s, "  br label %" + lbl_done + "\n")
+      s = ll_emit_label(s, lbl_next)
+      s = ll_emit(s, "  %leq_inext_" + id_s + " = add nuw nsw i64 %leq_iv_" + id_s + ", 1\n")
+      s = ll_emit(s, "  br label %" + lbl_loop + "\n")
+      s = ll_emit_label(s, lbl_done)
+      out = "%leq_out_" + id_s
+      same_phi = if can_short then "[ true, %" + entry_bb + " ], " else ""
+      s = ll_emit_raw(s, "  " + out + " = phi i1 " + same_phi + "[ false, %" + lbl_lchk + " ], [ true, %" + lbl_loop + " ], [ false, %" + lbl_fail + " ]\n")
+      LlvmExprRes(out, "i1", s)
+    FloatType()
+      reg = "%eq" + number_text(st.next_id)
+      s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = fcmp oeq double " + lval + ", " + rval + "\n")
+      LlvmExprRes(reg, "i1", s1)
+    F32Type()
+      reg = "%eq" + number_text(st.next_id)
+      s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = fcmp oeq float " + lval + ", " + rval + "\n")
+      LlvmExprRes(reg, "i1", s1)
+    _
+      r_adj = ll_coerce(rval, rty, lty, llvm_is_unsigned_type(resolved, state), st)
+      reg = "%eq" + number_text(r_adj.st.next_id)
+      s1 = ll_emit(r_adj.st.with(next_id = r_adj.st.next_id + 1), "  " + reg + " = icmp eq " + lty + " " + lval + ", " + r_adj.val + "\n")
+      LlvmExprRes(reg, "i1", s1)
+
+// --- Expression Emitter ---
+
+// Flatten chained IR_CONCAT_STRING trees into a single-allocation multi-way concat!
+ll_collect_str_concat_rev(expr: IrExpr, acc_rev: List[IrExpr]) -> List[IrExpr]
+  match expr
+    IrBinary(op, l, r, _, _)
+      if op == IR_CONCAT_STRING
+        ll_collect_str_concat_rev(r, ll_collect_str_concat_rev(l, acc_rev))
+      else
+        [expr] + acc_rev
+    _
+      [expr] + acc_rev
+
+ll_emit_str_concat_chain(left: IrExpr, right: IrExpr, st: LlvmFnState) -> LlvmExprRes
+  parts = list_reverse(ll_collect_str_concat_rev(right, ll_collect_str_concat_rev(left, [])))
+  ev = ll_emit_expr_list(parts, st)
+  if ev.st.terminated
+    return LlvmExprRes("null", "ptr", ev.st)
+  mut s = ev.st
+  k = len(ev.vals)
+  id_s = number_text(s.next_id)
+  s = s.with(next_id = s.next_id + 1)
+  reg = "%cat" + id_s
+  if k == 2
+    s = ll_emit(s, "  " + reg + " = call ptr @thea_ll_str_concat(ptr " + ev.vals[0] + ", ptr " + ev.vals[1] + ")\n")
+    return LlvmExprRes(reg, "ptr", s)
+  if k == 3
+    s = ll_emit(s, "  " + reg + " = call ptr @thea_ll_str_concat3(ptr " + ev.vals[0] + ", ptr " + ev.vals[1] + ", ptr " + ev.vals[2] + ")\n")
+    return LlvmExprRes(reg, "ptr", s)
+  if k == 4
+    s = ll_emit(s, "  " + reg + " = call ptr @thea_ll_str_concat4(ptr " + ev.vals[0] + ", ptr " + ev.vals[1] + ", ptr " + ev.vals[2] + ", ptr " + ev.vals[3] + ")\n")
+    return LlvmExprRes(reg, "ptr", s)
+  arr_slot = "%scat_" + id_s
+  s = ll_emit_alloca(s, "  " + arr_slot + " = alloca [" + number_text(k) + " x ptr], align 8\n")
+  mut i = 0
+  while i < k
+    ep = "%scate_" + id_s + "_" + number_text(i)
+    s = ll_emit(s, "  " + ep + " = getelementptr inbounds ptr, ptr " + arr_slot + ", i64 " + number_text(i) + "\n")
+    s = ll_emit(s, "  store ptr " + ev.vals[i] + ", ptr " + ep + ", align 8\n")
+    i = i + 1
+  s = ll_emit(s, "  " + reg + " = call ptr @thea_ll_str_concat_n(ptr " + arr_slot + ", i64 " + number_text(k) + ")\n")
+  LlvmExprRes(reg, "ptr", s)
+
+ll_emit_expr(expr: IrExpr, st: LlvmFnState) -> LlvmExprRes
+  state = st.mod.state
+  match expr
+    IrNumber(value, vt, _)
+      resolved = prune_type(vt, state)
+      match resolved
+        FixedIntType(kind)
+          LlvmExprRes(llvm_fixed_literal(kind, value), llvm_fixed_type_str(kind), st)
+        _
+          LlvmExprRes(llvm_int_literal(value), "i64", st)
+
+    IrFloat(text, vt, _)
+      dhex = llvm_double_const(text)
+      if llvm_is_f32_type(vt, state)
+        reg = "%fl" + number_text(st.next_id)
+        s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = fptrunc double " + dhex + " to float\n")
+        LlvmExprRes(reg, "float", s1)
+      else
+        LlvmExprRes(dhex, "double", st)
+
+    IrBool(flag, _, _)
+      LlvmExprRes(if flag != 0 then "true" else "false", "i1", st)
+
+    IrString(text, _, _)
+      sid = llvm_find_string_id_in(text, st.mod)
+      LlvmExprRes("@.str." + number_text(sid), "ptr", st)
+
+    IrList(elements, _, sp)
+      n = len(elements)
+      ev = ll_emit_expr_list(elements, ll_set_span(st, sp))
+      if ev.st.terminated
+        return LlvmExprRes("null", "ptr", ev.st)
+      mut s = ev.st
+      id_s = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      lreg = "%lst_" + id_s
+      s = ll_emit(s, "  " + lreg + " = call ptr @thea_ll_list_new(i64 " + number_text(n) + ")\n")
+      if n > 0
+        s = ll_emit(s, "  %lst_pp_" + id_s + " = getelementptr inbounds i8, ptr " + lreg + ", i64 8\n")
+        s = ll_emit(s, "  %lst_items_" + id_s + " = load ptr, ptr %lst_pp_" + id_s + ", align 8" + LL_MD_LIST_PTR + "\n")
+        mut i = 0
+        while i < n
+          ep = "%lst_e_" + id_s + "_" + number_text(i)
+          s = ll_emit(s, "  " + ep + " = getelementptr inbounds i64, ptr %lst_items_" + id_s + ", i64 " + number_text(i) + "\n")
+          ety = ev.tys[i]
+          if ll_is_direct_slot_ty(ety)
+            s = ll_emit(s, "  store " + ety + " " + ev.vals[i] + ", ptr " + ep + ", align 8" + LL_MD_LIST_DATA + "\n")
+          else
+            pk = ll_pack_slot(ev.vals[i], ety, s)
+            s = ll_emit(pk.st, "  store i64 " + pk.val + ", ptr " + ep + ", align 8" + LL_MD_LIST_DATA + "\n")
+          i = i + 1
+      LlvmExprRes(lreg, "ptr", s)
+
+    IrName(name, vt, sp)
+      // 1. Local variable (shadows globals/functions): direct SSA when immutable!
+      loc = ll_lookup_local(name, st.locals)
+      if len(loc) > 0
+        l = head(loc)
+        if l.is_ssa
+          return LlvmExprRes(l.slot, l.ll_ty, st)
+        return ll_load_slot_val(l.slot, l.ll_ty, l.value_type, st)
+      // 2. Module global variable
+      glob = llvm_lookup_global_in(name, st.mod)
+      if len(glob) > 0
+        g = head(glob)
+        addr = ll_global_address(g, st)
+        reg = "%gv" + number_text(addr.st.next_id)
+        s1 = ll_emit(addr.st.with(next_id = addr.st.next_id + 1), "  " + reg + " = load " + g.ll_ty + ", ptr " + addr.val + "\n")
+        return LlvmExprRes(reg, g.ll_ty, s1)
+      // 3. First-class module function value
+      fn_hit = llvm_lookup_func_in(name, st.mod)
+      if len(fn_hit) > 0
+        return ll_make_func_closure(name, head(fn_hit), st)
+      // 4. First-class builtin value (e.g. f_bits = f32_bits)
+      if ll_is_known_builtin(name)
+        return ll_make_builtin_closure(name, vt, sp, st)
+      abort("unbound identifier in LLVM backend: " + name)
+      LlvmExprRes("0", "i64", st)
+
+    IrConstructor(type_name, name, field_names, _, vt, _)
+      ll_make_ctor_closure(type_name, name, field_names, vt, st)
+
+    IrUnary(op, right, _, sp)
+      r = ll_emit_expr(right, ll_set_span(st, sp))
+      if r.st.terminated
+        return r
+      mut s = r.st
+      reg = "%un" + number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      if op == TOKEN_NOT
+        s = ll_emit(s, "  " + reg + " = xor i1 " + r.val + ", true\n")
+        LlvmExprRes(reg, "i1", s)
+      elif op == TOKEN_TILDE
+        s = ll_emit(s, "  " + reg + " = xor " + r.ll_ty + " " + r.val + ", -1\n")
+        LlvmExprRes(reg, r.ll_ty, s)
+      else
+        if r.ll_ty == "double" or r.ll_ty == "float" or r.ll_ty == "<4 x float>" or r.ll_ty == "<8 x float>" or r.ll_ty == "<4 x double>"
+          s = ll_emit(s, "  " + reg + " = fneg " + r.ll_ty + " " + r.val + "\n")
+          LlvmExprRes(reg, r.ll_ty, s)
+        elif r.ll_ty == "<4 x i32>"
+          s = ll_emit(s, "  " + reg + " = sub <4 x i32> zeroinitializer, " + r.val + "\n")
+          LlvmExprRes(reg, "<4 x i32>", s)
+        elif r.ll_ty == "i64"
+          s = ll_emit(s, "  " + reg + " = call fastcc i64 @thea_ll_checked_sub(i64 0, i64 " + r.val + ")\n")
+          LlvmExprRes(reg, "i64", s)
+        else
+          s = ll_emit(s, "  " + reg + " = sub " + r.ll_ty + " 0, " + r.val + "\n")
+          LlvmExprRes(reg, r.ll_ty, s)
+
+    IrBinary(op, left, right, vt, sp)
+      // Fused multi-way string concatenation (1 allocation + 1 memcpy pass for chains!)
+      if op == IR_CONCAT_STRING
+        return ll_emit_str_concat_chain(left, right, ll_set_span(st, sp))
+      // Short-circuit logical AND / OR using direct SSA phi (ZERO alloca!)
+      if op == IR_AND or op == IR_OR
+        lv = ll_emit_expr(left, ll_set_span(st, sp))
+        if lv.st.terminated
+          return LlvmExprRes("false", "i1", lv.st)
+        mut s = lv.st
+        id_s = number_text(s.next_id)
+        s = s.with(next_id = s.next_id + 1)
+        lhs_bb = s.cur_label
+        outer_facts = s.fast_facts
+        lbl_rhs = "sc_rhs_" + id_s
+        lbl_end = "sc_end_" + id_s
+        if op == IR_AND
+          s = ll_emit(s, "  br i1 " + lv.val + ", label %" + lbl_rhs + ", label %" + lbl_end + "\n")
+        else
+          s = ll_emit(s, "  br i1 " + lv.val + ", label %" + lbl_end + ", label %" + lbl_rhs + "\n")
+        s = ll_emit_label(s, lbl_rhs).with(terminated = false)
+        rv = ll_emit_expr(right, s)
+        s = rv.st
+        rhs_fell = not s.terminated
+        rhs_bb = s.cur_label
+        if rhs_fell
+          s = ll_emit(s, "  br label %" + lbl_end + "\n")
+        s = ll_emit_label(s, lbl_end).with(terminated = false, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty())
+        sc_const = if op == IR_AND then "false" else "true"
+        if rhs_fell
+          res_reg = "%sc_" + id_s
+          s = ll_emit_raw(s, "  " + res_reg + " = phi i1 [ " + sc_const + ", %" + lhs_bb + " ], [ " + rv.val + ", %" + rhs_bb + " ]\n")
+          return LlvmExprRes(res_reg, "i1", s)
+        return LlvmExprRes(sc_const, "i1", s)
+
+      lv = ll_emit_expr(left, ll_set_span(st, sp))
+      if lv.st.terminated
+        rty = ll_ty_of(vt, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, lv.st)
+      rv = ll_emit_expr(right, lv.st)
+      if rv.st.terminated
+        rty = ll_ty_of(vt, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, rv.st)
+      mut s = ll_set_span(rv.st, sp)
+      l_node = prune_type(ir_expr_type(left), state)
+      is_u = llvm_is_unsigned_type(l_node, state)
+
+      // Equality & Inequality
+      if op == IR_EQUAL
+        return ll_emit_eq_values(lv.val, lv.ll_ty, rv.val, rv.ll_ty, l_node, s)
+      if op == IR_NOT_EQUAL
+        if lv.ll_ty == "double" or lv.ll_ty == "float"
+          reg = "%ne" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = fcmp une " + lv.ll_ty + " " + lv.val + ", " + rv.val + "\n")
+          return LlvmExprRes(reg, "i1", s)
+        eq = ll_emit_eq_values(lv.val, lv.ll_ty, rv.val, rv.ll_ty, l_node, s)
+        reg = "%ne" + number_text(eq.st.next_id)
+        s1 = ll_emit(eq.st.with(next_id = eq.st.next_id + 1), "  " + reg + " = xor i1 " + eq.val + ", true\n")
+        return LlvmExprRes(reg, "i1", s1)
+
+      // String & List concat
+      if op == IR_CONCAT_STRING
+        reg = "%cat" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call ptr @thea_ll_str_concat(ptr " + lv.val + ", ptr " + rv.val + ")\n")
+        return LlvmExprRes(reg, "ptr", s)
+      if op == IR_CONCAT_LIST
+        reg = "%cat" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call ptr @thea_ll_list_concat(ptr " + lv.val + ", ptr " + rv.val + ")\n")
+        return LlvmExprRes(reg, "ptr", s)
+
+      // String comparisons
+      if op == IR_LESS_STRING or op == IR_GREATER_STRING or op == IR_LESS_EQUAL_STRING or op == IR_GREATER_EQUAL_STRING
+        pred = if op == IR_LESS_STRING then "slt" elif op == IR_GREATER_STRING then "sgt" elif op == IR_LESS_EQUAL_STRING then "sle" else "sge"
+        r1 = "%scmp" + number_text(s.next_id)
+        r2 = "%scmp" + number_text(s.next_id + 1)
+        s = s.with(next_id = s.next_id + 2)
+        s = ll_emit(s, "  " + r1 + " = call i32 @thea_ll_str_cmp(ptr " + lv.val + ", ptr " + rv.val + ")\n")
+        s = ll_emit(s, "  " + r2 + " = icmp " + pred + " i32 " + r1 + ", 0\n")
+        return LlvmExprRes(r2, "i1", s)
+
+      // Integer & Fixed-width arithmetic (native i8/i16/i32/i64!)
+      if op == IR_ADD_NUMBER or op == IR_SUB_NUMBER or op == IR_MUL_NUMBER
+        kind = if op == IR_ADD_NUMBER then "add" elif op == IR_SUB_NUMBER then "sub" else "mul"
+        proven_mode = ll_binary_proven_arith_mode(op, left, right, s.fast_facts)
+        reg = "%b" + number_text(s.next_id)
+        if proven_mode == 1
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = " + kind + " nsw nuw i64 " + lv.val + ", " + rv.val + "\n")
+          return LlvmExprRes(reg, "i64", s)
+        elif proven_mode == 2
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = " + kind + " nsw i64 " + lv.val + ", " + rv.val + "\n")
+          return LlvmExprRes(reg, "i64", s)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call fastcc i64 @thea_ll_checked_" + kind + "(i64 " + lv.val + ", i64 " + rv.val + ")\n")
+        return LlvmExprRes(reg, "i64", s)
+      if op == IR_ADD_FIXED or op == IR_SUB_FIXED or op == IR_MUL_FIXED
+        kind = if op == IR_ADD_FIXED then "add" elif op == IR_SUB_FIXED then "sub" else "mul"
+        reg = "%b" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = " + kind + " " + lv.ll_ty + " " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, lv.ll_ty, s)
+      if op == IR_DIV_NUMBER or op == IR_DIV_FIXED
+        helper = if op == IR_DIV_NUMBER then "@thea_ll_sdiv_int" else "@thea_ll_" + (if is_u then "udiv_" else "sdiv_") + lv.ll_ty
+        reg = "%b" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call fastcc " + lv.ll_ty + " " + helper + "(" + lv.ll_ty + " " + lv.val + ", " + lv.ll_ty + " " + rv.val + ")\n")
+        return LlvmExprRes(reg, lv.ll_ty, s)
+      if op == IR_REMAINDER_NUMBER or op == IR_REMAINDER_FIXED
+        helper = if op == IR_REMAINDER_NUMBER then "@thea_ll_srem_int" else "@thea_ll_" + (if is_u then "urem_" else "srem_") + lv.ll_ty
+        reg = "%b" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call fastcc " + lv.ll_ty + " " + helper + "(" + lv.ll_ty + " " + lv.val + ", " + lv.ll_ty + " " + rv.val + ")\n")
+        return LlvmExprRes(reg, lv.ll_ty, s)
+      if op == IR_POWER_NUMBER
+        reg = "%b" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call i64 @thea_ll_pow_i64(i64 " + lv.val + ", i64 " + rv.val + ")\n")
+        return LlvmExprRes(reg, "i64", s)
+      if op == IR_BIT_AND or op == IR_BIT_OR or op == IR_BIT_XOR
+        bop = if op == IR_BIT_AND then "and" elif op == IR_BIT_OR then "or" else "xor"
+        reg = "%b" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = " + bop + " " + lv.ll_ty + " " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, lv.ll_ty, s)
+      if op == IR_SHIFT_LEFT or op == IR_SHIFT_RIGHT
+        sh_m = "%shm" + number_text(s.next_id)
+        reg = "%sh" + number_text(s.next_id + 1)
+        s = s.with(next_id = s.next_id + 2)
+        s = ll_emit(s, "  " + sh_m + " = and i64 " + rv.val + ", 63\n")
+        sop = if op == IR_SHIFT_LEFT then "shl" else "ashr"
+        s = ll_emit(s, "  " + reg + " = " + sop + " i64 " + lv.val + ", " + sh_m + "\n")
+        return LlvmExprRes(reg, "i64", s)
+      if op == IR_SHIFT_LEFT_FIXED or op == IR_SHIFT_RIGHT_FIXED
+        bits = llvm_int_bits(lv.ll_ty)
+        id_s = number_text(s.next_id)
+        s = s.with(next_id = s.next_id + 1)
+        s = ll_emit(s, "  %fsh_bad_" + id_s + " = icmp uge i64 " + rv.val + ", " + number_text(bits) + "\n")
+        s = ll_emit(s, "  br i1 %fsh_bad_" + id_s + ", label %fsh_trap_" + id_s + ", label %fsh_ok_" + id_s + LL_PROF_TRAP_TRUE + "\n")
+        s = ll_emit_label(s, "fsh_trap_" + id_s)
+        name = (if is_u then "U" else "I") + number_text(bits)
+        s = ll_emit(s, ll_trap_inst("@.ll.err.shift." + name, s.mod.include_main))
+        s = ll_emit(s, "  unreachable\n")
+        s = ll_emit_label(s, "fsh_ok_" + id_s)
+        amt = ll_coerce(rv.val, rv.ll_ty, lv.ll_ty, true, s)
+        s = amt.st
+        sop = if op == IR_SHIFT_LEFT_FIXED then "shl" elif is_u then "lshr" else "ashr"
+        reg = "%fsh_" + id_s
+        s = ll_emit(s, "  " + reg + " = " + sop + " " + lv.ll_ty + " " + lv.val + ", " + amt.val + "\n")
+        return LlvmExprRes(reg, lv.ll_ty, s)
+
+      // Integer & Fixed-width ordering
+      if op == IR_LESS_NUMBER or op == IR_GREATER_NUMBER or op == IR_LESS_EQUAL_NUMBER or op == IR_GREATER_EQUAL_NUMBER
+        pred = if op == IR_LESS_NUMBER
+          if is_u then "ult" else "slt"
+        elif op == IR_GREATER_NUMBER
+          if is_u then "ugt" else "sgt"
+        elif op == IR_LESS_EQUAL_NUMBER
+          if is_u then "ule" else "sle"
+        else
+          if is_u then "uge" else "sge"
+        reg = "%c" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = icmp " + pred + " " + lv.ll_ty + " " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, "i1", s)
+
+      // Strict IEEE-754 Float (double) and F32 (float) ops (ZERO fast-math flags!)
+      if op == IR_ADD_FLOAT or op == IR_SUB_FLOAT or op == IR_MUL_FLOAT or op == IR_DIV_FLOAT or op == IR_REMAINDER_FLOAT
+        fop = if op == IR_ADD_FLOAT then "fadd" elif op == IR_SUB_FLOAT then "fsub" elif op == IR_MUL_FLOAT then "fmul" elif op == IR_DIV_FLOAT then "fdiv" else "frem"
+        reg = "%f" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = " + fop + " double " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, "double", s)
+      if op == IR_POWER_FLOAT
+        reg = "%f" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call double @thea_ll_math_pow_f64(double " + lv.val + ", double " + rv.val + ")\n")
+        return LlvmExprRes(reg, "double", s)
+      if op == IR_LESS_FLOAT or op == IR_GREATER_FLOAT or op == IR_LESS_EQUAL_FLOAT or op == IR_GREATER_EQUAL_FLOAT
+        pred = if op == IR_LESS_FLOAT then "olt" elif op == IR_GREATER_FLOAT then "ogt" elif op == IR_LESS_EQUAL_FLOAT then "ole" else "oge"
+        reg = "%fc" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = fcmp " + pred + " double " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, "i1", s)
+
+      if op == IR_ADD_F32 or op == IR_SUB_F32 or op == IR_MUL_F32 or op == IR_DIV_F32 or op == IR_REMAINDER_F32
+        fop = if op == IR_ADD_F32 then "fadd" elif op == IR_SUB_F32 then "fsub" elif op == IR_MUL_F32 then "fmul" elif op == IR_DIV_F32 then "fdiv" else "frem"
+        reg = "%f" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = " + fop + " float " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, "float", s)
+      if op == IR_POWER_F32
+        reg = "%f" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call float @thea_ll_math_pow_f32(float " + lv.val + ", float " + rv.val + ")\n")
+        return LlvmExprRes(reg, "float", s)
+      if op == IR_LESS_F32 or op == IR_GREATER_F32 or op == IR_LESS_EQUAL_F32 or op == IR_GREATER_EQUAL_F32
+        pred = if op == IR_LESS_F32 then "olt" elif op == IR_GREATER_F32 then "ogt" elif op == IR_LESS_EQUAL_F32 then "ole" else "oge"
+        reg = "%fc" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = fcmp " + pred + " float " + lv.val + ", " + rv.val + "\n")
+        return LlvmExprRes(reg, "i1", s)
+
+      if op == IR_ADD_SIMD or op == IR_SUB_SIMD or op == IR_MUL_SIMD or op == IR_DIV_SIMD
+        sk = llvm_simd_kind_from_ll_ty(lv.ll_ty)
+        okind = if op == IR_ADD_SIMD then 0 elif op == IR_SUB_SIMD then 1 elif op == IR_MUL_SIMD then 2 else 3
+        return ll_emit_simd_arith(sk, okind, lv.val, rv.val, s)
+
+      abort("unsupported binary op in LLVM backend: " + number_text(op))
+      LlvmExprRes("0", "i64", s)
+
+    IrCall(callee, args, vt, sp)
+      st_sp = ll_set_span(st, sp)
+      // 1. Direct Constructor call: IrCall(IrConstructor(...), args)
+      match callee
+        IrConstructor(type_name, ctor_name, field_names, _, _, _)
+          vs_hit = llvm_lookup_value_struct_in(type_name, st_sp.mod)
+          ve_hit = llvm_lookup_value_enum_in(type_name, st_sp.mod)
+          ev = ll_emit_expr_list(args, st_sp)
+          if ev.st.terminated
+            if len(vs_hit) > 0
+              return LlvmExprRes("zeroinitializer", head(vs_hit).ll_name, ev.st)
+            if len(ve_hit) > 0
+              return LlvmExprRes("zeroinitializer", head(ve_hit).ll_name, ev.st)
+            return LlvmExprRes("null", "ptr", ev.st)
+          mut s = ll_set_span(ev.st, sp)
+          if len(vs_hit) > 0
+            vs = head(vs_hit)
+            id_s = number_text(s.next_id)
+            s = s.with(next_id = s.next_id + 1)
+            mut cur = "zeroinitializer"
+            mut i = 0
+            while i < len(ev.vals)
+              fty = vs.field_ll_tys[i]
+              is_u = llvm_is_unsigned_type(vs.field_types[i], state)
+              ca = ll_coerce(ev.vals[i], ev.tys[i], fty, is_u, s)
+              s = ca.st
+              nxt = "%vs_" + id_s + "_" + number_text(i)
+              s = ll_emit(s, "  " + nxt + " = insertvalue " + vs.ll_name + " " + cur + ", " + fty + " " + ca.val + ", " + number_text(i) + "\n")
+              cur = nxt
+              i = i + 1
+            return LlvmExprRes(cur, vs.ll_name, s)
+          if len(ve_hit) > 0
+            ve = head(ve_hit)
+            vev = head(llvm_lookup_value_enum_variant(ve, ctor_name))
+            mut cur = "%ve_t_" + number_text(s.next_id)
+            s = ll_emit(s.with(next_id = s.next_id + 1), "  " + cur + " = insertvalue " + ve.ll_name + " zeroinitializer, i64 " + number_text(vev.tag_idx) + ", 0\n")
+            mut i = 0
+            while i < len(ev.vals)
+              ins = ll_ve_insert_field(ve, cur, ev.vals[i], ev.tys[i], vev.field_types[i], vev.field_slots, vev.field_slot_starts[i], s)
+              cur = ins.0
+              s = ins.2
+              i = i + 1
+            return LlvmExprRes(cur, ve.ll_name, s)
+          tag = llvm_find_variant_tag_in(llvm_variant_key(type_name, ctor_name), s.mod)
+          nfields = len(field_names)
+          id_s = number_text(s.next_id)
+          s = s.with(next_id = s.next_id + 1)
+          obj = "%obj_" + id_s
+          s = ll_emit(s, "  " + obj + " = call ptr @thea_ll_alloc_obj(i64 " + number_text(tag) + ", i64 " + number_text(nfields) + ")\n")
+          mut i = 0
+          while i < len(ev.vals)
+            fp = "%of_" + id_s + "_" + number_text(i)
+            s = ll_emit(s, "  " + fp + " = getelementptr inbounds i64, ptr " + obj + ", i64 " + number_text(2 + i) + "\n")
+            ety = ev.tys[i]
+            if ll_is_direct_slot_ty(ety)
+              s = ll_emit(s, "  store " + ety + " " + ev.vals[i] + ", ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+            else
+              pk = ll_pack_slot(ev.vals[i], ety, s)
+              s = ll_emit(pk.st, "  store i64 " + pk.val + ", ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+            i = i + 1
+          return LlvmExprRes(obj, "ptr", s)
+
+        IrName(cname, _, _)
+          is_local_var = len(ll_lookup_local(cname, st_sp.locals)) > 0
+          is_global_var = (not is_local_var) and llvm_has_global_in(cname, st_sp.mod)
+          if not is_local_var and not is_global_var
+            // 2. Direct internal module function call (fastcc, 100% unboxed & inlineable!)
+            fn_hit = llvm_lookup_func_in(cname, st_sp.mod)
+            if len(fn_hit) > 0
+              sig = head(fn_hit)
+              ev = ll_emit_expr_list(args, st_sp)
+              if ev.st.terminated
+                rty = ll_ty_of(vt, st_sp.mod)
+                return LlvmExprRes(llvm_zero_value(rty), rty, ev.st)
+              mut s = ll_set_span(ev.st, sp)
+              mut arg_buf = byte_buffer()
+              mut i = 0
+              while i < len(ev.vals)
+                pty = if i < len(sig.param_types) then ll_ty_of(sig.param_types[i], s.mod) else ev.tys[i]
+                is_u = if i < len(sig.param_types) then llvm_is_unsigned_type(sig.param_types[i], state) else false
+                ca = ll_coerce(ev.vals[i], ev.tys[i], pty, is_u, s)
+                s = ca.st
+                if i > 0
+                  arg_buf = arg_buf.append(", ")
+                arg_buf = arg_buf.append(pty).append(" ").append(ca.val)
+                i = i + 1
+              ret_ty = ll_ty_of(sig.ret_type, s.mod)
+              reg = "%call" + number_text(s.next_id)
+              s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call fastcc " + ret_ty + " " + llvm_fn_sym(cname) + "(" + arg_buf.finish() + ")\n")
+              exp_ty = ll_ty_of(vt, s.mod)
+              return ll_coerce(reg, ret_ty, exp_ty, llvm_is_unsigned_type(vt, state), s)
+            // 3. Direct Builtin / FFI intrinsic call
+            if thea_c_foreign_name(cname) or ll_is_known_builtin(cname)
+              return ll_emit_builtin_call(cname, args, vt, sp, st_sp)
+          unit
+        _
+          unit
+
+      // 4. Indirect Closure / First-Class Function call (fastcc!)
+      cal = ll_emit_expr(callee, st_sp)
+      if cal.st.terminated
+        rty = ll_ty_of(vt, st_sp.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, cal.st)
+      ev = ll_emit_expr_list(args, cal.st)
+      if ev.st.terminated
+        rty = ll_ty_of(vt, st_sp.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, ev.st)
+      mut s = ll_set_span(ev.st, sp)
+      id_s = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      s = ll_emit(s, "  %cl_ep_" + id_s + " = getelementptr inbounds i64, ptr " + cal.val + ", i64 2\n")
+      s = ll_emit(s, "  %cl_fp_" + id_s + " = load ptr, ptr %cl_ep_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+      cal_ptypes = match prune_type(ir_expr_type(callee), state)
+        FunctionType(ps, _)
+          ps
+        _
+          []
+      mut arg_buf = byte_buffer()
+      mut i = 0
+      while i < len(ev.vals)
+        pty = if i < len(cal_ptypes) then ll_ty_of(cal_ptypes[i], s.mod) else ev.tys[i]
+        is_u = if i < len(cal_ptypes) then llvm_is_unsigned_type(cal_ptypes[i], state) else false
+        ca = ll_coerce(ev.vals[i], ev.tys[i], pty, is_u, s)
+        s = ca.st
+        if i > 0
+          arg_buf = arg_buf.append(", ")
+        arg_buf = arg_buf.append(pty).append(" ").append(ca.val)
+        i = i + 1
+      if i > 0
+        arg_buf = arg_buf.append(", ")
+      arg_buf = arg_buf.append("ptr ").append(cal.val)
+      ret_ty = ll_ty_of(vt, s.mod)
+      reg = "%cl_r_" + id_s
+      s = ll_emit(s, "  " + reg + " = call fastcc " + ret_ty + " %cl_fp_" + id_s + "(" + arg_buf.finish() + ")\n")
+      LlvmExprRes(reg, ret_ty, s)
+
+    IrRecordBuild(base, type_name, name, field_names, values, _, _, sp)
+      vs_hit = llvm_lookup_value_struct_in(type_name, st.mod)
+      if len(vs_hit) > 0
+        vs = head(vs_hit)
+        mut s = ll_set_span(st, sp)
+        mut cur = "zeroinitializer"
+        match base
+          NoIrExpr()
+            unit
+          SomeIrExpr(base_expr)
+            br = ll_emit_expr(base_expr, s)
+            if br.st.terminated
+              return LlvmExprRes("zeroinitializer", vs.ll_name, br.st)
+            s = br.st
+            cur = br.val
+            unit
+        id_s = number_text(s.next_id)
+        s = s.with(next_id = s.next_id + 1)
+        mut k = 0
+        for nv in values
+          if not s.terminated
+            vr = ll_emit_expr(nv.value, s)
+            s = vr.st
+            if not s.terminated
+              fty = vs.field_ll_tys[nv.index]
+              is_u = llvm_is_unsigned_type(vs.field_types[nv.index], state)
+              ca = ll_coerce(vr.val, vr.ll_ty, fty, is_u, s)
+              s = ca.st
+              nxt = "%vrb_" + id_s + "_" + number_text(k)
+              s = ll_emit(s, "  " + nxt + " = insertvalue " + vs.ll_name + " " + cur + ", " + fty + " " + ca.val + ", " + number_text(nv.index) + "\n")
+              cur = nxt
+          k = k + 1
+        return LlvmExprRes(cur, vs.ll_name, s)
+      ve_hit = llvm_lookup_value_enum_in(type_name, st.mod)
+      if len(ve_hit) > 0
+        ve = head(ve_hit)
+        vev = head(llvm_lookup_value_enum_variant(ve, name))
+        mut s = ll_set_span(st, sp)
+        mut cur = "zeroinitializer"
+        match base
+          NoIrExpr()
+            cur = "%vrb_t_" + number_text(s.next_id)
+            s = ll_emit(s.with(next_id = s.next_id + 1), "  " + cur + " = insertvalue " + ve.ll_name + " zeroinitializer, i64 " + number_text(vev.tag_idx) + ", 0\n")
+            unit
+          SomeIrExpr(base_expr)
+            br = ll_emit_expr(base_expr, s)
+            if br.st.terminated
+              return LlvmExprRes("zeroinitializer", ve.ll_name, br.st)
+            s = br.st
+            cur = br.val
+            unit
+        for nv in values
+          if not s.terminated
+            vr = ll_emit_expr(nv.value, s)
+            s = vr.st
+            if not s.terminated
+              ins = ll_ve_insert_field(ve, cur, vr.val, vr.ll_ty, vev.field_types[nv.index], vev.field_slots, vev.field_slot_starts[nv.index], s)
+              cur = ins.0
+              s = ins.2
+        return LlvmExprRes(cur, ve.ll_name, s)
+      tag = llvm_find_variant_tag_in(llvm_variant_key(type_name, name), st.mod)
+      nfields = len(field_names)
+      is_closure_rec = type_name == "<closure>"
+      mut s = ll_set_span(st, sp)
+      mut obj = ""
+      id_s = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      match base
+        NoIrExpr()
+          obj = "%rec_" + id_s
+          s = ll_emit(s, "  " + obj + " = call ptr @thea_ll_alloc_obj(i64 " + number_text(tag) + ", i64 " + number_text(nfields) + ")\n")
+          unit
+        SomeIrExpr(base_expr)
+          br = ll_emit_expr(base_expr, s)
+          if br.st.terminated
+            return LlvmExprRes("null", "ptr", br.st)
+          s = br.st
+          obj = "%rec_" + id_s
+          s = ll_emit(s, "  " + obj + " = call ptr @thea_ll_clone_obj(ptr " + br.val + ", i64 " + number_text(tag) + ", i64 " + number_text(nfields) + ")\n")
+          unit
+      mut k = 0
+      for nv in values
+        if not s.terminated
+          if is_closure_rec and nv.index == 0
+            entry_sym = match nv.value
+              IrName(sym, _, _)
+                llvm_fn_sym(sym)
+              _
+                abort("closure entry must be a function symbol")
+                ""
+            fp = "%rf_" + id_s + "_" + number_text(k)
+            s = ll_emit(s, "  " + fp + " = getelementptr inbounds i64, ptr " + obj + ", i64 2\n")
+            s = ll_emit(s, "  store ptr " + entry_sym + ", ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+          else
+            vr = ll_emit_expr(nv.value, s)
+            s = vr.st
+            if not s.terminated
+              fp = "%rf_" + id_s + "_" + number_text(k)
+              s = ll_emit(s, "  " + fp + " = getelementptr inbounds i64, ptr " + obj + ", i64 " + number_text(2 + nv.index) + "\n")
+              if ll_is_direct_slot_ty(vr.ll_ty)
+                s = ll_emit(s, "  store " + vr.ll_ty + " " + vr.val + ", ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+              else
+                pk = ll_pack_slot(vr.val, vr.ll_ty, s)
+                s = ll_emit(pk.st, "  store i64 " + pk.val + ", ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+        k = k + 1
+      LlvmExprRes(obj, "ptr", s)
+
+    IrFieldAccess(target, index, _, _, vt, sp)
+      tr = ll_emit_expr(target, ll_set_span(st, sp))
+      if tr.st.terminated
+        rty = ll_ty_of(vt, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, tr.st)
+      mut s = ll_set_span(tr.st, sp)
+      id_s = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      if llvm_is_value_struct_ty(tr.ll_ty)
+        res_ty = ll_ty_of(vt, s.mod)
+        reg = "%vfa_" + id_s
+        s = ll_emit(s, "  " + reg + " = extractvalue " + tr.ll_ty + " " + tr.val + ", " + number_text(index) + "\n")
+        return LlvmExprRes(reg, res_ty, s)
+      res_ty = ll_ty_of(vt, s.mod)
+      s = ll_emit(s, "  %fa_p_" + id_s + " = getelementptr inbounds i64, ptr " + tr.val + ", i64 " + number_text(2 + index) + "\n")
+      if ll_is_direct_slot_ty(res_ty)
+        reg = "%fa_" + id_s
+        s = ll_emit(s, "  " + reg + " = load " + res_ty + ", ptr %fa_p_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+        LlvmExprRes(reg, res_ty, s)
+      else
+        s = ll_emit(s, "  %fa_raw_" + id_s + " = load i64, ptr %fa_p_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+        ll_unpack_slot("%fa_raw_" + id_s, res_ty, s)
+
+    IrIndex(sequence, target, index, vt, sp)
+      tr = ll_emit_expr(target, ll_set_span(st, sp))
+      if tr.st.terminated
+        rty = ll_ty_of(vt, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, tr.st)
+      ir = ll_emit_expr(index, tr.st)
+      if ir.st.terminated
+        rty = ll_ty_of(vt, st.mod)
+        return LlvmExprRes(llvm_zero_value(rty), rty, ir.st)
+      mut s = ll_set_span(ir.st, sp)
+      idx64 = ll_coerce(ir.val, ir.ll_ty, "i64", false, s)
+      s = idx64.st
+      if sequence == IR_SEQUENCE_STRING
+        reg = "%si" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call ptr @thea_ll_str_index(ptr " + tr.val + ", i64 " + idx64.val + ")\n")
+        return LlvmExprRes(reg, "ptr", s)
+      if sequence != IR_SEQUENCE_ARRAY
+        res_ty = ll_ty_of(vt, s.mod)
+        reg = "%li_" + number_text(s.next_id)
+        s = s.with(next_id = s.next_id + 1)
+        if res_ty == "ptr"
+          s = ll_emit(s, "  " + reg + " = call fastcc ptr @thea_ll_list_idx_ptr(ptr " + tr.val + ", i64 " + idx64.val + ")\n")
+          return LlvmExprRes(reg, "ptr", s)
+        s = ll_emit(s, "  " + reg + " = call fastcc i64 @thea_ll_list_idx_i64(ptr " + tr.val + ", i64 " + idx64.val + ")\n")
+        return ll_unpack_slot(reg, res_ty, s)
+      id_s = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      // Load the immutable header before branching so LLVM can hoist the
+      // data pointer. Only the in-bounds path may access an element.
+      hoisted_dp = ll_lookup_proven_arr_ptr_expr(target, s.fast_facts.arr_ptrs)
+      data_reg = if hoisted_dp != ""
+        hoisted_dp
+      else
+        s = ll_emit(s, "  %ix_dp_" + id_s + " = getelementptr inbounds i8, ptr " + tr.val + ", i64 8\n")
+        s = ll_emit(s, "  %ix_data_" + id_s + " = load ptr, ptr %ix_dp_" + id_s + ", align 8" + LL_MD_INVARIANT_PTR + "\n")
+        "%ix_data_" + id_s
+      pos_reg = if ll_array_access_is_proven_safe(target, index, s.fast_facts)
+        idx64.val
+      else
+        // Inline bounds check + negative index normalization with TBAA, invariant.load, range & !prof!
+        s = ll_emit(s, "  %ix_len_" + id_s + " = load i64, ptr " + tr.val + ", align 8" + LL_MD_INVARIANT_LEN + "\n")
+        s = ll_emit(s, "  %ix_neg_" + id_s + " = icmp slt i64 " + idx64.val + ", 0\n")
+        s = ll_emit(s, "  %ix_adj_" + id_s + " = add i64 " + idx64.val + ", %ix_len_" + id_s + "\n")
+        s = ll_emit(s, "  %ix_pos_" + id_s + " = select i1 %ix_neg_" + id_s + ", i64 %ix_adj_" + id_s + ", i64 " + idx64.val + "\n")
+        s = ll_emit(s, "  %ix_oob_" + id_s + " = icmp uge i64 %ix_pos_" + id_s + ", %ix_len_" + id_s + "\n")
+        s = ll_emit(s, "  br i1 %ix_oob_" + id_s + ", label %ix_trap_" + id_s + ", label %ix_ok_" + id_s + LL_PROF_TRAP_TRUE + "\n")
+        s = ll_emit_label(s, "ix_trap_" + id_s)
+        s = ll_emit(s, ll_trap_inst("@.ll.err.oob", s.mod.include_main))
+        s = ll_emit(s, "  unreachable\n")
+        s = ll_emit_label(s, "ix_ok_" + id_s)
+        "%ix_pos_" + id_s
+      elem = llvm_array_elem_type(ir_expr_type(target), state)
+      sty = llvm_array_storage_ty_all(elem, state, s.mod.value_structs, s.mod.value_enums)
+      esz = llvm_array_elem_size(elem, state)
+      s = ll_emit(s, "  %ix_ep_" + id_s + " = getelementptr inbounds " + sty + ", ptr " + data_reg + ", i64 " + pos_reg + "\n")
+      if llvm_is_aggregate_or_vec(sty)
+        s = ll_emit(s, "  %ix_raw_" + id_s + " = load " + sty + ", ptr %ix_ep_" + id_s + LL_MD_ARR_DATA + "\n")
+      else
+        s = ll_emit(s, "  %ix_raw_" + id_s + " = load " + sty + ", ptr %ix_ep_" + id_s + ", align " + number_text(esz) + LL_MD_ARR_DATA + "\n")
+      res_ty = ll_ty_of(vt, s.mod)
+      if sty == res_ty
+        LlvmExprRes("%ix_raw_" + id_s, res_ty, s)
+      elif res_ty == "i1" and sty == "i8"
+        s = ll_emit(s, "  %ix_b_" + id_s + " = icmp ne i8 %ix_raw_" + id_s + ", 0\n")
+        LlvmExprRes("%ix_b_" + id_s, "i1", s)
+      elif sty == "i64" and res_ty != "i64"
+        ll_unpack_slot("%ix_raw_" + id_s, res_ty, s)
+      else
+        ll_coerce("%ix_raw_" + id_s, sty, res_ty, llvm_is_unsigned_type(vt, state), s)
+
+    IrSlice(sequence, target, start_opt, end_opt, _, sp)
+      tr = ll_emit_expr(target, ll_set_span(st, sp))
+      if tr.st.terminated
+        return LlvmExprRes("null", "ptr", tr.st)
+      mut s = tr.st
+      mut has_s = "0"
+      mut s_val = "0"
+      match start_opt
+        SomeIrExpr(se)
+          sr = ll_emit_expr(se, s)
+          if sr.st.terminated
+            return LlvmExprRes("null", "ptr", sr.st)
+          s64 = ll_coerce(sr.val, sr.ll_ty, "i64", false, sr.st)
+          s = s64.st
+          has_s = "1"
+          s_val = s64.val
+          unit
+        NoIrExpr()
+          unit
+      mut has_e = "0"
+      mut e_val = "0"
+      match end_opt
+        SomeIrExpr(ee)
+          er = ll_emit_expr(ee, s)
+          if er.st.terminated
+            return LlvmExprRes("null", "ptr", er.st)
+          e64 = ll_coerce(er.val, er.ll_ty, "i64", false, er.st)
+          s = e64.st
+          has_e = "1"
+          e_val = e64.val
+          unit
+        NoIrExpr()
+          unit
+      helper = if sequence == IR_SEQUENCE_STRING then "@thea_ll_str_slice" else "@thea_ll_list_slice"
+      reg = "%sl" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call ptr " + helper + "(ptr " + tr.val + ", i32 " + has_s + ", i64 " + s_val + ", i32 " + has_e + ", i64 " + e_val + ")\n")
+      LlvmExprRes(reg, "ptr", s)
+
+    IrConditional(condition, consequent, alternative, vt, sp)
+      ll_emit_if_expr(condition, [IrExprStmt(consequent, vt, sp)], [IrExprStmt(alternative, vt, sp)], vt, ll_set_span(st, sp))
+
+    IrBlockExpr(body, vt, _)
+      outer_locals = st.locals
+      outer_facts = st.fast_facts
+      r = ll_emit_block(body, vt, st.with(block_depth = st.block_depth + 1))
+      LlvmExprRes(r.val, r.ll_ty, r.st.with(locals = outer_locals, block_depth = st.block_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty()))
+
+// --- Control-Flow Emitters (ZERO-Alloca SSA Phi!) ---
+
+ll_emit_if_expr(condition: IrExpr, body: List[IrStmt], alternative: List[IrStmt], vt: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  state = st.mod.state
+  is_unit = llvm_is_unit_type(vt, state)
+  res_ty = ll_ty_of(vt, st.mod)
+  is_u = llvm_is_unsigned_type(vt, state)
+  cr = ll_emit_expr(condition, st)
+  if cr.st.terminated
+    return LlvmExprRes(llvm_zero_value(res_ty), res_ty, cr.st)
+  mut s = cr.st
+  id_s = number_text(s.next_id)
+  s = s.with(next_id = s.next_id + 1)
+  lbl_then = "if_then_" + id_s
+  lbl_else = "if_else_" + id_s
+  lbl_end = "if_end_" + id_s
+  outer_locals = s.locals
+  outer_depth = s.block_depth
+  outer_facts = s.fast_facts
+  outer_zero = s.zero_inited
+
+  // Fast path: statement `if cond { ... }` with no else branch and Unit result
+  if is_unit and len(alternative) == 0
+    s = ll_emit(s, "  br i1 " + cr.val + ", label %" + lbl_then + ", label %" + lbl_end + "\n")
+    s = ll_emit_label(s, lbl_then).with(terminated = false, block_depth = outer_depth + 1)
+    tr = ll_emit_block(body, vt, s)
+    s = tr.st
+    if not s.terminated
+      s = ll_emit(s, "  br label %" + lbl_end + "\n")
+    s = ll_emit_label(s.with(locals = outer_locals, block_depth = outer_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty()), lbl_end).with(terminated = false)
+    return LlvmExprRes("0", "i64", s)
+
+  use_agg_slot = (not is_unit) and llvm_is_value_enum_ty(res_ty)
+  mut agg_slot = ""
+  if use_agg_slot
+    sp_a = ll_alloc_slot(s, res_ty)
+    agg_slot = sp_a.0
+    s = sp_a.1
+
+  s = ll_emit(s, "  br i1 " + cr.val + ", label %" + lbl_then + ", label %" + lbl_else + "\n")
+
+  // Then branch
+  s = ll_emit_label(s, lbl_then).with(terminated = false, block_depth = outer_depth + 1)
+  tr = ll_emit_block(body, vt, s)
+  s = tr.st
+  mut then_fell = false
+  mut then_val = llvm_zero_value(res_ty)
+  mut then_bb = lbl_then
+  if not s.terminated
+    if not is_unit
+      tc = ll_coerce(tr.val, tr.ll_ty, res_ty, is_u, s)
+      then_val = tc.val
+      s = tc.st
+      if use_agg_slot
+        s = ll_store_slot_val(then_val, agg_slot, res_ty, vt, s)
+    then_bb = s.cur_label
+    s = ll_emit(s, "  br label %" + lbl_end + "\n")
+    then_fell = true
+  s = s.with(locals = outer_locals, block_depth = outer_depth, fast_facts = outer_facts, zero_inited = outer_zero)
+
+  // Else branch
+  s = ll_emit_label(s, lbl_else).with(terminated = false, block_depth = outer_depth + 1)
+  mut else_fell = false
+  mut else_val = llvm_zero_value(res_ty)
+  mut else_bb = lbl_else
+  if len(alternative) == 0
+    s = ll_emit(s, "  br label %" + lbl_end + "\n")
+    else_fell = true
+  else
+    er = ll_emit_block(alternative, vt, s)
+    s = er.st
+    if not s.terminated
+      if not is_unit
+        ec = ll_coerce(er.val, er.ll_ty, res_ty, is_u, s)
+        else_val = ec.val
+        s = ec.st
+        if use_agg_slot
+          s = ll_store_slot_val(else_val, agg_slot, res_ty, vt, s)
+      else_bb = s.cur_label
+      s = ll_emit(s, "  br label %" + lbl_end + "\n")
+      else_fell = true
+  s = s.with(locals = outer_locals, block_depth = outer_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty())
+
+  if then_fell or else_fell
+    s = ll_emit_label(s, lbl_end).with(terminated = false)
+    if is_unit
+      LlvmExprRes("0", "i64", s)
+    elif use_agg_slot
+      ll_load_slot_val(agg_slot, res_ty, vt, s)
+    elif then_fell and else_fell
+      out_reg = "%if_r_" + id_s
+      s = ll_emit_raw(s, "  " + out_reg + " = phi " + res_ty + " [ " + then_val + ", %" + then_bb + " ], [ " + else_val + ", %" + else_bb + " ]\n")
+      LlvmExprRes(out_reg, res_ty, s)
+    elif then_fell
+      LlvmExprRes(then_val, res_ty, s)
+    else
+      LlvmExprRes(else_val, res_ty, s)
+  else
+    LlvmExprRes(llvm_zero_value(res_ty), res_ty, s.with(terminated = true))
+
+ll_emit_match_expr(target: IrExpr, arms: List[IrMatchArm], vt: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  state = st.mod.state
+  is_unit = llvm_is_unit_type(vt, state)
+  res_ty = ll_ty_of(vt, st.mod)
+  is_u = llvm_is_unsigned_type(vt, state)
+  tr = ll_emit_expr(target, st)
+  if tr.st.terminated
+    return LlvmExprRes(llvm_zero_value(res_ty), res_ty, tr.st)
+  mut s = tr.st
+  if llvm_is_value_struct_ty(tr.ll_ty) and len(arms) >= 1
+    // Single-variant unboxed value struct destructuring: zero branch, direct extractvalue + direct SSA!
+    arm = head(arms)
+    outer_locals = s.locals
+    outer_depth = s.block_depth
+    outer_facts = s.fast_facts
+    s = s.with(block_depth = outer_depth + 1)
+    id_s = number_text(s.next_id)
+    s = s.with(next_id = s.next_id + 1)
+    mut fi = 0
+    for bname in arm.bindings
+      if bname != "_"
+        ft = if fi < len(arm.variant.fields) then arm.variant.fields[fi].value_type else NumberType()
+        fty = ll_ty_of(ft, s.mod)
+        fr = "%vmf_" + id_s + "_" + number_text(fi)
+        s = ll_emit(s, "  " + fr + " = extractvalue " + tr.ll_ty + " " + tr.val + ", " + number_text(fi) + "\n")
+        ff = ll_facts_invalidate_name(bname, s.fast_facts)
+        z_next = if llvm_idx_lookup(bname, s.zero_inited) == 1 then llvm_idx_put(bname, 0, s.zero_inited) else s.zero_inited
+        if ll_is_assigned(bname, s)
+          bslot_p = ll_alloc_slot(s, fty)
+          s = ll_emit(bslot_p.1, "  store " + fty + " " + fr + ", ptr " + bslot_p.0 + "\n")
+          s = s.with(locals = ll_local_put(LlvmLocal(bname, bslot_p.0, fty, ft, false), s.locals), fast_facts = ff, zero_inited = z_next)
+        else
+          s = s.with(locals = ll_local_put(LlvmLocal(bname, fr, fty, ft, true), s.locals), fast_facts = ff, zero_inited = z_next)
+      fi = fi + 1
+    ar = ll_emit_block(arm.body, vt, s)
+    s = ar.st.with(locals = outer_locals, block_depth = outer_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty())
+    if s.terminated
+      return LlvmExprRes(llvm_zero_value(res_ty), res_ty, s)
+    return ll_coerce(ar.val, ar.ll_ty, res_ty, is_u, s)
+  if llvm_is_value_enum_ty(tr.ll_ty) and len(arms) >= 1
+    // Unboxed value enum match: zero heap load, direct extractvalue tag + switch + extractvalue bindings!
+    ve = head(llvm_lookup_value_enum_in(head(arms).variant.type_name, s.mod))
+    id_s = number_text(s.next_id)
+    s = s.with(next_id = s.next_id + 1)
+    lbl_trap = "m_trap_" + id_s
+    lbl_end = "m_end_" + id_s
+    tag_reg = "%m_tag_" + id_s
+    s = ll_emit(s, "  " + tag_reg + " = extractvalue " + ve.ll_name + " " + tr.val + ", 0\n")
+    mut sw = byte_buffer()
+    sw = sw.append("  switch i64 ").append(tag_reg).append(", label %").append(lbl_trap).append(" [\n")
+    mut ai = 0
+    for arm in arms
+      vev = head(llvm_lookup_value_enum_variant(ve, arm.variant.name))
+      sw = sw.append("    i64 ").append(number_text(vev.tag_idx)).append(", label %m_arm_").append(id_s).append("_").append(number_text(ai)).append("\n")
+      ai = ai + 1
+    sw = sw.append("  ]\n")
+    s = ll_emit_raw(s, sw.finish())
+    s = ll_emit_label(s, lbl_trap)
+    s = ll_emit(s, ll_trap_inst("@.ll.err.match", s.mod.include_main))
+    s = ll_emit(s, "  unreachable\n")
+    outer_locals = s.locals
+    outer_depth = s.block_depth
+    outer_facts = s.fast_facts
+    outer_zero = s.zero_inited
+    use_agg_slot = (not is_unit) and llvm_is_value_enum_ty(res_ty)
+    mut agg_slot = ""
+    if use_agg_slot
+      sp_a = ll_alloc_slot(s, res_ty)
+      agg_slot = sp_a.0
+      s = sp_a.1
+    mut phi_vals_rev: List[String] = []
+    mut phi_bbs_rev: List[String] = []
+    mut fell_count = 0
+    mut bi = 0
+    for arm in arms
+      arm_lbl = "m_arm_" + id_s + "_" + number_text(bi)
+      s = ll_emit_label(s, arm_lbl).with(terminated = false, locals = outer_locals, block_depth = outer_depth + 1, fast_facts = outer_facts, zero_inited = outer_zero)
+      s = ll_set_span(s, arm.span)
+      vev = head(llvm_lookup_value_enum_variant(ve, arm.variant.name))
+      mut fi = 0
+      for bname in arm.bindings
+        if bname != "_"
+          ft = if fi < len(arm.variant.fields) then arm.variant.fields[fi].value_type else NumberType()
+          fty = ll_ty_of(ft, s.mod)
+          ext = ll_ve_extract_field(ve, tr.val, vev.field_types[fi], vev.field_slots, vev.field_slot_starts[fi], s)
+          cf = ll_coerce(ext.0.val, ext.0.ll_ty, fty, llvm_is_unsigned_type(ft, state), ext.0.st)
+          s = cf.st
+          ff = ll_facts_invalidate_name(bname, s.fast_facts)
+          z_next = if llvm_idx_lookup(bname, s.zero_inited) == 1 then llvm_idx_put(bname, 0, s.zero_inited) else s.zero_inited
+          if ll_is_assigned(bname, s)
+            bslot_p = ll_alloc_slot(s, fty)
+            s = ll_emit(bslot_p.1, "  store " + fty + " " + cf.val + ", ptr " + bslot_p.0 + "\n")
+            s = s.with(locals = ll_local_put(LlvmLocal(bname, bslot_p.0, fty, ft, false), s.locals), fast_facts = ff, zero_inited = z_next)
+          else
+            s = s.with(locals = ll_local_put(LlvmLocal(bname, cf.val, fty, ft, true), s.locals), fast_facts = ff, zero_inited = z_next)
+        fi = fi + 1
+      ar = ll_emit_block(arm.body, vt, s)
+      s = ar.st
+      if not s.terminated
+        if not is_unit
+          ac = ll_coerce(ar.val, ar.ll_ty, res_ty, is_u, s)
+          s = ac.st
+          if use_agg_slot
+            s = ll_store_slot_val(ac.val, agg_slot, res_ty, vt, s)
+          else
+            phi_vals_rev = [ac.val] + phi_vals_rev
+            phi_bbs_rev = [s.cur_label] + phi_bbs_rev
+        s = ll_emit(s, "  br label %" + lbl_end + "\n")
+        fell_count = fell_count + 1
+      bi = bi + 1
+    s = s.with(locals = outer_locals, block_depth = outer_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty())
+    if fell_count > 0
+      s = ll_emit_label(s, lbl_end).with(terminated = false)
+      if is_unit
+        return LlvmExprRes("0", "i64", s)
+      elif use_agg_slot
+        return ll_load_slot_val(agg_slot, res_ty, vt, s)
+      elif fell_count == 1
+        return LlvmExprRes(head(phi_vals_rev), res_ty, s)
+      else
+        pvals = list_reverse(phi_vals_rev)
+        pbbs = list_reverse(phi_bbs_rev)
+        out_reg = "%m_r_" + id_s
+        mut pb = byte_buffer()
+        pb = pb.append("  ").append(out_reg).append(" = phi ").append(res_ty).append(" ")
+        mut pi = 0
+        while pi < len(pvals)
+          if pi > 0
+            pb = pb.append(", ")
+          pb = pb.append("[ ").append(pvals[pi]).append(", %").append(pbbs[pi]).append(" ]")
+          pi = pi + 1
+        pb = pb.append("\n")
+        s = ll_emit_raw(s, pb.finish())
+        return LlvmExprRes(out_reg, res_ty, s)
+    else
+      return LlvmExprRes(llvm_zero_value(res_ty), res_ty, s.with(terminated = true))
+  id_s = number_text(s.next_id)
+  s = s.with(next_id = s.next_id + 1)
+  lbl_trap = "m_trap_" + id_s
+  lbl_end = "m_end_" + id_s
+  tag_reg = "%m_tag_" + id_s
+  s = ll_emit(s, "  " + tag_reg + " = load i64, ptr " + tr.val + ", align 8" + LL_MD_OBJ_TAG + "\n")
+
+  // Emit LLVM switch table over unique variant tag IDs!
+  mut sw = byte_buffer()
+  sw = sw.append("  switch i64 ").append(tag_reg).append(", label %").append(lbl_trap).append(" [\n")
+  mut ai = 0
+  for arm in arms
+    t_id = llvm_find_variant_tag_in(llvm_variant_key(arm.variant.type_name, arm.variant.name), s.mod)
+    sw = sw.append("    i64 ").append(number_text(t_id)).append(", label %m_arm_").append(id_s).append("_").append(number_text(ai)).append("\n")
+    ai = ai + 1
+  sw = sw.append("  ]\n")
+  s = ll_emit_raw(s, sw.finish())
+
+  // Exhaustiveness trap block
+  s = ll_emit_label(s, lbl_trap)
+  s = ll_emit(s, ll_trap_inst("@.ll.err.match", s.mod.include_main))
+  s = ll_emit(s, "  unreachable\n")
+
+  outer_locals = s.locals
+  outer_depth = s.block_depth
+  outer_facts = s.fast_facts
+  outer_zero = s.zero_inited
+  mut phi_vals_rev: List[String] = []
+  mut phi_bbs_rev: List[String] = []
+  mut fell_count = 0
+  mut bi = 0
+  for arm in arms
+    arm_lbl = "m_arm_" + id_s + "_" + number_text(bi)
+    s = ll_emit_label(s, arm_lbl).with(terminated = false, locals = outer_locals, block_depth = outer_depth + 1, fast_facts = outer_facts, zero_inited = outer_zero)
+    s = ll_set_span(s, arm.span)
+    mut fi = 0
+    for bname in arm.bindings
+      if bname != "_"
+        ft = if fi < len(arm.variant.fields) then arm.variant.fields[fi].value_type else NumberType()
+        fty = ll_ty_of(ft, s.mod)
+        fp = "%mf_p_" + id_s + "_" + number_text(bi) + "_" + number_text(fi)
+        fr = "%mf_r_" + id_s + "_" + number_text(bi) + "_" + number_text(fi)
+        s = ll_emit(s, "  " + fp + " = getelementptr inbounds i64, ptr " + tr.val + ", i64 " + number_text(2 + fi) + "\n")
+        mut fval = fr
+        if ll_is_direct_slot_ty(fty)
+          s = ll_emit(s, "  " + fr + " = load " + fty + ", ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+        else
+          s = ll_emit(s, "  " + fr + " = load i64, ptr " + fp + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+          unp = ll_unpack_slot(fr, fty, s)
+          s = unp.st
+          fval = unp.val
+        ff = ll_facts_invalidate_name(bname, s.fast_facts)
+        z_next = if llvm_idx_lookup(bname, s.zero_inited) == 1 then llvm_idx_put(bname, 0, s.zero_inited) else s.zero_inited
+        if ll_is_assigned(bname, s)
+          bslot_p = ll_alloc_slot(s, fty)
+          s = ll_emit(bslot_p.1, "  store " + fty + " " + fval + ", ptr " + bslot_p.0 + "\n")
+          s = s.with(locals = ll_local_put(LlvmLocal(bname, bslot_p.0, fty, ft, false), s.locals), fast_facts = ff, zero_inited = z_next)
+        else
+          s = s.with(locals = ll_local_put(LlvmLocal(bname, fval, fty, ft, true), s.locals), fast_facts = ff, zero_inited = z_next)
+      fi = fi + 1
+    ar = ll_emit_block(arm.body, vt, s)
+    s = ar.st
+    if not s.terminated
+      if not is_unit
+        ac = ll_coerce(ar.val, ar.ll_ty, res_ty, is_u, s)
+        s = ac.st
+        phi_vals_rev = [ac.val] + phi_vals_rev
+        phi_bbs_rev = [s.cur_label] + phi_bbs_rev
+      s = ll_emit(s, "  br label %" + lbl_end + "\n")
+      fell_count = fell_count + 1
+    bi = bi + 1
+  s = s.with(locals = outer_locals, block_depth = outer_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty())
+
+  if fell_count > 0
+    s = ll_emit_label(s, lbl_end).with(terminated = false)
+    if is_unit
+      LlvmExprRes("0", "i64", s)
+    elif fell_count == 1
+      LlvmExprRes(head(phi_vals_rev), res_ty, s)
+    else
+      pvals = list_reverse(phi_vals_rev)
+      pbbs = list_reverse(phi_bbs_rev)
+      out_reg = "%m_r_" + id_s
+      mut pb = byte_buffer()
+      pb = pb.append("  ").append(out_reg).append(" = phi ").append(res_ty).append(" ")
+      mut pi = 0
+      while pi < len(pvals)
+        if pi > 0
+          pb = pb.append(", ")
+        pb = pb.append("[ ").append(pvals[pi]).append(", %").append(pbbs[pi]).append(" ]")
+        pi = pi + 1
+      pb = pb.append("\n")
+      s = ll_emit_raw(s, pb.finish())
+      LlvmExprRes(out_reg, res_ty, s)
+  else
+    LlvmExprRes(llvm_zero_value(res_ty), res_ty, s.with(terminated = true))
+
+// --- Statement & Block Emitters ---
+
+ll_expr_is_vec_safe(expr: IrExpr) -> Bool
+  match expr
+    IrNumber(_, _, _)
+      true
+    IrFloat(_, _, _)
+      true
+    IrBool(_, _, _)
+      true
+    IrName(_, _, _)
+      true
+    IrUnary(_, r, _, _)
+      ll_expr_is_vec_safe(r)
+    IrBinary(op, l, r, _, _)
+      op != IR_CONCAT_STRING and op != IR_CONCAT_LIST and op != IR_DIV_NUMBER and op != IR_DIV_FIXED and op != IR_REMAINDER_NUMBER and op != IR_REMAINDER_FIXED and ll_expr_is_vec_safe(l) and ll_expr_is_vec_safe(r)
+    IrIndex(seq, t, i, _, _)
+      seq == IR_SEQUENCE_ARRAY and ll_expr_is_vec_safe(t) and ll_expr_is_vec_safe(i)
+    IrCall(callee, args, _, _)
+      cname = match callee
+        IrName(n, _, _)
+          n
+        _
+          ""
+      ok_call = cname == "array_write" or cname == "F32" or cname == "Float" or cname == "Int" or cname == "sqrt" or cname == "abs_float" or cname == "floor" or cname == "ceil" or cname == "trunc" or cname == "round" or exact_width_kind(cname) >= 0 or thea_bit_cast_name(cname)
+      if not ok_call
+        false
+      else
+        mut all_ok = true
+        for a in args
+          if not ll_expr_is_vec_safe(a)
+            all_ok = false
+        all_ok
+    _
+      false
+
+ll_extract_lt_iv(cond: IrExpr, mod: LlvmModuleInfo) -> String
+  match cond
+    IrBinary(cop, lhs, _, _, _)
+      if cop == IR_LESS_NUMBER
+        match lhs
+          IrName(cname, cvt, _)
+            if ll_ty_of(cvt, mod) == "i64" then cname else ""
+          _
+            ""
+      elif cop == IR_AND
+        ll_extract_lt_iv(lhs, mod)
+      else
+        ""
+    _
+      ""
+
+ll_stmts_are_vec_safe(stmts: List[IrStmt]) -> Bool
+  mut has_write = false
+  for st in stmts
+    match st
+      IrBind(_, e, _, _)
+        if not ll_expr_is_vec_safe(e)
+          return false
+        unit
+      IrExprStmt(e, _, _)
+        if not ll_expr_is_vec_safe(e)
+          return false
+        match e
+          IrCall(IrName(cn, _, _), _, _, _)
+            if cn == "array_write"
+              has_write = true
+            unit
+          _
+            unit
+        unit
+      _
+        return false
+  has_write
+
+ll_load_local_raw(name: String, st: LlvmFnState) -> (String, LlvmFnState)
+  loc = ll_lookup_local(name, st.locals)
+  l = head(loc)
+  if l.is_ssa
+    (l.slot, st)
+  else
+    reg = "%lg_v_" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = load " + l.ll_ty + ", ptr " + l.slot + "\n")
+    (reg, s1)
+
+ll_emit_and_cond(cur: String, next_c: String, st: LlvmFnState) -> (String, LlvmFnState)
+  if cur == ""
+    (next_c, st)
+  else
+    reg = "%lg_a_" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = and i1 " + cur + ", " + next_c + "\n")
+    (reg, s1)
+
+ll_hoist_plan_array_ptrs(plan: LlvmLoopVersionPlan, st: LlvmFnState) -> (List[LlvmProvenArrayPtr], LlvmFnState)
+  mut s = st
+  mut new_ptrs: List[LlvmProvenArrayPtr] = []
+  for ca in plan.const_arrays
+    if ll_lookup_proven_arr_ptr(ca.arr_name, s.fast_facts.arr_ptrs) == "" and ll_lookup_proven_arr_ptr(ca.arr_name, new_ptrs) == ""
+      ap = ll_load_local_raw(ca.arr_name, s)
+      s = ap.1
+      id_p = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      dp = "%lp_dp_" + id_p
+      dr = "%lp_data_" + id_p
+      s = ll_emit(s, "  " + dp + " = getelementptr inbounds i8, ptr " + ap.0 + ", i64 8\n")
+      s = ll_emit(s, "  " + dr + " = load ptr, ptr " + dp + ", align 8" + LL_MD_INVARIANT_PTR + "\n")
+      new_ptrs = new_ptrs + [LlvmProvenArrayPtr(ca.arr_name, dr)]
+  for da in plan.dyn_arrays
+    if ll_lookup_proven_arr_ptr(da.arr_name, s.fast_facts.arr_ptrs) == "" and ll_lookup_proven_arr_ptr(da.arr_name, new_ptrs) == ""
+      ap = ll_load_local_raw(da.arr_name, s)
+      s = ap.1
+      id_p = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      dp = "%lp_dp_" + id_p
+      dr = "%lp_data_" + id_p
+      s = ll_emit(s, "  " + dp + " = getelementptr inbounds i8, ptr " + ap.0 + ", i64 8\n")
+      s = ll_emit(s, "  " + dr + " = load ptr, ptr " + dp + ", align 8" + LL_MD_INVARIANT_PTR + "\n")
+      new_ptrs = new_ptrs + [LlvmProvenArrayPtr(da.arr_name, dr)]
+  (new_ptrs, s)
+
+ll_emit_loop_guard(plan: LlvmLoopVersionPlan, st: LlvmFnState) -> (String, LlvmFnState)
+  mut s = st
+  mut guard = ""
+  // 1. Initial IV check (iv >= 0, or iv == 0 when non-unit step + offset/scale needs exact alignment,
+  //    plus iv <= INT64_MAX - cond_offset when header evaluates iv + cond_offset)
+  mut iv0_val = "0"
+  if plan.is_desc or llvm_idx_lookup(plan.iv_name, s.zero_inited) != 1
+    iv0 = ll_load_local_raw(plan.iv_name, s)
+    iv0_val = iv0.0
+    s = iv0.1
+    c_reg = "%lg_iv_" + number_text(s.next_id)
+    pred = if plan.need_init_zero then "eq" else "sge"
+    s = ll_emit(s.with(next_id = s.next_id + 1), "  " + c_reg + " = icmp " + pred + " i64 " + iv0.0 + ", 0\n")
+    ac = ll_emit_and_cond(guard, c_reg, s)
+    guard = ac.0
+    s = ac.1
+    if plan.cond_offset > 0 and not plan.need_init_zero
+      lim_iv = LL_I64_MAX - plan.cond_offset
+      c_hi = "%lg_ivh_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + c_hi + " = icmp sle i64 " + iv0.0 + ", " + number_text(lim_iv) + "\n")
+      ach = ll_emit_and_cond(guard, c_hi, s)
+      guard = ach.0
+      s = ach.1
+  // 2. Dynamic bound non-negativity & affine scale/offset range check
+  mut bound_val = if plan.is_desc then iv0_val else number_text(plan.const_bound)
+  if plan.is_desc
+    if not plan.has_const_bound
+      lv = ll_load_local_raw(plan.bound_name, s)
+      s = lv.1
+      l0 = "%lg_lo_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + l0 + " = icmp sge i64 " + lv.0 + ", 0\n")
+      acl = ll_emit_and_cond(guard, l0, s)
+      guard = acl.0
+      s = acl.1
+    if plan.max_offset > 0
+      lim_b = LL_I64_MAX - plan.max_offset
+      bm = "%lg_bm_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + bm + " = icmp sle i64 " + bound_val + ", " + number_text(lim_b) + "\n")
+      acm = ll_emit_and_cond(guard, bm, s)
+      guard = acm.0
+      s = acm.1
+  elif not plan.has_const_bound
+    bv = ll_load_local_raw(plan.bound_name, s)
+    bound_val = bv.0
+    s = bv.1
+    b0 = "%lg_b0_" + number_text(s.next_id)
+    s = ll_emit(s.with(next_id = s.next_id + 1), "  " + b0 + " = icmp sge i64 " + bound_val + ", 0\n")
+    ac0 = ll_emit_and_cond(guard, b0, s)
+    guard = ac0.0
+    s = ac0.1
+    if plan.max_scale > 1 or plan.max_offset > plan.cond_offset
+      lim_b = (LL_I64_MAX - plan.max_offset) / plan.max_scale
+      bm = "%lg_bm_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + bm + " = icmp sle i64 " + bound_val + ", " + number_text(lim_b) + "\n")
+      acm = ll_emit_and_cond(guard, bm, s)
+      guard = acm.0
+      s = acm.1
+  // 3. Step & next-header overflow guard
+  if plan.need_step_guard
+    if plan.has_const_step
+      step_margin = if plan.is_le then plan.const_step else plan.const_step - 1
+      lim_s = LL_I64_MAX - step_margin
+      sb = "%lg_sb_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + sb + " = icmp sle i64 " + bound_val + ", " + number_text(lim_s) + "\n")
+      acs = ll_emit_and_cond(guard, sb, s)
+      guard = acs.0
+      s = acs.1
+    else
+      sv = ll_load_local_raw(plan.step_name, s)
+      s = sv.1
+      sp_r = "%lg_sp_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + sp_r + " = icmp sgt i64 " + sv.0 + ", 0\n")
+      ac1 = ll_emit_and_cond(guard, sp_r, s)
+      guard = ac1.0
+      s = ac1.1
+      slim = "%lg_sl_" + number_text(s.next_id)
+      sb = "%lg_sb_" + number_text(s.next_id + 1)
+      s = s.with(next_id = s.next_id + 2)
+      s = ll_emit(s, "  " + slim + " = sub i64 9223372036854775807, " + sv.0 + "\n")
+      s = ll_emit(s, "  " + sb + " = icmp sle i64 " + bound_val + ", " + slim + "\n")
+      ac2 = ll_emit_and_cond(guard, sb, s)
+      guard = ac2.0
+      s = ac2.1
+  // 4. Constant array length guards
+  for ca in plan.const_arrays
+    if ca.min_len > 0 and not ll_array_len_satisfies_const(ca.arr_name, ca.min_len, s.fast_facts.arrays)
+      ap = ll_load_local_raw(ca.arr_name, s)
+      s = ap.1
+      id_a = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      alen = "%lg_al_" + id_a
+      acmp = "%lg_ac_" + id_a
+      s = ll_emit(s, "  " + alen + " = load i64, ptr " + ap.0 + ", align 8" + LL_MD_INVARIANT_LEN + "\n")
+      s = ll_emit(s, "  " + acmp + " = icmp sge i64 " + alen + ", " + number_text(ca.min_len) + "\n")
+      aca = ll_emit_and_cond(guard, acmp, s)
+      guard = aca.0
+      s = aca.1
+  // 5. Dynamic / invariant-base array length guards (overflow-free subtraction against arr.len)
+  for da in plan.dyn_arrays
+    if plan.is_desc or not ll_array_len_satisfies_dyn(da.arr_name, da.base_name, da.has_const_bound, da.const_bound, da.bound_name, da.extra, plan.is_desc, s.fast_facts.arrays)
+      ap = ll_load_local_raw(da.arr_name, s)
+      s = ap.1
+      id_a = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      alen = "%lg_al_" + id_a
+      s = ll_emit(s, "  " + alen + " = load i64, ptr " + ap.0 + ", align 8" + LL_MD_INVARIANT_LEN + "\n")
+      mut rem_reg = alen
+      if da.base_name != ""
+        bv_base = ll_load_local_raw(da.base_name, s)
+        s = bv_base.1
+        id_b = number_text(s.next_id)
+        s = s.with(next_id = s.next_id + 1)
+        b_nn = "%lg_bnn_" + id_b
+        b_le = "%lg_ble_" + id_b
+        b_rem = "%lg_brm_" + id_b
+        s = ll_emit(s, "  " + b_nn + " = icmp sge i64 " + bv_base.0 + ", 0\n")
+        s = ll_emit(s, "  " + b_le + " = icmp sle i64 " + bv_base.0 + ", " + alen + "\n")
+        s = ll_emit(s, "  " + b_rem + " = sub i64 " + alen + ", " + bv_base.0 + "\n")
+        ac_bn = ll_emit_and_cond(guard, b_nn, s)
+        guard = ac_bn.0
+        s = ac_bn.1
+        ac_bl = ll_emit_and_cond(guard, b_le, s)
+        guard = ac_bl.0
+        s = ac_bl.1
+        rem_reg = b_rem
+      if da.extra > 0
+        id_e = number_text(s.next_id)
+        s = s.with(next_id = s.next_id + 1)
+        e_ge = "%lg_ege_" + id_e
+        e_rm = "%lg_erm_" + id_e
+        s = ll_emit(s, "  " + e_ge + " = icmp sge i64 " + rem_reg + ", " + number_text(da.extra) + "\n")
+        s = ll_emit(s, "  " + e_rm + " = sub i64 " + rem_reg + ", " + number_text(da.extra) + "\n")
+        ac_eg = ll_emit_and_cond(guard, e_ge, s)
+        guard = ac_eg.0
+        s = ac_eg.1
+        rem_reg = e_rm
+      acmp = "%lg_ac_" + id_a
+      s = ll_emit(s, "  " + acmp + " = icmp sle i64 " + bound_val + ", " + rem_reg + "\n")
+      aca = ll_emit_and_cond(guard, acmp, s)
+      guard = aca.0
+      s = aca.1
+  // 6. Guard the sum of every possible nonnegative update at loop entry.
+  for acc in plan.accs
+    av = ll_load_local_raw(acc.acc_name, s)
+    s = av.1
+    if acc.cursor_array != ""
+      // With an exclusive limit and a positive IV step, there are at
+      // most bound iterations. The destination has at least bound slots.
+      empty = "%lg_cursor_" + number_text(s.next_id)
+      s = ll_emit(s.with(next_id = s.next_id + 1), "  " + empty + " = icmp eq i64 " + av.0 + ", 0\n")
+      checked = ll_emit_and_cond(guard, empty, s)
+      guard = checked.0
+      s = checked.1
+    elif acc.iv_name != ""
+      // 0 <= iv < bound and step == 1. At most bound terms, each < bound.
+      // Plain mul/sub have defined modular results even when the square is
+      // too large. The unsigned range check then forces the checked path.
+      id_a = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      fits = "%lg_sum_range_" + id_a
+      span = "%lg_sum_span_" + id_a
+      limit = "%lg_sum_limit_" + id_a
+      safe = "%lg_sum_safe_" + id_a
+      s = ll_emit(s, "  " + fits + " = icmp ule i64 " + bound_val + ", 3037000499\n")
+      s = ll_emit(s, "  " + span + " = mul i64 " + bound_val + ", " + bound_val + "\n")
+      s = ll_emit(s, "  " + limit + " = sub i64 9223372036854775807, " + span + "\n")
+      s = ll_emit(s, "  " + safe + " = icmp sle i64 " + av.0 + ", " + limit + "\n")
+      range_guard = ll_emit_and_cond(guard, fits, s)
+      sum_guard = ll_emit_and_cond(range_guard.0, safe, range_guard.1)
+      guard = sum_guard.0
+      s = sum_guard.1
+    elif plan.has_const_bound
+      iters = if plan.is_le then plan.const_bound + 1 else plan.const_bound
+      if iters > LL_I64_MAX / acc.delta
+        guard = "false"
+      else
+        max_a = LL_I64_MAX - iters * acc.delta
+        ga = "%lg_acc_" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + ga + " = icmp sle i64 " + av.0 + ", " + number_text(max_a) + "\n")
+        aca = ll_emit_and_cond(guard, ga, s)
+        guard = aca.0
+        s = aca.1
+    else
+      mut iter_v = bound_val
+      if plan.is_le
+        lim_d = (LL_I64_MAX / acc.delta) - 1
+        gd = "%lg_ad_" + number_text(s.next_id)
+        it_r = "%lg_ait_" + number_text(s.next_id + 1)
+        s = s.with(next_id = s.next_id + 2)
+        s = ll_emit(s, "  " + gd + " = icmp sle i64 " + bound_val + ", " + number_text(lim_d) + "\n")
+        s = ll_emit(s, "  " + it_r + " = add i64 " + bound_val + ", 1\n")
+        acd = ll_emit_and_cond(guard, gd, s)
+        guard = acd.0
+        s = acd.1
+        iter_v = it_r
+      mut span_v = iter_v
+      if acc.delta > 1
+        if not plan.is_le
+          lim_d = LL_I64_MAX / acc.delta
+          gd = "%lg_ad_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + gd + " = icmp sle i64 " + bound_val + ", " + number_text(lim_d) + "\n")
+          acd = ll_emit_and_cond(guard, gd, s)
+          guard = acd.0
+          s = acd.1
+        span_r = "%lg_as_" + number_text(s.next_id)
+        s = ll_emit(s.with(next_id = s.next_id + 1), "  " + span_r + " = mul i64 " + iter_v + ", " + number_text(acc.delta) + "\n")
+        span_v = span_r
+      lim_r = "%lg_am_" + number_text(s.next_id)
+      ga = "%lg_acc_" + number_text(s.next_id + 1)
+      s = s.with(next_id = s.next_id + 2)
+      s = ll_emit(s, "  " + lim_r + " = sub i64 9223372036854775807, " + span_v + "\n")
+      s = ll_emit(s, "  " + ga + " = icmp sle i64 " + av.0 + ", " + lim_r + "\n")
+      aca = ll_emit_and_cond(guard, ga, s)
+      guard = aca.0
+      s = aca.1
+  // 7. Invariant + scaled IV guards (inv <= INT64_MAX - bound * scale)
+  //    Skip scale==1 when already strictly implied by an invariant-base array guard.
+  for ia in plan.inv_affines
+    if not (ia.scale == 1 and ll_dyn_arrays_cover_base(ia.inv_name, plan.dyn_arrays))
+      ivv = ll_load_local_raw(ia.inv_name, s)
+      s = ivv.1
+      if plan.has_const_bound
+        if plan.const_bound > LL_I64_MAX / ia.scale
+          guard = "false"
+        else
+          max_i = LL_I64_MAX - plan.const_bound * ia.scale
+          gi = "%lg_inv_" + number_text(s.next_id)
+          s = ll_emit(s.with(next_id = s.next_id + 1), "  " + gi + " = icmp sle i64 " + ivv.0 + ", " + number_text(max_i) + "\n")
+          aci = ll_emit_and_cond(guard, gi, s)
+          guard = aci.0
+          s = aci.1
+      else
+        mut span_v = bound_val
+        if ia.scale > 1
+          lim_k = LL_I64_MAX / ia.scale
+          gk = "%lg_ik_" + number_text(s.next_id)
+          span_r = "%lg_is_" + number_text(s.next_id + 1)
+          s = s.with(next_id = s.next_id + 2)
+          s = ll_emit(s, "  " + gk + " = icmp sle i64 " + bound_val + ", " + number_text(lim_k) + "\n")
+          s = ll_emit(s, "  " + span_r + " = mul i64 " + bound_val + ", " + number_text(ia.scale) + "\n")
+          ack = ll_emit_and_cond(guard, gk, s)
+          guard = ack.0
+          s = ack.1
+          span_v = span_r
+        lim_r = "%lg_im_" + number_text(s.next_id)
+        gi = "%lg_inv_" + number_text(s.next_id + 1)
+        s = s.with(next_id = s.next_id + 2)
+        s = ll_emit(s, "  " + lim_r + " = sub i64 9223372036854775807, " + span_v + "\n")
+        s = ll_emit(s, "  " + gi + " = icmp sle i64 " + ivv.0 + ", " + lim_r + "\n")
+        aci = ll_emit_and_cond(guard, gi, s)
+        guard = aci.0
+        s = aci.1
+  // 8. Invariant * IV multiplication guards (inv >= 0 && !smul_overflow(bound, inv))
+  for im in plan.inv_muls
+    ivv = ll_load_local_raw(im.inv_name, s)
+    s = ivv.1
+    id_m = number_text(s.next_id)
+    s = s.with(next_id = s.next_id + 1)
+    m_nn = "%lg_mnn_" + id_m
+    m_pr = "%lg_mpr_" + id_m
+    m_ov = "%lg_mov_" + id_m
+    m_ok = "%lg_mok_" + id_m
+    s = ll_emit(s, "  " + m_nn + " = icmp sge i64 " + ivv.0 + ", 0\n")
+    s = ll_emit(s, "  " + m_pr + " = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 " + bound_val + ", i64 " + ivv.0 + ")\n")
+    s = ll_emit(s, "  " + m_ov + " = extractvalue { i64, i1 } " + m_pr + ", 1\n")
+    s = ll_emit(s, "  " + m_ok + " = xor i1 " + m_ov + ", true\n")
+    ac_m1 = ll_emit_and_cond(guard, m_nn, s)
+    guard = ac_m1.0
+    s = ac_m1.1
+    ac_m2 = ll_emit_and_cond(guard, m_ok, s)
+    guard = ac_m2.0
+    s = ac_m2.1
+  if guard == ""
+    ("true", s)
+  else
+    (guard, s)
+
+// A compacting write cursor can lag the read cursor by an arbitrary
+// distance. Only claim the relation on paths where it held at loop entry.
+// Unsigned wrap of a narrow output cursor can only decrease its value.
+ll_small_step(e: IrExpr) -> Bool
+  match e
+    IrNumber(n, _, _)
+      n == 0 or n == 1
+    IrCall(IrName(c, _, _), args, _, _)
+      exact_width_kind(c) >= 0 and len(args) == 1 and ll_small_step(args[0])
+    IrConditional(_, yes, no, _, _)
+      ll_small_step(yes) and ll_small_step(no)
+    IrBlockExpr(b, _, _)
+      if len(b) == 1
+        match b[0]
+          IrExprStmt(value, _, _)
+            ll_small_step(value)
+          _
+            false
+      else
+        false
+    _
+      false
+
+ll_unit_cursor(body: List[IrStmt], target: String) -> Bool
+  for st in body
+    match st
+      IrAssign(name, IrBinary(op, lhs, rhs, _, _), _, _)
+        if name == target and op == IR_ADD_FIXED and ll_ir_name(lhs) == name and ll_small_step(rhs)
+          return true
+        unit
+      IrIf(_, yes, no, _, _)
+        if ll_unit_cursor(yes, target) or ll_unit_cursor(no, target)
+          return true
+        unit
+      _
+        unit
+  false
+
+ll_packed_cursor(body: List[IrStmt]) -> String
+  for st in body
+    match st
+      IrExprStmt(IrCall(IrName(call, _, _), args, _, _), _, _)
+        if call == "array_write" and len(args) == 3
+          match args[1]
+            IrCall(IrName(conv, _, _), cast, _, _)
+              if conv == "Int" and len(cast) == 1
+                return ll_ir_name(cast[0])
+              unit
+            _
+              unit
+        unit
+      _
+        unit
+  ""
+
+ll_compaction_cursors(cond: IrExpr, body: List[IrStmt], s: LlvmFnState) -> (String, String)
+  read = match cond
+    IrBinary(op, IrName(name, _, _), rhs, _, _)
+      if op == IR_LESS_NUMBER and ll_simple_test_operand(rhs) then name else ""
+    _
+      ""
+  if read == "" or len(body) < 2
+    return ("", "")
+  // The fixed-width step must follow the sole unconditional Int step.
+  // A continue before the Int step skips both. Nested updates count twice.
+  mut pos = 0
+  for st in body
+    pos += 1
+    if ll_extract_simple_const_step(st, read) == 1
+      if pos == len(body)
+        return ("", "")
+      write = ll_packed_cursor(body)
+      if write == "" or not ll_unit_cursor(body[pos:], write) or ll_lo_assign_count_stmts(body, read) != 1 or ll_lo_assign_count_stmts(body, write) != 1
+        return ("", "")
+      r = ll_lookup_local(read, s.locals)
+      w = ll_lookup_local(write, s.locals)
+      if len(r) == 0 or len(w) == 0 or head(r).is_ssa or head(w).is_ssa
+        return ("", "")
+      wt = prune_type(head(w).value_type, s.mod.state)
+      if prune_type(head(r).value_type, s.mod.state) != NumberType() or not (wt == FixedIntType(EXACT_U32) or wt == FixedIntType(EXACT_U16) or wt == FixedIntType(EXACT_U8))
+        return ("", "")
+      bound = ll_lo_scan_bound_stmts(body, LlvmIdxEmpty())
+      if llvm_idx_lookup(write, bound) >= 0 or llvm_idx_lookup(read, bound) >= 0
+        return ("", "")
+      return (read, write)
+  ("", "")
+
+ll_cursor_order(names: (String, String), signed: Bool, st: LlvmFnState) -> (String, LlvmFnState)
+  r = ll_load_local_raw(names.0, st)
+  w = ll_load_local_raw(names.1, r.1)
+  ty = head(ll_lookup_local(names.1, st.locals)).ll_ty
+  id = number_text(w.1.next_id)
+  mut s = w.1.with(next_id = w.1.next_id + 1)
+  s = ll_emit(s, "  %cursor_w_" + id + " = zext " + ty + " " + w.0 + " to i64\n")
+  reg = "%cursor_le_" + id
+  pred = if signed then "sle" else "ule"
+  s = ll_emit(s, "  " + reg + " = icmp " + pred + " i64 %cursor_w_" + id + ", " + r.0 + "\n")
+  (reg, s)
+
+// Consume only whole, safe groups. The existing guarded fast loop then
+// handles a tail or a batch that needs scalar bounds checks.
+ll_emit_gather_prefix(plan: LlvmLoopVersionPlan, body: List[IrStmt], st: LlvmFnState) -> LlvmFnState
+  candidates = ll_gather_filter(plan, body, st)
+  if len(candidates) == 0
+    return st
+  g = head(candidates)
+  data = ll_lookup_proven_arr_ptr(g.source, st.fast_facts.arr_ptrs)
+  if data == ""
+    return st
+  mut s = st
+  windows = llvm_is_windows_target(st.mod.triple)
+  sym = "@thea_ll_gather_" + g.predicate + "_" + g.reduction + "_" + g.upper + "_" + g.lower
+  if not ll_has_thunk("@thea_ll_gather_intrinsics", s)
+    s = ll_add_thunk(s, "@thea_ll_gather_intrinsics", ll_gather_declarations(windows))
+  if not ll_has_thunk(sym, s)
+    s = ll_add_thunk(s, sym, ll_gather_definition(sym, g, windows))
+  table = ll_load_local_raw(g.table, s)
+  iv = ll_load_local_raw(plan.iv_name, table.1)
+  bound = if plan.has_const_bound then (number_text(plan.const_bound), iv.1) else ll_load_local_raw(plan.bound_name, iv.1)
+  pos = head(ll_lookup_local(plan.iv_name, s.locals)).slot
+  dst = head(ll_lookup_local(g.cursor, s.locals)).slot
+  acc = if g.target == "" then "null" else head(ll_lookup_local(g.target, s.locals)).slot
+  tag = "%gather_" + number_text(bound.1.next_id)
+  s = bound.1.with(next_id = bound.1.next_id + 1)
+  s = ll_emit(s, "  " + tag + "_dp = getelementptr inbounds i8, ptr " + table.0 + ", i64 8\n")
+  s = ll_emit(s, "  " + tag + "_data = load ptr, ptr " + tag + "_dp, align 8" + LL_MD_INVARIANT_PTR + "\n")
+  s = ll_emit(s, "  " + tag + "_len = load i64, ptr " + table.0 + ", align 8" + LL_MD_INVARIANT_LEN + "\n")
+  s = ll_emit(s, "  " + tag + "_next = call fastcc i64 " + sym + "(ptr " + data + ", ptr " + tag + "_data, i64 " + tag + "_len, i64 " + bound.0 + ", i64 " + iv.0 + ", ptr " + dst + ", ptr " + acc + ", i32 " + number_text(g.cutoff) + ")\n")
+  ll_emit(s, "  store i64 " + tag + "_next, ptr " + pos + "\n").with(has_vector_prefix = true)
+
+
+ll_emit_while_core(cond: IrExpr, body: List[IrStmt], lbl_cond: String, lbl_body: String, lbl_end: String, fast_iv: String, fast_const_step: Bool, fast_step_v: Int, fast_step_name: String, fast_nuw: Bool, fast_is_sub: Bool, st: LlvmFnState) -> LlvmFnState
+  mut s = st
+  id_s = number_text(s.next_id)
+  s = s.with(next_id = s.next_id + 1)
+  outer_locals = s.locals
+  outer_depth = s.block_depth
+  outer_facts = s.fast_facts
+  cursors = ll_compaction_cursors(cond, body, st)
+  initial_order = if cursors.0 == "" then ("", s) else ll_cursor_order(cursors, true, s)
+  s = initial_order.1
+  s = ll_emit(s, "  br label %" + lbl_cond + "\n")
+  s = ll_emit_label(s, lbl_cond).with(terminated = false, zero_inited = LlvmIdxEmpty())
+  cr = ll_emit_expr(cond, s)
+  s = cr.st
+  if not s.terminated
+    s = ll_emit(s, "  br i1 " + cr.val + ", label %" + lbl_body + ", label %" + lbl_end + "\n")
+  s = ll_emit_label(s, lbl_body).with(terminated = false, loops = [LlvmLoopTarget(lbl_cond, lbl_end)] + s.loops, block_depth = outer_depth + 1, zero_inited = LlvmIdxEmpty())
+  if initial_order.0 != ""
+    current = ll_cursor_order(cursors, false, s)
+    s = ll_emit(current.1, "  %cursor_guard_" + id_s + " = select i1 " + initial_order.0 + ", i1 " + current.0 + ", i1 true\n")
+    s = ll_emit(s, "  call void @llvm.assume(i1 %cursor_guard_" + id_s + ")\n")
+  bn = len(body)
+  mut use_fast_tail = false
+  mut tail_iv = fast_iv
+  mut tail_const = fast_const_step
+  mut tail_step_v = fast_step_v
+  mut tail_step_name = fast_step_name
+  mut tail_nuw = fast_nuw
+  if tail_iv != "" and bn >= 1
+    use_fast_tail = true
+  else
+    iv_name = ll_extract_lt_iv(cond, s.mod)
+    if iv_name != "" and bn >= 1
+      last_st = body[bn - 1]
+      match last_st
+        IrAssign(aname, IrBinary(aop, IrName(lhs_n, _, _), IrNumber(step_v, _, _), _, _), _, _)
+          if aname == iv_name and aop == IR_ADD_NUMBER and lhs_n == iv_name and step_v == 1
+            prefix_assigned = ll_scan_assigned_expr(cond, ll_scan_assigned_stmts(body[:bn - 1], LlvmIdxEmpty()))
+            if llvm_idx_lookup(iv_name, prefix_assigned) < 0
+              use_fast_tail = true
+              tail_iv = iv_name
+              tail_const = true
+              tail_step_v = 1
+              tail_nuw = false
+          unit
+        _
+          unit
+  if use_fast_tail
+    br = ll_emit_block(body[:bn - 1], NominalType("Unit"), s)
+    s = br.st
+    if not s.terminated
+      iv_loc = ll_lookup_local(tail_iv, s.locals)
+      if len(iv_loc) > 0 and not head(iv_loc).is_ssa
+        iv_slot = head(iv_loc).slot
+        iv_cur = "%iv_c_" + id_s
+        iv_nxt = "%iv_n_" + id_s
+        step_val = if tail_const
+          number_text(tail_step_v)
+        else
+          sv = ll_load_local_raw(tail_step_name, s)
+          s = sv.1
+          sv.0
+        op_kw = if fast_is_sub then "sub" else "add"
+        flags = if fast_is_sub then "nsw " elif tail_nuw then "nsw nuw " else "nsw "
+        s = ll_emit(s, "  " + iv_cur + " = load i64, ptr " + iv_slot + "\n")
+        s = ll_emit(s, "  " + iv_nxt + " = " + op_kw + " " + flags + "i64 " + iv_cur + ", " + step_val + "\n")
+        s = ll_emit(s, "  store i64 " + iv_nxt + ", ptr " + iv_slot + "\n")
+      else
+        sr_last = ll_emit_stmt(body[bn - 1], s)
+        s = sr_last.st
+  else
+    br = ll_emit_block(body, NominalType("Unit"), s)
+    s = br.st
+  if not s.terminated
+    s = ll_emit(s, "  br label %" + lbl_cond + "\n")
+  s.with(locals = outer_locals, loops = tail(s.loops), block_depth = outer_depth, fast_facts = outer_facts, zero_inited = LlvmIdxEmpty())
+
+ll_is_zero_int_literal(expr: IrExpr) -> Bool
+  match expr
+    IrNumber(n, _, _)
+      n == 0
+    _
+      false
+
+// A simple condition cannot jump out of an enclosing loop. Break and
+// continue in the body use normal loop labels. Avoid any early return that
+// could bypass the common cleanup block, including within an expression.
+ll_simple_test_operand(e: IrExpr) -> Bool
+  match e
+    IrNumber(_, _, _)
+      true
+    IrName(_, _, _)
+      true
+    _
+      false
+
+ll_loop_reuses_arrays(cond: IrExpr, body: List[IrStmt], mod: LlvmModuleInfo) -> Bool
+  match mod.rewind_idx
+    LlvmIdxEmpty()
+      return false
+    _
+      unit
+  match cond
+    IrBinary(_, left, right, _, _)
+      ll_simple_test_operand(left) and ll_simple_test_operand(right) and ll_block_rewinds(body, mod.rewind_idx) and not ll_stmts_have_return(body)
+    _
+      false
+
+ll_loop_exit(s: LlvmFnState, label: String, facts: LlvmFastLoopFacts, reuse: Bool) -> LlvmExprRes
+  end_state = ll_emit_label(s, label).with(terminated = false, fast_facts = facts, zero_inited = LlvmIdxEmpty())
+  done = if reuse then ll_emit(end_state, "  call void @thea_ll_array_reuse_end()\n") else end_state
+  LlvmExprRes("0", "i64", done)
+
+// A newly bound array cannot be read, aliased or partially initialized
+// before its first use if an immediate straight-line loop writes every
+// element. Decline calls, assignments and control flow outside this subset.
+ll_init_value(e: IrExpr, dest: String) -> Bool
+  match e
+    IrName(name, _, _)
+      name != dest
+    IrNumber(_, _, _)
+      true
+    IrFloat(_, _, _)
+      true
+    IrBool(_, _, _)
+      true
+    IrUnary(_, rhs, _, _)
+      ll_init_value(rhs, dest)
+    IrBinary(_, lhs, rhs, _, _)
+      ll_init_value(lhs, dest) and ll_init_value(rhs, dest)
+    IrIndex(_, seq, ix, _, _)
+      ll_init_value(seq, dest) and ll_init_value(ix, dest)
+    IrCall(IrName(fn, _, _), args, _, _)
+      if not (fn == "Int" or fn == "Float" or fn == "F32" or exact_width_kind(fn) >= 0 or fn == "c_load_u8" or fn == "c_load_u16" or fn == "c_load_u32" or fn == "c_load_u64")
+        return false
+      for arg in args
+        if not ll_init_value(arg, dest)
+          return false
+      true
+    IrBlockExpr(body, _, _)
+      if len(body) == 1
+        match body[0]
+          IrExprStmt(v, _, _)
+            ll_init_value(v, dest)
+          _
+            false
+      else
+        false
+    _
+      false
+
+ll_full_write(body: List[IrStmt], dest: String, iv: String, bound: String) -> Bool
+  n = len(body)
+  if n < 2 or ll_extract_simple_const_step(body[n - 1], iv) != 1
+    return false
+  for st in body[:n - 2]
+    match st
+      IrBind(name, e, _, _)
+        if name == dest or name == bound or name == iv or not ll_init_value(e, dest)
+          return false
+        unit
+      _
+        return false
+  match body[n - 2]
+    IrExprStmt(IrCall(IrName(fn, _, _), args, _, _), _, _)
+      fn == "array_write" and len(args) == 3 and ll_ir_name(args[0]) == dest and ll_ir_name(args[1]) == iv and ll_init_value(args[2], dest)
+    _
+      false
+
+ll_overwrite_bind(st: IrStmt, stmts: List[IrStmt], next: Int, s: LlvmFnState) -> Bool
+  if next + 1 >= len(stmts) or (s.is_script and s.block_depth == 0)
+    return false
+  match st
+    IrBind(name, IrCall(IrName(fn, _, _), args, _, _), _, _)
+      if not ll_is_array_filled_name(fn) or len(args) != 2 or not ll_expr_is_zero_bits(args[1])
+        return false
+      bound = ll_ir_name(args[0])
+      if bound == "" or bound == name or len(ll_lookup_local(bound, s.locals)) == 0
+        return false
+      match stmts[next]
+        IrBind(iv, init, _, _)
+          if not ll_is_zero_int_literal(init) or iv == name or iv == bound
+            return false
+          match stmts[next + 1]
+            IrWhile(IrBinary(op, lhs, rhs, _, _), body, _, _)
+              op == IR_LESS_NUMBER and ll_ir_name(lhs) == iv and ll_ir_name(rhs) == bound and ll_full_write(body, name, iv, bound)
+            _
+              false
+        _
+          false
+    _
+      false
+
+ll_emit_stmt(stmt: IrStmt, st: LlvmFnState) -> LlvmExprRes
+  ll_emit_stmt_init(stmt, st, false)
+
+ll_emit_stmt_init(stmt: IrStmt, st: LlvmFnState, overwrite: Bool) -> LlvmExprRes
+  if st.terminated
+    return LlvmExprRes("0", "i64", st)
+  state = st.mod.state
+  match stmt
+    IrBind(name, expr, vt, sp)
+      start = ll_set_span(st, sp)
+      er = if overwrite
+        match expr
+          IrCall(_, args, ret, loc)
+            ev = ll_emit_expr_list(args, ll_set_span(start, loc))
+            ll_emit_array_filled_init(args, ev, ret, true)
+          _
+            ll_emit_expr(expr, start)
+      else
+        ll_emit_expr(expr, start)
+      if er.st.terminated
+        return er
+      mut s = ll_set_span(er.st, sp)
+      if name == "_"
+        return LlvmExprRes(er.val, er.ll_ty, s)
+      ty = ll_ty_of(vt, s.mod)
+      c = ll_coerce(er.val, er.ll_ty, ty, llvm_is_unsigned_type(vt, state), s)
+      s = c.st
+      if s.is_script and s.block_depth == 0 and llvm_has_global_in(name, s.mod)
+        s = ll_emit(s, "  store " + ty + " " + c.val + ", ptr " + llvm_global_sym(name) + "\n")
+        if s.mod.thread_slots > 0
+          idx = head(llvm_lookup_global_in(name, s.mod)).thread_slot
+          if idx >= 0
+            s = ll_emit(s, "  store i64 " + number_text(idx + 1) + ", ptr @thea_ll_initialized_scalars\n")
+        LlvmExprRes(c.val, ty, s)
+      elif ll_is_assigned(name, s)
+        sp_slot = ll_alloc_slot(s, ty)
+        s = ll_store_slot_val(c.val, sp_slot.0, ty, vt, sp_slot.1)
+        ff = ll_facts_invalidate_name(name, s.fast_facts)
+        z_next = if ty == "i64" and ll_is_zero_int_literal(expr) then llvm_idx_put(name, 1, s.zero_inited) elif llvm_idx_lookup(name, s.zero_inited) == 1 then llvm_idx_put(name, 0, s.zero_inited) else s.zero_inited
+        s = s.with(locals = ll_local_put(LlvmLocal(name, sp_slot.0, ty, vt, false), s.locals), fast_facts = ff, zero_inited = z_next)
+        LlvmExprRes(c.val, ty, s)
+      else
+        // Direct SSA binding: ZERO alloca, ZERO store, ZERO load!
+        mut ff = ll_facts_invalidate_name(name, s.fast_facts)
+        if len(ff.ivs) > 0 and ty == "i64" and prune_type(vt, state) == NumberType()
+          dec = ll_decompose_in_facts(expr, ff)
+          if dec.0
+            ff = ff.with(aliases = [LlvmAffineAlias(name, dec.1, dec.2, dec.3, dec.4)] + ff.aliases)
+        z_next = if ty == "i64" and ll_is_zero_int_literal(expr) then llvm_idx_put(name, 1, s.zero_inited) elif llvm_idx_lookup(name, s.zero_inited) == 1 then llvm_idx_put(name, 0, s.zero_inited) else s.zero_inited
+        s = s.with(locals = ll_local_put(LlvmLocal(name, c.val, ty, vt, true), s.locals), fast_facts = ff, zero_inited = z_next)
+        LlvmExprRes(c.val, ty, s)
+
+    IrAssign(name, expr, _, sp)
+      // Proven non-overflowing monotonic accumulator inside a versioned fast loop.
+      acc_hit = ll_proven_acc_increment(name, expr, st.fast_facts)
+      if acc_hit.0
+        aloc = ll_lookup_local(name, st.locals)
+        if len(aloc) > 0 and not head(aloc).is_ssa and head(aloc).ll_ty == "i64"
+          mut s = ll_set_span(st, sp)
+          slot = head(aloc).slot
+          id_a = number_text(s.next_id)
+          s = s.with(next_id = s.next_id + 1)
+          cur_r = "%acc_c_" + id_a
+          nxt_r = "%acc_n_" + id_a
+          s = ll_emit(s, "  " + cur_r + " = load i64, ptr " + slot + "\n")
+          increment = ll_emit_expr(acc_hit.1, s)
+          if increment.st.terminated
+            return increment
+          s = ll_emit(increment.st, "  " + nxt_r + " = add nsw i64 " + cur_r + ", " + increment.val + "\n")
+          s = ll_emit(s, "  store i64 " + nxt_r + ", ptr " + slot + "\n")
+          z_next = if llvm_idx_lookup(name, s.zero_inited) == 1 then llvm_idx_put(name, 0, s.zero_inited) else s.zero_inited
+          return LlvmExprRes(nxt_r, "i64", s.with(zero_inited = z_next))
+      er = ll_emit_expr(expr, ll_set_span(st, sp))
+      if er.st.terminated
+        return er
+      mut s = ll_set_span(er.st, sp)
+      loc = ll_lookup_local(name, s.locals)
+      if len(loc) > 0
+        l = head(loc)
+        c = ll_coerce(er.val, er.ll_ty, l.ll_ty, llvm_is_unsigned_type(l.value_type, state), s)
+        s = ll_store_slot_val(c.val, l.slot, l.ll_ty, l.value_type, c.st)
+        z_next = if l.ll_ty == "i64" and ll_is_zero_int_literal(expr) then llvm_idx_put(name, 1, s.zero_inited) elif llvm_idx_lookup(name, s.zero_inited) == 1 then llvm_idx_put(name, 0, s.zero_inited) else s.zero_inited
+        LlvmExprRes(c.val, l.ll_ty, s.with(zero_inited = z_next))
+      else
+        glob = llvm_lookup_global_in(name, s.mod)
+        if len(glob) > 0
+          g = head(glob)
+          c = ll_coerce(er.val, er.ll_ty, g.ll_ty, llvm_is_unsigned_type(g.value_type, state), s)
+          addr = ll_global_address(g, c.st)
+          s = ll_emit(addr.st, "  store " + g.ll_ty + " " + c.val + ", ptr " + addr.val + "\n")
+          LlvmExprRes(c.val, g.ll_ty, s)
+        else
+          abort("assign to unknown variable in LLVM backend: " + name)
+          LlvmExprRes("0", "i64", s)
+
+    IrExprStmt(expr, _, sp)
+      ll_emit_expr(expr, ll_set_span(st, sp))
+
+    IrIf(cond, body, alt, vt, sp)
+      outer_facts = st.fast_facts
+      r = ll_emit_if_expr(cond, body, alt, vt, ll_set_span(st, sp))
+      LlvmExprRes(r.val, r.ll_ty, r.st.with(fast_facts = outer_facts, zero_inited = LlvmIdxEmpty()))
+
+    IrMatch(target, arms, vt, sp)
+      outer_facts = st.fast_facts
+      r = ll_emit_match_expr(target, arms, vt, ll_set_span(st, sp))
+      LlvmExprRes(r.val, r.ll_ty, r.st.with(fast_facts = outer_facts, zero_inited = LlvmIdxEmpty()))
+
+    IrWhile(cond, body, _, sp)
+      mut s = ll_set_span(st, sp)
+      id_s = number_text(s.next_id)
+      s = s.with(next_id = s.next_id + 1)
+      lbl_end = "wh_end_" + id_s
+      outer_facts = s.fast_facts
+      reuse = ll_loop_reuses_arrays(cond, body, s.mod)
+      if reuse
+        s = ll_emit(s, "  call void @thea_ll_array_reuse_begin()\n")
+      kinds = ll_collect_local_kinds_trie(s.locals, state, LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty())
+      plan = ll_plan_loop_versioning(cond, body, kinds.0, kinds.1, kinds.2, s.fast_facts.in_slow_loop)
+      if plan.eligible and ll_plan_is_already_proven(plan, s.fast_facts, s.zero_inited)
+        hp = ll_hoist_plan_array_ptrs(plan, s)
+        s = hp.1
+        fast_facts = ll_facts_extend_with_plan(s.fast_facts, plan, hp.0)
+        s = ll_emit_gather_prefix(plan, body, s.with(fast_facts = fast_facts))
+        s = ll_emit_while_core(cond, body, "wh_cond_" + id_s, "wh_body_" + id_s, lbl_end, plan.iv_name, plan.has_const_step, plan.const_step, plan.step_name, not plan.is_desc, plan.is_desc, s)
+        return ll_loop_exit(s, lbl_end, outer_facts, reuse)
+      if plan.eligible
+        g_res = ll_emit_loop_guard(plan, s)
+        s = g_res.1
+        lbl_fast_entry = "wh_fast_" + id_s
+        lbl_slow_entry = "wh_slow_" + id_s
+        s = ll_emit(s, "  br i1 " + g_res.0 + ", label %" + lbl_fast_entry + ", label %" + lbl_slow_entry + LL_PROF_TRAP_FALSE + "\n")
+        // Fast path: proven in-bounds & overflow-free (hoist array data pointers only on fast path!)
+        s = ll_emit_label(s, lbl_fast_entry).with(terminated = false)
+        hp = ll_hoist_plan_array_ptrs(plan, s)
+        s = hp.1
+        fast_facts = ll_facts_extend_with_plan(outer_facts, plan, hp.0)
+        s = ll_emit_gather_prefix(plan, body, s.with(fast_facts = fast_facts))
+        s = ll_emit_while_core(cond, body, "wh_fcond_" + id_s, "wh_fbody_" + id_s, lbl_end, plan.iv_name, plan.has_const_step, plan.const_step, plan.step_name, not plan.is_desc, plan.is_desc, s)
+        // Slow fallback path: exact unmodified checked loop preserving all traps
+        s = ll_emit_label(s, lbl_slow_entry).with(terminated = false)
+        slow_facts = outer_facts.with(in_slow_loop = true)
+        s = ll_emit_while_core(cond, body, "wh_scond_" + id_s, "wh_sbody_" + id_s, lbl_end, "", false, 0, "", false, false, s.with(fast_facts = slow_facts))
+        return ll_loop_exit(s, lbl_end, outer_facts, reuse)
+      s = ll_emit_while_core(cond, body, "wh_cond_" + id_s, "wh_body_" + id_s, lbl_end, "", false, 0, "", false, false, s)
+      ll_loop_exit(s, lbl_end, outer_facts, reuse)
+
+    IrReturn(expr, _, sp)
+      er = ll_emit_expr(expr, ll_set_span(st, sp))
+      if er.st.terminated
+        return er
+      c = ll_coerce(er.val, er.ll_ty, er.st.ret_ty, llvm_is_unsigned_type(er.st.ret_type, state), ll_set_span(er.st, sp))
+      s = if c.st.ret_slot != ""
+        s1 = ll_store_slot_val(c.val, c.st.ret_slot, c.st.ret_ty, c.st.ret_type, c.st)
+        ll_emit(s1, "  br label %" + s1.ret_label + "\n").with(terminated = true)
+      else
+        ll_emit(c.st, "  ret " + c.st.ret_ty + " " + c.val + "\n").with(terminated = true)
+      LlvmExprRes(llvm_zero_value(s.ret_ty), s.ret_ty, s)
+
+    IrBreak(_, sp)
+      if len(st.loops) == 0
+        abort("break outside loop in LLVM backend")
+      s = ll_emit(ll_set_span(st, sp), "  br label %" + head(st.loops).end_label + "\n").with(terminated = true)
+      LlvmExprRes("0", "i64", s)
+
+    IrContinue(_, sp)
+      if len(st.loops) == 0
+        abort("continue outside loop in LLVM backend")
+      s = ll_emit(ll_set_span(st, sp), "  br label %" + head(st.loops).cond_label + "\n").with(terminated = true)
+      LlvmExprRes("0", "i64", s)
+
+    IrFunction(_, _, _, _, _, _)
+      LlvmExprRes("0", "i64", st)
+
+    IrType(_, _, _, _, _)
+      LlvmExprRes("0", "i64", st)
+
+ll_emit_block(stmts: List[IrStmt], expected_vt: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  if len(stmts) == 0
+    ety = ll_ty_of(expected_vt, st.mod)
+    return LlvmExprRes(llvm_zero_value(ety), ety, st)
+  mut cur = st
+  mut last = LlvmExprRes("0", "i64", st)
+  mut next = 0
+  for stmt in stmts
+    next += 1
+    if not cur.terminated
+      cursor = if len(cur.fast_facts.accs) > 0 and next < len(stmts) then ll_next_cursor(stmts[next], cur.fast_facts) else ""
+      if cursor != "" and ll_cursor_target(stmt, cursor) != ""
+        prior = cur.fast_facts.pending_cursor
+        last = ll_emit_stmt(stmt, cur.with(fast_facts = cur.fast_facts.with(pending_cursor = cursor)))
+        cur = last.st.with(fast_facts = last.st.fast_facts.with(pending_cursor = prior))
+      else
+        last = ll_emit_stmt_init(stmt, cur, ll_overwrite_bind(stmt, stmts, next, cur))
+        cur = last.st
+  LlvmExprRes(last.val, last.ll_ty, cur)
+
+// --- Structural Equality Helper Definitions for Nominal Types (fastcc nounwind) ---
+
+ll_mark_eq_type(vt: TypeNode, mod: LlvmModuleInfo, needed: LlvmIdxTrie) -> LlvmIdxTrie
+  match prune_type(vt, mod.state)
+    ListType(elem)
+      ll_mark_eq_type(elem, mod, needed)
+    FixedArrayType(elem, _)
+      ll_mark_eq_type(elem, mod, needed)
+    NominalType(name)
+      if name == "Unit" or llvm_idx_lookup(name, needed) >= 0
+        needed
+      else
+        td_hit = llvm_lookup_type_def_in(name, mod)
+        if len(td_hit) == 0
+          needed
+        else
+          mut cur = llvm_idx_put(name, 1, needed)
+          for v in head(td_hit).variants
+            for fld in v.fields
+              cur = ll_mark_eq_type(fld.value_type, mod, cur)
+          cur
+    AppliedNominalType(name, _)
+      if name == "Unit" or llvm_idx_lookup(name, needed) >= 0
+        needed
+      else
+        td_hit = llvm_lookup_type_def_in(name, mod)
+        if len(td_hit) == 0
+          needed
+        else
+          mut cur = llvm_idx_put(name, 1, needed)
+          for v in head(td_hit).variants
+            for fld in v.fields
+              cur = ll_mark_eq_type(fld.value_type, mod, cur)
+          cur
+    _
+      needed
+
+ll_scan_eq_opt(opt: IrOptionalExpr, mod: LlvmModuleInfo, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match opt
+    NoIrExpr()
+      acc
+    SomeIrExpr(v)
+      ll_scan_eq_expr(v, mod, acc)
+
+ll_scan_eq_expr(expr: IrExpr, mod: LlvmModuleInfo, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match expr
+    IrUnary(_, right, _, _)
+      ll_scan_eq_expr(right, mod, acc)
+    IrBinary(op, left, right, _, _)
+      mut cur = ll_scan_eq_expr(right, mod, ll_scan_eq_expr(left, mod, acc))
+      if op == IR_EQUAL or op == IR_NOT_EQUAL
+        cur = ll_mark_eq_type(ir_expr_type(left), mod, cur)
+      cur
+    IrCall(callee, args, _, _)
+      mut cur = ll_scan_eq_expr(callee, mod, acc)
+      for a in args
+        cur = ll_scan_eq_expr(a, mod, cur)
+      cur
+    IrList(elems, _, _)
+      mut cur = acc
+      for e in elems
+        cur = ll_scan_eq_expr(e, mod, cur)
+      cur
+    IrRecordBuild(base, _, _, _, values, _, _, _)
+      mut cur = ll_scan_eq_opt(base, mod, acc)
+      for nv in values
+        cur = ll_scan_eq_expr(nv.value, mod, cur)
+      cur
+    IrFieldAccess(target, _, _, _, _, _)
+      ll_scan_eq_expr(target, mod, acc)
+    IrIndex(_, target, index, _, _)
+      ll_scan_eq_expr(index, mod, ll_scan_eq_expr(target, mod, acc))
+    IrSlice(_, target, s, e, _, _)
+      ll_scan_eq_opt(e, mod, ll_scan_eq_opt(s, mod, ll_scan_eq_expr(target, mod, acc)))
+    IrConditional(c, y, n, _, _)
+      ll_scan_eq_expr(n, mod, ll_scan_eq_expr(y, mod, ll_scan_eq_expr(c, mod, acc)))
+    IrBlockExpr(body, _, _)
+      ll_scan_eq_stmts(body, mod, acc)
+    _
+      acc
+
+ll_scan_eq_stmts(stmts: List[IrStmt], mod: LlvmModuleInfo, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  mut cur = acc
+  for st in stmts
+    match st
+      IrBind(_, val, _, _)
+        cur = ll_scan_eq_expr(val, mod, cur)
+        unit
+      IrAssign(_, val, _, _)
+        cur = ll_scan_eq_expr(val, mod, cur)
+        unit
+      IrExprStmt(val, _, _)
+        cur = ll_scan_eq_expr(val, mod, cur)
+        unit
+      IrFunction(_, _, body, _, _, _)
+        cur = ll_scan_eq_stmts(body, mod, cur)
+        unit
+      IrIf(cond, body, alt, _, _)
+        cur = ll_scan_eq_stmts(alt, mod, ll_scan_eq_stmts(body, mod, ll_scan_eq_expr(cond, mod, cur)))
+        unit
+      IrMatch(target, arms, _, _)
+        cur = ll_scan_eq_expr(target, mod, cur)
+        for arm in arms
+          cur = ll_scan_eq_stmts(arm.body, mod, cur)
+        unit
+      IrWhile(cond, body, _, _)
+        cur = ll_scan_eq_stmts(body, mod, ll_scan_eq_expr(cond, mod, cur))
+        unit
+      IrReturn(val, _, _)
+        cur = ll_scan_eq_expr(val, mod, cur)
+        unit
+      _
+        unit
+  cur
+
+ll_emit_nominal_eq_helpers(mod: LlvmModuleInfo, stmts: List[IrStmt]) -> String
+  needed = ll_scan_eq_stmts(stmts, mod, LlvmIdxEmpty())
+  mut sb = byte_buffer()
+  for td in mod.type_defs
+    if llvm_idx_lookup(td.name, needed) < 0
+      continue
+    fn_name = "@thea_ll_eq_nom_" + llvm_mangle(td.name)
+    vs_hit = llvm_lookup_value_struct_in(td.name, mod)
+    if len(vs_hit) > 0
+      vs = head(vs_hit)
+      mut st = LlvmFnState(mod, [], [], 0, "entry", LlvmLocalEmpty(), LlvmIdxEmpty(), [], "i1", BoolType(), "", "", false, 0, false, [], LlvmIdxEmpty(), ll_dbg_disabled(), -1, "", -1, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+      mut fi = 0
+      nfields = len(vs.field_types)
+      while fi < nfields
+        id_s = number_text(fi)
+        fty = vs.field_ll_tys[fi]
+        ft = vs.field_types[fi]
+        fa = "%fa_" + id_s
+        fb = "%fb_" + id_s
+        st = ll_emit(st, "  " + fa + " = extractvalue " + vs.ll_name + " %a, " + id_s + "\n")
+        st = ll_emit(st, "  " + fb + " = extractvalue " + vs.ll_name + " %b, " + id_s + "\n")
+        eqr = ll_emit_eq_values(fa, fty, fb, fty, ft, st)
+        st = eqr.st
+        next_lbl = if fi + 1 == nfields then "ret_true" else "vf_" + number_text(fi + 1)
+        st = ll_emit(st, "  br i1 " + eqr.val + ", label %" + next_lbl + ", label %ret_false\n")
+        if fi + 1 < nfields
+          st = ll_emit_label(st, next_lbl)
+        fi = fi + 1
+      sb = sb.append("define internal fastcc i1 ").append(fn_name).append("(").append(vs.ll_name).append(" %a, ").append(vs.ll_name).append(" %b) nounwind uwtable {\nentry:\n")
+      sb = sb.append(ll_join_rev(st.allocas_rev))
+      sb = sb.append(ll_join_rev(st.code_rev))
+      sb = sb.append("ret_true:\n  ret i1 true\nret_false:\n  ret i1 false\n}\n")
+    elif len(llvm_lookup_value_enum_in(td.name, mod)) > 0
+      ve = head(llvm_lookup_value_enum_in(td.name, mod))
+      mut all_allocas = byte_buffer()
+      mut variants_body = byte_buffer()
+      mut eq_next_id = 0
+      mut vj = 0
+      for vev in ve.variants
+        vlbl = "v_" + number_text(vj)
+        variants_body = variants_body.append(vlbl).append(":\n")
+        if len(vev.field_types) == 0
+          variants_body = variants_body.append("  br label %ret_true\n")
+        else
+          mut st = LlvmFnState(mod, [], [], eq_next_id, vlbl, LlvmLocalEmpty(), LlvmIdxEmpty(), [], "i1", BoolType(), "", "", false, 0, false, [], LlvmIdxEmpty(), ll_dbg_disabled(), -1, "", -1, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+          mut fi = 0
+          while fi < len(vev.field_types)
+            ft = vev.field_types[fi]
+            ea = ll_ve_extract_field(ve, "%a", ft, vev.field_slots, vev.field_slot_starts[fi], st)
+            eb = ll_ve_extract_field(ve, "%b", ft, vev.field_slots, vev.field_slot_starts[fi], ea.0.st)
+            eqr = ll_emit_eq_values(ea.0.val, ea.0.ll_ty, eb.0.val, eb.0.ll_ty, ft, eb.0.st)
+            st = eqr.st
+            next_lbl = if fi + 1 == len(vev.field_types) then "ret_true" else "v_" + number_text(vj) + "_f_" + number_text(fi + 1)
+            st = ll_emit(st, "  br i1 " + eqr.val + ", label %" + next_lbl + ", label %ret_false\n")
+            if fi + 1 < len(vev.field_types)
+              st = ll_emit_label(st, next_lbl)
+            fi = fi + 1
+          eq_next_id = st.next_id
+          all_allocas = all_allocas.append(ll_join_rev(st.allocas_rev))
+          variants_body = variants_body.append(ll_join_rev(st.code_rev))
+        vj = vj + 1
+      sb = sb.append("define internal fastcc i1 ").append(fn_name).append("(").append(ve.ll_name).append(" %a, ").append(ve.ll_name).append(" %b) nounwind uwtable {\nentry:\n")
+      sb = sb.append(all_allocas.finish())
+      sb = sb.append("  %ta = extractvalue ").append(ve.ll_name).append(" %a, 0\n")
+      sb = sb.append("  %tb = extractvalue ").append(ve.ll_name).append(" %b, 0\n")
+      sb = sb.append("  %teq = icmp eq i64 %ta, %tb\n")
+      sb = sb.append("  br i1 %teq, label %sw, label %ret_false\n")
+      sb = sb.append("sw:\n")
+      sb = sb.append("  switch i64 %ta, label %ret_false [\n")
+      mut vi = 0
+      for vev in ve.variants
+        sb = sb.append("    i64 ").append(number_text(vev.tag_idx)).append(", label %v_").append(number_text(vi)).append("\n")
+        vi = vi + 1
+      sb = sb.append("  ]\n")
+      sb = sb.append(variants_body.finish())
+      sb = sb.append("ret_true:\n  ret i1 true\nret_false:\n  ret i1 false\n}\n")
+    else
+      mut all_allocas = byte_buffer()
+      mut variants_body = byte_buffer()
+      mut eq_next_id = 0
+      mut vj = 0
+      for v in td.variants
+        vlbl = "v_" + number_text(vj)
+        variants_body = variants_body.append(vlbl).append(":\n")
+        if len(v.fields) == 0
+          variants_body = variants_body.append("  br label %ret_true\n")
+        else
+          mut st = LlvmFnState(mod, [], [], eq_next_id, vlbl, LlvmLocalEmpty(), LlvmIdxEmpty(), [], "i1", BoolType(), "", "", false, 0, false, [], LlvmIdxEmpty(), ll_dbg_disabled(), -1, "", -1, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+          mut fi = 0
+          for fld in v.fields
+            id_s = number_text(vj) + "_" + number_text(fi)
+            fty = ll_ty_of(fld.value_type, mod)
+            st = ll_emit(st, "  %pa_" + id_s + " = getelementptr inbounds i64, ptr %a, i64 " + number_text(2 + fi) + "\n")
+            st = ll_emit(st, "  %pb_" + id_s + " = getelementptr inbounds i64, ptr %b, i64 " + number_text(2 + fi) + "\n")
+            eqr = if ll_is_direct_slot_ty(fty)
+              st1 = ll_emit(st, "  %ra_" + id_s + " = load " + fty + ", ptr %pa_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+              st2 = ll_emit(st1, "  %rb_" + id_s + " = load " + fty + ", ptr %pb_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+              ll_emit_eq_values("%ra_" + id_s, fty, "%rb_" + id_s, fty, fld.value_type, st2)
+            else
+              st1 = ll_emit(st, "  %ra_" + id_s + " = load i64, ptr %pa_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+              st2 = ll_emit(st1, "  %rb_" + id_s + " = load i64, ptr %pb_" + id_s + ", align 8" + LL_MD_OBJ_FIELD + "\n")
+              ua = ll_unpack_slot("%ra_" + id_s, fty, st2)
+              ub = ll_unpack_slot("%rb_" + id_s, fty, ua.st)
+              ll_emit_eq_values(ua.val, fty, ub.val, fty, fld.value_type, ub.st)
+            st = eqr.st
+            next_lbl = if fi + 1 == len(v.fields) then "ret_true" else "v_" + number_text(vj) + "_f_" + number_text(fi + 1)
+            st = ll_emit(st, "  br i1 " + eqr.val + ", label %" + next_lbl + ", label %ret_false\n")
+            if fi + 1 < len(v.fields)
+              st = ll_emit_label(st, next_lbl)
+            fi = fi + 1
+          eq_next_id = st.next_id
+          all_allocas = all_allocas.append(ll_join_rev(st.allocas_rev))
+          variants_body = variants_body.append(ll_join_rev(st.code_rev))
+        vj = vj + 1
+      sb = sb.append("define internal fastcc i1 ").append(fn_name).append("(ptr %a, ptr %b) nounwind uwtable {\nentry:\n")
+      sb = sb.append(all_allocas.finish())
+      if not ll_type_may_contain_float(NominalType(td.name), mod, LlvmIdxEmpty())
+        sb = sb.append("  %same = icmp eq ptr %a, %b\n")
+        sb = sb.append("  br i1 %same, label %ret_true, label %chk_tag\n")
+        sb = sb.append("chk_tag:\n")
+      sb = sb.append("  %ta = load i64, ptr %a, align 8").append(LL_MD_OBJ_TAG).append("\n")
+      sb = sb.append("  %tb = load i64, ptr %b, align 8").append(LL_MD_OBJ_TAG).append("\n")
+      sb = sb.append("  %teq = icmp eq i64 %ta, %tb\n")
+      sb = sb.append("  br i1 %teq, label %sw, label %ret_false\n")
+      sb = sb.append("sw:\n")
+      sb = sb.append("  switch i64 %ta, label %ret_false [\n")
+      mut vi = 0
+      for v in td.variants
+        tid = llvm_find_variant_tag_in(llvm_variant_key(td.name, v.name), mod)
+        sb = sb.append("    i64 ").append(number_text(tid)).append(", label %v_").append(number_text(vi)).append("\n")
+        vi = vi + 1
+      sb = sb.append("  ]\n")
+      sb = sb.append(variants_body.finish())
+      sb = sb.append("ret_true:\n  ret i1 true\nret_false:\n  ret i1 false\n}\n")
+  sb.finish()
+
+// --- Static Constant Initializer Check for Library Globals ---
+
+ll_static_const_init(expr: IrExpr, ty: String, mod: LlvmModuleInfo) -> String
+  match expr
+    IrNumber(n, vt, _)
+      match prune_type(vt, mod.state)
+        FixedIntType(k)
+          llvm_fixed_literal(k, n)
+        _
+          llvm_int_literal(n)
+    IrFloat(text, vt, _)
+      if llvm_is_f32_type(vt, mod.state) then "" else llvm_double_const(text)
+    IrBool(flag, _, _)
+      if flag != 0 then "true" else "false"
+    IrString(text, _, _)
+      "@.str." + number_text(llvm_find_string_id_in(text, mod))
+    IrUnary(op, inner, _, _)
+      if op == TOKEN_MINUS
+        match inner
+          IrNumber(n, vt, _)
+            match prune_type(vt, mod.state)
+              FixedIntType(k)
+                llvm_fixed_literal(k, -n)
+              _
+                llvm_int_literal(-n)
+          IrFloat(text, vt, _)
+            if llvm_is_f32_type(vt, mod.state) then "" else llvm_double_const("-" + text)
+          _
+            ""
+      else
+        ""
+    _
+      ""
+
+ll_find_top_bind_expr(name: String, stmts: List[IrStmt]) -> List[IrExpr]
+  for st in stmts
+    match st
+      IrBind(bname, expr, _, _)
+        if bname == name
+          return [expr]
+        unit
+      _
+        unit
+  []
+
+ll_find_main_span(stmts: List[IrStmt], primary_path: String) -> Span
+  for st in stmts
+    match st
+      IrFunction(_, _, _, _, _, _)
+        unit
+      IrType(_, _, _, _, _)
+        unit
+      IrBind(_, _, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      IrAssign(_, _, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      IrExprStmt(_, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      IrIf(_, _, _, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      IrMatch(_, _, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      IrWhile(_, _, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      IrReturn(_, _, sp)
+        if sp.start_line > 0 and (primary_path == "" or sp.path == primary_path)
+          return sp
+        unit
+      _
+        unit
+  Span(primary_path, 1, 1, 1, 1)
+
+// --- Function, Export Wrapper, and Main Emission ---
+
+class LlvmFnEmitOut
+  code: String
+  thunks_rev: List[LlvmThunkDef]
+  thunk_idx: LlvmIdxTrie
+  dbg: LlvmDebugState
+
+ll_extract_fn_attr_mask(stmts: List[IrStmt]) -> (Int, List[IrStmt])
+  if len(stmts) == 0
+    (0, stmts)
+  else
+    match head(stmts)
+      IrExprStmt(expr, _, _)
+        match expr
+          IrCall(callee, args, _, _)
+            match callee
+              IrName(cn, _, _)
+                if cn == "@llvm_fn_attr" and len(args) == 1
+                  match head(args)
+                    IrNumber(m, _, _)
+                      (m, tail(stmts))
+                    _
+                      (0, tail(stmts))
+                else
+                  (0, stmts)
+              _
+                (0, stmts)
+          _
+            (0, stmts)
+      _
+        (0, stmts)
+
+ll_fn_attr_suffix(mask: Int) -> String
+  mut out = ""
+  if (mask & 1) != 0
+    out = out + " alwaysinline"
+  if (mask & 2) != 0
+    out = out + " noinline"
+  if (mask & 4) != 0
+    out = out + " cold"
+  out
+
+ll_expr_has_return(expr: IrExpr) -> Bool
+  match expr
+    IrUnary(_, r, _, _)
+      ll_expr_has_return(r)
+    IrBinary(_, l, r, _, _)
+      ll_expr_has_return(l) or ll_expr_has_return(r)
+    IrCall(c, args, _, _)
+      if ll_expr_has_return(c)
+        return true
+      for a in args
+        if ll_expr_has_return(a)
+          return true
+      false
+    IrList(elems, _, _)
+      for e in elems
+        if ll_expr_has_return(e)
+          return true
+      false
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      match base
+        SomeIrExpr(be)
+          if ll_expr_has_return(be)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if ll_expr_has_return(nv.value)
+          return true
+      false
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_expr_has_return(t)
+    IrIndex(_, t, ix, _, _)
+      ll_expr_has_return(t) or ll_expr_has_return(ix)
+    IrSlice(_, target, start, end_opt, _, _)
+      if ll_expr_has_return(target)
+        return true
+      match start
+        SomeIrExpr(lo)
+          if ll_expr_has_return(lo)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match end_opt
+        SomeIrExpr(hi)
+          ll_expr_has_return(hi)
+        NoIrExpr()
+          false
+    IrConditional(c, y, n, _, _)
+      ll_expr_has_return(c) or ll_expr_has_return(y) or ll_expr_has_return(n)
+    IrBlockExpr(b, _, _)
+      ll_stmts_have_return(b)
+    _
+      false
+
+ll_stmts_have_return(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    hit = match st
+      IrReturn(_, _, _)
+        true
+      IrBind(_, e, _, _)
+        ll_expr_has_return(e)
+      IrAssign(_, e, _, _)
+        ll_expr_has_return(e)
+      IrExprStmt(e, _, _)
+        ll_expr_has_return(e)
+      IrIf(c, b, a, _, _)
+        ll_expr_has_return(c) or ll_stmts_have_return(b) or ll_stmts_have_return(a)
+      IrMatch(t, arms, _, _)
+        if ll_expr_has_return(t)
+          true
+        else
+          mut any_r = false
+          for arm in arms
+            if ll_stmts_have_return(arm.body)
+              any_r = true
+          any_r
+      IrWhile(c, b, _, _)
+        ll_expr_has_return(c) or ll_stmts_have_return(b)
+      _
+        false
+    if hit
+      return true
+  false
+
+ll_emit_function_def(stmt: IrStmt, mod: LlvmModuleInfo, thunks_rev_in: List[LlvmThunkDef], thunk_idx_in: LlvmIdxTrie, dbg_in: LlvmDebugState) -> LlvmFnEmitOut
+  match stmt
+    IrFunction(name, params, raw_body, vt, _, fn_sp)
+      extracted = ll_extract_fn_attr_mask(raw_body)
+      fn_attr_mask = extracted.0
+      body = extracted.1
+      state = mod.state
+      resolved = prune_type(vt, state)
+      ptypes = match resolved
+        FunctionType(ps, _)
+          ps
+        _
+          []
+      rtype = match resolved
+        FunctionType(_, rt)
+          rt
+        _
+          resolved
+      ret_ty = ll_ty_of(rtype, mod)
+      assigned = ll_scan_assigned_stmts(body, LlvmIdxEmpty())
+      mut dbg = dbg_in
+      mut sp_id = -1
+      mut init_loc = -1
+      mut dbg_file = fn_sp.path
+      if dbg.enabled
+        sp_res = ll_dbg_subprogram(name, "thea_fn_" + llvm_mangle(name), fn_sp, true, dbg)
+        sp_id = sp_res.0
+        dbg = sp_res.1
+        if dbg.emit_lines
+          loc_res = ll_dbg_location(sp_id, fn_sp, dbg)
+          init_loc = loc_res.0
+          dbg = loc_res.1
+      mut pdecl = byte_buffer()
+      mut init_allocas: List[String] = []
+      mut init_code: List[String] = []
+      mut init_locals = LlvmLocalEmpty()
+      mut i = 0
+      for pname in params
+        pt = if i < len(ptypes) then ptypes[i] else NumberType()
+        pty = ll_ty_of(pt, mod)
+        if i > 0
+          pdecl = pdecl.append(", ")
+        an = "%arg_" + number_text(i)
+        pattr = if pty == "ptr" and llvm_is_array_type(pt, state) then " nonnull dereferenceable(24)" else ""
+        pdecl = pdecl.append(pty).append(pattr).append(" ").append(an)
+        if llvm_idx_lookup(pname, assigned) >= 0
+          sl = "%p_" + number_text(i)
+          init_allocas = ["  " + sl + " = alloca " + pty + "\n"] + init_allocas
+          init_code = ["  store " + pty + " " + an + ", ptr " + sl + "\n"] + init_code
+          init_locals = ll_local_put(LlvmLocal(pname, sl, pty, pt, false), init_locals)
+        else
+          // Direct SSA parameter binding: ZERO alloca, ZERO store, ZERO load!
+          init_locals = ll_local_put(LlvmLocal(pname, an, pty, pt, true), init_locals)
+        i = i + 1
+      use_ret_slot = (llvm_is_value_struct_ty(ret_ty) or llvm_is_value_enum_ty(ret_ty)) and ll_stmts_have_return(body)
+      ret_slot = if use_ret_slot then "%fn_ret_slot" else ""
+      ret_label = if use_ret_slot then "fn_ret_exit" else ""
+      if use_ret_slot
+        init_allocas = ["  %fn_ret_slot = alloca " + ret_ty + "\n"] + init_allocas
+      st0 = LlvmFnState(mod, init_allocas, init_code, 0, "entry", init_locals, assigned, [], ret_ty, rtype, ret_slot, ret_label, false, 0, false, thunks_rev_in, thunk_idx_in, dbg, sp_id, dbg_file, init_loc, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+      res = ll_emit_block(body, rtype, st0)
+      mut s = res.st
+      if use_ret_slot
+        if not s.terminated
+          c = ll_coerce(res.val, res.ll_ty, ret_ty, llvm_is_unsigned_type(rtype, state), s)
+          s = ll_store_slot_val(c.val, "%fn_ret_slot", ret_ty, rtype, c.st)
+          s = ll_emit(s, "  br label %fn_ret_exit\n")
+        s = ll_emit_label(s, "fn_ret_exit").with(terminated = false)
+        rv_res = ll_load_slot_val("%fn_ret_slot", ret_ty, rtype, s)
+        s = ll_emit(rv_res.st, "  ret " + ret_ty + " " + rv_res.val + "\n")
+      else
+        if not s.terminated
+          c = ll_coerce(res.val, res.ll_ty, ret_ty, llvm_is_unsigned_type(rtype, state), s)
+          s = ll_emit(c.st, "  ret " + ret_ty + " " + c.val + "\n")
+      mut out = byte_buffer()
+      out = out.append("define internal fastcc ").append(ret_ty).append(" ").append(llvm_fn_sym(name))
+      out = out.append("(").append(pdecl.finish()).append(") nounwind uwtable").append(ll_fn_attr_suffix(fn_attr_mask))
+      // Keep the vector prefix, scalar tail and checked loop out of
+      // callers unless the author explicitly requested inlining.
+      if s.has_vector_prefix and (fn_attr_mask & 3) == 0
+        out = out.append(" noinline")
+      if sp_id >= 0
+        out = out.append(" !dbg !").append(number_text(sp_id))
+      out = out.append(" {\nentry:\n")
+      out = out.append(ll_join_rev(s.allocas_rev))
+      out = out.append(ll_join_rev(s.code_rev))
+      out = out.append("}\n\n")
+      LlvmFnEmitOut(out.finish(), s.thunks_rev, s.thunk_idx, s.dbg)
+    _
+      LlvmFnEmitOut("", thunks_rev_in, thunk_idx_in, dbg_in)
+
+// C-ABI exported wrapper (calls internal fastcc implementation!)
+ll_emit_export_wrapper(ex: LlvmExportSpec, mod: LlvmModuleInfo, need_lib_init: Bool) -> LlvmEmitResult
+  state = mod.state
+  hit = llvm_lookup_func_in(ex.thea_name, mod)
+  if len(hit) == 0
+    return LlvmError(Diagnostic("export extern \"C\" '" + ex.c_name + "' does not name a defined function", Span("", 1, 1, 1, 1)))
+  sig = head(hit)
+  linkage = llvm_export_linkage(mod.triple)
+  c_ret = llvm_c_abi_type(sig.ret_type, state, true)
+  ret_attr = if c_ret == "void" then "" else llvm_c_abi_ext_attr(sig.ret_type, state)
+  int_ret = ll_ty_of(sig.ret_type, mod)
+  if c_ret != "void" and c_ret != int_ret
+    return LlvmError(Diagnostic("export extern \"C\" '" + ex.c_name + "' has non-C-ABI return type '" + type_text(sig.ret_type, state) + "'", Span("", 1, 1, 1, 1)))
+  mut pdecl = byte_buffer()
+  mut cargs = byte_buffer()
+  mut i = 0
+  for pt in sig.param_types
+    cty = llvm_c_abi_type(pt, state, false)
+    int_pt = ll_ty_of(pt, mod)
+    if cty != int_pt
+      return LlvmError(Diagnostic("export extern \"C\" '" + ex.c_name + "' has non-C-ABI parameter type '" + type_text(pt, state) + "'", Span("", 1, 1, 1, 1)))
+    pattr = llvm_c_abi_ext_attr(pt, state)
+    an = "%a" + number_text(i)
+    if i > 0
+      pdecl = pdecl.append(", ")
+      cargs = cargs.append(", ")
+    pdecl = pdecl.append(cty).append(" ").append(pattr).append(an)
+    cargs = cargs.append(int_pt).append(" ").append(an)
+    i = i + 1
+  mut sb = byte_buffer()
+  sb = sb.append("define ").append(linkage).append(" ").append(ret_attr).append(c_ret).append(" @").append(ex.c_name)
+  sb = sb.append("(").append(pdecl.finish()).append(") nounwind uwtable {\nentry:\n")
+  if need_lib_init
+    sb = sb.append("  call void @thea_ll_lib_init()\n")
+  if c_ret == "void"
+    sb = sb.append("  %_u = call fastcc ").append(int_ret).append(" ").append(llvm_fn_sym(sig.name)).append("(").append(cargs.finish()).append(")\n")
+    sb = sb.append("  ret void\n}\n\n")
+  else
+    sb = sb.append("  %r = tail call fastcc ").append(int_ret).append(" ").append(llvm_fn_sym(sig.name)).append("(").append(cargs.finish()).append(")\n")
+    sb = sb.append("  ret ").append(c_ret).append(" %r\n}\n\n")
+  LlvmOk(sb.finish())
+
+compile_llvm_ir_with_debug(program: IrProgram, target_triple: String, include_main: Bool, exports: List[LlvmExportSpec], function_symbols: String, source_path: String) -> LlvmEmitResult
+  triple = if target_triple == "" then "x86_64-pc-windows-msvc" else target_triple
+  mod = llvm_scan_module(program, triple, exports, include_main)
+  stmts = program.statements
+  mut dbg = ll_dbg_init(function_symbols, source_path, triple)
+
+  mut out = byte_buffer()
+  out = out.append("; Generated by Thea Unified Unboxed LLVM IR Backend\n")
+  out = out.append("target datalayout = \"").append(llvm_target_datalayout(triple)).append("\"\n")
+  out = out.append("target triple = \"").append(triple).append("\"\n\n")
+
+  // Unboxed Value Enum & Value Struct Definitions
+  if len(mod.value_enums) > 0
+    out = out.append("; Unboxed Value Enum Types\n")
+    out = out.append(llvm_emit_value_enum_defs(mod.value_enums)).append("\n")
+  if len(mod.value_structs) > 0
+    out = out.append("; Unboxed Value Struct Types\n")
+    out = out.append(llvm_emit_value_struct_defs(mod.value_structs)).append("\n")
+
+  // Runtime declarations, hardware intrinsics, and alwaysinline safe div/rem helpers
+  out = out.append(llvm_runtime_declarations(include_main)).append("\n")
+
+  // External C FFI declarations
+  c_decls = llvm_emit_c_ffi_decls(mod.c_protos)
+  if c_decls != ""
+    out = out.append("; C FFI Declarations\n").append(c_decls).append("\n")
+
+  // Static string constants
+  str_consts = llvm_emit_string_constants(mod.strings)
+  if str_consts != ""
+    out = out.append("; String Constants\n").append(str_consts).append("\n")
+
+  // Module globals
+  mut need_lib_init = false
+  if len(mod.globals) > 0
+    out = out.append("; Module Globals\n")
+    for g in mod.globals
+      bind_exprs = ll_find_top_bind_expr(g.name, stmts)
+      init_str = if (not include_main) and len(bind_exprs) > 0
+        s_init = ll_static_const_init(head(bind_exprs), g.ll_ty, mod)
+        if s_init == ""
+          need_lib_init = true
+          llvm_zero_value(g.ll_ty)
+        else
+          s_init
+      else
+        llvm_zero_value(g.ll_ty)
+      out = out.append(llvm_global_sym(g.name)).append(" = internal global ").append(g.ll_ty).append(" ").append(init_str).append("\n")
+    if mod.thread_slots > 0
+      // Top-level bindings execute in slot order. The initialized prefix is
+      // enough to reject a worker reading a scalar declared later in the script.
+      ready = if include_main or need_lib_init then 0 else mod.thread_slots
+      out = out.append("@thea_ll_initialized_scalars = internal global i64 " + number_text(ready) + "\n")
+    out = out.append("\n")
+
+  // Nominal structural equality helpers
+  if len(mod.type_defs) > 0
+    eq_helpers = ll_emit_nominal_eq_helpers(mod, stmts)
+    if eq_helpers != ""
+      out = out.append("; Structural Equality Helpers\n")
+      out = out.append(eq_helpers).append("\n")
+
+  // User functions
+  mut thunks_rev: List[LlvmThunkDef] = []
+  mut thunk_idx = LlvmIdxEmpty()
+  mut fn_defs = byte_buffer()
+  for st in stmts
+    match st
+      IrFunction(_, _, _, _, _, _)
+        fout = ll_emit_function_def(st, mod, thunks_rev, thunk_idx, dbg)
+        fn_defs = fn_defs.append(fout.code)
+        thunks_rev = fout.thunks_rev
+        thunk_idx = fout.thunk_idx
+        dbg = fout.dbg
+        unit
+      _
+        unit
+
+  // Main entry point (executable mode) or optional lazy library init (library mode)
+  mut entry_code = ""
+  if include_main
+    assigned_main = ll_scan_assigned_stmts(stmts, LlvmIdxEmpty())
+    mut main_sp_id = -1
+    mut main_loc = -1
+    main_span = ll_find_main_span(stmts, dbg.primary_path)
+    if dbg.enabled
+      sp_res = ll_dbg_subprogram("main", "main", main_span, false, dbg)
+      main_sp_id = sp_res.0
+      dbg = sp_res.1
+      if dbg.emit_lines
+        loc_res = ll_dbg_location(main_sp_id, main_span, dbg)
+        main_loc = loc_res.0
+        dbg = loc_res.1
+    st0 = LlvmFnState(mod, [], [], 0, "entry", LlvmLocalEmpty(), assigned_main, [], "i32", NumberType(), "", "", true, 0, false, thunks_rev, thunk_idx, dbg, main_sp_id, dbg.primary_path, main_loc, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+    st1 = ll_emit(st0, "  call void @thea_ll_set_args(i32 %argc, ptr %argv)\n")
+    res = ll_emit_block(stmts, NominalType("Unit"), st1)
+    mut s = res.st
+    if not s.terminated
+      s = ll_emit(s, "  ret i32 0\n")
+    thunks_rev = s.thunks_rev
+    thunk_idx = s.thunk_idx
+    dbg = s.dbg
+    mut mb = byte_buffer()
+    mb = mb.append("define dso_local i32 @main(i32 %argc, ptr %argv) nounwind uwtable")
+    if main_sp_id >= 0
+      mb = mb.append(" !dbg !").append(number_text(main_sp_id))
+    mb = mb.append(" {\nentry:\n")
+    mb = mb.append(ll_join_rev(s.allocas_rev))
+    mb = mb.append(ll_join_rev(s.code_rev))
+    mb = mb.append("}\n\n")
+    entry_code = mb.finish()
+  elif need_lib_init
+    assigned_init = ll_scan_assigned_stmts(stmts, LlvmIdxEmpty())
+    st0 = LlvmFnState(mod, [], [], 0, "run", LlvmLocalEmpty(), assigned_init, [], "i64", NominalType("Unit"), "", "", true, 0, false, thunks_rev, thunk_idx, ll_dbg_disabled(), -1, "", -1, ll_empty_fast_facts(), LlvmIdxEmpty(), false)
+    res = ll_emit_block(stmts, NominalType("Unit"), st0)
+    thunks_rev = res.st.thunks_rev
+    thunk_idx = res.st.thunk_idx
+    mut lb = byte_buffer()
+    lb = lb.append("@thea_ll_lib_inited = internal global i1 false\n")
+    lb = lb.append("define internal void @thea_ll_lib_init() nounwind uwtable {\nentry:\n")
+    lb = lb.append(ll_join_rev(res.st.allocas_rev))
+    lb = lb.append("  %done = load i1, ptr @thea_ll_lib_inited\n")
+    lb = lb.append("  br i1 %done, label %out, label %run\n")
+    lb = lb.append("run:\n  store i1 true, ptr @thea_ll_lib_inited\n")
+    lb = lb.append(ll_join_rev(res.st.code_rev))
+    lb = lb.append("  br label %out\nout:\n  ret void\n}\n\n")
+    entry_code = lb.finish()
+
+  // Emit collected closure thunks (first-class functions / builtins / constructors)
+  thunks = list_reverse(thunks_rev)
+  if len(thunks) > 0
+    out = out.append("; First-Class Function & Closure Thunks\n")
+    for tk in thunks
+      out = out.append(tk.code).append("\n")
+
+  // Emit internal functions
+  out = out.append(fn_defs.finish())
+
+  // Emit export extern "C" wrappers (dllexport on Windows, dso_local on Linux/macOS)
+  if len(exports) > 0
+    out = out.append("; Exported extern \"C\" Functions\n")
+    for ex in exports
+      match ll_emit_export_wrapper(ex, mod, need_lib_init)
+        LlvmOk(wrapper_ir)
+          out = out.append(wrapper_ir)
+          unit
+        LlvmError(err)
+          return LlvmError(err)
+
+  // Emit @main or @thea_ll_lib_init
+  out = out.append(entry_code)
+
+  // Emit TBAA, invariant.load, range, and branch-weight metadata definitions
+  out = out.append(llvm_emit_metadata_defs())
+
+  // Emit optional CodeView / DWARF v5 debug info metadata
+  dbg_md = ll_dbg_emit_module_metadata(dbg)
+  if dbg_md != ""
+    out = out.append(dbg_md)
+
+  LlvmOk(out.finish())

@@ -1,0 +1,55 @@
+// Explicit LP64 CBLAS over packed immutable binary64 arrays. The selected
+// linker library supplies every numerical operation; there is no fallback.
+
+private
+dimension(value: Int) -> Int
+  if value < 0 or value > 2147483647
+    abort("BLAS dimensions must be from 0 through 2147483647")
+  else
+    value
+
+elements(left: Int, right: Int) -> Int
+  if left != 0 and right > 288230376151711740 / left
+    abort("BLAS storage exceeds the managed Float-array range")
+  else
+    left * right
+
+public
+dot(left: Array[Float], right: Array[Float]) -> Float
+  if len(left) != len(right)
+    abort("BLAS dot inputs must have the same length")
+  count = dimension(len(left))
+  if count == 0
+    0.0
+  else
+    c_call_f64("cblas_ddot", "IfIfI", I32(count), left, I32(1), right, I32(1))
+
+norm2(values: Array[Float]) -> Float
+  count = dimension(len(values))
+  if count == 0
+    0.0
+  else
+    c_call_f64("cblas_dnrm2", "IfI", I32(count), values, I32(1))
+
+matmul(left: Array[Float], rows: Int, inner: Int, right: Array[Float], columns: Int) -> Array[Float]
+  checked_rows = dimension(rows)
+  checked_inner = dimension(inner)
+  checked_columns = dimension(columns)
+  left_size = elements(checked_rows, checked_inner)
+  right_size = elements(checked_inner, checked_columns)
+  output_size = elements(checked_rows, checked_columns)
+  if len(left) != left_size or len(right) != right_size
+    abort("BLAS matrix storage does not match its dimensions")
+  if output_size == 0 or checked_inner == 0
+    array_filled(output_size, 0.0)
+  else
+    // Only C-owned storage is writable. Published Thea arrays are passed as
+    // const double* inputs and may alias one another.
+    output = c_call_ptr("calloc", "uu", U64(output_size), U64(8))
+    if output == U64(0)
+      abort("BLAS output allocation failed")
+    // LP64: row-major=101, no-transpose=111, alpha=1, beta=0.
+    c_call_void("cblas_dgemm", "IIIIIIdfIfIdpI", I32(101), I32(111), I32(111), I32(checked_rows), I32(checked_columns), I32(checked_inner), 1.0, left, I32(checked_inner), right, I32(checked_columns), 0.0, output, I32(checked_columns))
+    result = c_copy_floats(output, output_size)
+    c_call_void("free", "p", output)
+    result

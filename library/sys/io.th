@@ -1,0 +1,561 @@
+// Recoverable file I/O, stdio, filesystem operations, and streaming File handles.
+// Existing read/read_bounded/read_range/write remain untouched; extended stdio,
+// fs, and streaming File APIs use the auto-linked src/bridge/ffi/sys.c adapter.
+from option import Optional, Some, None, Result, Ok, Err
+
+public
+type ReadResult
+  FileRead(contents: String)
+  ReadError(path: String, message: String)
+
+type WriteResult
+  FileWritten(bytes: Int)
+  WriteError(path: String, message: String)
+
+read(path: String) -> ReadResult
+  result = host_read_file(path)
+  if len(result) == 1 then FileRead(result[0]) else ReadError(path, result[0])
+
+// Reads a seekable regular file only after its captured length is known to fit.
+// Growth after that check is ignored; shrinkage or an incomplete transfer fails.
+read_bounded(path: String, max_bytes: Int) -> ReadResult
+  result = host_read_file_bounded(path, max_bytes)
+  if len(result) == 1 then FileRead(result[0]) else ReadError(path, result[0])
+
+// Read at most max_bytes from a captured seekable-file snapshot beginning at
+// byte offset. Growth after the length capture is ignored; truncation fails.
+read_range(path: String, offset: Int, max_bytes: Int) -> ReadResult
+  result = host_read_file_range(path, offset, max_bytes)
+  if len(result) == 1 then FileRead(result[0]) else ReadError(path, result[0])
+
+write(path: String, contents: String) -> WriteResult
+  result = host_write_file(path, contents)
+  if result >= 0
+    FileWritten(result)
+  else
+    message = if result == -1 then "path contains a NUL byte" else if result == -2 then "cannot open file" else if result == -4 then "cannot close file" else "incomplete or failed transfer"
+    WriteError(path, message)
+
+private
+// The "s" FFI would abort on NUL. Keep path failures recoverable.
+io_nul_path(path: String) -> Bool
+  mut i = 0
+  while i < len(path)
+    if byte_at(path, i) == 0
+      return true
+    i += 1
+  false
+
+public
+// Publish a private, complete regular file in a single rename. Unlike write,
+// this changes the destination inode, not the contents of a symlink target.
+write_atomic(path: String, contents: String) -> WriteResult
+  if io_nul_path(path)
+    return WriteError(path, "path contains a NUL byte")
+  rc = c_call_i64("thea_sys_file_write_atomic", "sSi", path, contents, len(contents))
+  if rc < 0 then WriteError(path, io_errno_message(rc)) else FileWritten(rc)
+
+// ============================================================================
+// Stdio, Filesystem, and Streaming File Handles
+// ============================================================================
+
+SEEK_SET = 0
+SEEK_CUR = 1
+SEEK_END = 2
+
+private
+io_errno_message(code: Int) -> String
+  buf = c_call_ptr("thea_sys_errno_text", "I", I32(code))
+  msg = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  msg
+
+io_split_nul(raw: String) -> List[String]
+  mut out: List[String] = []
+  mut start = 0
+  mut i = 0
+  n = len(raw)
+  while i < n
+    if byte_at(raw, i) == 0
+      out = [raw[start:i]] + out
+      start = i + 1
+    i = i + 1
+  if start < n
+    out = [raw[start:n]] + out
+  list_reverse(out)
+
+public
+eprint(text: String) -> Unit
+  rc = Int(c_call_i32("thea_sys_eprint", "Si", text, len(text)))
+  unit
+
+eprint_raw(text: String) -> Unit
+  rc = Int(c_call_i32("thea_sys_eprint_raw", "Si", text, len(text)))
+  unit
+
+write_stderr(text: String) -> Result[Int, String]
+  rc = Int(c_call_i32("thea_sys_eprint_raw", "Si", text, len(text)))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(len(text))
+
+print_raw(text: String) -> Unit
+  rc = Int(c_call_i32("thea_sys_print_raw", "Si", text, len(text)))
+  unit
+
+read_line() -> Optional[String]
+  buf = c_call_ptr("thea_sys_read_stdin_line", "")
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status == 1
+    line = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Some(line)
+  else
+    c_call_void("thea_sys_buf_free", "p", buf)
+    None()
+
+read_stdin(max_bytes: Int = 67108864) -> Result[String, String]
+  buf = c_call_ptr("thea_sys_read_stdin_all", "i", max_bytes)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    text = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(text)
+
+class FileStat
+  is_file: Bool
+  is_dir: Bool
+  is_symlink: Bool
+  size: Int
+  mtime_ns: Int
+  mode: Int
+
+exists(path: String) -> Bool
+  if io_nul_path(path)
+    return false
+  Int(c_call_i32("thea_sys_fs_exists", "s", path)) != 0
+
+stat(path: String) -> Result[FileStat, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  buf = c_call_ptr("thea_sys_fs_stat", "s", path)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    kind = Int(c_call_i32("thea_sys_buf_code", "p", buf))
+    size = c_call_i64("thea_sys_buf_len", "p", buf)
+    mtime_ns = c_call_i64("thea_sys_buf_extra_len", "p", buf)
+    mode = Int(c_call_i32("thea_sys_buf_sig", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(FileStat(kind == 1, kind == 2, false, size, mtime_ns, mode))
+
+lstat(path: String) -> Result[FileStat, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  buf = c_call_ptr("thea_sys_lstat", "s", path)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    kind = Int(c_call_i32("thea_sys_buf_code", "p", buf))
+    size = c_call_i64("thea_sys_buf_len", "p", buf)
+    mtime_ns = c_call_i64("thea_sys_buf_extra_len", "p", buf)
+    mode = Int(c_call_i32("thea_sys_buf_sig", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(FileStat(kind == 1, kind == 2, kind == 4, size, mtime_ns, mode))
+
+is_symlink(path: String) -> Bool
+  match lstat(path)
+    Ok(st)
+      st.is_symlink
+    Err(_e)
+      false
+
+is_file(path: String) -> Bool
+  match stat(path)
+    Ok(st)
+      st.is_file
+    Err(e)
+      false
+
+is_dir(path: String) -> Bool
+  match stat(path)
+    Ok(st)
+      st.is_dir
+    Err(e)
+      false
+
+file_size(path: String) -> Result[Int, String]
+  match stat(path)
+    Ok(st)
+      Ok(st.size)
+    Err(e)
+      Err(e)
+
+mkdir(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_mkdir", "sI", path, I32(0)))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+mkdir_all(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_mkdir", "sI", path, I32(1)))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+remove(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_remove", "s", path))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+remove_all(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_remove_all", "s", path))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+rename(old_path: String, new_path: String) -> Result[Unit, String]
+  if io_nul_path(old_path) or io_nul_path(new_path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_rename", "ss", old_path, new_path))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+symlink(target: String, link_path: String, is_dir: Bool = false) -> Result[Unit, String]
+  if io_nul_path(target) or io_nul_path(link_path)
+    return Err("path contains a NUL byte")
+  flag = if is_dir then I32(1) else I32(0)
+  rc = Int(c_call_i32("thea_sys_fs_symlink", "ssI", target, link_path, flag))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+readlink(path: String) -> Result[String, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  buf = c_call_ptr("thea_sys_fs_readlink", "s", path)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    target = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(target)
+
+samefile(a: String, b: String) -> Bool
+  if io_nul_path(a) or io_nul_path(b)
+    return false
+  Int(c_call_i32("thea_sys_fs_samefile", "ss", a, b)) == 1
+
+make_writable(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_make_writable", "s", path))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+chmod_exec(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  rc = Int(c_call_i32("thea_sys_fs_chmod_exec", "s", path))
+  if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+list_dir(path: String) -> Result[List[String], String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  buf = c_call_ptr("thea_sys_fs_list_dir", "s", path)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    raw = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(io_split_nul(raw))
+
+cwd() -> Result[String, String]
+  buf = c_call_ptr("thea_sys_fs_cwd", "")
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    text = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(text)
+
+temp_dir() -> String
+  buf = c_call_ptr("thea_sys_fs_temp_dir", "")
+  text = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  text
+
+make_temp_dir(prefix: String = "thea-") -> Result[String, String]
+  if io_nul_path(prefix)
+    return Err("prefix contains a NUL byte")
+  buf = c_call_ptr("thea_sys_mkdtemp", "s", prefix)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    dir_path = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(dir_path)
+
+class WalkEntry
+  path: String
+  name: String
+  depth: Int
+  is_file: Bool
+  is_dir: Bool
+  is_symlink: Bool
+  size: Int
+
+private
+io_strip_trailing_seps(p: String) -> String
+  mut n = len(p)
+  while n > 1 and (byte_at(p, n - 1) == 47 or byte_at(p, n - 1) == 92)
+    if n == 3 and byte_at(p, 1) == 58
+      return p[0:n]
+    n -= 1
+  p[0:n]
+
+io_join_child(dir: String, name: String) -> String
+  n = len(dir)
+  if n == 0
+    name
+  elif byte_at(dir, n - 1) == 47 or byte_at(dir, n - 1) == 92
+    dir + name
+  else
+    dir + "/" + name
+
+io_try_make_writable(path: String) -> Unit
+  match make_writable(path)
+    Ok(_) => unit
+    Err(_) => unit
+
+public
+// Recursively remove path, clearing read-only bits on directories and files
+// before unlinking (handles read-only trees such as .git/objects on Windows
+// and POSIX without following symlinks).
+remove_all_force(path: String) -> Result[Unit, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  root_st = match lstat(path)
+    Err(e)
+      return Err(e)
+    Ok(st)
+      st
+  if root_st.is_symlink or not root_st.is_dir
+    if not root_st.is_symlink
+      io_try_make_writable(path)
+    return remove(path)
+  mut stack: List[String] = [path]
+  mut dirs: List[String] = []
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    io_try_make_writable(cur)
+    dirs = [cur] + dirs
+    names = match list_dir(cur)
+      Err(e)
+        return Err(e)
+      Ok(ns)
+        ns
+    for name in names
+      if not io_nul_path(name) and len(name) > 0 and name != "." and name != ".."
+        child = io_join_child(cur, name)
+        match lstat(child)
+          Err(e)
+            return Err(e)
+          Ok(cst)
+            if cst.is_dir and not cst.is_symlink
+              stack = [child] + stack
+            else
+              if not cst.is_symlink
+                io_try_make_writable(child)
+              match remove(child)
+                Err(e)
+                  return Err(e)
+                Ok(_) => unit
+  for d in dirs
+    io_try_make_writable(d)
+    match remove(d)
+      Err(e)
+        return Err(e)
+      Ok(_) => unit
+  Ok(unit)
+
+// Cycle-safe, iterative directory walker. Uses lstat() so it NEVER follows
+// directory symlinks, guards embedded NUL bytes, survives broken symlinks
+// cleanly, and enforces explicit max_depth and max_entries bounds.
+walk_dir(root: String, max_depth: Int = 64, max_entries: Int = 100000) -> Result[List[WalkEntry], String]
+  if io_nul_path(root)
+    return Err("path contains a NUL byte")
+  if len(root) == 0
+    return Err("walk_dir: empty root path")
+  if max_depth < 0 or max_entries < 0
+    return Err("walk_dir: max_depth and max_entries must be non-negative")
+  norm_root = io_strip_trailing_seps(root)
+  root_st = match lstat(norm_root)
+    Err(e)
+      return Err(e)
+    Ok(st)
+      st
+  if root_st.is_symlink
+    return Err("walk_dir: root path is a symlink")
+  if not root_st.is_dir
+    return Err("walk_dir: root path is not a directory")
+  if max_depth == 0
+    return Ok([])
+  mut stack_dirs: List[String] = [norm_root]
+  mut stack_depths: List[Int] = [1]
+  mut out: List[WalkEntry] = []
+  mut total = 0
+  while len(stack_dirs) > 0
+    cur_dir = head(stack_dirs)
+    cur_depth = head(stack_depths)
+    stack_dirs = tail(stack_dirs)
+    stack_depths = tail(stack_depths)
+    names = match list_dir(cur_dir)
+      Err(e)
+        return Err(e)
+      Ok(ns)
+        ns
+    mut sub_dirs: List[String] = []
+    for name in names
+      if not io_nul_path(name) and len(name) > 0 and name != "." and name != ".."
+        child_path = io_join_child(cur_dir, name)
+        match lstat(child_path)
+          Err(_e)
+            unit
+          Ok(cst)
+            if total >= max_entries
+              return Err("walk_dir: entry count exceeds max_entries")
+            out = [WalkEntry(child_path, name, cur_depth, cst.is_file, cst.is_dir, cst.is_symlink, cst.size)] + out
+            total += 1
+            if cst.is_dir and not cst.is_symlink and cur_depth < max_depth
+              sub_dirs = [child_path] + sub_dirs
+    for sd in sub_dirs
+      stack_dirs = [sd] + stack_dirs
+      stack_depths = [cur_depth + 1] + stack_depths
+  Ok(list_reverse(out))
+
+private
+io_read_result(buf: U64) -> Result[String, String]
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(io_errno_message(status))
+  else
+    data = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(data)
+
+public
+opaque class File
+  fd: Int
+
+  read_chunk(self, max_bytes: Int = 65536) -> Result[String, String]
+    io_read_result(c_call_ptr("thea_sys_file_read", "ii", self.fd, max_bytes))
+
+  // Positional reads use this open file, without seeking or reopening its path.
+  read_at(self, offset: Int, max_bytes: Int = 65536) -> Result[String, String]
+    io_read_result(c_call_ptr("thea_sys_file_read_at", "iii", self.fd, offset, max_bytes))
+
+  size(self) -> Result[Int, String]
+    n = c_call_i64("thea_sys_file_size", "i", self.fd)
+    if n < 0 then Err(io_errno_message(n)) else Ok(n)
+
+  write_str(self, data: String) -> Result[Int, String]
+    rc = c_call_i64("thea_sys_file_write", "iSi", self.fd, data, len(data))
+    if rc < 0 then Err(io_errno_message(rc)) else Ok(rc)
+
+  seek(self, offset: Int, whence: Int = 0) -> Result[Int, String]
+    pos = c_call_i64("thea_sys_file_seek", "iiI", self.fd, offset, I32(whence))
+    if pos < 0 then Err(io_errno_message(pos)) else Ok(pos)
+
+  flush(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_file_flush", "i", self.fd))
+    if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+  close(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_file_close", "i", self.fd))
+    if rc < 0 then Err(io_errno_message(rc)) else Ok(unit)
+
+private
+open_mode(path: String, mode: Int) -> Result[File, String]
+  if io_nul_path(path)
+    return Err("path contains a NUL byte")
+  fd = c_call_i64("thea_sys_file_open", "sI", path, I32(mode))
+  if fd < 0 then Err(io_errno_message(fd)) else Ok(File(fd))
+
+public
+open_read(path: String) -> Result[File, String] = open_mode(path, 0)
+open_write(path: String) -> Result[File, String] = open_mode(path, 1)
+open_append(path: String) -> Result[File, String] = open_mode(path, 2)
+open_rw(path: String) -> Result[File, String] = open_mode(path, 3)
+
+with_file[R](opened: Result[File, String], body: (File) -> R) -> Result[R, String]
+  match opened
+    Err(e)
+      Err(e)
+    Ok(f)
+      res = body(f)
+      match f.close()
+        Ok(_)
+          Ok(res)
+        Err(e)
+          Err(e)
+
+private
+// One descriptor, one captured length, one detached chunk per call. Check
+// the total limit before allocating payload bytes or invoking the callback.
+io_fold_open[A](file: File, initial: A, step: (A, Int, String) -> Result[A, String], chunk_bytes: Int, max_bytes: Int) -> Result[A, String]
+  total = match file.size()
+    Err(e)
+      return Err(e)
+    Ok(n)
+      n
+  if total > max_bytes
+    return Err("file exceeds byte limit")
+  mut state = initial
+  mut offset = 0
+  while offset < total
+    count = if total - offset < chunk_bytes then total - offset else chunk_bytes
+    match file.read_at(offset, count)
+      Err(e)
+        return Err(e)
+      Ok(data)
+        if len(data) != count
+          return Err("incomplete or failed transfer")
+        match step(state, offset, data)
+          Err(e)
+            return Err(e)
+          Ok(next)
+            state = next
+    offset += count
+  Ok(state)
+
+public
+fold_file[A](path: String, initial: A, step: (A, Int, String) -> Result[A, String], chunk_bytes: Int = 262144, max_bytes: Int = 9223372036854775807) -> Result[A, String]
+  if chunk_bytes <= 0 or chunk_bytes > 67108864
+    return Err("chunk size must be from 1 through 67108864 bytes")
+  if max_bytes < 0
+    return Err("byte limit cannot be negative")
+  // Nonblocking open: a FIFO without a writer must reach the regular-file
+  // check instead of blocking indefinitely before the first callback.
+  match open_mode(path, 4)
+    Err(e)
+      Err(e)
+    Ok(file)
+      result = io_fold_open(file, initial, step, chunk_bytes, max_bytes)
+      match file.close()
+        Ok(_)
+          result
+        Err(e)
+          Err(e)

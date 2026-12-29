@@ -1,0 +1,114 @@
+name: macOS ARM64 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  LLVM_MAJOR: "23"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  build-and-verify:
+    name: macOS ARM64 (LLVM 23 + 3-Stage Self-Host + Tests)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Cache Homebrew bottle downloads
+        id: cache-brew-llvm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-bottles-llvm-23-lz4-macos-15-v2
+          restore-keys: |
+            homebrew-bottles-llvm-23-lz4-macos-15-
+
+      - name: Install LLVM 23 and liblz4 via Homebrew
+        run: |
+          set -euo pipefail
+          if [ ! -x /opt/homebrew/opt/llvm/bin/clang ] || ! /opt/homebrew/opt/llvm/bin/clang --version 2>/dev/null | grep -q "version ${LLVM_MAJOR}\."; then
+            brew update
+            if brew list --formula llvm >/dev/null 2>&1; then
+              brew upgrade llvm || brew reinstall llvm
+            else
+              brew install llvm
+            fi
+          fi
+          brew list --formula lz4 >/dev/null 2>&1 || brew install lz4
+          echo "/opt/homebrew/opt/llvm/bin" >> "${GITHUB_PATH}"
+          echo "THEA_MAC_CC=/opt/homebrew/opt/llvm/bin/clang" >> "${GITHUB_ENV}"
+
+      - name: Verify Apple Silicon host, SDK, and LLVM 23 Clang + libLTO
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          /opt/homebrew/opt/llvm/bin/clang --version
+          /opt/homebrew/opt/llvm/bin/clang --version | grep -q "version ${LLVM_MAJOR}\."
+          test -f /opt/homebrew/opt/llvm/lib/libLTO.dylib
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Shell & Python build/packager syntax check
+        run: |
+          set -euo pipefail
+          sh -n bin/thea tools/install.sh
+          python3 -m py_compile \
+            tools/build_common.py \
+            tools/build_macos.py \
+            tools/package_release.py \
+            tests/packaging/release.py
+
+      - name: Bootstrap & 3-stage self-host fixed-point verification
+        run: make self-host
+
+      - name: Run core macOS test suite
+        run: make test
+
+      - name: Run Clean CLI & global symlink suite
+        run: python3 tests/cli/cli_and_install.py
+
+      - name: Run Tooling & LSP hardening suite
+        run: python3 tests/cli/tooling_hardening.py
+
+      - name: Check execution modes, invalid programs and cache invalidation
+        run: python3 tests/compiler/release_matrix.py
+
+      - name: Verify the tokenizer and telemetry against independent answers
+        run: python3 benchmarks/check_workloads.py
+
+      - name: Test upstream SQLite and LZ4 integration
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 tests/interop/upstream.py --download
+
+      - name: Run Stdlib differential suite
+        run: python3 tests/stdlib/deep_differential.py
+
+      - name: Run Multi-tier differential suite
+        run: python3 tests/compiler/differential.py
+
+      - name: Run TLS, poll & filesystem suite
+        run: python3 tests/runtime/tls_poll_fs.py
+
+      - name: Run LLVM stdlib & threads suite
+        run: python3 tests/runtime/threads_and_sdk.py
+
+      - name: Run Release packaging & reproducibility suite
+        run: python3 tests/packaging/release.py

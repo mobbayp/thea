@@ -1,0 +1,297 @@
+from compile import Instruction, CompiledFunction, CompiledMica
+
+export VmRun, run_mica
+
+type RuntimeValue
+  RuntimeInt(value: Int)
+  RuntimeBool(value: Bool)
+  RuntimeString(value: String)
+
+type ValueResult
+  ValueOk(value: RuntimeValue)
+  ValueBad(message: String)
+
+type FrameResult
+  FrameReturned(value: RuntimeValue, output: List[String], fuel: Int, steps: Int)
+  FrameFailed(message: String, output: List[String], fuel: Int, steps: Int)
+
+class VmRun
+  success: Bool
+  output: List[String]
+  exit_code: Int
+  steps: Int
+  error: String
+
+class TakenArguments
+  values: List[RuntimeValue]
+  stack: List[RuntimeValue]
+  ok: Bool
+
+runtime_error(line: Int, message: String) -> String
+  "line " + number_text(line) + ": " + message
+
+value_text(value: RuntimeValue) -> String
+  match value
+    RuntimeInt(number)
+      number_text(number)
+    RuntimeBool(flag)
+      if flag then "true" else "false"
+    RuntimeString(text)
+      text
+
+find_function(functions: List[CompiledFunction], name: String) -> List[CompiledFunction]
+  if len(functions) == 0
+    []
+  elif head(functions).name == name
+    [head(functions)]
+  else
+    find_function(tail(functions), name)
+
+replace_local(values: List[RuntimeValue], index: Int, replacement: RuntimeValue, current: Int, reversed: List[RuntimeValue]) -> List[RuntimeValue]
+  if len(values) == 0
+    []
+  elif current == index
+    list_reverse(reversed) + [replacement] + tail(values)
+  else
+    replace_local(tail(values), index, replacement, current + 1, [head(values)] + reversed)
+
+fill_locals(values: List[RuntimeValue], count: Int) -> List[RuntimeValue]
+  if len(values) >= count
+    values
+  else
+    fill_locals(values + [RuntimeInt(0)], count)
+
+take_arguments(stack: List[RuntimeValue], count: Int, values: List[RuntimeValue]) -> TakenArguments
+  if count == 0
+    TakenArguments(values, stack, true)
+  elif len(stack) == 0
+    TakenArguments(values, stack, false)
+  else
+    take_arguments(tail(stack), count - 1, [head(stack)] + values)
+
+checked_divide(left: Int, right: Int, line: Int) -> ValueResult
+  if right == 0
+    ValueBad(runtime_error(line, "division by zero"))
+  elif left == -9223372036854775808 and right == -1
+    ValueBad(runtime_error(line, "integer division overflow"))
+  else
+    ValueOk(RuntimeInt(left / right))
+
+checked_remainder(left: Int, right: Int, line: Int) -> ValueResult
+  if right == 0
+    ValueBad(runtime_error(line, "remainder by zero"))
+  elif left == -9223372036854775808 and right == -1
+    ValueOk(RuntimeInt(0))
+  else
+    ValueOk(RuntimeInt(left % right))
+
+int_operation(operator: String, left: Int, right: Int, line: Int) -> ValueResult
+  if operator == "+"
+    ValueOk(RuntimeInt(left + right))
+  elif operator == "-"
+    ValueOk(RuntimeInt(left - right))
+  elif operator == "*"
+    ValueOk(RuntimeInt(left * right))
+  elif operator == "/"
+    checked_divide(left, right, line)
+  elif operator == "%"
+    checked_remainder(left, right, line)
+  elif operator == "=="
+    ValueOk(RuntimeBool(left == right))
+  elif operator == "!="
+    ValueOk(RuntimeBool(left != right))
+  elif operator == "<"
+    ValueOk(RuntimeBool(left < right))
+  elif operator == "<="
+    ValueOk(RuntimeBool(left <= right))
+  elif operator == ">"
+    ValueOk(RuntimeBool(left > right))
+  elif operator == ">="
+    ValueOk(RuntimeBool(left >= right))
+  else
+    ValueBad(runtime_error(line, "invalid Int operator " + operator))
+
+bool_operation(operator: String, left: Bool, right: Bool, line: Int) -> ValueResult
+  if operator == "=="
+    ValueOk(RuntimeBool(left == right))
+  elif operator == "!="
+    ValueOk(RuntimeBool(left != right))
+  elif operator == "&&"
+    ValueOk(RuntimeBool(left and right))
+  elif operator == "||"
+    ValueOk(RuntimeBool(left or right))
+  else
+    ValueBad(runtime_error(line, "invalid Bool operator " + operator))
+
+string_operation(operator: String, left: String, right: String, line: Int) -> ValueResult
+  if operator == "+"
+    ValueOk(RuntimeString(left + right))
+  elif operator == "=="
+    ValueOk(RuntimeBool(left == right))
+  elif operator == "!="
+    ValueOk(RuntimeBool(left != right))
+  elif operator == "<"
+    ValueOk(RuntimeBool(left < right))
+  elif operator == "<="
+    ValueOk(RuntimeBool(left <= right))
+  elif operator == ">"
+    ValueOk(RuntimeBool(left > right))
+  elif operator == ">="
+    ValueOk(RuntimeBool(left >= right))
+  else
+    ValueBad(runtime_error(line, "invalid String operator " + operator))
+
+binary_operation(operator: String, left: RuntimeValue, right: RuntimeValue, line: Int) -> ValueResult
+  match left
+    RuntimeInt(left_value)
+      match right
+        RuntimeInt(right_value)
+          int_operation(operator, left_value, right_value, line)
+        RuntimeBool(right_value)
+          ValueBad(runtime_error(line, "binary operand type mismatch"))
+        RuntimeString(right_value)
+          ValueBad(runtime_error(line, "binary operand type mismatch"))
+    RuntimeBool(left_value)
+      match right
+        RuntimeInt(right_value)
+          ValueBad(runtime_error(line, "binary operand type mismatch"))
+        RuntimeBool(right_value)
+          bool_operation(operator, left_value, right_value, line)
+        RuntimeString(right_value)
+          ValueBad(runtime_error(line, "binary operand type mismatch"))
+    RuntimeString(left_value)
+      match right
+        RuntimeInt(right_value)
+          ValueBad(runtime_error(line, "binary operand type mismatch"))
+        RuntimeBool(right_value)
+          ValueBad(runtime_error(line, "binary operand type mismatch"))
+        RuntimeString(right_value)
+          string_operation(operator, left_value, right_value, line)
+
+unary_operation(operator: String, value: RuntimeValue, line: Int) -> ValueResult
+  match value
+    RuntimeInt(number)
+      if operator != "-"
+        ValueBad(runtime_error(line, "invalid Int unary operator " + operator))
+      elif number == -9223372036854775808
+        ValueBad(runtime_error(line, "integer negation overflow"))
+      else
+        ValueOk(RuntimeInt(-number))
+    RuntimeBool(flag)
+      if operator == "!" then ValueOk(RuntimeBool(not flag)) else ValueBad(runtime_error(line, "invalid Bool unary operator " + operator))
+    RuntimeString(text)
+      ValueBad(runtime_error(line, "String has no unary operators"))
+
+continue_value(result: ValueResult, program: CompiledMica, function: CompiledFunction, pc: Int, stack: List[RuntimeValue], locals: List[RuntimeValue], output: List[String], fuel: Int, steps: Int) -> FrameResult
+  match result
+    ValueBad(message)
+      FrameFailed(message, output, fuel, steps)
+    ValueOk(value)
+      execute(program, function, pc, [value] + stack, locals, output, fuel, steps)
+
+execute_call(program: CompiledMica, function: CompiledFunction, instruction: Instruction, pc: Int, stack: List[RuntimeValue], locals: List[RuntimeValue], output: List[String], fuel: Int, steps: Int) -> FrameResult
+  target_values = find_function(program.functions, instruction.text)
+  if len(target_values) == 0
+    FrameFailed(runtime_error(instruction.line, "undefined function " + instruction.text), output, fuel, steps)
+  else
+    taken = take_arguments(stack, instruction.operand, [])
+    target = head(target_values)
+    if not taken.ok
+      FrameFailed(runtime_error(instruction.line, "stack underflow while calling " + instruction.text), output, fuel, steps)
+    elif len(taken.values) != target.arity
+      FrameFailed(runtime_error(instruction.line, "arity mismatch while calling " + instruction.text), output, fuel, steps)
+    else
+      frame_locals = fill_locals(taken.values, target.local_count)
+      match execute(program, target, 0, [], frame_locals, output, fuel, steps)
+        FrameFailed(message, failed_output, remaining, used)
+          FrameFailed(message, failed_output, remaining, used)
+        FrameReturned(value, called_output, remaining, used)
+          execute(program, function, pc + 1, [value] + taken.stack, locals, called_output, remaining, used)
+
+execute(program: CompiledMica, function: CompiledFunction, pc: Int, stack: List[RuntimeValue], locals: List[RuntimeValue], output: List[String], fuel: Int, steps: Int) -> FrameResult
+  if fuel <= 0
+    FrameFailed("instruction limit exceeded", output, fuel, steps)
+  elif pc < 0 or pc >= len(function.code)
+    FrameFailed("function " + function.name + " reached the end without returning", output, fuel, steps)
+  else
+    instruction = function.code[pc]
+    next_fuel = fuel - 1
+    next_steps = steps + 1
+    if instruction.kind == "label"
+      execute(program, function, pc + 1, stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "int"
+      execute(program, function, pc + 1, [RuntimeInt(instruction.operand)] + stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "bool"
+      execute(program, function, pc + 1, [RuntimeBool(instruction.operand != 0)] + stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "string"
+      execute(program, function, pc + 1, [RuntimeString(instruction.text)] + stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "load"
+      if instruction.operand < 0 or instruction.operand >= len(locals)
+        FrameFailed(runtime_error(instruction.line, "invalid local load"), output, next_fuel, next_steps)
+      else
+        execute(program, function, pc + 1, [locals[instruction.operand]] + stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "store"
+      if len(stack) == 0 or instruction.operand < 0 or instruction.operand >= len(locals)
+        FrameFailed(runtime_error(instruction.line, "invalid local store"), output, next_fuel, next_steps)
+      else
+        updated = replace_local(locals, instruction.operand, head(stack), 0, [])
+        execute(program, function, pc + 1, tail(stack), updated, output, next_fuel, next_steps)
+    elif instruction.kind == "pop"
+      if len(stack) == 0 then FrameFailed(runtime_error(instruction.line, "stack underflow"), output, next_fuel, next_steps) else execute(program, function, pc + 1, tail(stack), locals, output, next_fuel, next_steps)
+    elif instruction.kind == "unary"
+      if len(stack) == 0
+        FrameFailed(runtime_error(instruction.line, "stack underflow"), output, next_fuel, next_steps)
+      else
+        continue_value(unary_operation(instruction.text, head(stack), instruction.line), program, function, pc + 1, tail(stack), locals, output, next_fuel, next_steps)
+    elif instruction.kind == "binary"
+      if len(stack) < 2
+        FrameFailed(runtime_error(instruction.line, "stack underflow"), output, next_fuel, next_steps)
+      else
+        right = head(stack)
+        left = head(tail(stack))
+        continue_value(binary_operation(instruction.text, left, right, instruction.line), program, function, pc + 1, tail(tail(stack)), locals, output, next_fuel, next_steps)
+    elif instruction.kind == "jump"
+      execute(program, function, instruction.operand, stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "jump-false"
+      if len(stack) == 0
+        FrameFailed(runtime_error(instruction.line, "stack underflow"), output, next_fuel, next_steps)
+      else
+        match head(stack)
+          RuntimeBool(flag)
+            execute(program, function, if flag then pc + 1 else instruction.operand, tail(stack), locals, output, next_fuel, next_steps)
+          RuntimeInt(value)
+            FrameFailed(runtime_error(instruction.line, "branch condition is not Bool"), output, next_fuel, next_steps)
+          RuntimeString(value)
+            FrameFailed(runtime_error(instruction.line, "branch condition is not Bool"), output, next_fuel, next_steps)
+    elif instruction.kind == "call"
+      execute_call(program, function, instruction, pc, stack, locals, output, next_fuel, next_steps)
+    elif instruction.kind == "print"
+      if len(stack) == 0
+        FrameFailed(runtime_error(instruction.line, "stack underflow"), output, next_fuel, next_steps)
+      else
+        execute(program, function, pc + 1, tail(stack), locals, [value_text(head(stack))] + output, next_fuel, next_steps)
+    elif instruction.kind == "return"
+      if len(stack) == 0 then FrameFailed(runtime_error(instruction.line, "return stack underflow"), output, next_fuel, next_steps) else FrameReturned(head(stack), output, next_fuel, next_steps)
+    else
+      FrameFailed(runtime_error(instruction.line, "unknown instruction " + instruction.kind), output, next_fuel, next_steps)
+
+run_mica(program: CompiledMica, fuel: Int) -> VmRun
+  found = find_function(program.functions, "main")
+  if len(program.errors) > 0
+    VmRun(false, [], 1, 0, "compiled program contains errors")
+  elif len(found) == 0
+    VmRun(false, [], 1, 0, "program has no main function")
+  else
+    main = head(found)
+    locals = fill_locals([], main.local_count)
+    match execute(program, main, 0, [], locals, [], fuel, 0)
+      FrameFailed(message, output, remaining, steps)
+        VmRun(false, list_reverse(output), 1, steps, message)
+      FrameReturned(value, output, remaining, steps)
+        match value
+          RuntimeInt(code)
+            VmRun(true, list_reverse(output), code, steps, "")
+          RuntimeBool(flag)
+            VmRun(false, list_reverse(output), 1, steps, "main returned Bool instead of Int")
+          RuntimeString(text)
+            VmRun(false, list_reverse(output), 1, steps, "main returned String instead of Int")

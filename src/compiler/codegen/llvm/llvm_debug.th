@@ -1,0 +1,119 @@
+// Native LLVM 23 Debug Info Emitter: CodeView (.pdb on Windows) and
+// DWARF v5 (.debug_line / .debug_info on Linux & macOS).
+// Emits !llvm.dbg.cu, !llvm.module.flags, !DICompileUnit, deduplicated
+// !DIFile, !DISubprogram, and deduplicated !DILocation nodes when
+// function_symbols is "lines" (or "functions"); zero overhead when "none".
+from bytes import byte_buffer
+from thea.compiler.codegen.llvm.llvm_types import *
+from thea.language.source_location import Span
+
+class LlvmDebugState
+  enabled: Bool
+  emit_lines: Bool
+  is_windows: Bool
+  next_md_id: Int
+  primary_file_id: Int
+  primary_path: String
+  file_idx: LlvmIdxTrie
+  loc_idx: LlvmIdxTrie
+  defs_rev: List[String]
+
+ll_dbg_disabled() -> LlvmDebugState
+  LlvmDebugState(false, false, false, 105, 101, "", LlvmIdxEmpty(), LlvmIdxEmpty(), [])
+
+ll_dbg_split_path(raw_path: String) -> (String, String)
+  p = if raw_path == "" then "module.th" else raw_path
+  n = len(p)
+  mut last_sep = -1
+  mut i = 0
+  while i < n
+    b = byte_at(p, i)
+    if b == 47 or b == 92
+      last_sep = i
+    i = i + 1
+  if last_sep < 0
+    (p, ".")
+  elif last_sep == 0
+    (p[1:], "/")
+  else
+    (p[last_sep + 1:], p[:last_sep])
+
+ll_dbg_init(function_symbols: String, source_path: String, triple: String) -> LlvmDebugState
+  if function_symbols != "lines" and function_symbols != "functions"
+    return ll_dbg_disabled()
+  is_win = llvm_is_windows_target(triple)
+  emit_lines = function_symbols == "lines"
+  p = if source_path == "" then "module.th" else source_path
+  parts = ll_dbg_split_path(p)
+  fname = llvm_escape_md_str(parts.0)
+  dname = llvm_escape_md_str(parts.1)
+  cu = "!100 = distinct !DICompileUnit(language: DW_LANG_C11, file: !101, producer: \"Thea LLVM Backend\", isOptimized: false, runtimeVersion: 0, emissionKind: LineTablesOnly, splitDebugInlining: false, nameTableKind: None)\n"
+  f1 = "!101 = !DIFile(filename: \"" + fname + "\", directory: \"" + dname + "\")\n"
+  flag1 = if is_win then "!102 = !{i32 2, !\"CodeView\", i32 1}\n" else "!102 = !{i32 7, !\"Dwarf Version\", i32 5}\n"
+  flag2 = "!103 = !{i32 2, !\"Debug Info Version\", i32 3}\n"
+  subty = "!104 = !DISubroutineType(types: !0)\n"
+  fidx = llvm_idx_put(p, 101, LlvmIdxEmpty())
+  LlvmDebugState(true, emit_lines, is_win, 105, 101, p, fidx, LlvmIdxEmpty(), [subty, flag2, flag1, f1, cu])
+
+ll_dbg_file_id(path: String, dbg: LlvmDebugState) -> (Int, LlvmDebugState)
+  if not dbg.enabled
+    return (-1, dbg)
+  eff = if path == "" then dbg.primary_path else path
+  hit = llvm_idx_lookup(eff, dbg.file_idx)
+  if hit >= 0
+    return (hit, dbg)
+  id = dbg.next_md_id
+  parts = ll_dbg_split_path(eff)
+  fname = llvm_escape_md_str(parts.0)
+  dname = llvm_escape_md_str(parts.1)
+  line = "!" + number_text(id) + " = !DIFile(filename: \"" + fname + "\", directory: \"" + dname + "\")\n"
+  nd = dbg.with(next_md_id = id + 1, file_idx = llvm_idx_put(eff, id, dbg.file_idx), defs_rev = [line] + dbg.defs_rev)
+  (id, nd)
+
+ll_dbg_subprogram(name: String, linkage_name: String, sp: Span, is_local: Bool, dbg: LlvmDebugState) -> (Int, LlvmDebugState)
+  if not dbg.enabled
+    return (-1, dbg)
+  fpair = ll_dbg_file_id(sp.path, dbg)
+  fid = fpair.0
+  d1 = fpair.1
+  line_num = if sp.start_line > 0 then sp.start_line else 1
+  id = d1.next_md_id
+  sp_flags = if is_local then "DISPFlagLocalToUnit | DISPFlagDefinition" else "DISPFlagDefinition"
+  mut sb = byte_buffer()
+  sb = sb.append("!").append(number_text(id))
+  sb = sb.append(" = distinct !DISubprogram(name: \"").append(llvm_escape_md_str(name))
+  sb = sb.append("\", linkageName: \"").append(llvm_escape_md_str(linkage_name))
+  sb = sb.append("\", scope: !").append(number_text(fid))
+  sb = sb.append(", file: !").append(number_text(fid))
+  sb = sb.append(", line: ").append(number_text(line_num))
+  sb = sb.append(", type: !104, scopeLine: ").append(number_text(line_num))
+  sb = sb.append(", spFlags: ").append(sp_flags)
+  sb = sb.append(", unit: !100)\n")
+  d2 = d1.with(next_md_id = id + 1, defs_rev = [sb.finish()] + d1.defs_rev)
+  (id, d2)
+
+ll_dbg_location(scope_id: Int, sp: Span, dbg: LlvmDebugState) -> (Int, LlvmDebugState)
+  if (not dbg.emit_lines) or scope_id < 0
+    return (-1, dbg)
+  line_num = if sp.start_line > 0 then sp.start_line else 1
+  col = if sp.start_col > 0 then sp.start_col else 1
+  key = number_text(scope_id) + ":" + number_text(line_num) + ":" + number_text(col)
+  hit = llvm_idx_lookup(key, dbg.loc_idx)
+  if hit >= 0
+    return (hit, dbg)
+  id = dbg.next_md_id
+  line = "!" + number_text(id) + " = !DILocation(line: " + number_text(line_num) + ", column: " + number_text(col) + ", scope: !" + number_text(scope_id) + ")\n"
+  nd = dbg.with(next_md_id = id + 1, loc_idx = llvm_idx_put(key, id, dbg.loc_idx), defs_rev = [line] + dbg.defs_rev)
+  (id, nd)
+
+ll_dbg_emit_module_metadata(dbg: LlvmDebugState) -> String
+  if not dbg.enabled
+    return ""
+  mut sb = byte_buffer()
+  sb = sb.append("\n; Debug Info Metadata (CodeView / DWARF v5)\n")
+  sb = sb.append("!llvm.dbg.cu = !{!100}\n")
+  sb = sb.append("!llvm.module.flags = !{!102, !103}\n")
+  ordered = list_reverse(dbg.defs_rev)
+  for line in ordered
+    sb = sb.append(line)
+  sb.finish()

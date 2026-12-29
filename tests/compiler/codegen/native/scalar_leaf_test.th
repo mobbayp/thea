@@ -1,0 +1,46 @@
+from thea.compiler.codegen.native.scalar_leaf import *
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.language.program.exact_width import EXACT_U64
+from thea.language.source_location import Span
+
+verify(label: String, params: List[String], body: List[IrStmt], signature: TypeNode, accepted: Bool) -> Unit
+  if native_scalar_leaf_function(params, body, signature) != accepted
+    abort("scalar leaf contract: " + label)
+
+run()
+  at = Span("scalar-leaf-contract", 7, 3, 7, 29)
+  ty = NumberType()
+  fixed = FixedIntType(EXACT_U64)
+  signature = FunctionType([ty], ty)
+  value = IrName("value", ty, at)
+  expression = IrExprStmt(value, ty, at)
+  verify("scalar parameter", ["value"], [expression], signature, true)
+  bound = IrBind("temporary", IrBinary(IR_ADD_NUMBER, value, IrNumber(1, ty, at), ty, at), ty, at)
+  verify("checked local", ["value"], [bound, IrExprStmt(IrName("temporary", ty, at), ty, at)], signature, true)
+  branch = IrIf(IrBinary(IR_LESS_NUMBER, value, IrNumber(0, ty, at), BoolType(), at), [expression], [expression], ty, at)
+  verify("branches", ["value"], [branch], signature, true)
+  convert = IrCall(IrName("U64", FunctionType([ty], fixed), at), [value], fixed, at)
+  verify("integer conversion", ["value"], [IrExprStmt(convert, fixed, at)], FunctionType([ty], fixed), true)
+  verify("global scalar", [], [expression], FunctionType([], ty), false)
+  verify("captured scalar", ["other"], [expression], signature, false)
+  opaque = IrCall(IrName("opaque", signature, at), [value], ty, at)
+  verify("ordinary call", ["value"], [IrExprStmt(opaque, ty, at)], signature, false)
+  alias = IrCall(IrName("U64", FunctionType([ty], fixed), at), [value], fixed, at)
+  verify("lexical intrinsic alias", ["U64", "value"], [IrExprStmt(alias, fixed, at)], FunctionType([ty, ty], fixed), false)
+  verify("heap parameter", ["value"], [IrExprStmt(IrNumber(1, ty, at), ty, at)], FunctionType([ListType(ty)], ty), false)
+  verify("heap expression", [], [IrBind("heap", IrList([IrNumber(1, ty, at)], ListType(ty), at), ListType(ty), at), IrExprStmt(IrNumber(1, ty, at), ty, at)], FunctionType([], ty), false)
+  verify("loop", ["value"], [IrWhile(IrBool(0, BoolType(), at), [expression], ty, at), expression], signature, false)
+  verify("nested definition", ["value"], [IrFunction("nested", ["value"], [expression], signature, false, at), expression], signature, false)
+  verify("power helper", ["value"], [IrExprStmt(IrBinary(IR_POWER_NUMBER, value, IrNumber(2, ty, at), ty, at), ty, at)], signature, false)
+  verify("unknown binary", ["value"], [IrExprStmt(IrBinary(999, value, value, ty, at), ty, at)], signature, false)
+  mut body = []
+  mut index = 0
+  while index < 127
+    body = body + [IrBind("local" + number_text(index), IrNumber(index, ty, at), ty, at)]
+    index = index + 1
+  verify("exact structural budget", ["value"], body + [expression], signature, true)
+  verify("structural budget exceeded", ["value"], body + [IrBind("extra", IrNumber(0, ty, at), ty, at), expression], signature, false)
+  print("bounded scalar leaf contract PASS")
+
+run()

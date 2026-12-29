@@ -1,0 +1,112 @@
+// Test-only typed-tree transport. Python interprets these trees independently;
+// no compiler optimizer helper computes the expected values or node counts.
+from thea.compiler.ir.constant_loops import optimize_constant_loops
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.language.source_location import Span
+from thea.language.program.exact_width import *
+from thea.stdlib.json import JsonValue, JsonArray, JsonBool, JsonString, JsonNumber, JsonObject, JsonField, JsonNull, stringify
+from thea.stdlib.option import Ok, Err
+
+integer_json(value: Int) -> JsonValue = JsonNumber(number_text(value))
+text_json(value: String) -> JsonValue = JsonString(value)
+
+span_json(value: Span) -> JsonValue
+  JsonArray([text_json(value.path), integer_json(value.start_line), integer_json(value.start_col), integer_json(value.end_line), integer_json(value.end_col)])
+
+type_json(value: TypeNode) -> JsonValue = text_json(type_text(value, empty_type_state()))
+
+expressions_json(values: List[IrExpr]) -> JsonValue
+  mut output = []
+  for value in values
+    output = output + [expression_json(value)]
+  JsonArray(output)
+
+optional_json(value: IrOptionalExpr) -> JsonValue
+  match value
+    NoIrExpr()
+      JsonNull()
+    SomeIrExpr(expression)
+      expression_json(expression)
+
+expression_json(value: IrExpr) -> JsonValue
+  match value
+    IrNumber(number, value_type, at)
+      JsonArray([text_json("number"), integer_json(number), type_json(value_type), span_json(at)])
+    IrFloat(text, value_type, at)
+      JsonArray([text_json("float"), text_json(text), type_json(value_type), span_json(at)])
+    IrBool(flag, value_type, at)
+      JsonArray([text_json("bool"), integer_json(flag), type_json(value_type), span_json(at)])
+    IrString(text, value_type, at)
+      JsonArray([text_json("string"), text_json(text), type_json(value_type), span_json(at)])
+    IrList(elements, value_type, at)
+      JsonArray([text_json("list"), expressions_json(elements), type_json(value_type), span_json(at)])
+    IrName(name, value_type, at)
+      JsonArray([text_json("name"), text_json(name), type_json(value_type), span_json(at)])
+    IrConstructor(type_name, name, fields, layout, value_type, at)
+      JsonArray([text_json("constructor"), text_json(type_name), text_json(name), type_json(value_type), span_json(at)])
+    IrUnary(op, right, value_type, at)
+      JsonArray([text_json("unary"), integer_json(op), expression_json(right), type_json(value_type), span_json(at)])
+    IrBinary(op, left, right, value_type, at)
+      JsonArray([text_json("binary"), integer_json(op), expression_json(left), expression_json(right), type_json(value_type), span_json(at)])
+    IrCall(callee, actuals, value_type, at)
+      JsonArray([text_json("call"), expression_json(callee), expressions_json(actuals), type_json(value_type), span_json(at)])
+    IrRecordBuild(base, type_name, name, fields, values, layout, value_type, at)
+      JsonArray([text_json("record"), text_json(type_name), text_json(name), optional_json(base), type_json(value_type), span_json(at)])
+    IrFieldAccess(target, index, name, layout, value_type, at)
+      JsonArray([text_json("field"), expression_json(target), integer_json(index), text_json(name), type_json(value_type), span_json(at)])
+    IrIndex(sequence, target, index, value_type, at)
+      JsonArray([text_json("index"), integer_json(sequence), expression_json(target), expression_json(index), type_json(value_type), span_json(at)])
+    IrSlice(sequence, target, start, end, value_type, at)
+      JsonArray([text_json("slice"), integer_json(sequence), expression_json(target), optional_json(start), optional_json(end), type_json(value_type), span_json(at)])
+    IrConditional(condition, consequent, alternative, value_type, at)
+      JsonArray([text_json("conditional"), expression_json(condition), expression_json(consequent), expression_json(alternative), type_json(value_type), span_json(at)])
+
+statements_json(values: List[IrStmt]) -> JsonValue
+  mut output = []
+  for value in values
+    output = output + [statement_json(value)]
+  JsonArray(output)
+
+arms_json(values: List[IrMatchArm]) -> JsonValue
+  mut output = []
+  for value in values
+    output = output + [statements_json(value.body)]
+  JsonArray(output)
+
+statement_json(value: IrStmt) -> JsonValue
+  match value
+    IrBind(name, expression, value_type, at)
+      JsonArray([text_json("bind"), text_json(name), expression_json(expression), type_json(value_type), span_json(at)])
+    IrAssign(name, expression, value_type, at)
+      JsonArray([text_json("assign"), text_json(name), expression_json(expression), type_json(value_type), span_json(at)])
+    IrExprStmt(expression, value_type, at)
+      JsonArray([text_json("expr"), expression_json(expression), type_json(value_type), span_json(at)])
+    IrWhile(condition, body, value_type, at)
+      JsonArray([text_json("while"), expression_json(condition), statements_json(body), type_json(value_type), span_json(at)])
+    IrIf(condition, body, alternative, value_type, at)
+      JsonArray([text_json("if"), expression_json(condition), statements_json(body), statements_json(alternative), type_json(value_type), span_json(at)])
+    IrFunction(name, params, body, value_type, fn_no_alloc, at)
+      JsonArray([text_json("function"), text_json(name), statements_json(body), type_json(value_type), span_json(at)])
+    IrMatch(target, arms, value_type, at)
+      JsonArray([text_json("match"), expression_json(target), arms_json(arms), type_json(value_type), span_json(at)])
+    IrType(name, variants, layout, value_type, at)
+      JsonArray([text_json("type"), text_json(name), type_json(value_type), span_json(at)])
+
+emit_ir_case(name: String, program: IrProgram)
+  result = optimize_constant_loops(program)
+  fields = [JsonField("name", text_json(name)), JsonField("before", statements_json(program.statements)), JsonField("after", statements_json(result.program.statements)), JsonField("rewrites", integer_json(result.rewrites)), JsonField("identical", JsonBool(result.program == program)), JsonField("state_unchanged", JsonBool(result.program.state == program.state))]
+  value = JsonObject(fields)
+  match stringify(value)
+    Ok(text)
+      print(text)
+    Err(error)
+      abort(error.message)
+
+at(line: Int) -> Span = Span("bounded-loop-contract.thea", line, 3, line, 19)
+
+probe_program(body: List[IrStmt]) -> IrProgram
+  typed_probe_program(body, NumberType(), NumberType())
+
+typed_probe_program(body: List[IrStmt], input_type: TypeNode, result_type: TypeNode) -> IrProgram
+  IrProgram([IrFunction("probe", ["seed"], body, FunctionType([input_type], result_type), false, at(1))], empty_type_state())

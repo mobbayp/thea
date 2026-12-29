@@ -1,0 +1,50 @@
+// Precise native heap controls: headroom in outstanding blocks and a budget
+// for newly allocated bytes, without a cap on reachable data, RSS, or pauses.
+public import memory.arena
+public import memory.bounded
+public import memory.mmio
+public import memory.owned_buffer
+public import memory.scalar_buffer
+public import memory.typed_buffer
+
+public
+class HeapStats
+  live_allocations: Int
+  live_bytes: Int
+  collections: Int
+  allocations_until_collection: Int
+  bytes_until_collection: Int
+
+native_memory_supported() -> Bool
+  host_memory_control(9, 0) == 1
+
+private
+require_native_memory() -> Int
+  if native_memory_supported() then 0 else abort("memory controls require a native executable")
+
+public
+heap_stats() -> HeapStats
+  checked = require_native_memory()
+  allocations = host_memory_control(0, 0)
+  bytes = host_memory_control(7, 0)
+  collections = host_memory_control(6, 0)
+  threshold = host_memory_control(2, 0)
+  remaining = host_memory_control(1, 0)
+  HeapStats(allocations, bytes, collections, (if threshold > allocations then threshold - allocations else 0), remaining)
+
+collect() -> HeapStats
+  checked = require_native_memory()
+  collected = host_memory_control(3, 0)
+  heap_stats()
+
+configure_gc(allocation_budget: Int, byte_budget: Int) -> Int
+  checked = require_native_memory()
+  if allocation_budget <= 0 or byte_budget <= 0
+    abort("GC allocation and byte budgets must be positive")
+  count_policy = host_memory_control(4, allocation_budget)
+  host_memory_control(5, byte_budget)
+
+reset_gc() -> Int
+  checked = require_native_memory()
+  count_policy = host_memory_control(4, 0)
+  host_memory_control(5, 0)

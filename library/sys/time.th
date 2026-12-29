@@ -1,0 +1,51 @@
+// Signed durations use nanoseconds and truncate toward zero when converted.
+// Wall clocks use Unix time. Only monotonic clocks measure elapsed time.
+// Parsers return Optional[Int] Unix nanoseconds. Fractions have 1 to 9
+// digits. UTC accepts "T" or a space and requires "Z". RFC 3339 accepts
+// numeric offsets and lowercase t/z. Neither represents leap seconds.
+import os
+public from os import monotonic_ns, now_unix_ns, now_unix_ms, sleep_ms
+public from os import format_iso8601_utc, parse_iso8601_utc, parse_rfc3339
+
+public
+monotonic_us() -> Int = os.monotonic_ns() / 1000
+monotonic_ms() -> Int = os.monotonic_ns() / 1000000
+now_unix_s() -> Int = os.now_unix_ns() / 1000000000
+
+class Duration
+  ns: Int
+
+  as_us(self) -> Int = self.ns / 1000
+  as_ms(self) -> Int = self.ns / 1000000
+  as_seconds(self) -> Float = Float(self.ns) / 1000000000.0
+
+  // The runtime sleeps in whole milliseconds. Round positive delays up.
+  sleep(self) -> Unit
+    if self.ns > 0
+      os.sleep_ms(1 + (self.ns - 1) / 1000000)
+    unit
+
+private
+// Check external integer counts before multiplication.
+scaled(count: Int, factor: Int) -> Optional[Duration]
+  if count > 9223372036854775807 / factor or count < (-9223372036854775807 - 1) / factor
+    return None()
+  Some(Duration(count * factor))
+
+public
+microseconds(count: Int) -> Optional[Duration] = scaled(count, 1000)
+milliseconds(count: Int) -> Optional[Duration] = scaled(count, 1000000)
+seconds(count: Int) -> Optional[Duration] = scaled(count, 1000000000)
+
+opaque class Stopwatch
+  start_ns: Int
+
+  elapsed(self) -> Duration = Duration(os.monotonic_ns() - self.start_ns)
+
+  restart(mut self) -> Duration
+    now = os.monotonic_ns()
+    elapsed = Duration(now - self.start_ns)
+    self.start_ns = now
+    elapsed
+
+stopwatch() -> Stopwatch = Stopwatch(os.monotonic_ns())

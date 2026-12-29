@@ -1,0 +1,337 @@
+from syntax import Term, Var, Sym, Num, Fun, Atom, Rule, Query, Program, reverse_terms, reverse_atoms, reverse_rules, reverse_queries
+from lex import Token, Lexed, tokenize
+from unify import atom_vars
+from util import has_string, unique_append
+
+export load_program, parse_query_text, builtin_name
+
+class Cursor
+  tokens: List[Token]
+  index: Int
+  last_line: Int
+  errors: List[String]
+  anon: Int
+
+class CursorProgram
+  cursor: Cursor
+  rules: List[Rule]
+  queries: List[Query]
+
+class CheckedRule
+  ok: Bool
+  cursor: Cursor
+
+type TermParse
+  TermOk(value: Term, cursor: Cursor)
+  TermBad(cursor: Cursor)
+
+type AtomParse
+  AtomOk(value: Atom, cursor: Cursor)
+  AtomBad(cursor: Cursor)
+
+type AtomsParse
+  AtomsOk(values: List[Atom], cursor: Cursor)
+  AtomsBad(cursor: Cursor)
+
+builtin_name(name: String) -> Bool = name == "lt" or name == "neq"
+
+peek(cursor: Cursor) -> Token
+  if cursor.index >= len(cursor.tokens)
+    Token("end", "", 0, cursor.last_line)
+  else
+    cursor.tokens[cursor.index]
+
+advance(cursor: Cursor) -> Cursor
+  token = peek(cursor)
+  if token.kind == "end"
+    cursor
+  else
+    cursor.with(index = cursor.index + 1, last_line = token.line)
+
+fail(cursor: Cursor, message: String) -> Cursor
+  token = peek(cursor)
+  line = if token.kind == "end" then cursor.last_line else token.line
+  cursor.with(errors = cursor.errors + ["line " + number_text(line) + ": " + message])
+
+skip_to_dot(cursor: Cursor) -> Cursor
+  token = peek(cursor)
+  if token.kind == "end"
+    cursor
+  else
+    if token.kind == "dot" then advance(cursor) else skip_to_dot(advance(cursor))
+
+expect(cursor: Cursor, kind: String, label: String) -> Cursor
+  token = peek(cursor)
+  if token.kind == kind
+    advance(cursor)
+  else
+    got = if token.kind == "end" then "end of input" else token.text
+    fail(cursor, "expected " + label + ", got " + got)
+
+fresh_name(cursor: Cursor) -> String = "_#" + number_text(cursor.anon)
+
+parse_term_list(cursor: Cursor, closer: String, items: List[Term]) -> TermParse
+  token = peek(cursor)
+  if token.kind == closer
+    TermOk(Fun("tuple", reverse_terms(items)), cursor)
+  else
+    match parse_term(cursor)
+      TermBad(next)
+        TermBad(next)
+      TermOk(item, after)
+        more = peek(after)
+        if more.kind == "comma"
+          parse_term_list(advance(after), closer, [item] + items)
+        else
+          TermOk(Fun("tuple", reverse_terms([item] + items)), after)
+
+finish_args(parsed: TermParse, closer: String, label: String) -> TermParse
+  match parsed
+    TermBad(cursor)
+      TermBad(cursor)
+    TermOk(value, cursor)
+      match value
+        Fun(name, args)
+          if name == "tuple" then TermOk(Fun("args", args), expect(cursor, closer, label)) else TermOk(Fun("args", [value]), expect(cursor, closer, label))
+        Var(name)
+          TermOk(Fun("args", [value]), expect(cursor, closer, label))
+        Sym(name)
+          TermOk(Fun("args", [value]), expect(cursor, closer, label))
+        Num(value_num)
+          TermOk(Fun("args", [value]), expect(cursor, closer, label))
+
+take_args(parsed: TermParse) -> List[Term]
+  match parsed
+    TermBad(cursor)
+      []
+    TermOk(value, cursor)
+      match value
+        Fun(name, args)
+          if name == "args" then args else [value]
+        Var(name)
+          [value]
+        Sym(name)
+          [value]
+        Num(value_num)
+          [value]
+
+parse_list_tail(head_term: Term, cursor: Cursor) -> TermParse
+  token = peek(cursor)
+  if token.kind == "rbrack"
+    TermOk(Fun(".", [head_term, Sym("[]")]), cursor)
+  else
+    if token.kind == "pipe"
+      match parse_term(advance(cursor))
+        TermBad(next)
+          TermBad(next)
+        TermOk(tail_term, after)
+          TermOk(Fun(".", [head_term, tail_term]), after)
+    else
+      if token.kind == "comma"
+        match parse_term(advance(cursor))
+          TermBad(next)
+            TermBad(next)
+          TermOk(next_term, after)
+            match parse_list_tail(next_term, after)
+              TermBad(bad)
+                TermBad(bad)
+              TermOk(rest, rest_cursor)
+                TermOk(Fun(".", [head_term, rest]), rest_cursor)
+      else
+        TermBad(fail(cursor, "expected ',', '|', or ']' in list"))
+
+parse_list(cursor: Cursor) -> TermParse
+  token = peek(cursor)
+  if token.kind == "rbrack"
+    TermOk(Sym("[]"), cursor)
+  else
+    match parse_term(cursor)
+      TermBad(next)
+        TermBad(next)
+      TermOk(head_term, after)
+        parse_list_tail(head_term, after)
+
+parse_fun_or_sym(name: String, cursor: Cursor) -> TermParse
+  token = peek(cursor)
+  if token.kind != "lparen"
+    TermOk(Sym(name), cursor)
+  else
+    parsed = finish_args(parse_term_list(advance(cursor), "rparen", []), "rparen", "')'")
+    match parsed
+      TermBad(next)
+        TermBad(next)
+      TermOk(value, after)
+        TermOk(Fun(name, take_args(parsed)), after)
+
+parse_term(cursor: Cursor) -> TermParse
+  token = peek(cursor)
+  if token.kind == "var"
+    if token.text == "_"
+      name = fresh_name(cursor)
+      TermOk(Var(name), advance(cursor.with(anon = cursor.anon + 1)))
+    else
+      TermOk(Var(token.text), advance(cursor))
+  else
+    if token.kind == "name"
+      parse_fun_or_sym(token.text, advance(cursor))
+    else
+      if token.kind == "num"
+        TermOk(Num(token.number), advance(cursor))
+      else
+        if token.kind == "str"
+          TermOk(Sym(token.text), advance(cursor))
+        else
+          if token.kind == "lbrack"
+            match parse_list(advance(cursor))
+              TermBad(next)
+                TermBad(next)
+              TermOk(value, after)
+                TermOk(value, expect(after, "rbrack", "']'"))
+          else
+            TermBad(fail(cursor, "expected a term"))
+
+parse_atom(cursor: Cursor) -> AtomParse
+  token = peek(cursor)
+  if token.kind != "name"
+    AtomBad(fail(cursor, "expected a predicate name"))
+  else
+    name = token.text
+    after_name = advance(cursor)
+    next = peek(after_name)
+    if next.kind != "lparen"
+      AtomOk(Atom(name, []), after_name)
+    else
+      parsed = finish_args(parse_term_list(advance(after_name), "rparen", []), "rparen", "')'")
+      match parsed
+        TermBad(bad)
+          AtomBad(bad)
+        TermOk(value, after)
+          AtomOk(Atom(name, take_args(parsed)), after)
+
+parse_atoms(cursor: Cursor, items: List[Atom]) -> AtomsParse
+  match parse_atom(cursor)
+    AtomBad(bad)
+      AtomsBad(bad)
+    AtomOk(atom, after)
+      next = peek(after)
+      if next.kind == "comma"
+        parse_atoms(advance(after), [atom] + items)
+      else
+        AtomsOk(reverse_atoms([atom] + items), after)
+
+subset_vars(needed: List[String], available: List[String]) -> Bool
+  len(needed) == 0 or (has_string(available, head(needed)) and subset_vars(tail(needed), available))
+
+body_vars(atoms: List[Atom], names: List[String]) -> List[String]
+  if len(atoms) == 0
+    names
+  else
+    atom = head(atoms)
+    next = if builtin_name(atom.name) then names else unique_join(names, atom_vars(atom))
+    body_vars(tail(atoms), next)
+
+unique_join(left: List[String], right: List[String]) -> List[String]
+  if len(right) == 0 then left else unique_join(unique_append(left, head(right)), tail(right))
+
+fail_line(cursor: Cursor, line: Int, message: String) -> Cursor
+  cursor.with(errors = cursor.errors + ["line " + number_text(line) + ": " + message])
+
+check_rule(rule: Rule, cursor: Cursor) -> CheckedRule
+  if builtin_name(rule.head.name)
+    CheckedRule(false, fail_line(cursor, rule.line, "cannot define built-in predicate " + rule.head.name))
+  else
+    if len(rule.body) == 0
+      if ground_head(rule.head)
+        CheckedRule(true, cursor)
+      else
+        CheckedRule(false, fail_line(cursor, rule.line, "fact must be ground"))
+    else
+      available = body_vars(rule.body, [])
+      if subset_vars(atom_vars(rule.head), available)
+        CheckedRule(true, cursor)
+      else
+        CheckedRule(false, fail_line(cursor, rule.line, "unsafe rule: every head variable must appear in a body atom"))
+
+ground_head(atom: Atom) -> Bool
+  ground_args(atom.args)
+
+ground_args(args: List[Term]) -> Bool
+  len(args) == 0 or (ground_term_local(head(args)) and ground_args(tail(args)))
+
+ground_term_local(term: Term) -> Bool
+  match term
+    Var(name)
+      false
+    Sym(name)
+      true
+    Num(value)
+      true
+    Fun(name, args)
+      ground_args(args)
+
+parse_clause(cursor: Cursor) -> CursorProgram
+  match parse_atom(cursor)
+    AtomBad(bad)
+      keep(skip_to_dot(bad), [], [])
+    AtomOk(head_atom, after)
+      token = peek(after)
+      if token.kind == "dot"
+        rule = Rule(head_atom, [], token.line)
+        checked = check_rule(rule, advance(after))
+        if checked.ok then keep(checked.cursor, [rule], []) else keep(checked.cursor, [], [])
+      else
+        if token.kind == "if"
+          match parse_atoms(advance(after), [])
+            AtomsBad(bad)
+              keep(skip_to_dot(bad), [], [])
+            AtomsOk(body, body_cursor)
+              end = expect(body_cursor, "dot", "'.'")
+              rule = Rule(head_atom, body, token.line)
+              checked = check_rule(rule, end)
+              if checked.ok then keep(checked.cursor, [rule], []) else keep(checked.cursor, [], [])
+        else
+          keep(skip_to_dot(fail(after, "expected ':-' or '.'")), [], [])
+
+keep(cursor: Cursor, rules: List[Rule], queries: List[Query]) -> CursorProgram
+  CursorProgram(cursor, rules, queries)
+
+parse_query(cursor: Cursor) -> CursorProgram
+  match parse_atoms(cursor, [])
+    AtomsBad(bad)
+      keep(skip_to_dot(bad), [], [])
+    AtomsOk(goals, after)
+      end = expect(after, "dot", "'.'")
+      keep(end, [], [Query(goals, peek(cursor).line)])
+
+parse_items(cursor: Cursor, rules: List[Rule], queries: List[Query]) -> CursorProgram
+  token = peek(cursor)
+  if token.kind == "end"
+    keep(cursor, reverse_rules(rules), reverse_queries(queries))
+  else
+    if token.kind == "query"
+      part = parse_query(advance(cursor))
+      parse_items(part.cursor, part.rules + rules, part.queries + queries)
+    else
+      part = parse_clause(cursor)
+      parse_items(part.cursor, part.rules + rules, part.queries + queries)
+
+from_lexed(lexed: Lexed) -> Program
+  cursor = Cursor(lexed.tokens, 0, lexed.last_line, lexed.errors, 0)
+  if len(lexed.errors) > 0 and len(lexed.tokens) == 0
+    Program([], [], lexed.errors)
+  else
+    part = parse_items(cursor, [], [])
+    Program(part.rules, part.queries, part.cursor.errors)
+
+load_program(text: String) -> Program = from_lexed(tokenize(text))
+
+parse_query_text(text: String) -> Program
+  wrapped = "?- " + text + (if ends_with_dot(text, 0) then "" else ".")
+  loaded = load_program(wrapped)
+  Program([], loaded.queries, loaded.errors)
+
+ends_with_dot(text: String, index: Int) -> Bool
+  if index >= len(text)
+    false
+  else
+    if index == len(text) - 1 then text[index] == "." else ends_with_dot(text, index + 1)

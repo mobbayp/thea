@@ -1,0 +1,1093 @@
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.checker_context import context_state, symbol_hash, symbol_map_put_at, symbol_map_lookup_at, symbol_map_put, symbol_index
+from thea.compiler.analysis.callable_capability import CallableState, empty_callable_state, CallableCallSite, callable_lookup, CallableFound, CallableMissing, callable_find_function, callable_type_has_fn, callable_union, callable_mark_refs_stmts, solve_program_callables, callable_collect_call_sites
+from thea.compiler.analysis.generic_functions import generic_display_name
+from thea.compiler.analysis.checker_expression import checked_expr_type, checked_expr_span
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import thea_bare_metal_name, thea_bit_cast_name, thea_static_bytes_builtin_name, thea_simd_builtin_name, thea_heap_stats_builtin_name, thea_reserved_name, thea_numeric_conversion_name, thea_float_to_int_name, thea_volatile_read_name, thea_volatile_write_name, thea_c_foreign_name
+from thea.language.program.syntax import Stmt, FunctionStmt, stmts_have_no_block, ParameterNode, SomeExpr, CallExpr, NameExpr, expr_has_name
+from thea.language.program.exact_width import EXACT_U8, exact_width_kind, exact_width_bits
+from thea.language.program.tokens import TOKEN_PERCENT, TOKEN_POWER
+from thea.language.source_location import Diagnostic, Span
+
+// Static allocation and blocking enforcers for `no_alloc` and `no_block`
+// functions (checked during typecheck).
+
+type NoAllocCheckResult
+  NoAllocCheckOk()
+  NoAllocCheckError(error: Diagnostic)
+
+na_err(kind: String, fn_name: String, detail: String, sp: Span) -> NoAllocCheckResult
+  NoAllocCheckError(Diagnostic(kind + " function '" + fn_name + "' " + detail, sp))
+
+no_alloc_map_put(name: String, m: SymbolMap) -> SymbolMap
+  symbol_map_put_at(symbol_hash(0, name), SymbolEntry(0, name, InitializedSymbol()), m)
+
+no_alloc_map_has(name: String, m: SymbolMap) -> Bool
+  match symbol_map_lookup_at(symbol_hash(0, name), 0, name, m)
+    SymbolFound(_)
+      true
+    SymbolMissing()
+      false
+
+no_alloc_is_fixed_array(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    FixedArrayType(elem, _)
+      prune_type(elem, state) == FixedIntType(EXACT_U8)
+    _
+      false
+
+no_alloc_is_static_bytes(vt: TypeNode, state: TypeState) -> Bool
+  prune_type(vt, state) == static_bytes_type()
+
+no_alloc_types_allowed(types: List[TypeNode], state: TypeState) -> Bool
+  for t in types
+    if not no_alloc_type_allowed(t, state)
+      return false
+  true
+
+no_alloc_int_list_has(xs: List[Int], target: Int) -> Bool
+  for x in xs
+    if x == target
+      return true
+  false
+
+no_alloc_merge_enum_variant_slots(slot_tys: List[String], leaves: List[String]) -> (Bool, List[String])
+  mut slots = slot_tys
+  mut used: List[Int] = []
+  for lty in leaves
+    mut found = -1
+    mut si = 0
+    while si < len(slots) and found < 0
+      if slots[si] == lty and not no_alloc_int_list_has(used, si)
+        found = si
+      si = si + 1
+    if found >= 0
+      used = [found] + used
+    else
+      if len(slots) >= 6
+        return (false, [])
+      used = [len(slots)] + used
+      slots = slots + [lty]
+  (true, slots)
+
+no_alloc_value_enum_elem_leaves(vt: TypeNode, state: TypeState, depth: Int) -> (Bool, List[String])
+  if depth > 4
+    return (false, [])
+  match prune_type(vt, state)
+    NumberType()
+      (true, ["i64"])
+    FloatType()
+      (true, ["double"])
+    F32Type()
+      (true, ["float"])
+    BoolType()
+      (true, ["i1"])
+    FixedIntType(k)
+      bits = exact_width_bits(k)
+      if bits == 8
+        (true, ["i8"])
+      elif bits == 16
+        (true, ["i16"])
+      elif bits == 32
+        (true, ["i32"])
+      else
+        (true, ["i64"])
+    NominalType(name)
+      if name == "Unit"
+        (true, [])
+      elif name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name)
+        (true, ["ptr"])
+      else
+        (false, [])
+    AppliedNominalType(name, args)
+      inner = no_alloc_value_enum_slots(AppliedNominalType(name, args), state, depth + 1)
+      if not inner.0
+        return (false, [])
+      leaves = ["i64"] + inner.1
+      if len(leaves) <= 6 then (true, leaves) else (false, [])
+    _
+      (false, [])
+
+no_alloc_value_enum_slots(vt: TypeNode, state: TypeState, depth: Int) -> (Bool, List[String])
+  if depth > 4
+    return (false, [])
+  match prune_type(vt, state)
+    AppliedNominalType(name, args)
+      if (name == "Result" or name == "@module:option:Result") and len(args) == 2
+        ok_fl = no_alloc_value_enum_elem_leaves(args[0], state, depth)
+        if not ok_fl.0
+          return (false, [])
+        m1 = no_alloc_merge_enum_variant_slots([], ok_fl.1)
+        if not m1.0
+          return (false, [])
+        err_fl = no_alloc_value_enum_elem_leaves(args[1], state, depth)
+        if not err_fl.0
+          return (false, [])
+        no_alloc_merge_enum_variant_slots(m1.1, err_fl.1)
+      elif (name == "Optional" or name == "@module:option:Optional") and len(args) == 1
+        some_fl = no_alloc_value_enum_elem_leaves(args[0], state, depth)
+        if not some_fl.0
+          return (false, [])
+        no_alloc_merge_enum_variant_slots([], some_fl.1)
+      else
+        (false, [])
+    _
+      (false, [])
+
+no_alloc_is_scalar_option_result(vt: TypeNode, state: TypeState) -> Bool
+  no_alloc_value_enum_slots(vt, state, 0).0
+
+no_alloc_type_allowed(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    NumberType()
+      true
+    FloatType()
+      true
+    F32Type()
+      true
+    SimdType(_)
+      true
+    BoolType()
+      true
+    FixedIntType(_)
+      true
+    NominalType(name)
+      name == "Unit" or name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name)
+    AppliedNominalType(name, args)
+      no_alloc_is_scalar_option_result(AppliedNominalType(name, args), state)
+    FixedArrayType(elem, _)
+      prune_type(elem, state) == FixedIntType(EXACT_U8)
+    FunctionType(params, ret)
+      no_alloc_types_allowed(params, state) and no_alloc_type_allowed(ret, state)
+    _
+      false
+
+no_alloc_sa_put(name: String, is_sa: Bool, m: SymbolMap) -> SymbolMap
+  symbol_map_put_at(symbol_hash(0, name), SymbolEntry(0, name, IndexSymbol(if is_sa then 1 else 0)), m)
+
+no_alloc_sa_has(name: String, m: SymbolMap) -> Bool
+  symbol_index(0, name, m) == 1
+
+no_alloc_is_atomic_builtin(name: String) -> Bool
+  name == "atomic_i64_from_ptr" or name == "atomic_u64_from_ptr" or name == "atomic_ptr" or name == "atomic_load" or name == "atomic_store" or name == "atomic_fetch_add" or name == "atomic_fetch_sub" or name == "atomic_exchange" or name == "atomic_cas" or name == "atomic_cmpxchg"
+
+no_alloc_is_c_mem_builtin(name: String) -> Bool
+  if name == "c_ptr_add" or name == "c_ptr_is_null" or name == "c_load_ptr" or name == "c_store_ptr"
+    true
+  elif name == "c_load_u8" or name == "c_load_u16" or name == "c_load_u32" or name == "c_load_u64"
+    true
+  elif name == "c_load_i8" or name == "c_load_i16" or name == "c_load_i32" or name == "c_load_i64"
+    true
+  elif name == "c_load_f32" or name == "c_load_f64" or name == "c_store_f32" or name == "c_store_f64"
+    true
+  elif name == "c_store_u8" or name == "c_store_u16" or name == "c_store_u32" or name == "c_store_u64"
+    true
+  else
+    name == "c_store_i8" or name == "c_store_i16" or name == "c_store_i32" or name == "c_store_i64"
+
+no_alloc_is_math_builtin(name: String) -> Bool
+  if exact_width_kind(name) >= 0 or name == "Int" or name == "Float" or name == "F32" or thea_float_to_int_name(name)
+    true
+  elif name == "sqrt" or name == "abs_float" or name == "floor" or name == "ceil" or name == "trunc"
+    true
+  else
+    name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul"
+
+no_alloc_is_allowed_builtin(name: String) -> Bool
+  if name == "@llvm_fn_attr" or thea_bare_metal_name(name) or thea_bit_cast_name(name)
+    true
+  elif thea_static_bytes_builtin_name(name) or thea_simd_builtin_name(name) or thea_heap_stats_builtin_name(name)
+    true
+  elif no_alloc_is_atomic_builtin(name) or no_alloc_is_c_mem_builtin(name)
+    true
+  else
+    no_alloc_is_math_builtin(name)
+
+no_alloc_is_first_class_builtin(name: String) -> Bool
+  thea_bit_cast_name(name) or thea_float_to_int_name(name) or name == "sqrt" or name == "abs_float" or name == "floor" or name == "ceil" or name == "trunc" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul"
+
+na_is_match_abort_msg(msg: String) -> Bool
+  msg == "non-exhaustive match" or msg == "internal: match extract"
+
+na_checked_string_val(e: CheckedExpr) -> String
+  match e
+    CheckedString(msg, _, _)
+      msg
+    _
+      ""
+
+na_checked_call_is_match_abort(e: CheckedExpr) -> Bool
+  match e
+    CheckedCall(callee, args, _, _)
+      if len(args) != 1
+        false
+      else
+        match callee
+          CheckedName(cname, _, _)
+            cname == "abort" and na_is_match_abort_msg(na_checked_string_val(head(args)))
+          _
+            false
+    _
+      false
+
+no_alloc_is_match_abort_checked(stmts: List[CheckedStmt]) -> Bool
+  if len(stmts) != 1
+    false
+  else
+    match head(stmts)
+      CheckedExprStmt(expr, _, _)
+        na_checked_call_is_match_abort(expr)
+      _
+        false
+
+no_alloc_collect_checked_fns(statements: List[CheckedStmt], acc: SymbolMap) -> SymbolMap
+  mut out = acc
+  for st in statements
+    match st
+      CheckedFunction(name, _, _, _, fn_no_alloc, _)
+        if fn_no_alloc
+          out = no_alloc_map_put(name, out)
+        unit
+      _
+        unit
+  out
+
+na_check_checked_exprs(exprs: List[CheckedExpr], fn_name: String, locals: SymbolMap, stack_arrays: SymbolMap, no_alloc_fns: SymbolMap, state: TypeState) -> NoAllocCheckResult
+  for e in exprs
+    r = na_check_checked_expr(e, fn_name, locals, stack_arrays, no_alloc_fns, state)
+    match r
+      NoAllocCheckError(_)
+        return r
+      NoAllocCheckOk()
+        unit
+  NoAllocCheckOk()
+
+na_is_static_bytes_lit_arg(args: List[CheckedExpr]) -> Bool
+  if len(args) != 1
+    false
+  else
+    match head(args)
+      CheckedString(_, _, _)
+        true
+      _
+        false
+
+na_is_stack_array_call(expr: CheckedExpr) -> Bool
+  match expr
+    CheckedCall(CheckedName(cname, _, _), _, _, _)
+      cname == "stack_array"
+    _
+      false
+
+na_is_stack_array_name(expr: CheckedExpr, stack_arrays: SymbolMap) -> Bool
+  match expr
+    CheckedName(name, _, _)
+      no_alloc_sa_has(name, stack_arrays)
+    _
+      false
+
+na_check_stack_array_call(args: List[CheckedExpr], vt: TypeNode, sp: Span, fn_name: String, locals: SymbolMap, stack_arrays: SymbolMap, no_alloc_fns: SymbolMap, state: TypeState) -> NoAllocCheckResult
+  if len(args) != 2
+    return na_err("no_alloc", fn_name, "stack_array(...) requires 2 arguments", sp)
+  match head(args)
+    CheckedNumber(n, _, _)
+      if n < 0 or n > 65536
+        return na_err("no_alloc", fn_name, "stack_array(...) requires a compile-time constant length between 0 and 65536", sp)
+      match prune_type(vt, state)
+        ArrayType(elem)
+          if not no_alloc_type_allowed(elem, state)
+            na_err("no_alloc", fn_name, "stack_array(...) cannot use heap-allocated element type", sp)
+          else
+            na_check_checked_expr(args[1], fn_name, locals, stack_arrays, no_alloc_fns, state)
+        _
+          na_err("no_alloc", fn_name, "stack_array(...) must produce a stack-allocated Array", sp)
+    _
+      na_err("no_alloc", fn_name, "stack_array(...) requires a compile-time constant length between 0 and 65536", sp)
+
+na_type_is_fn(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    FunctionType(_, _)
+      true
+    _
+      false
+
+na_check_checked_call(callee: CheckedExpr, args: List[CheckedExpr], vt: TypeNode, sp: Span, fn_name: String, locals: SymbolMap, stack_arrays: SymbolMap, no_alloc_fns: SymbolMap, state: TypeState) -> NoAllocCheckResult
+  match callee
+    CheckedName(cname, _, _)
+      if cname == "stack_array" and not no_alloc_map_has(cname, locals)
+        return na_check_stack_array_call(args, vt, sp, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      unit
+    _
+      unit
+  if not no_alloc_type_allowed(vt, state)
+    return na_err("no_alloc", fn_name, "cannot call function returning heap type", sp)
+  match callee
+    CheckedName(cname, ctype, _)
+      if no_alloc_map_has(cname, locals)
+        if na_type_is_fn(ctype, state) and no_alloc_type_allowed(ctype, state)
+          na_check_checked_exprs(args, fn_name, locals, stack_arrays, no_alloc_fns, state)
+        else
+          na_err("no_alloc", fn_name, "cannot perform indirect call through '" + cname + "'", sp)
+      elif cname == "asm"
+        NoAllocCheckOk()
+      elif cname == "static_bytes"
+        if na_is_static_bytes_lit_arg(args)
+          NoAllocCheckOk()
+        else
+          na_err("no_alloc", fn_name, "static_bytes(...) requires a compile-time string literal", sp)
+      elif cname == "len"
+        if len(args) == 1 and na_is_stack_array_name(head(args), stack_arrays)
+          NoAllocCheckOk()
+        elif len(args) == 1 and (no_alloc_is_fixed_array(checked_expr_type(head(args)), state) or no_alloc_is_static_bytes(checked_expr_type(head(args)), state))
+          na_check_checked_expr(head(args), fn_name, locals, stack_arrays, no_alloc_fns, state)
+        else
+          na_err("no_alloc", fn_name, "can only call len(...) on FixedArray, StaticBytes, or local stack_array", sp)
+      elif cname == "array_write"
+        if len(args) == 3 and na_is_stack_array_name(args[0], stack_arrays)
+          na_check_checked_exprs([args[1], args[2]], fn_name, locals, stack_arrays, no_alloc_fns, state)
+        else
+          na_err("no_alloc", fn_name, "array_write(...) requires a local constant-size stack_array", sp)
+      elif cname == "array_data_ptr"
+        if len(args) == 1 and na_is_stack_array_name(args[0], stack_arrays)
+          NoAllocCheckOk()
+        else
+          na_err("no_alloc", fn_name, "array_data_ptr(...) requires a local constant-size stack_array", sp)
+      elif cname == "byte_at"
+        if len(args) == 2 and no_alloc_is_static_bytes(checked_expr_type(args[0]), state)
+          na_check_checked_exprs(args, fn_name, locals, stack_arrays, no_alloc_fns, state)
+        else
+          na_err("no_alloc", fn_name, "can only call byte_at(...) on StaticBytes", sp)
+      elif no_alloc_is_allowed_builtin(cname) or no_alloc_map_has(cname, no_alloc_fns)
+        na_check_checked_exprs(args, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      elif thea_reserved_name(cname)
+        na_err("no_alloc", fn_name, "cannot call allocating or host-runtime builtin '" + cname + "'", sp)
+      else
+        na_err("no_alloc", fn_name, "cannot call non-no_alloc function '" + cname + "'", sp)
+    CheckedConstructor(_, cname, _, _, _, _)
+      if no_alloc_is_scalar_option_result(vt, state)
+        na_check_checked_exprs(args, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      else
+        na_err("no_alloc", fn_name, "cannot construct heap ADT/class value '" + cname + "'", sp)
+    _
+      ctype = checked_expr_type(callee)
+      if na_type_is_fn(ctype, state) and no_alloc_type_allowed(ctype, state)
+        r = na_check_checked_expr(callee, fn_name, locals, stack_arrays, no_alloc_fns, state)
+        match r
+          NoAllocCheckError(_)
+            r
+          NoAllocCheckOk()
+            na_check_checked_exprs(args, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      else
+        na_err("no_alloc", fn_name, "cannot perform indirect or closure call", sp)
+
+na_check_checked_expr(expr: CheckedExpr, fn_name: String, locals: SymbolMap, stack_arrays: SymbolMap, no_alloc_fns: SymbolMap, state: TypeState) -> NoAllocCheckResult
+  match expr
+    CheckedNumber(_, _, _)
+      NoAllocCheckOk()
+    CheckedFloat(_, _, _)
+      NoAllocCheckOk()
+    CheckedBool(_, _, _)
+      NoAllocCheckOk()
+    CheckedString(_, _, sp)
+      na_err("no_alloc", fn_name, "cannot use String literals outside asm(...) or static_bytes(...)", sp)
+    CheckedList(elems, vt, sp)
+      if no_alloc_is_fixed_array(vt, state)
+        na_check_checked_exprs(elems, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      else
+        na_err("no_alloc", fn_name, "cannot allocate a List literal", sp)
+    CheckedName(name, vt, sp)
+      if name == "unit"
+        NoAllocCheckOk()
+      elif not no_alloc_type_allowed(vt, state)
+        na_err("no_alloc", fn_name, "cannot reference heap-allocated value '" + name + "'", sp)
+      elif not no_alloc_map_has(name, locals) and na_type_is_fn(vt, state)
+        if no_alloc_map_has(name, no_alloc_fns) or no_alloc_is_first_class_builtin(name)
+          NoAllocCheckOk()
+        else
+          na_err("no_alloc", fn_name, "cannot reference non-no_alloc function '" + name + "'", sp)
+      else
+        NoAllocCheckOk()
+    CheckedConstructor(_, name, _, _, vt, sp)
+      if no_alloc_is_scalar_option_result(vt, state)
+        NoAllocCheckOk()
+      else
+        na_err("no_alloc", fn_name, "cannot construct heap ADT/class value '" + name + "'", sp)
+    CheckedRecordBuild(_, _, name, _, _, _, _, sp)
+      na_err("no_alloc", fn_name, "cannot construct heap class/record value '" + name + "'", sp)
+    CheckedFieldAccess(_, _, name, _, _, sp)
+      na_err("no_alloc", fn_name, "cannot access heap record field '" + name + "'", sp)
+    CheckedSlice(_, _, _, _, sp)
+      na_err("no_alloc", fn_name, "cannot slice heap sequences", sp)
+    CheckedUnary(_, right, vt, sp)
+      if not no_alloc_type_allowed(vt, state)
+        na_err("no_alloc", fn_name, "cannot produce heap value", sp)
+      else
+        na_check_checked_expr(right, fn_name, locals, stack_arrays, no_alloc_fns, state)
+    CheckedBinary(op, left, right, vt, sp)
+      lt = prune_type(checked_expr_type(left), state)
+      rt = prune_type(checked_expr_type(right), state)
+      if lt == StringType() or rt == StringType()
+        na_err("no_alloc", fn_name, "cannot perform String operations", sp)
+      elif not no_alloc_type_allowed(lt, state) or not no_alloc_type_allowed(rt, state) or not no_alloc_type_allowed(vt, state)
+        na_err("no_alloc", fn_name, "cannot perform heap binary operation", sp)
+      elif (lt == FloatType() or lt == F32Type()) and (op == TOKEN_PERCENT or op == TOKEN_POWER)
+        na_err("no_alloc", fn_name, "cannot call libm float remainder/power", sp)
+      else
+        na_check_checked_exprs([left, right], fn_name, locals, stack_arrays, no_alloc_fns, state)
+    CheckedIndex(target, index, vt, sp)
+      tt = checked_expr_type(target)
+      if na_is_stack_array_name(target, stack_arrays) and no_alloc_type_allowed(vt, state)
+        na_check_checked_expr(index, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      elif not no_alloc_is_fixed_array(tt, state) and not no_alloc_is_static_bytes(tt, state)
+        na_err("no_alloc", fn_name, "can only index FixedArray, StaticBytes, or local stack_array values", sp)
+      else
+        na_check_checked_exprs([target, index], fn_name, locals, stack_arrays, no_alloc_fns, state)
+    CheckedConditional(cond, yes, no, vt, sp)
+      if not no_alloc_type_allowed(vt, state)
+        na_err("no_alloc", fn_name, "cannot produce heap value in conditional", sp)
+      else
+        na_check_checked_exprs([cond, yes, no], fn_name, locals, stack_arrays, no_alloc_fns, state)
+    CheckedBlockExpr(body, vt, sp)
+      if not no_alloc_type_allowed(vt, state)
+        na_err("no_alloc", fn_name, "cannot produce heap value in block expression", sp)
+      else
+        na_check_checked_stmts(body, fn_name, locals, stack_arrays, no_alloc_fns, state)
+    CheckedCall(callee, args, vt, sp)
+      na_check_checked_call(callee, args, vt, sp, fn_name, locals, stack_arrays, no_alloc_fns, state)
+
+na_check_checked_stmts(stmts: List[CheckedStmt], fn_name: String, initial_locals: SymbolMap, initial_stack_arrays: SymbolMap, no_alloc_fns: SymbolMap, state: TypeState) -> NoAllocCheckResult
+  mut locals = initial_locals
+  mut stack_arrays = initial_stack_arrays
+  for st in stmts
+    res = match st
+      CheckedBind(bname, val, vt, sp)
+        if na_is_stack_array_call(val)
+          r = na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+          locals = no_alloc_map_put(bname, locals)
+          stack_arrays = no_alloc_sa_put(bname, true, stack_arrays)
+          r
+        elif not no_alloc_type_allowed(vt, state)
+          na_err("no_alloc", fn_name, "cannot bind heap-allocated type", sp)
+        else
+          r = na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+          locals = no_alloc_map_put(bname, locals)
+          stack_arrays = no_alloc_sa_put(bname, false, stack_arrays)
+          r
+      CheckedMutBind(bname, val, vt, sp)
+        if na_is_stack_array_call(val)
+          r = na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+          match r
+            NoAllocCheckError(_)
+              r
+            NoAllocCheckOk()
+              na_err("no_alloc", fn_name, "stack_array binding in no_alloc must be immutable (use array_write to mutate elements)", sp)
+        elif not no_alloc_type_allowed(vt, state)
+          na_err("no_alloc", fn_name, "cannot bind heap-allocated type", sp)
+        else
+          r = na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+          locals = no_alloc_map_put(bname, locals)
+          stack_arrays = no_alloc_sa_put(bname, false, stack_arrays)
+          r
+      CheckedAssign(_, val, vt, sp)
+        if not no_alloc_type_allowed(vt, state)
+          na_err("no_alloc", fn_name, "cannot assign heap-allocated type", sp)
+        else
+          na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      CheckedExprStmt(val, _, _)
+        na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      CheckedIf(cond, body, alt, _, _)
+        r1 = na_check_checked_expr(cond, fn_name, locals, stack_arrays, no_alloc_fns, state)
+        match r1
+          NoAllocCheckError(_)
+            r1
+          NoAllocCheckOk()
+            r2 = na_check_checked_stmts(body, fn_name, locals, stack_arrays, no_alloc_fns, state)
+            match r2
+              NoAllocCheckError(_)
+                r2
+              NoAllocCheckOk()
+                if no_alloc_is_match_abort_checked(alt) then NoAllocCheckOk() else na_check_checked_stmts(alt, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      CheckedWhile(cond, body, _, _)
+        r1 = na_check_checked_expr(cond, fn_name, locals, stack_arrays, no_alloc_fns, state)
+        match r1
+          NoAllocCheckError(_)
+            r1
+          NoAllocCheckOk()
+            na_check_checked_stmts(body, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      CheckedReturn(val, _, _)
+        na_check_checked_expr(val, fn_name, locals, stack_arrays, no_alloc_fns, state)
+      CheckedBreak(_, _)
+        NoAllocCheckOk()
+      CheckedContinue(_, _)
+        NoAllocCheckOk()
+      CheckedType(_, _, _, _, _)
+        NoAllocCheckOk()
+      CheckedTypeAlias(_, _, _)
+        NoAllocCheckOk()
+      CheckedFor(_, _, _, _, sp)
+        na_err("no_alloc", fn_name, "cannot iterate heap sequences with for", sp)
+      CheckedMatch(target, arms, vt, sp)
+        if no_alloc_is_scalar_option_result(checked_expr_type(target), state) and no_alloc_type_allowed(vt, state)
+          rt = na_check_checked_expr(target, fn_name, locals, stack_arrays, no_alloc_fns, state)
+          match rt
+            NoAllocCheckError(_)
+              rt
+            NoAllocCheckOk()
+              mut arm_res = NoAllocCheckOk()
+              for arm in arms
+                match arm_res
+                  NoAllocCheckError(_)
+                    unit
+                  NoAllocCheckOk()
+                    mut arm_locals = locals
+                    mut arm_sa = stack_arrays
+                    for bname in arm.bindings
+                      if bname != "_"
+                        arm_locals = no_alloc_map_put(bname, arm_locals)
+                        arm_sa = no_alloc_sa_put(bname, false, arm_sa)
+                    arm_res = na_check_checked_stmts(arm.body, fn_name, arm_locals, arm_sa, no_alloc_fns, state)
+              arm_res
+        else
+          na_err("no_alloc", fn_name, "cannot match heap ADT values", sp)
+      CheckedFunction(inner_name, _, _, _, _, sp)
+        na_err("no_alloc", fn_name, "cannot define nested closure function '" + inner_name + "'", sp)
+    match res
+      NoAllocCheckError(_)
+        return res
+      NoAllocCheckOk()
+        unit
+  NoAllocCheckOk()
+
+na_collect_verified_fn_globals(statements: List[CheckedStmt], initial_fns: SymbolMap, state: TypeState) -> SymbolMap
+  mut out = initial_fns
+  mut changed = true
+  while changed
+    changed = false
+    for st in statements
+      match st
+        CheckedBind(bname, bval, bvt, _)
+          if not no_alloc_map_has(bname, out) and na_type_is_fn(bvt, state) and no_alloc_type_allowed(bvt, state)
+            match bval
+              CheckedName(rname, _, _)
+                if no_alloc_map_has(rname, out) or no_alloc_is_first_class_builtin(rname)
+                  out = no_alloc_map_put(bname, out)
+                  changed = true
+              _
+                unit
+          unit
+        _
+          unit
+  out
+
+na_opt_uses_callables(opt: CheckedOptionalExpr, all_fns: SymbolMap, context: CheckContext) -> Bool
+  match opt
+    NoCheckedExpr()
+      false
+    SomeCheckedExpr(e)
+      na_expr_uses_callables(e, all_fns, context)
+
+na_expr_uses_callables(expr: CheckedExpr, all_fns: SymbolMap, context: CheckContext) -> Bool
+  match expr
+    CheckedCall(callee, args, _, _)
+      callee_indirect = match callee
+        CheckedName(cname, _, _)
+          not no_alloc_map_has(cname, all_fns) and not thea_reserved_name(cname)
+        CheckedConstructor(_, _, _, _, _, _)
+          false
+        _
+          true
+      if callee_indirect
+        return true
+      for a in args
+        if na_expr_uses_callables(a, all_fns, context)
+          return true
+      false
+    CheckedName(name, vt, _)
+      if callable_type_has_fn(vt, context) and not thea_reserved_name(name)
+        return true
+      false
+    CheckedList(elems, _, _)
+      for e in elems
+        if na_expr_uses_callables(e, all_fns, context)
+          return true
+      false
+    CheckedUnary(_, r, _, _)
+      na_expr_uses_callables(r, all_fns, context)
+    CheckedBinary(_, l, r, _, _)
+      na_expr_uses_callables(l, all_fns, context) or na_expr_uses_callables(r, all_fns, context)
+    CheckedRecordBuild(base, _, _, _, vals, _, _, _)
+      if na_opt_uses_callables(base, all_fns, context)
+        return true
+      for v in vals
+        if na_expr_uses_callables(v.value, all_fns, context)
+          return true
+      false
+    CheckedFieldAccess(t, _, _, _, _, _)
+      na_expr_uses_callables(t, all_fns, context)
+    CheckedIndex(t, i, _, _)
+      na_expr_uses_callables(t, all_fns, context) or na_expr_uses_callables(i, all_fns, context)
+    CheckedSlice(t, s, en, _, _)
+      na_expr_uses_callables(t, all_fns, context) or na_opt_uses_callables(s, all_fns, context) or na_opt_uses_callables(en, all_fns, context)
+    CheckedConditional(c, y, n, _, _)
+      na_expr_uses_callables(c, all_fns, context) or na_expr_uses_callables(y, all_fns, context) or na_expr_uses_callables(n, all_fns, context)
+    CheckedBlockExpr(body, _, _)
+      na_stmts_use_callables(body, all_fns, context)
+    _
+      false
+
+na_stmts_use_callables(stmts: List[CheckedStmt], all_fns: SymbolMap, context: CheckContext) -> Bool
+  for st in stmts
+    match st
+      CheckedBind(_, val, vt, _)
+        if callable_type_has_fn(vt, context) or na_expr_uses_callables(val, all_fns, context)
+          return true
+      CheckedMutBind(_, val, vt, _)
+        if callable_type_has_fn(vt, context) or na_expr_uses_callables(val, all_fns, context)
+          return true
+      CheckedAssign(_, val, _, _)
+        if na_expr_uses_callables(val, all_fns, context)
+          return true
+      CheckedExprStmt(val, _, _)
+        if na_expr_uses_callables(val, all_fns, context)
+          return true
+      CheckedReturn(val, _, _)
+        if na_expr_uses_callables(val, all_fns, context)
+          return true
+      CheckedIf(c, b, a, _, _)
+        if na_expr_uses_callables(c, all_fns, context) or na_stmts_use_callables(b, all_fns, context) or na_stmts_use_callables(a, all_fns, context)
+          return true
+      CheckedWhile(c, b, _, _)
+        if na_expr_uses_callables(c, all_fns, context) or na_stmts_use_callables(b, all_fns, context)
+          return true
+      CheckedFor(_, seq, b, _, _)
+        if na_expr_uses_callables(seq, all_fns, context) or na_stmts_use_callables(b, all_fns, context)
+          return true
+      CheckedMatch(t, arms, _, _)
+        if na_expr_uses_callables(t, all_fns, context)
+          return true
+        for arm in arms
+          if na_stmts_use_callables(arm.body, all_fns, context)
+            return true
+      _
+        unit
+  false
+
+na_target_is_verified(t: String, na_fns: SymbolMap) -> Bool
+  t == "@llvm_fn_attr" or no_alloc_map_has(t, na_fns) or no_alloc_is_first_class_builtin(t)
+
+na_is_imported_fn(name: String) -> Bool
+  (len(name) > 8 and name[:8] == "@module:") or (len(name) > 15 and name[:15] == "@class:@module:")
+
+na_collect_freestanding_reachable(statements: List[CheckedStmt]) -> SymbolMap
+  mut roots: List[CheckedStmt] = []
+  for st in statements
+    match st
+      CheckedFunction(name, _, _, _, _, _)
+        if not na_is_imported_fn(name)
+          roots = [st] + roots
+        unit
+      CheckedBind(name, _, _, _)
+        if not na_is_imported_fn(name)
+          roots = [st] + roots
+        unit
+      _
+        roots = [st] + roots
+  mut reached = callable_mark_refs_stmts(roots, EmptySymbolMap(), EmptySymbolMap())
+  mut expanded = EmptySymbolMap()
+  mut changed = true
+  while changed
+    changed = false
+    for st in statements
+      match st
+        CheckedFunction(name, _, _, _, _, _)
+          if na_is_imported_fn(name) and symbol_index(0, name, reached) >= 0 and symbol_index(0, name, expanded) < 0
+            expanded = symbol_map_put(0, name, IndexSymbol(0), expanded)
+            reached = callable_mark_refs_stmts([st], EmptySymbolMap(), reached)
+            changed = true
+          unit
+        _
+          unit
+  reached
+
+validate_no_alloc_callables(statements: List[CheckedStmt], context: CheckContext, all_functions_no_alloc: Bool) -> NoAllocCheckResult
+  mut all_fns = EmptySymbolMap()
+  mut na_fns = EmptySymbolMap()
+  for st in statements
+    match st
+      CheckedFunction(name, _, _, _, fn_no_alloc, _)
+        all_fns = no_alloc_map_put(name, all_fns)
+        if fn_no_alloc or all_functions_no_alloc
+          na_fns = no_alloc_map_put(name, na_fns)
+        unit
+      _
+        unit
+  fs_reached = if all_functions_no_alloc then na_collect_freestanding_reachable(statements) else EmptySymbolMap()
+  mut needs_solve = false
+  for st in statements
+    match st
+      CheckedFunction(name, _, body, vt, fn_no_alloc, _)
+        should_check = fn_no_alloc or (all_functions_no_alloc and (not na_is_imported_fn(name) or symbol_index(0, name, fs_reached) >= 0))
+        if should_check
+          if callable_type_has_fn(vt, context) or na_stmts_use_callables(body, all_fns, context)
+            needs_solve = true
+            break
+        unit
+      _
+        unit
+  if not needs_solve
+    return NoAllocCheckOk()
+  kind_label = if all_functions_no_alloc then "freestanding" else "no_alloc"
+  stable = solve_program_callables(statements, context)
+  for st in statements
+    match st
+      CheckedFunction(name, params, body, vt, fn_no_alloc, sp)
+        should_check = fn_no_alloc or (all_functions_no_alloc and (not na_is_imported_fn(name) or symbol_index(0, name, fs_reached) >= 0))
+        if should_check
+          summary = callable_find_function(name, stable.functions)
+          if len(summary.inputs) == len(params)
+            for i in 0..len(params)
+              for t in summary.inputs[i]
+                if t != "<open parameter>" and not na_target_is_verified(t, na_fns)
+                  if len(t) >= 17 and t[:17] == "<nested callable>"
+                    return na_err(kind_label, name, "cannot receive heap-allocated closure in parameter '" + params[i] + "'", sp)
+                  return na_err(kind_label, name, "cannot receive non-no_alloc callable '" + nb_label(t) + "' in parameter '" + params[i] + "'", sp)
+          sites = callable_collect_call_sites(name, params, body, stable, context)
+          for site in sites
+            is_indirect = site.indirect_local or (site.callee_name != "@llvm_fn_attr" and not no_alloc_map_has(site.callee_name, all_fns) and not thea_reserved_name(site.callee_name))
+            if is_indirect
+              if len(site.targets) == 0
+                return na_err(kind_label, name, "cannot perform unverified indirect call through '" + site.callee_name + "'", site.span)
+              for t in site.targets
+                if t == "<open parameter>"
+                  return na_err(kind_label, name, "cannot perform indirect call through unverified parameter '" + site.callee_name + "'", site.span)
+                if len(t) >= 17 and t[:17] == "<nested callable>"
+                  return na_err(kind_label, name, "cannot invoke heap-allocated closure through '" + site.callee_name + "'", site.span)
+                if not na_target_is_verified(t, na_fns)
+                  return na_err(kind_label, name, "cannot indirectly call non-no_alloc function '" + nb_label(t) + "'", site.span)
+        unit
+      _
+        unit
+  NoAllocCheckOk()
+
+validate_no_alloc_program(statements: List[CheckedStmt], state: TypeState) -> NoAllocCheckResult
+  base_fns = no_alloc_collect_checked_fns(statements, EmptySymbolMap())
+  no_alloc_fns = na_collect_verified_fn_globals(statements, base_fns, state)
+  for st in statements
+    match st
+      CheckedFunction(name, params, body, vt, fn_no_alloc, sp)
+        if fn_no_alloc
+          match prune_type(vt, state)
+            FunctionType(param_types, ret_type)
+              for pt in param_types
+                if not no_alloc_type_allowed(pt, state)
+                  return na_err("no_alloc", name, "cannot accept heap-allocated parameter type", sp)
+              if not no_alloc_type_allowed(ret_type, state)
+                return na_err("no_alloc", name, "cannot return heap-allocated type", sp)
+              unit
+            _
+              unit
+          mut locals = EmptySymbolMap()
+          for p in params
+            locals = no_alloc_map_put(p, locals)
+          r = na_check_checked_stmts(body, name, locals, EmptySymbolMap(), no_alloc_fns, state)
+          match r
+            NoAllocCheckError(_)
+              return r
+            NoAllocCheckOk()
+              unit
+        unit
+      _
+        unit
+  NoAllocCheckOk()
+
+// no_block is a source-call contract, independent of no_alloc. A direct call
+// is allowed only for an audited intrinsic or a resolved Thea body. In
+// particular, do not trust a callee because its name looks like a library
+// helper or its signature forbids allocation.
+class NoBlockCall
+  name: String
+  indirect: Bool
+  span: Span
+  callers: List[String]
+
+nb_builtin(name: String) -> Bool
+  if name == "@llvm_fn_attr"
+    return true
+  if thea_numeric_conversion_name(name) or thea_float_to_int_name(name) or thea_volatile_read_name(name) or thea_volatile_write_name(name)
+    return true
+  if thea_bit_cast_name(name) or thea_static_bytes_builtin_name(name)
+    return true
+  if name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul" or name == "sqrt" or name == "abs_float" or name == "floor" or name == "ceil" or name == "trunc"
+    return true
+  if name == "len" or name == "head" or name == "tail" or name == "byte_at" or name == "buffer_len" or name == "FixedArray"
+    return true
+  name == "memory_barrier" or name == "instruction_barrier" or name == "cpu_relax"
+
+// Keep module identity in diagnostics but hide compiler-only symbol prefixes.
+nb_label(raw: String) -> String
+  owner = generic_display_name(raw)
+  name = if len(owner) > 7 and owner[:7] == "@class:" then owner[7:] else owner
+  if len(name) > 9 and name[:9] == "@default:"
+    return "<default argument>"
+  if len(name) > 8 and name[:8] == "@module:"
+    mut i = 8
+    while i < len(name)
+      if name[i] == ":"
+        return name[8:i] + "." + name[i + 1:]
+      i = i + 1
+  name
+
+nb_failure(call: NoBlockCall, reason: String) -> NoAllocCheckResult
+  mut chain = ""
+  for caller in list_reverse(call.callers)
+    chain = chain + nb_label(caller) + " -> "
+  NoAllocCheckError(Diagnostic("no_block: " + reason + ": " + chain + nb_label(call.name), call.span))
+
+nb_bind(names: List[String], bindings: SymbolMap) -> SymbolMap
+  mut locals = bindings
+  for name in names
+    locals = no_alloc_map_put(name, locals)
+  locals
+
+nb_optional(opt: CheckedOptionalExpr, locals: SymbolMap, path: List[String], calls: List[NoBlockCall]) -> List[NoBlockCall]
+  match opt
+    SomeCheckedExpr(value)
+      nb_expr(value, locals, path, calls)
+    NoCheckedExpr()
+      calls
+
+nb_arguments(values: List[CheckedExpr], locals: SymbolMap, path: List[String], calls: List[NoBlockCall]) -> List[NoBlockCall]
+  mut out = calls
+  for value in values
+    out = nb_expr(value, locals, path, out)
+  out
+
+nb_expr(value: CheckedExpr, locals: SymbolMap, path: List[String], calls: List[NoBlockCall]) -> List[NoBlockCall]
+  match value
+    CheckedCall(callee, args, _, sp)
+      // Check even arguments of trusted intrinsics, constructors and defaults.
+      edges = nb_arguments(args, locals, path, calls)
+      match callee
+        CheckedName(name, _, _)
+          [NoBlockCall(name, no_alloc_map_has(name, locals), sp, path)] + edges
+        CheckedConstructor(_, _, _, _, _, _)
+          edges
+        _
+          [NoBlockCall("<indirect call>", true, sp, path)] + nb_expr(callee, locals, path, edges)
+    CheckedList(items, _, _)
+      nb_arguments(items, locals, path, calls)
+    CheckedUnary(_, right, _, _)
+      nb_expr(right, locals, path, calls)
+    CheckedBinary(_, left, right, _, _)
+      nb_arguments([left, right], locals, path, calls)
+    CheckedRecordBuild(base, _, _, _, values, _, _, _)
+      mut edges = nb_optional(base, locals, path, calls)
+      for field in values
+        edges = nb_expr(field.value, locals, path, edges)
+      edges
+    CheckedFieldAccess(target, _, _, _, _, _)
+      nb_expr(target, locals, path, calls)
+    CheckedIndex(target, index, _, _)
+      nb_arguments([target, index], locals, path, calls)
+    CheckedSlice(target, start, stop, _, _)
+      edges = nb_expr(target, locals, path, calls)
+      nb_optional(stop, locals, path, nb_optional(start, locals, path, edges))
+    CheckedConditional(cond, yes, no, _, _)
+      nb_arguments([cond, yes, no], locals, path, calls)
+    CheckedBlockExpr(body, _, _)
+      nb_block(body, locals, path, calls)
+    CheckedName(_, _, _)
+      calls
+    CheckedConstructor(_, _, _, _, _, _)
+      calls
+    CheckedNumber(_, _, _)
+      calls
+    CheckedBool(_, _, _)
+      calls
+    CheckedFloat(_, _, _)
+      calls
+    CheckedString(_, _, _)
+      calls
+
+nb_block(body: List[CheckedStmt], bindings: SymbolMap, path: List[String], calls: List[NoBlockCall]) -> List[NoBlockCall]
+  mut locals = bindings
+  mut edges = calls
+  for stmt in body
+    match stmt
+      CheckedBind(name, value, _, _)
+        edges = nb_expr(value, locals, path, edges)
+        locals = no_alloc_map_put(name, locals)
+      CheckedMutBind(name, value, _, _)
+        edges = nb_expr(value, locals, path, edges)
+        locals = no_alloc_map_put(name, locals)
+      CheckedAssign(_, value, _, _)
+        edges = nb_expr(value, locals, path, edges)
+      CheckedReturn(value, _, _)
+        edges = nb_expr(value, locals, path, edges)
+      CheckedExprStmt(value, _, _)
+        edges = nb_expr(value, locals, path, edges)
+      CheckedFunction(name, _, _, _, _, _)
+        // Closure creation doesn't invoke it. A later call is indirect.
+        locals = no_alloc_map_put(name, locals)
+      CheckedWhile(cond, loop, _, _)
+        edges = nb_expr(cond, locals, path, edges)
+        edges = nb_block(loop, locals, path, edges)
+      CheckedIf(cond, yes, no, _, _)
+        edges = nb_expr(cond, locals, path, edges)
+        edges = nb_block(yes, locals, path, edges)
+        if not no_alloc_is_match_abort_checked(no)
+          edges = nb_block(no, locals, path, edges)
+      CheckedFor(name, seq, loop, _, _)
+        edges = nb_expr(seq, locals, path, edges)
+        edges = nb_block(loop, no_alloc_map_put(name, locals), path, edges)
+      CheckedMatch(value, arms, _, _)
+        edges = nb_expr(value, locals, path, edges)
+        for arm in arms
+          edges = nb_block(arm.body, nb_bind(arm.bindings, locals), path, edges)
+        unit
+      CheckedType(_, _, _, _, _)
+        unit
+      CheckedTypeAlias(_, _, _)
+        unit
+      CheckedContinue(_, _)
+        unit
+      CheckedBreak(_, _)
+        unit
+  edges
+
+// Module defaults with references are lifted into synthetic functions by
+// lift_lambdas_params. Check those of a marked root even if all observed
+// callers pass explicit values. Other defaults are checked at their use.
+nb_defaults(owner: String, params: List[ParameterNode], calls: List[NoBlockCall]) -> List[NoBlockCall]
+  mut out = calls
+  for param in params
+    match param.default_value
+      SomeExpr(value)
+        if expr_has_name(value)
+          mut target = ""
+          match value
+            CallExpr(callee, _, _)
+              match callee
+                NameExpr(name, _)
+                  target = name
+                _
+                  unit
+            _
+              unit
+          lifted = len(target) > 9 and target[:9] == "@default:"
+          out = [NoBlockCall(if lifted then target else "<default argument>", not lifted, param.span, [owner])] + out
+        unit
+      _
+        unit
+  out
+
+nb_targets_verified(targets: List[String], no_block_fns: SymbolMap) -> Bool
+  if len(targets) == 0
+    return false
+  for t in targets
+    if not no_alloc_map_has(t, no_block_fns) and not no_alloc_is_first_class_builtin(t)
+      return false
+  true
+
+nb_resolve_indirect_targets(call: NoBlockCall, flat: List[CheckedStmt], index: SymbolMap, stable: CallableState, context: CheckContext) -> List[String]
+  if len(call.callers) == 0
+    return []
+  caller_name = head(call.callers)
+  cpos = symbol_index(0, caller_name, index)
+  if cpos < 0
+    return []
+  match flat[cpos]
+    CheckedFunction(_, cparams, cbody, _, _, _)
+      sites = callable_collect_call_sites(caller_name, cparams, cbody, stable, context)
+      mut matched = false
+      mut out: List[String] = []
+      for site in sites
+        if site.span == call.span and site.callee_name == call.name
+          matched = true
+          out = callable_union(site.targets, out)
+      if matched then out else []
+    _
+      []
+
+validate_no_block_program(declarations: List[Stmt], checked: List[CheckedStmt], context: CheckContext) -> NoAllocCheckResult
+  mut todo: List[NoBlockCall] = []
+  mut no_block_fns = EmptySymbolMap()
+  for decl in declarations
+    match decl
+      FunctionStmt(name, params, _, body, sp)
+        if stmts_have_no_block(body)
+          no_block_fns = no_alloc_map_put(name, no_block_fns)
+          todo = nb_defaults(name, params, [NoBlockCall(name, false, sp, [])] + todo)
+        unit
+      _
+        unit
+  if len(todo) == 0
+    return NoAllocCheckOk()
+  todo = list_reverse(todo)
+  flat = list_compact(checked)
+  mut index = EmptySymbolMap()
+  mut i = 0
+  for stmt in flat
+    match stmt
+      CheckedFunction(name, _, _, _, _, _)
+        index = symbol_map_put(0, name, IndexSymbol(i), index)
+      _
+        unit
+    i = i + 1
+  mut have_callables = false
+  mut stable = empty_callable_state()
+  // Visit each reachable body once, including every outgoing edge of cycles.
+  // This is not a termination proof. A recursive back edge cannot hide a
+  // blocking sibling, and a deep call graph doesn't recurse on the host stack.
+  mut seen = EmptySymbolMap()
+  while len(todo) > 0
+    call = head(todo)
+    todo = tail(todo)
+    name = call.name
+    if call.indirect
+      if name == "<default argument>"
+        return nb_failure(call, "unverified indirect call")
+      if not have_callables
+        stable = solve_program_callables(flat, context)
+        have_callables = true
+      targets = nb_resolve_indirect_targets(call, flat, index, stable, context)
+      if not nb_targets_verified(targets, no_block_fns)
+        return nb_failure(call, "unverified indirect call")
+      for t in targets
+        if not no_alloc_is_first_class_builtin(t)
+          todo = [NoBlockCall(t, false, call.span, call.callers)] + todo
+      continue
+    if no_alloc_map_has(name, seen)
+      continue
+    pos = symbol_index(0, name, index)
+    if pos < 0
+      if nb_builtin(name)
+        continue
+      if thea_c_foreign_name(name) or name == "asm"
+        return nb_failure(call, "unverified foreign or assembly call")
+      if name == "cpu_halt" or name == "print" or name == "read_file" or name == "write_file" or name == "host_process_wait"
+        return nb_failure(call, "potentially blocking operation")
+      if thea_reserved_name(name)
+        return nb_failure(call, "unverified builtin")
+      if not have_callables
+        stable = solve_program_callables(flat, context)
+        have_callables = true
+      targets = nb_resolve_indirect_targets(call, flat, index, stable, context)
+      if nb_targets_verified(targets, no_block_fns)
+        for t in targets
+          if not no_alloc_is_first_class_builtin(t)
+            todo = [NoBlockCall(t, false, call.span, call.callers)] + todo
+        continue
+      return nb_failure(call, "unresolved or indirect call")
+    match flat[pos]
+      CheckedFunction(_, params, body, _, _, _)
+        if len(body) == 0
+          return nb_failure(call, "missing checked body")
+        seen = no_alloc_map_put(name, seen)
+        edges = nb_block(body, nb_bind(params, EmptySymbolMap()), [name] + call.callers, [])
+        todo = list_reverse(edges) + todo
+      _
+        return nb_failure(call, "missing checked body")
+  NoAllocCheckOk()
+

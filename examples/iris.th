@@ -1,0 +1,140 @@
+// Iris, the particle animation for Thea v0.1. Render one frame with
+// thea run iris.th --release -- 42 iris.ppm
+// Frames 0 through 119 run at 30 fps. PPM is an RGB image with no dependencies.
+
+SIZE = 1080
+TAU = 6.283185307179586
+STRANDS = 128
+GRAINS = 1024
+
+mix(a: Float, b: Float, t: Float) -> Float = a + (b - a) * t
+
+smooth(t: Float) -> Float
+  x = if t < 0.0 then 0.0 elif t > 1.0 then 1.0 else t
+  x * x * (3.0 - 2.0 * x)
+
+bezier(a: Float, b: Float, c: Float, d: Float, t: Float) -> Float
+  u = 1.0 - t
+  u * u * (u * a + 3.0 * t * b) + t * t * (3.0 * u * c + t * d)
+
+// Sample the two edges of a pen stroke. A half turn gives the other stroke.
+stroke(t: Float, across: Float) -> (Float, Float)
+  mut x = 0.0
+  mut y = 0.0
+  if t < 0.68
+    q = t / 0.68
+    x = mix(bezier(100.0, -89.0, -220.7107, -220.7107, q), bezier(100.0, -53.0, -150.0, -150.0, q), across)
+    y = mix(bezier(-450.0, -306.0, -190.0, 0.0, q), bezier(-450.0, -256.5, -150.0, 0.0, q), across)
+  else
+    q = (t - 0.68) / 0.32
+    x = mix(bezier(-220.7107, -220.7107, -190.0, -130.0, q), bezier(-150.0, -150.0, -130.0, -80.0, q), across)
+    y = mix(bezier(0.0, 91.7461, 210.0, 270.0, q), bezier(0.0, 68.1115, 170.0, 220.0, q), across)
+  (x, y)
+
+noise(seed: Float) -> Float
+  n = sin(seed * 19.171) * 43758.5453
+  n - floor(n)
+
+add_light(pixels: Array[Float], x: Float, y: Float, energy: Float) -> Unit
+  // Bilinear weights keep subpixel motion smooth.
+  if x > 0.0 and y > 0.0 and x < Float(SIZE - 1) and y < Float(SIZE - 1)
+    i = floor_int(x)
+    j = floor_int(y)
+    dx = x - Float(i)
+    dy = y - Float(j)
+    p = j * SIZE + i
+    array_write(pixels, p, pixels[p] + energy * (1.0 - dx) * (1.0 - dy))
+    array_write(pixels, p + 1, pixels[p + 1] + energy * dx * (1.0 - dy))
+    array_write(pixels, p + SIZE, pixels[p + SIZE] + energy * (1.0 - dx) * dy)
+    array_write(pixels, p + SIZE + 1, pixels[p + SIZE + 1] + energy * dx * dy)
+  unit
+
+draw(pixels: Array[Float], time: Float) -> Unit
+  for band in 0..STRANDS
+    side = if band % 2 == 0 then 1.0 else -1.0
+    v = Float(band / 2) / 64.0
+    phase = TAU * v
+    intensity = 0.25 + 3.0 * pow(noise(Float(band + 99)), 1.5)
+    for j in 0..GRAINS
+      seed = Float(band * GRAINS + j)
+      grain = noise(seed)
+      u = (Float(j) + grain) / Float(GRAINS)
+      angle = TAU * u + time * 0.56 + 0.7 * phase
+      twist = 3.0 * angle + 1.23 * time
+      width = 104.0 + 56.0 * cos(angle * 2.0 - time)
+      wave = sin(phase + twist)
+      dust = noise(seed + 3.3)
+      scatter = (grain - 0.5) * (1.4 + 118.0 * pow(dust, 9.0))
+      radius = 313.0 + width * wave + 41.0 * sin(2.0 * angle + time) + scatter
+      depth = cos(phase + twist) * width
+      zoom = 980.0 / (980.0 - depth)
+      x = cos(angle) * radius * zoom
+      y = (0.8 * sin(angle) * radius + 0.6 * depth) * zoom
+      (sx, sy) = stroke(u, v + dust / 64.0)
+      // Vary the arrival time so the strands wrap around the moving edge.
+      blend = smooth((time - 1.15 - 0.36 * v - 0.12 * dust - 0.4 * u) / 1.37)
+      drift = 1.0 - blend
+      px = 540.0 + mix(x, side * sx * 0.64, blend)
+      py = 540.0 + mix(y, side * sy * 0.64, blend)
+      focus = 0.63 + 0.00365 * depth
+      glow = intensity * (0.9 + grain) * (focus + 2.8 * pow(grain, 16.0))
+      light = (1.0 - 0.00194 * (py - 540.0)) * (0.24 + 0.06 * grain)
+      add_light(pixels, px, py, drift * glow + blend * light)
+  unit
+
+// Keep a lower-resolution light field for the haze around the particles.
+HALO = 92
+
+bloom(pixels: Array[Float]) -> Array[Float]
+  field = array_filled(HALO * HALO, 0.0)
+  for j in 0..SIZE
+    for i in 0..SIZE
+      slot = (j / 12 + 1) * HALO + i / 12 + 1
+      array_write(field, slot, field[slot] + pixels[j * SIZE + i] / 144.0)
+  field
+
+sample(field: Array[Float], x: Float, y: Float) -> Float
+  i = floor_int(x)
+  j = floor_int(y)
+  p = j * HALO + i
+  dx = x - Float(i)
+  dy = y - Float(j)
+  lo = mix(field[p], field[p + 1], dx)
+  hi = mix(field[p + HALO], field[p + HALO + 1], dx)
+  mix(lo, hi, dy)
+
+channel(x: Float) -> U8 = U8(round_int(255.0 * (1.0 - exp(0.0 - x))))
+
+render(frame: Int, path: String) -> Unit
+  time = Float(frame) / 30.0
+  pixels = array_filled(SIZE * SIZE, 0.0)
+  draw(pixels, time)
+  halo = bloom(pixels)
+  bloom_power = 0.26 * (1.0 - smooth((time - 2.65) / 0.71))
+  rgb = array_filled(SIZE * SIZE * 3, U8(0))
+  for j in 0..SIZE
+    for i in 0..SIZE
+      p = j * SIZE + i
+      dx = abs_float(Float(i) - 539.5)
+      dy = abs_float(Float(j) - 539.5)
+      r = sqrt(dx * dx + dy * dy)
+      d = dx + dy
+      strength = pixels[p]
+      fog = sample(halo, Float(i) / 12.0 + 0.5, Float(j) / 12.0 + 0.5)
+      haze = 0.34 * exp(0.0 - r / 52.0) + bloom_power * fog
+      diamond = smooth((33.0 - d) * 0.65)
+      energy = strength + haze + diamond * 3.2
+      array_write(rgb, p * 3, channel(0.019 + energy))
+      array_write(rgb, p * 3 + 1, channel(0.018 + energy * 0.54))
+      array_write(rgb, p * 3 + 2, channel(0.017 + energy * 0.174))
+  header = "P6\n" + number_text(SIZE) + " " + number_text(SIZE) + "\n255\n"
+  data = header + byte_string(rgb)
+  if write_file(path, data) != len(data)
+    abort("Could not write PPM")
+  unit
+
+args = arguments()
+if len(args) == 2
+  render(parse_number(args[0]), args[1])
+else
+  print("Usage: iris FRAME OUTPUT.ppm")

@@ -1,0 +1,888 @@
+from thea.language.program.syntax import *
+from thea.language.source_location import Diagnostic, Span
+
+// Give each use its own declaration before inference. Reusing the active
+// declaration on a recursive edge keeps recursion monomorphic and expansion
+// finite. Lowering interns equal, fully inferred signatures before emission.
+GENERIC_INSTANCE_PREFIX = "@generic:"
+GENERIC_UNUSED_PREFIX = "@generic-unused:"
+GENERIC_INSTANCE_LIMIT = 4096
+GENERIC_NESTING_LIMIT = 256
+
+class GenericFunctionDefinition
+  name: String
+  type_params: List[String]
+  bounds: List[TypeBoundNode]
+  params: List[ParameterNode]
+  result: OptionalTypeRef
+  body: List[Stmt]
+  span: Span
+
+class GenericFunctionInstance
+  owner: String
+  statement: Stmt
+
+class GenericRecursionBinding
+  owner: String
+  name: String
+
+type GenericDefMap
+  EmptyGenericDefMap()
+  GenericDefMapNode8(entries: List[GenericFunctionDefinition], c0: GenericDefMap, c1: GenericDefMap, c2: GenericDefMap, c3: GenericDefMap, c4: GenericDefMap, c5: GenericDefMap, c6: GenericDefMap, c7: GenericDefMap)
+
+generic_name_hash(name: String) -> Int
+  n = len(name)
+  mut h = n * 2654435761
+  if n <= 12
+    mut i = 0
+    while i < n
+      h = wrapping_add(wrapping_mul(h, 131), byte_at(name, i) + 1)
+      i = i + 1
+  else
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 0))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 1))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 2))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n >> 1))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 4))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 3))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 2))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 1))
+  (h ^ (h >> 15)) & 32767
+
+generic_def_map_put_at(id: Int, item: GenericFunctionDefinition, m: GenericDefMap) -> GenericDefMap
+  match m
+    EmptyGenericDefMap()
+      e = EmptyGenericDefMap()
+      if id == 0
+        GenericDefMapNode8([item], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        next_id = id >> 3
+        child = generic_def_map_put_at(next_id, item, e)
+        if d == 0
+          GenericDefMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          GenericDefMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          GenericDefMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          GenericDefMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          GenericDefMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          GenericDefMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          GenericDefMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          GenericDefMapNode8([], e, e, e, e, e, e, e, child)
+    GenericDefMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        GenericDefMapNode8(entries + [item], c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next_id = id >> 3
+        if d == 0
+          GenericDefMapNode8(entries, generic_def_map_put_at(next_id, item, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          GenericDefMapNode8(entries, c0, generic_def_map_put_at(next_id, item, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          GenericDefMapNode8(entries, c0, c1, generic_def_map_put_at(next_id, item, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          GenericDefMapNode8(entries, c0, c1, c2, generic_def_map_put_at(next_id, item, c3), c4, c5, c6, c7)
+        elif d == 4
+          GenericDefMapNode8(entries, c0, c1, c2, c3, generic_def_map_put_at(next_id, item, c4), c5, c6, c7)
+        elif d == 5
+          GenericDefMapNode8(entries, c0, c1, c2, c3, c4, generic_def_map_put_at(next_id, item, c5), c6, c7)
+        elif d == 6
+          GenericDefMapNode8(entries, c0, c1, c2, c3, c4, c5, generic_def_map_put_at(next_id, item, c6), c7)
+        else
+          GenericDefMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, generic_def_map_put_at(next_id, item, c7))
+
+build_generic_def_map(definitions: List[GenericFunctionDefinition]) -> GenericDefMap
+  mut m: GenericDefMap = EmptyGenericDefMap()
+  mut cur = definitions
+  while len(cur) > 0
+    d = head(cur)
+    m = generic_def_map_put_at(generic_name_hash(d.name), d, m)
+    cur = tail(cur)
+  m
+
+generic_def_map_lookup(name: String, m: GenericDefMap) -> GenericDefinitionLookup
+  mut cur_id = generic_name_hash(name)
+  mut cur = m
+  while true
+    match cur
+      EmptyGenericDefMap()
+        return GenericDefinitionMissing()
+      GenericDefMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return generic_definition(name, entries)
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        if d < 4
+          if d < 2
+            cur = if d == 0 then c0 else c1
+          else
+            cur = if d == 2 then c2 else c3
+        else
+          if d < 6
+            cur = if d == 4 then c4 else c5
+          else
+            cur = if d == 6 then c6 else c7
+        unit
+  GenericDefinitionMissing()
+
+class GenericExpansion
+  definitions: List[GenericFunctionDefinition]
+  def_map: GenericDefMap
+  instances: List[GenericFunctionInstance]
+  next_id: Int
+  failure_message: String
+  failure_span: Span
+
+make_generic_expansion(definitions: List[GenericFunctionDefinition], instances: List[GenericFunctionInstance], next_id: Int, failure_message: String, failure_span: Span) -> GenericExpansion
+  GenericExpansion(definitions, build_generic_def_map(definitions), instances, next_id, failure_message, failure_span)
+
+type GenericDefinitionLookup
+  GenericDefinitionMissing()
+  GenericDefinitionFound(value: GenericFunctionDefinition)
+
+class ExpandedGenericExpr
+  value: Expr
+  state: GenericExpansion
+
+class ExpandedGenericExprs
+  values: List[Expr]
+  state: GenericExpansion
+
+class ExpandedGenericArgs
+  values: List[CallArg]
+  state: GenericExpansion
+
+class ExpandedGenericOptional
+  value: OptionalExpr
+  state: GenericExpansion
+
+class ExpandedGenericStatement
+  value: Stmt
+  locals: List[String]
+  state: GenericExpansion
+
+class ExpandedGenericStatements
+  values: List[Stmt]
+  locals: List[String]
+  state: GenericExpansion
+
+class ExpandedGenericArms
+  values: List[MatchArmNode]
+  state: GenericExpansion
+
+class ExpandedGenericParams
+  values: List[ParameterNode]
+  state: GenericExpansion
+
+class ExpandedGenericFields
+  values: List[FieldNode]
+  state: GenericExpansion
+
+class ExpandedGenericVariants
+  values: List[VariantNode]
+  state: GenericExpansion
+
+class ExpandedGenericPattern
+  value: PatternNode
+  state: GenericExpansion
+
+class ExpandedGenericPatterns
+  values: List[PatternNode]
+  state: GenericExpansion
+
+type GenericProgramResult
+  GenericProgramOk(statements: List[Stmt])
+  GenericProgramError(error: Diagnostic)
+
+generic_name_member(name, names)
+  if len(names) == 0
+    false
+  else
+    head(names) == name or generic_name_member(name, tail(names))
+
+generic_parameter_names(params: List[ParameterNode], output: List[String]) -> List[String]
+  if len(params) == 0
+    output
+  else
+    generic_parameter_names(tail(params), output + [head(params).name])
+
+generic_definitions(statements, output)
+  if len(statements) == 0
+    output
+  else
+    statement = head(statements)
+    match statement
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        entry = GenericFunctionDefinition(name, type_params, bounds, params, result, body, value_span)
+        generic_definitions(tail(statements), output + [entry])
+      BindStmt(name, value, value_span)
+        generic_definitions(tail(statements), output)
+      FunctionStmt(name, params, result, body, value_span)
+        generic_definitions(tail(statements), output)
+      ExprStmt(value, value_span)
+        generic_definitions(tail(statements), output)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        generic_definitions(tail(statements), output)
+      TypeStmt(name, variants, layout, value_span)
+        generic_definitions(tail(statements), output)
+      ClassStmt(name, fields, methods, layout, value_span)
+        generic_definitions(tail(statements), output)
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        generic_definitions(tail(statements), output)
+      MatchStmt(target, arms, value_span)
+        generic_definitions(tail(statements), output)
+      MutBindStmt(name, value, value_span)
+        generic_definitions(tail(statements), output)
+      AssignStmt(name, value, value_span)
+        generic_definitions(tail(statements), output)
+      ForStmt(name, sequence, body, value_span)
+        generic_definitions(tail(statements), output)
+      WhileStmt(condition, body, value_span)
+        generic_definitions(tail(statements), output)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        generic_definitions(tail(statements), output)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        generic_definitions(tail(statements), output)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, value_span)
+        generic_definitions(tail(statements), output)
+      TupleBindStmt(names, value, value_span)
+        generic_definitions(tail(statements), output)
+      ReturnStmt(value, value_span)
+        generic_definitions(tail(statements), output)
+      BreakStmt(value_span)
+        generic_definitions(tail(statements), output)
+      ContinueStmt(value_span)
+        generic_definitions(tail(statements), output)
+      TraitStmt(name, methods, value_span)
+        generic_definitions(tail(statements), output)
+      ImplStmt(type_params, bounds, trait_name, target, methods, value_span)
+        generic_definitions(tail(statements), output)
+
+generic_definition(name: String, definitions: List[GenericFunctionDefinition])
+  if len(definitions) == 0
+    GenericDefinitionMissing()
+  else
+    if head(definitions).name == name
+      GenericDefinitionFound(head(definitions))
+    else
+      generic_definition(name, tail(definitions))
+
+generic_recursion_name(owner: String, active: List[GenericRecursionBinding]) -> String
+  if len(active) == 0
+    ""
+  else
+    if head(active).owner == owner
+      head(active).name
+    else
+      generic_recursion_name(owner, tail(active))
+
+stamp_bounds_span(bounds: List[TypeBoundNode], value_span: Span, output: List[TypeBoundNode]) -> List[TypeBoundNode]
+  if len(bounds) == 0
+    output
+  else
+    b = head(bounds)
+    stamp_bounds_span(tail(bounds), value_span, output + [TypeBoundNode(b.param, b.traits, value_span)])
+
+expand_generic_reference_mode(definition: GenericFunctionDefinition, value_span: Span, active: List[GenericRecursionBinding], state: GenericExpansion, shallow: Bool)
+  expand_generic_reference_prefixed(definition, GENERIC_INSTANCE_PREFIX, value_span, active, state, shallow)
+
+expand_generic_reference_prefixed(definition: GenericFunctionDefinition, prefix: String, value_span: Span, active: List[GenericRecursionBinding], state: GenericExpansion, shallow: Bool)
+  recursive = generic_recursion_name(definition.name, active)
+  if recursive != ""
+    ExpandedGenericExpr(NameExpr(recursive, value_span), state)
+  else
+    if state.failure_message != ""
+      ExpandedGenericExpr(NameExpr(definition.name, value_span), state)
+    else
+      if len(active) >= GENERIC_NESTING_LIMIT
+        failed = GenericExpansion(state.definitions, state.def_map, state.instances, state.next_id, "generic function expansion exceeds 256 nested instances", value_span)
+        ExpandedGenericExpr(NameExpr(definition.name, value_span), failed)
+      else
+        if state.next_id >= GENERIC_INSTANCE_LIMIT
+          failed = GenericExpansion(state.definitions, state.def_map, state.instances, state.next_id, "generic function expansion exceeds 4096 instances", value_span)
+          ExpandedGenericExpr(NameExpr(definition.name, value_span), failed)
+        else
+          name = prefix + number_text(state.next_id) + ":" + definition.name
+          stamped_bounds = stamp_bounds_span(definition.bounds, value_span, [])
+          next = GenericExpansion(state.definitions, state.def_map, state.instances, state.next_id + 1, "", state.failure_span)
+          nested = [GenericRecursionBinding(definition.name, name)] + active
+          if shallow
+            statement = GenericFunctionStmt(name, definition.type_params, stamped_bounds, definition.params, definition.result, definition.body, definition.span)
+            instance = GenericFunctionInstance(definition.name, statement)
+            final_state = GenericExpansion(next.definitions, next.def_map, [instance] + next.instances, next.next_id, next.failure_message, next.failure_span)
+            ExpandedGenericExpr(NameExpr(name, value_span), final_state)
+          else
+            match expand_generic_params_mode(definition.params, [], nested, next, [], shallow)
+              ExpandedGenericParams(rewritten_params, param_state)
+                match expand_generic_statements_mode(definition.body, generic_parameter_names(rewritten_params, []), nested, param_state, [], shallow)
+                  ExpandedGenericStatements(body, final_locals, body_state)
+                    statement = GenericFunctionStmt(name, definition.type_params, stamped_bounds, rewritten_params, definition.result, body, definition.span)
+                    instance = GenericFunctionInstance(definition.name, statement)
+                    final_state = GenericExpansion(body_state.definitions, body_state.def_map, [instance] + body_state.instances, body_state.next_id, body_state.failure_message, body_state.failure_span)
+                    ExpandedGenericExpr(NameExpr(name, value_span), final_state)
+
+expand_generic_exprs_mode(values, locals, active, state, output, shallow: Bool)
+  if len(values) == 0
+    ExpandedGenericExprs(output, state)
+  else
+    match expand_generic_expr_mode(head(values), locals, active, state, shallow)
+      ExpandedGenericExpr(value, next)
+        expand_generic_exprs_mode(tail(values), locals, active, next, output + [value], shallow)
+
+expand_generic_args_mode(values, locals, active, state, output, shallow: Bool)
+  if len(values) == 0
+    ExpandedGenericArgs(output, state)
+  else
+    match head(values)
+      PositionalArg(value, value_span)
+        match expand_generic_expr_mode(value, locals, active, state, shallow)
+          ExpandedGenericExpr(expression, next)
+            expand_generic_args_mode(tail(values), locals, active, next, output + [PositionalArg(expression, value_span)], shallow)
+      NamedArg(name, value, value_span)
+        match expand_generic_expr_mode(value, locals, active, state, shallow)
+          ExpandedGenericExpr(expression, next)
+            expand_generic_args_mode(tail(values), locals, active, next, output + [NamedArg(name, expression, value_span)], shallow)
+
+expand_generic_optional_mode(value, locals, active, state, shallow: Bool)
+  match value
+    NoExpr()
+      ExpandedGenericOptional(value, state)
+    SomeExpr(expression)
+      match expand_generic_expr_mode(expression, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, next)
+          ExpandedGenericOptional(SomeExpr(rewritten), next)
+
+expand_generic_expr_mode(value, locals, active, state, shallow: Bool)
+  match value
+    NumberExpr(number, value_span)
+      ExpandedGenericExpr(value, state)
+    FloatExpr(text, value_span)
+      ExpandedGenericExpr(value, state)
+    BoolExpr(flag, value_span)
+      ExpandedGenericExpr(value, state)
+    StringExpr(text, value_span)
+      ExpandedGenericExpr(value, state)
+    NameExpr(name, value_span)
+      match generic_def_map_lookup(name, state.def_map)
+        GenericDefinitionMissing()
+          ExpandedGenericExpr(value, state)
+        GenericDefinitionFound(definition)
+          if generic_name_member(name, locals)
+            ExpandedGenericExpr(value, state)
+          else
+            expand_generic_reference_mode(definition, value_span, active, state, shallow)
+    ListExpr(elements, value_span)
+      match expand_generic_exprs_mode(elements, locals, active, state, [], shallow)
+        ExpandedGenericExprs(values, next)
+          ExpandedGenericExpr(ListExpr(values, value_span), next)
+    UnaryExpr(op, right, value_span)
+      match expand_generic_expr_mode(right, locals, active, state, shallow)
+        ExpandedGenericExpr(rhs, next)
+          ExpandedGenericExpr(UnaryExpr(op, rhs, value_span), next)
+    BinaryExpr(op, left, right, value_span)
+      match expand_generic_expr_mode(left, locals, active, state, shallow)
+        ExpandedGenericExpr(lhs, left_state)
+          match expand_generic_expr_mode(right, locals, active, left_state, shallow)
+            ExpandedGenericExpr(rhs, next)
+              ExpandedGenericExpr(BinaryExpr(op, lhs, rhs, value_span), next)
+    CallExpr(callee, args, value_span)
+      match expand_generic_expr_mode(callee, locals, active, state, shallow)
+        ExpandedGenericExpr(target, callee_state)
+          match expand_generic_args_mode(args, locals, active, callee_state, [], shallow)
+            ExpandedGenericArgs(values, next)
+              ExpandedGenericExpr(CallExpr(target, values, value_span), next)
+    MemberExpr(target, name, value_span)
+      match expand_generic_expr_mode(target, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, next)
+          ExpandedGenericExpr(MemberExpr(rewritten, name, value_span), next)
+    IndexExpr(target, index, value_span)
+      match expand_generic_expr_mode(target, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, target_state)
+          match expand_generic_expr_mode(index, locals, active, target_state, shallow)
+            ExpandedGenericExpr(element, next)
+              ExpandedGenericExpr(IndexExpr(rewritten, element, value_span), next)
+    SliceExpr(target, start, end, value_span)
+      match expand_generic_expr_mode(target, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, target_state)
+          match expand_generic_optional_mode(start, locals, active, target_state, shallow)
+            ExpandedGenericOptional(first, start_state)
+              match expand_generic_optional_mode(end, locals, active, start_state, shallow)
+                ExpandedGenericOptional(last, next)
+                  ExpandedGenericExpr(SliceExpr(rewritten, first, last, value_span), next)
+    ConditionalExpr(condition, consequent, alternative, value_span)
+      match expand_generic_expr_mode(condition, locals, active, state, shallow)
+        ExpandedGenericExpr(test, condition_state)
+          match expand_generic_expr_mode(consequent, locals, active, condition_state, shallow)
+            ExpandedGenericExpr(yes, consequent_state)
+              match expand_generic_expr_mode(alternative, locals, active, consequent_state, shallow)
+                ExpandedGenericExpr(no, next)
+                  ExpandedGenericExpr(ConditionalExpr(test, yes, no, value_span), next)
+    TypeAssertExpr(inner, type_ref, value_span)
+      match expand_generic_expr_mode(inner, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, next)
+          ExpandedGenericExpr(TypeAssertExpr(rewritten, type_ref, value_span), next)
+    FStringExpr(parts, value_span)
+      match expand_generic_exprs_mode(parts, locals, active, state, [], shallow)
+        ExpandedGenericExprs(values, next)
+          ExpandedGenericExpr(FStringExpr(values, value_span), next)
+    LambdaExpr(params, result, body, value_span)
+      match expand_generic_params_mode(params, locals, active, state, [], shallow)
+        ExpandedGenericParams(rewritten_params, param_state)
+          nested_locals = generic_parameter_names(rewritten_params, []) + locals
+          match expand_generic_statements_mode(body, nested_locals, active, param_state, [], shallow)
+            ExpandedGenericStatements(rewritten_body, final_locals, next)
+              ExpandedGenericExpr(LambdaExpr(rewritten_params, result, rewritten_body, value_span), next)
+    TryExpr(inner, value_span)
+      match expand_generic_expr_mode(inner, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, next)
+          ExpandedGenericExpr(TryExpr(rewritten, value_span), next)
+    MapLiteralExpr(entries, value_span)
+      match expand_generic_map_entries_mode(entries, locals, active, state, [], shallow)
+        ExpandedGenericMapEntries(values, next)
+          ExpandedGenericExpr(MapLiteralExpr(values, value_span), next)
+    SetLiteralExpr(elements, value_span)
+      match expand_generic_exprs_mode(elements, locals, active, state, [], shallow)
+        ExpandedGenericExprs(values, next)
+          ExpandedGenericExpr(SetLiteralExpr(values, value_span), next)
+
+class ExpandedGenericMapEntries
+  values: List[MapEntryNode]
+  state: GenericExpansion
+
+class ExpandedGenericClassMethods
+  values: List[ClassMethodNode]
+  state: GenericExpansion
+
+expand_generic_map_entries_mode(values: List[MapEntryNode], locals: List[String], active: List[GenericRecursionBinding], state: GenericExpansion, output: List[MapEntryNode], shallow: Bool) -> ExpandedGenericMapEntries
+  if len(values) == 0
+    ExpandedGenericMapEntries(output, state)
+  else
+    entry = head(values)
+    match expand_generic_expr_mode(entry.key, locals, active, state, shallow)
+      ExpandedGenericExpr(rk, kstate)
+        match expand_generic_expr_mode(entry.value, locals, active, kstate, shallow)
+          ExpandedGenericExpr(rv, vstate)
+            expand_generic_map_entries_mode(tail(values), locals, active, vstate, output + [MapEntryNode(rk, rv, entry.span)], shallow)
+
+expand_generic_class_methods_mode(values: List[ClassMethodNode], active: List[GenericRecursionBinding], state: GenericExpansion, output: List[ClassMethodNode], shallow: Bool) -> ExpandedGenericClassMethods
+  if len(values) == 0
+    ExpandedGenericClassMethods(output, state)
+  else
+    m = head(values)
+    match expand_generic_params_mode(m.params, [], active, state, [], shallow)
+      ExpandedGenericParams(rewritten_params, param_state)
+        match expand_generic_statements_mode(m.body, generic_parameter_names(rewritten_params, []), active, param_state, [], shallow)
+          ExpandedGenericStatements(rewritten_body, final_locals, body_state)
+            updated = ClassMethodNode(m.name, rewritten_params, m.result, rewritten_body, m.is_private, m.span)
+            expand_generic_class_methods_mode(tail(values), active, body_state, output + [updated], shallow)
+
+expand_generic_params_mode(values: List[ParameterNode], locals: List[String], active: List[GenericRecursionBinding], state: GenericExpansion, output: List[ParameterNode], shallow: Bool) -> ExpandedGenericParams
+  if len(values) == 0
+    ExpandedGenericParams(output, state)
+  else
+    param = head(values)
+    match expand_generic_optional_mode(param.default_value, locals, active, state, shallow)
+      ExpandedGenericOptional(default_value, next)
+        expand_generic_params_mode(tail(values), locals, active, next, output + [param.with(default_value = default_value)], shallow)
+
+expand_generic_fields_mode(values: List[FieldNode], locals: List[String], active: List[GenericRecursionBinding], state: GenericExpansion, output: List[FieldNode], shallow: Bool) -> ExpandedGenericFields
+  if len(values) == 0
+    ExpandedGenericFields(output, state)
+  else
+    field = head(values)
+    match expand_generic_optional_mode(field.default_value, locals, active, state, shallow)
+      ExpandedGenericOptional(default_value, next)
+        expand_generic_fields_mode(tail(values), locals, active, next, output + [field.with(default_value = default_value)], shallow)
+
+expand_generic_variants_mode(values: List[VariantNode], locals: List[String], active: List[GenericRecursionBinding], state: GenericExpansion, output: List[VariantNode], shallow: Bool) -> ExpandedGenericVariants
+  if len(values) == 0
+    ExpandedGenericVariants(output, state)
+  else
+    variant = head(values)
+    match expand_generic_fields_mode(variant.fields, locals, active, state, [], shallow)
+      ExpandedGenericFields(rewritten_fields, next)
+        expand_generic_variants_mode(tail(values), locals, active, next, output + [VariantNode(variant.name, rewritten_fields, variant.span)], shallow)
+
+expand_generic_patterns_mode(values: List[PatternNode], locals: List[String], active: List[GenericRecursionBinding], state: GenericExpansion, output: List[PatternNode], shallow: Bool) -> ExpandedGenericPatterns
+  if len(values) == 0
+    ExpandedGenericPatterns(output, state)
+  else
+    match expand_generic_pattern_mode(head(values), locals, active, state, shallow)
+      ExpandedGenericPattern(rewritten, next)
+        expand_generic_patterns_mode(tail(values), locals, active, next, output + [rewritten], shallow)
+
+expand_generic_pattern_mode(pattern: PatternNode, locals: List[String], active: List[GenericRecursionBinding], state: GenericExpansion, shallow: Bool) -> ExpandedGenericPattern
+  match pattern
+    WildcardPattern(pspan)
+      ExpandedGenericPattern(pattern, state)
+    BindPattern(name, pspan)
+      ExpandedGenericPattern(pattern, state)
+    LiteralPattern(expr, pspan)
+      match expand_generic_expr_mode(expr, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten, next)
+          ExpandedGenericPattern(LiteralPattern(rewritten, pspan), next)
+    TuplePattern(elements, pspan)
+      match expand_generic_patterns_mode(elements, locals, active, state, [], shallow)
+        ExpandedGenericPatterns(rewritten, next)
+          ExpandedGenericPattern(TuplePattern(rewritten, pspan), next)
+    VariantPattern(name, args, pspan)
+      match expand_generic_patterns_mode(args, locals, active, state, [], shallow)
+        ExpandedGenericPatterns(rewritten, next)
+          ExpandedGenericPattern(VariantPattern(name, rewritten, pspan), next)
+    OrPattern(alternatives, pspan)
+      match expand_generic_patterns_mode(alternatives, locals, active, state, [], shallow)
+        ExpandedGenericPatterns(rewritten, next)
+          ExpandedGenericPattern(OrPattern(rewritten, pspan), next)
+    RangePattern(low, high, inclusive, pspan)
+      match expand_generic_expr_mode(low, locals, active, state, shallow)
+        ExpandedGenericExpr(rewritten_low, low_state)
+          match expand_generic_expr_mode(high, locals, active, low_state, shallow)
+            ExpandedGenericExpr(rewritten_high, next)
+              ExpandedGenericPattern(RangePattern(rewritten_low, rewritten_high, inclusive, pspan), next)
+
+expand_generic_arms_mode(values, locals, active, state, output, shallow: Bool)
+  if len(values) == 0
+    ExpandedGenericArms(output, state)
+  else
+    match head(values)
+      MatchArmNode(pattern, guard, body, value_span)
+        match expand_generic_pattern_mode(pattern, locals, active, state, shallow)
+          ExpandedGenericPattern(rewritten_pattern, pattern_state)
+            arm_locals = pattern_bound_names(rewritten_pattern, []) + locals
+            match expand_generic_optional_mode(guard, arm_locals, active, pattern_state, shallow)
+              ExpandedGenericOptional(rewritten_guard, guard_state)
+                match expand_generic_statements_mode(body, arm_locals, active, guard_state, [], shallow)
+                  ExpandedGenericStatements(rewritten, final_locals, next)
+                    arm = MatchArmNode(rewritten_pattern, rewritten_guard, rewritten, value_span)
+                    expand_generic_arms_mode(tail(values), locals, active, next, output + [arm], shallow)
+
+generic_tuple_bind_locals(names: List[String], locals: List[String]) -> List[String]
+  if len(names) == 0
+    locals
+  else
+    name = head(names)
+    if name == "_"
+      generic_tuple_bind_locals(tail(names), locals)
+    else
+      generic_tuple_bind_locals(tail(names), [name] + locals)
+
+expand_generic_statement_mode(statement, locals, active, state, shallow: Bool)
+  match statement
+    BindStmt(name, expression, value_span)
+      match expand_generic_expr_mode(expression, locals, active, state, shallow)
+        ExpandedGenericExpr(value, next)
+          ExpandedGenericStatement(BindStmt(name, value, value_span), [name] + locals, next)
+    MutBindStmt(name, expression, value_span)
+      match expand_generic_expr_mode(expression, locals, active, state, shallow)
+        ExpandedGenericExpr(value, next)
+          ExpandedGenericStatement(MutBindStmt(name, value, value_span), [name] + locals, next)
+    AssignStmt(name, expression, value_span)
+      match expand_generic_expr_mode(expression, locals, active, state, shallow)
+        ExpandedGenericExpr(value, next)
+          ExpandedGenericStatement(AssignStmt(name, value, value_span), locals, next)
+    ExprStmt(expression, value_span)
+      match expand_generic_expr_mode(expression, locals, active, state, shallow)
+        ExpandedGenericExpr(value, next)
+          ExpandedGenericStatement(ExprStmt(value, value_span), locals, next)
+    TupleBindStmt(names, expression, value_span)
+      match expand_generic_expr_mode(expression, locals, active, state, shallow)
+        ExpandedGenericExpr(value, next)
+          ExpandedGenericStatement(TupleBindStmt(names, value, value_span), generic_tuple_bind_locals(names, locals), next)
+    ReturnStmt(expression, value_span)
+      match expand_generic_optional_mode(expression, locals, active, state, shallow)
+        ExpandedGenericOptional(value, next)
+          ExpandedGenericStatement(ReturnStmt(value, value_span), locals, next)
+    BreakStmt(value_span)
+      ExpandedGenericStatement(statement, locals, state)
+    ContinueStmt(value_span)
+      ExpandedGenericStatement(statement, locals, state)
+    FunctionStmt(name, params, result, body, value_span)
+      match expand_generic_params_mode(params, locals, active, state, [], shallow)
+        ExpandedGenericParams(rewritten_params, param_state)
+          nested_locals = generic_parameter_names(rewritten_params, []) + [name] + locals
+          match expand_generic_statements_mode(body, nested_locals, active, param_state, [], shallow)
+            ExpandedGenericStatements(values, final_locals, next)
+              ExpandedGenericStatement(FunctionStmt(name, rewritten_params, result, values, value_span), [name] + locals, next)
+    MethodStmt(owner, name, params, result, body, is_private, value_span)
+      match expand_generic_params_mode(params, [], active, state, [], shallow)
+        ExpandedGenericParams(rewritten_params, param_state)
+          match expand_generic_statements_mode(body, generic_parameter_names(rewritten_params, []), active, param_state, [], shallow)
+            ExpandedGenericStatements(values, final_locals, next)
+              ExpandedGenericStatement(MethodStmt(owner, name, rewritten_params, result, values, is_private, value_span), locals, next)
+    IfStmt(condition, body, alternative, elif_branch, value_span)
+      match expand_generic_expr_mode(condition, locals, active, state, shallow)
+        ExpandedGenericExpr(test, condition_state)
+          match expand_generic_statements_mode(body, locals, active, condition_state, [], shallow)
+            ExpandedGenericStatements(yes, body_locals, body_state)
+              match expand_generic_statements_mode(alternative, locals, active, body_state, [], shallow)
+                ExpandedGenericStatements(no, alternative_locals, next)
+                  ExpandedGenericStatement(IfStmt(test, yes, no, elif_branch, value_span), locals, next)
+    MatchStmt(target, arms, value_span)
+      match expand_generic_expr_mode(target, locals, active, state, shallow)
+        ExpandedGenericExpr(value, target_state)
+          match expand_generic_arms_mode(arms, locals, active, target_state, [], shallow)
+            ExpandedGenericArms(values, next)
+              ExpandedGenericStatement(MatchStmt(value, values, value_span), locals, next)
+    ForStmt(name, sequence, body, value_span)
+      match expand_generic_expr_mode(sequence, locals, active, state, shallow)
+        ExpandedGenericExpr(value, sequence_state)
+          match expand_generic_statements_mode(body, [name] + locals, active, sequence_state, [], shallow)
+            ExpandedGenericStatements(values, final_locals, next)
+              ExpandedGenericStatement(ForStmt(name, value, values, value_span), locals, next)
+    WhileStmt(condition, body, value_span)
+      match expand_generic_expr_mode(condition, locals, active, state, shallow)
+        ExpandedGenericExpr(value, condition_state)
+          match expand_generic_statements_mode(body, locals, active, condition_state, [], shallow)
+            ExpandedGenericStatements(values, final_locals, next)
+              ExpandedGenericStatement(WhileStmt(value, values, value_span), locals, next)
+    TypeStmt(name, variants, layout, value_span)
+      match expand_generic_variants_mode(variants, locals, active, state, [], shallow)
+        ExpandedGenericVariants(rewritten_variants, next)
+          ExpandedGenericStatement(TypeStmt(name, rewritten_variants, layout, value_span), locals, next)
+    ClassStmt(name, fields, methods, layout, value_span)
+      match expand_generic_fields_mode(fields, locals, active, state, [], shallow)
+        ExpandedGenericFields(rewritten_fields, next)
+          ExpandedGenericStatement(ClassStmt(name, rewritten_fields, methods, layout, value_span), locals, next)
+    TypeAliasStmt(name, type_params, type_ref, value_span)
+      ExpandedGenericStatement(statement, locals, state)
+    GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+      match expand_generic_variants_mode(variants, locals, active, state, [], shallow)
+        ExpandedGenericVariants(rewritten_variants, next)
+          ExpandedGenericStatement(GenericTypeStmt(name, type_params, bounds, rewritten_variants, layout, value_span), locals, next)
+    GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+      ExpandedGenericStatement(statement, locals, state)
+    GenericClassStmt(name, type_params, bounds, fields, methods, layout, value_span)
+      match expand_generic_fields_mode(fields, locals, active, state, [], shallow)
+        ExpandedGenericFields(rewritten_fields, next)
+          ExpandedGenericStatement(GenericClassStmt(name, type_params, bounds, rewritten_fields, methods, layout, value_span), locals, next)
+    TraitStmt(name, methods, value_span)
+      ExpandedGenericStatement(statement, locals, state)
+    ImplStmt(type_params, bounds, trait_name, target, methods, value_span)
+      if len(type_params) == 0
+        match expand_generic_class_methods_mode(methods, active, state, [], shallow)
+          ExpandedGenericClassMethods(rewritten_methods, next)
+            ExpandedGenericStatement(ImplStmt(type_params, bounds, trait_name, target, rewritten_methods, value_span), locals, next)
+      else
+        ExpandedGenericStatement(statement, locals, state)
+
+// Prepend while building, then reverse through head/tail. Appending every
+// statement makes a left-deep concatenation tree that later passes repeatedly
+// traverse from its root. A right spine keeps each traversal step bounded.
+expand_generic_statements(statements, locals, active, state, reversed)
+  expand_generic_statements_mode(statements, locals, active, state, reversed, false)
+
+expand_generic_statements_mode(statements, locals, active, state, reversed, shallow: Bool)
+  if len(statements) == 0
+    ExpandedGenericStatements(reverse_class_statements(reversed, []), locals, state)
+  else
+    match expand_generic_statement_mode(head(statements), locals, active, state, shallow)
+      ExpandedGenericStatement(value, next_locals, next)
+        expand_generic_statements_mode(tail(statements), next_locals, active, next, [value] + reversed, shallow)
+
+generic_has_instance(owner: String, instances: List[GenericFunctionInstance]) -> Bool
+  if len(instances) == 0
+    false
+  else
+    head(instances).owner == owner or generic_has_instance(owner, tail(instances))
+
+// Even unused declarations must pass semantic checks. Only add a validation
+// instance if no use has already requested a checked body for this owner.
+expand_unused_generic_definitions(definitions: List[GenericFunctionDefinition], state: GenericExpansion)
+  if len(definitions) == 0
+    state
+  else
+    definition = head(definitions)
+    if generic_has_instance(definition.name, state.instances)
+      expand_unused_generic_definitions(tail(definitions), state)
+    else
+      match expand_generic_reference_prefixed(definition, GENERIC_UNUSED_PREFIX, definition.span, [], state, false)
+        ExpandedGenericExpr(value, next)
+          expand_unused_generic_definitions(tail(definitions), next)
+
+generic_instance_statements(owner: String, instances: List[GenericFunctionInstance], output: List[Stmt])
+  if len(instances) == 0
+    output
+  else
+    instance = head(instances)
+    if instance.owner == owner
+      generic_instance_statements(owner, tail(instances), [instance.statement] + output)
+    else
+      generic_instance_statements(owner, tail(instances), output)
+
+place_generic_instances(statements, instances, reversed)
+  if len(statements) == 0
+    reverse_class_statements(reversed, [])
+  else
+    statement = head(statements)
+    match statement
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        group = generic_instance_statements(name, instances, [])
+        place_generic_instances(tail(statements), instances, reverse_class_statements(group, reversed))
+      BindStmt(name, value, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      FunctionStmt(name, params, result, body, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      ExprStmt(value, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      TypeStmt(name, variants, layout, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      ClassStmt(name, fields, methods, layout, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      MatchStmt(target, arms, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      MutBindStmt(name, value, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      AssignStmt(name, value, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      ForStmt(name, sequence, body, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      WhileStmt(condition, body, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      TupleBindStmt(names, value, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      ReturnStmt(value, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      BreakStmt(value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      ContinueStmt(value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      TraitStmt(name, methods, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+      ImplStmt(type_params, bounds, trait_name, target, methods, value_span)
+        place_generic_instances(tail(statements), instances, [statement] + reversed)
+
+validate_generic_tuple_names(names: List[String], value_span: Span, definitions: List[GenericFunctionDefinition]) -> GenericProgramResult
+  if len(names) == 0
+    GenericProgramOk([])
+  else
+    name = head(names)
+    if name == "_"
+      validate_generic_tuple_names(tail(names), value_span, definitions)
+    else
+      match generic_definition(name, definitions)
+        GenericDefinitionFound(definition)
+          GenericProgramError(Diagnostic(name + " is already defined", value_span))
+        GenericDefinitionMissing()
+          validate_generic_tuple_names(tail(names), value_span, definitions)
+
+// Expansion removes the template's value binding. Reject a conflicting source
+// binding before that removal, including a binding before the declaration.
+validate_generic_bindings(statements, definitions)
+  if len(statements) == 0
+    GenericProgramOk([])
+  else
+    match head(statements)
+      BindStmt(name, value, value_span)
+        match generic_definition(name, definitions)
+          GenericDefinitionFound(definition)
+            GenericProgramError(Diagnostic(name + " is already defined", value_span))
+          GenericDefinitionMissing()
+            validate_generic_bindings(tail(statements), definitions)
+      TupleBindStmt(names, value, value_span)
+        match validate_generic_tuple_names(names, value_span, definitions)
+          GenericProgramOk(ok)
+            validate_generic_bindings(tail(statements), definitions)
+          GenericProgramError(error)
+            GenericProgramError(error)
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      FunctionStmt(name, params, result, body, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      ExprStmt(value, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      TypeStmt(name, variants, layout, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      ClassStmt(name, fields, methods, layout, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      MatchStmt(target, arms, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      MutBindStmt(name, value, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      AssignStmt(name, value, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      ForStmt(name, sequence, body, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      WhileStmt(condition, body, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      ReturnStmt(value, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      BreakStmt(value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      ContinueStmt(value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      TraitStmt(name, methods, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+      ImplStmt(type_params, bounds, trait_name, target, methods, value_span)
+        validate_generic_bindings(tail(statements), definitions)
+
+expand_generic_program(statements)
+  definitions = generic_definitions(statements, [])
+  if len(definitions) == 0
+    GenericProgramOk(statements)
+  else
+    match validate_generic_bindings(statements, definitions)
+      GenericProgramError(error)
+        GenericProgramError(error)
+      GenericProgramOk(validated)
+        initial = make_generic_expansion(definitions, [], 0, "", head(definitions).span)
+        match expand_generic_statements(statements, [], [], initial, [])
+          ExpandedGenericStatements(values, locals, expanded)
+            final = expand_unused_generic_definitions(definitions, expanded)
+            if final.failure_message != ""
+              GenericProgramError(Diagnostic(final.failure_message, final.failure_span))
+            else
+              GenericProgramOk(place_generic_instances(values, final.instances, []))
+
+generic_instance_owner_at(name, index)
+  if index >= len(name)
+    ""
+  else
+    if name[index:index + 1] == ":"
+      name[index + 1:]
+    else
+      generic_instance_owner_at(name, index + 1)
+
+is_unused_generic_instance(name: String) -> Bool
+  len(name) > len(GENERIC_UNUSED_PREFIX) and name[:len(GENERIC_UNUSED_PREFIX)] == GENERIC_UNUSED_PREFIX
+
+generic_instance_owner(name)
+  if len(name) > len(GENERIC_INSTANCE_PREFIX) and name[:len(GENERIC_INSTANCE_PREFIX)] == GENERIC_INSTANCE_PREFIX
+    generic_instance_owner_at(name, len(GENERIC_INSTANCE_PREFIX))
+  elif is_unused_generic_instance(name)
+    generic_instance_owner_at(name, len(GENERIC_UNUSED_PREFIX))
+  else
+    ""
+
+generic_display_name(name)
+  owner = generic_instance_owner(name)
+  if owner == ""
+    name
+  else
+    owner

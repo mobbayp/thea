@@ -1,0 +1,158 @@
+from bytes import ByteBuffer, byte_buffer
+from syntax import Term, Var, Sym, Num, Fun, Atom, Binding, reverse_bindings
+from unify import apply_term
+from util import sort_strings
+from solve import QueryAnswer, Engine
+export render_engine, render_errors, atom_text
+
+ident_byte(value: Int) -> Bool
+  value == 95 or (value >= 48 and value <= 57) or (value >= 65 and value <= 90) or (value >= 97 and value <= 122)
+
+plain_symbol_at(text: String, index: Int) -> Bool
+  if index == len(text)
+    len(text) > 0
+  else
+    ident_byte(byte_at(text, index)) and (index != 0 or (byte_at(text, 0) >= 97 and byte_at(text, 0) <= 122)) and plain_symbol_at(text, index + 1)
+
+escape_into(text: String, index: Int, output: String) -> String
+  if index == len(text)
+    output
+  else
+    code = byte_at(text, index)
+    chunk = if code == 34 then "\\\"" else if code == 92 then "\\\\" else if code == 10 then "\\n" else if code == 9 then "\\t" else text[index:index + 1]
+    escape_into(text, index + 1, output + chunk)
+
+quote_symbol(text: String) -> String
+  if plain_symbol_at(text, 0) then text else "\"" + escape_into(text, 0, "") + "\""
+
+join_args(args: List[Term], index: Int, output: String) -> String
+  if index == len(args)
+    output
+  else
+    prefix = if index == 0 then "" else ", "
+    join_args(args, index + 1, output + prefix + term_text(args[index]))
+
+list_parts(term: Term, items: String, first: Bool) -> String
+  match term
+    Sym(name)
+      if name == "[]" then "[" + items + "]" else "[" + items + "|" + term_text(term) + "]"
+    Fun(name, args)
+      if name == "." and len(args) == 2
+        prefix = if first then "" else ", "
+        list_parts(args[1], items + prefix + term_text(args[0]), false)
+      else
+        "[" + items + "|" + term_text(term) + "]"
+    Var(name)
+      "[" + items + "|" + term_text(term) + "]"
+    Num(value)
+      "[" + items + "|" + term_text(term) + "]"
+
+term_text(term: Term) -> String
+  match term
+    Var(name)
+      name
+    Sym(name)
+      if name == "[]" then "[]" else quote_symbol(name)
+    Num(value)
+      number_text(value)
+    Fun(name, args)
+      if name == "." and len(args) == 2 then list_parts(term, "", true) else name + "(" + join_args(args, 0, "") + ")"
+
+atom_text(atom: Atom) -> String
+  if len(atom.args) == 0 then atom.name else atom.name + "(" + join_args(atom.args, 0, "") + ")"
+
+join_atoms(atoms: List[Atom], index: Int, output: String) -> String
+  if index == len(atoms)
+    output
+  else
+    prefix = if index == 0 then "" else ", "
+    join_atoms(atoms, index + 1, output + prefix + atom_text(atoms[index]))
+
+query_text(atoms: List[Atom]) -> String = "?- " + join_atoms(atoms, 0, "") + "."
+
+binding_less(left: Binding, right: Binding) -> Bool = left.name < right.name
+
+merge_bindings(left: List[Binding], right: List[Binding], output: List[Binding]) -> List[Binding]
+  if len(left) == 0
+    reverse_bindings(output) + right
+  else
+    if len(right) == 0
+      reverse_bindings(output) + left
+    else
+      if binding_less(head(right), head(left))
+        merge_bindings(left, tail(right), [head(right)] + output)
+      else
+        merge_bindings(tail(left), right, [head(left)] + output)
+
+sort_bindings(values: List[Binding]) -> List[Binding]
+  if len(values) < 2
+    values
+  else
+    middle = len(values) / 2
+    merge_bindings(sort_bindings(values[:middle]), sort_bindings(values[middle:]), [])
+
+project_names(names: List[String], subst: List[Binding], output: List[Binding]) -> List[Binding]
+  if len(names) == 0
+    reverse_bindings(output)
+  else
+    name = head(names)
+    project_names(tail(names), subst, [Binding(name, apply_term(Var(name), subst))] + output)
+
+format_pairs(pairs: List[Binding], index: Int, output: String) -> String
+  if index == len(pairs)
+    output
+  else
+    pair = pairs[index]
+    prefix = if index == 0 then "" else ", "
+    format_pairs(pairs, index + 1, output + prefix + pair.name + " = " + term_text(pair.value))
+
+answer_line(names: List[String], subst: List[Binding]) -> String
+  pairs = sort_bindings(project_names(names, subst, []))
+  if len(pairs) == 0 then "yes" else format_pairs(pairs, 0, "")
+
+collect_lines(names: List[String], substs: List[List[Binding]], lines: List[String]) -> List[String]
+  if len(substs) == 0
+    sort_strings(lines)
+  else
+    line = answer_line(names, head(substs))
+    next = if has_line(lines, line) then lines else [line] + lines
+    collect_lines(names, tail(substs), next)
+
+has_line(lines: List[String], line: String) -> Bool
+  len(lines) > 0 and (head(lines) == line or has_line(tail(lines), line))
+
+append_lines(lines: List[String], index: Int, output: ByteBuffer) -> ByteBuffer
+  if index == len(lines)
+    output
+  else
+    append_lines(lines, index + 1, output.append(lines[index]).append("\n"))
+
+render_query(answer: QueryAnswer, output: ByteBuffer) -> ByteBuffer
+  header = output.append(query_text(answer.goals)).append("\n")
+  if len(answer.substs) == 0
+    header.append("no\n")
+  else
+    if len(answer.names) == 0
+      header.append("yes\n")
+    else
+      lines = collect_lines(answer.names, answer.substs, [])
+      counted = append_lines(lines, 0, header)
+      counted.append(number_text(len(lines))).append(if len(lines) == 1 then " answer\n" else " answers\n")
+
+render_queries(answers: List[QueryAnswer], index: Int, output: ByteBuffer) -> ByteBuffer
+  if index == len(answers)
+    output
+  else
+    prefix = if index == 0 then output else output.append("\n")
+    render_queries(answers, index + 1, render_query(answers[index], prefix))
+
+render_errors(errors: List[String]) -> String
+  append_lines(errors, 0, byte_buffer()).finish()
+
+render_engine(engine: Engine) -> String
+  if len(engine.errors) > 0
+    render_errors(engine.errors)
+  else
+    body = render_queries(engine.answers, 0, byte_buffer())
+    warned = if len(engine.warning) == 0 then body else body.append("\n").append(engine.warning).append("\n")
+    warned.append("rounds: ").append(number_text(engine.rounds)).append("\n").append("facts: ").append(number_text(engine.facts)).append("\n").finish()

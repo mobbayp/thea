@@ -1,0 +1,478 @@
+// Explicit AMD ROCm / HIP compute package.
+// Same-file Thea compute kernels are validated and lowered by the compiler to
+// HIP C++ / AMDGCN kernel source via hip.kernel(fn) / hip.hip_source(fn).
+// Runtime compilation uses libhiprtc (libhiprtc.so / libhiprtc.so.6 / hiprtc64.dll)
+// to emit AMDGCN HSACO code objects, and execution binds libamdhip64 dynamically.
+from option import Result, Ok, Err
+from os import DynamicLibrary, dlopen, dlsym, dlclose, call_c_i64
+from bytes import byte_buffer, encode_i64_le
+
+public
+class Thread
+  x: Int
+  y: Int
+  z: Int
+  local_x: Int
+  local_y: Int
+  local_z: Int
+  group_x: Int
+  group_y: Int
+  group_z: Int
+  threads_x: Int
+  threads_y: Int
+  threads_z: Int
+
+class Dim3
+  x: Int
+  y: Int
+  z: Int
+
+dim3(x: Int, y: Int, z: Int) -> Dim3 = Dim3(x, y, z)
+
+opaque class Device
+  lib: DynamicLibrary
+  device_id: Int
+  owner_id: Int
+  hip_set_device: U64
+  hip_malloc: U64
+  hip_free: U64
+  hip_memcpy: U64
+  hip_mod_load: U64
+  hip_mod_get_fn: U64
+  hip_launch: U64
+  hip_sync: U64
+
+class Buffer
+  ptr: Int
+  byte_len: Int
+  count: Int
+  dtype: String
+  owner_id: Int
+
+class Kernel
+  name: String
+  source_code: String
+  code_object: String
+  module_handle: Int
+  func_handle: Int
+  owner_id: Int
+
+class Stream
+  handle: Int
+
+// --- Device-side kernel intrinsics (recognized during HIP/AMDGCN lowering) ---
+
+load_f32(slot: Int, index: Int) -> Float
+  abort("hip.load_f32 may only execute inside a HIP device kernel")
+  0.0
+
+store_f32(slot: Int, index: Int, value: Float) -> Unit
+  abort("hip.store_f32 may only execute inside a HIP device kernel")
+  unit
+
+load_f64(slot: Int, index: Int) -> Float
+  abort("hip.load_f64 may only execute inside a HIP device kernel")
+  0.0
+
+store_f64(slot: Int, index: Int, value: Float) -> Unit
+  abort("hip.store_f64 may only execute inside a HIP device kernel")
+  unit
+
+load_i64(slot: Int, index: Int) -> Int
+  abort("hip.load_i64 may only execute inside a HIP device kernel")
+  0
+
+store_i64(slot: Int, index: Int, value: Int) -> Unit
+  abort("hip.store_i64 may only execute inside a HIP device kernel")
+  unit
+
+load_u32(slot: Int, index: Int) -> Int
+  abort("hip.load_u32 may only execute inside a HIP device kernel")
+  0
+
+store_u32(slot: Int, index: Int, value: Int) -> Unit
+  abort("hip.store_u32 may only execute inside a HIP device kernel")
+  unit
+
+int_arg(slot: Int) -> Int
+  abort("hip.int_arg may only execute inside a HIP device kernel")
+  0
+
+float_arg(slot: Int) -> Float
+  abort("hip.float_arg may only execute inside a HIP device kernel")
+  0.0
+
+barrier() -> Unit
+  abort("hip.barrier may only execute inside a HIP device kernel")
+  unit
+
+// --- Compiler-rewritten kernel entry points ---
+
+kernel_from_source(name: String, source: String) -> Kernel
+  Kernel(name, source, "", 0, 0, 0)
+
+kernel(entry: (Thread) -> Unit) -> Kernel
+  // Replaced by compiler with kernel_from_source(name, emitted_hip_source).
+  abort("compiler intrinsic: hip.kernel must be lowered at compile time")
+  kernel_from_source("", "")
+
+hip_source(entry: (Thread) -> Unit) -> String
+  // Replaced by compiler with the emitted HIP/AMDGCN kernel source string.
+  abort("compiler intrinsic: hip.hip_source must be lowered at compile time")
+  ""
+
+kernel_name(k: Kernel) -> String = k.name
+kernel_source(k: Kernel) -> String = k.source_code
+kernel_code_object(k: Kernel) -> String = k.code_object
+
+private
+// --- Dynamic AMD HIP Runtime API (libamdhip64) & HIPRTC (libhiprtc) ---
+
+hip_has_nul(s: String) -> Bool
+  mut i = 0
+  n = len(s)
+  while i < n
+    if byte_at(s, i) == 0
+      return true
+    i = i + 1
+  false
+
+try_open_hip_runtime() -> Result[DynamicLibrary, String]
+  match dlopen("libamdhip64.so")
+    Ok(lib)
+      Ok(lib)
+    Err(_e1)
+      match dlopen("libamdhip64.so.6")
+        Ok(lib)
+          Ok(lib)
+        Err(_e2)
+          match dlopen("amdhip64.dll")
+            Ok(lib)
+              Ok(lib)
+            Err(_e3)
+              Err("HIP runtime (libamdhip64) not available on this host")
+
+try_open_hiprtc() -> Result[DynamicLibrary, String]
+  match dlopen("libhiprtc.so")
+    Ok(lib)
+      Ok(lib)
+    Err(_e1)
+      match dlopen("libhiprtc.so.6")
+        Ok(lib)
+          Ok(lib)
+        Err(_e2)
+          match dlopen("hiprtc64.dll")
+            Ok(lib)
+              Ok(lib)
+            Err(_e3)
+              Err("HIPRTC compiler runtime (libhiprtc) not available on this host")
+
+public
+available() -> Bool
+  match try_open_hip_runtime()
+    Ok(lib)
+      dlclose(lib)
+      true
+    Err(_e)
+      false
+
+hiprtc_available() -> Bool
+  match try_open_hiprtc()
+    Ok(lib)
+      dlclose(lib)
+      true
+    Err(_e)
+      false
+
+private
+hip_sym(lib: DynamicLibrary, name: String) -> U64
+  match dlsym(lib, name)
+    Ok(ptr)
+      ptr
+    Err(_e)
+      U64(0)
+
+hip_dev_alive(dev: Device) -> Bool
+  Int(c_call_i32("thea_sys_hip_tracker_alive", "i", dev.owner_id)) != 0
+
+hip_check_buffer(dev: Device, buf: Buffer) -> Result[Unit, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  if buf.ptr == 0 or buf.owner_id == 0
+    return Err("HIP buffer is null or uninitialized")
+  if buf.owner_id != dev.owner_id
+    return Err("HIP buffer does not belong to this device")
+  st = Int(c_call_i32("thea_sys_hip_tracker_check", "ii", dev.owner_id, buf.ptr))
+  if st < 0
+    Err("HIP device is closed")
+  elif st == 0
+    Err("HIP buffer has already been freed")
+  else
+    Ok(unit)
+
+open_from_lib(lib: DynamicLibrary, device_index: Int) -> Result[Device, String]
+  f_set = hip_sym(lib, "hipSetDevice")
+  if f_set == U64(0)
+    dlclose(lib)
+    Err("HIP runtime missing hipSetDevice")
+  else
+    rc = call_c_i64(f_set, 1, device_index, 0, 0, 0)
+    if rc != 0
+      dlclose(lib)
+      Err("hipSetDevice failed with error code " + number_text(rc))
+    else
+      oid = c_call_i64("thea_sys_hip_tracker_new", "")
+      if oid <= 0
+        dlclose(lib)
+        Err("HIP device tracker allocation failed")
+      else
+        Ok(Device(lib, device_index, oid, f_set, hip_sym(lib, "hipMalloc"), hip_sym(lib, "hipFree"), hip_sym(lib, "hipMemcpy"), hip_sym(lib, "hipModuleLoadData"), hip_sym(lib, "hipModuleGetFunction"), hip_sym(lib, "hipModuleLaunchKernel"), hip_sym(lib, "hipDeviceSynchronize")))
+
+public
+open_library(library_path: String, device_index: Int) -> Result[Device, String]
+  match dlopen(library_path)
+    Err(e)
+      Err(e)
+    Ok(lib)
+      open_from_lib(lib, device_index)
+
+open(device_index: Int) -> Result[Device, String]
+  match try_open_hip_runtime()
+    Err(err)
+      Err(err)
+    Ok(lib)
+      open_from_lib(lib, device_index)
+
+private
+hip_dtype_bytes(dtype: String) -> Int
+  if dtype == "f64" or dtype == "i64" or dtype == "u64"
+    8
+  elif dtype == "f32" or dtype == "i32" or dtype == "u32"
+    4
+  elif dtype == "f16" or dtype == "bf16" or dtype == "i16" or dtype == "u16"
+    2
+  elif dtype == "i8" or dtype == "u8"
+    1
+  else
+    0
+
+hip_pack_options(options: List[String]) -> Result[String, String]
+  mut buf = byte_buffer()
+  for opt in options
+    if hip_has_nul(opt)
+      return Err("HIPRTC compile option contains NUL byte")
+    buf = buf.append(opt).append_byte(0)
+  Ok(buf.finish())
+
+public
+// Validates HIP hardware and ABI grid/block dimension bounds without truncation.
+validate_dims(grid: Dim3, block: Dim3) -> Result[Unit, String]
+  if grid.x <= 0 or grid.y <= 0 or grid.z <= 0 or block.x <= 0 or block.y <= 0 or block.z <= 0
+    return Err("HIP launch grid and block dimensions must be positive")
+  if grid.x > 2147483647 or grid.y > 65535 or grid.z > 65535
+    return Err("HIP grid dimensions out of range (max 2147483647 x 65535 x 65535)")
+  if block.x > 1024 or block.y > 1024 or block.z > 64 or block.x * block.y * block.z > 1024
+    return Err("HIP block dimensions out of range (max 1024 x 1024 x 64, total <= 1024)")
+  Ok(unit)
+
+// Compiles HIP C++ source into AMDGCN HSACO code object bytes using an opened libhiprtc.
+compile_source_with_library(hiprtc_lib: DynamicLibrary, name: String, source: String, options: List[String] = []) -> Result[String, String]
+  if len(name) == 0 or hip_has_nul(name)
+    return Err("HIPRTC kernel name must be non-empty and NUL-free")
+  if len(source) == 0 or hip_has_nul(source)
+    return Err("HIPRTC kernel source must be non-empty and NUL-free")
+  f_create = hip_sym(hiprtc_lib, "hiprtcCreateProgram")
+  f_compile = hip_sym(hiprtc_lib, "hiprtcCompileProgram")
+  f_code_sz = hip_sym(hiprtc_lib, "hiprtcGetCodeSize")
+  f_get_code = hip_sym(hiprtc_lib, "hiprtcGetCode")
+  f_destroy = hip_sym(hiprtc_lib, "hiprtcDestroyProgram")
+  f_log_sz = hip_sym(hiprtc_lib, "hiprtcGetProgramLogSize")
+  f_get_log = hip_sym(hiprtc_lib, "hiprtcGetProgramLog")
+  if f_create == U64(0) or f_compile == U64(0) or f_code_sz == U64(0) or f_get_code == U64(0) or f_destroy == U64(0)
+    return Err("HIPRTC runtime missing required compilation symbols")
+  packed_opts = hip_pack_options(options)?
+  buf = c_call_ptr("thea_sys_hiprtc_compile", "uuuuuuussSi", f_create, f_compile, f_code_sz, f_get_code, f_destroy, f_log_sz, f_get_log, name, source, packed_opts, len(packed_opts))
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  data = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  if st < 0
+    Err(if len(data) > 0 then data else "HIPRTC compilation failed")
+  else
+    Ok(data)
+
+compile_source(name: String, source: String, options: List[String] = []) -> Result[String, String]
+  lib = try_open_hiprtc()?
+  res = compile_source_with_library(lib, name, source, options)
+  _ = dlclose(lib)
+  res
+
+alloc(dev: Device, count: Int, dtype: String) -> Result[Buffer, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  if dev.hip_malloc == U64(0)
+    return Err("HIP runtime missing hipMalloc")
+  elem = hip_dtype_bytes(dtype)
+  if elem <= 0
+    return Err("unsupported HIP buffer dtype: " + dtype)
+  if count < 0 or count > 9223372036854775807 / elem
+    return Err("HIP buffer count out of range")
+  nbytes = count * elem
+  buf = c_call_ptr("thea_sys_gpu_alloc", "ui", dev.hip_malloc, nbytes)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  dptr = c_call_i64("thea_sys_buf_extra_len", "p", buf)
+  c_call_void("thea_sys_buf_free", "p", buf)
+  if st < 0
+    Err("hipMalloc failed: " + number_text(st))
+  elif dptr == 0
+    Err("hipMalloc returned null device pointer")
+  else
+    trc = Int(c_call_i32("thea_sys_hip_tracker_add", "ii", dev.owner_id, dptr))
+    if trc < 0
+      if dev.hip_free != U64(0)
+        _ = call_c_i64(dev.hip_free, 1, dptr, 0, 0, 0)
+      Err("HIP buffer tracker registration failed")
+    else
+      Ok(Buffer(dptr, nbytes, count, dtype, dev.owner_id))
+
+upload_bytes(dev: Device, buf: Buffer, data: String) -> Result[Unit, String]
+  hip_check_buffer(dev, buf)?
+  if dev.hip_memcpy == U64(0)
+    Err("HIP runtime missing hipMemcpy")
+  elif len(data) > buf.byte_len
+    Err("upload_bytes exceeds HIP buffer size")
+  else
+    // hipMemcpyHostToDevice = 1
+    rc = c_call_i64("thea_sys_gpu_memcpy_htod", "uuSii", dev.hip_memcpy, U64(buf.ptr), data, len(data), 1)
+    if rc == 0 then Ok(unit) else Err("hipMemcpy HtoD failed: " + number_text(rc))
+
+download_bytes(dev: Device, buf: Buffer) -> Result[String, String]
+  hip_check_buffer(dev, buf)?
+  if dev.hip_memcpy == U64(0)
+    Err("HIP runtime missing hipMemcpy")
+  else
+    // hipMemcpyDeviceToHost = 2
+    res = c_call_ptr("thea_sys_gpu_memcpy_dtoh", "uuii", dev.hip_memcpy, U64(buf.ptr), buf.byte_len, 2)
+    st = Int(c_call_i32("thea_sys_buf_status", "p", res))
+    if st < 0
+      c_call_void("thea_sys_buf_free", "p", res)
+      Err("hipMemcpy DtoH failed: " + number_text(st))
+    else
+      out = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", res), c_call_i64("thea_sys_buf_len", "p", res))
+      c_call_void("thea_sys_buf_free", "p", res)
+      Ok(out)
+
+private
+load_kernel_image(dev: Device, k: Kernel, image: String) -> Result[Kernel, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  if dev.hip_mod_load == U64(0) or dev.hip_mod_get_fn == U64(0)
+    return Err("HIP runtime missing module loader symbols")
+  if len(k.name) == 0 or hip_has_nul(k.name)
+    return Err("HIP kernel has invalid name")
+  if len(image) == 0
+    return Err("HIP kernel has empty code object")
+  mbuf = c_call_ptr("thea_sys_gpu_mod_load", "uS", dev.hip_mod_load, image)
+  mst = Int(c_call_i32("thea_sys_buf_status", "p", mbuf))
+  mod_h = c_call_i64("thea_sys_buf_extra_len", "p", mbuf)
+  c_call_void("thea_sys_buf_free", "p", mbuf)
+  if mst < 0
+    return Err("hipModuleLoadData failed: " + number_text(mst))
+  fbuf = c_call_ptr("thea_sys_gpu_mod_get_fn", "uus", dev.hip_mod_get_fn, U64(mod_h), k.name)
+  fst = Int(c_call_i32("thea_sys_buf_status", "p", fbuf))
+  fn_h = c_call_i64("thea_sys_buf_extra_len", "p", fbuf)
+  c_call_void("thea_sys_buf_free", "p", fbuf)
+  if fst < 0
+    Err("hipModuleGetFunction failed: " + number_text(fst))
+  else
+    Ok(Kernel(k.name, k.source_code, image, mod_h, fn_h, dev.owner_id))
+
+public
+// Compiles HIP C++ source to AMDGCN HSACO via an opened libhiprtc, then loads into HIP device.
+compile_kernel_with_library(dev: Device, hiprtc_lib: DynamicLibrary, k: Kernel, options: List[String] = []) -> Result[Kernel, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  if len(k.source_code) == 0
+    return Err("HIP kernel has empty source")
+  hsaco = compile_source_with_library(hiprtc_lib, k.name, k.source_code, options)?
+  load_kernel_image(dev, k, hsaco)
+
+// Compiles HIP C++ source to AMDGCN HSACO via dynamic libhiprtc, then loads into HIP device.
+compile_kernel(dev: Device, k: Kernel, options: List[String] = []) -> Result[Kernel, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  if len(k.source_code) == 0
+    return Err("HIP kernel has empty source")
+  hsaco = compile_source(k.name, k.source_code, options)?
+  load_kernel_image(dev, k, hsaco)
+
+load_kernel(dev: Device, k: Kernel) -> Result[Kernel, String]
+  if len(k.code_object) > 0
+    load_kernel_image(dev, k, k.code_object)
+  elif len(k.source_code) == 0
+    Err("HIP kernel has empty source")
+  else
+    load_kernel_image(dev, k, k.source_code)
+
+launch(dev: Device, k: Kernel, grid: Dim3, block: Dim3, buffers: List[Buffer], ints: List[Int]) -> Result[Unit, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  validate_dims(grid, block)?
+  if len(k.source_code) == 0 and len(k.code_object) == 0
+    return Err("HIP kernel not compiled")
+  if dev.hip_launch == U64(0)
+    return Err("HIP runtime missing hipModuleLaunchKernel")
+  if k.func_handle == 0
+    return Err("HIP kernel must be loaded via hip.load_kernel or hip.compile_kernel before launch")
+  if k.owner_id != dev.owner_id
+    return Err("HIP kernel does not belong to this device")
+  if len(buffers) + len(ints) > 64
+    return Err("HIP launch exceeds maximum 64 kernel arguments")
+  mut args_buf = byte_buffer()
+  mut argc = 0
+  for b in buffers
+    hip_check_buffer(dev, b)?
+    args_buf = args_buf.append(encode_i64_le(b.ptr))
+    argc = argc + 1
+  for iv in ints
+    args_buf = args_buf.append(encode_i64_le(iv))
+    argc = argc + 1
+  rc = c_call_i64("thea_sys_gpu_launch_dims", "uuUUUUUUUSi", dev.hip_launch, U64(k.func_handle), U32(grid.x), U32(grid.y), U32(grid.z), U32(block.x), U32(block.y), U32(block.z), U32(0), args_buf.finish(), argc)
+  if rc == 0 then Ok(unit) else Err("hipModuleLaunchKernel failed: " + number_text(rc))
+
+sync(dev: Device) -> Result[Unit, String]
+  if not hip_dev_alive(dev)
+    Err("HIP device is closed")
+  elif dev.hip_sync == U64(0)
+    Err("HIP runtime missing hipDeviceSynchronize")
+  else
+    rc = call_c_i64(dev.hip_sync, 0, 0, 0, 0, 0)
+    if rc == 0 then Ok(unit) else Err("hipDeviceSynchronize failed: " + number_text(rc))
+
+free_buffer(dev: Device, buf: Buffer) -> Result[Unit, String]
+  if not hip_dev_alive(dev)
+    return Err("HIP device is closed")
+  if buf.ptr == 0 or buf.owner_id == 0
+    return Err("HIP buffer is null or uninitialized")
+  if buf.owner_id != dev.owner_id
+    return Err("HIP buffer does not belong to this device")
+  if dev.hip_free == U64(0)
+    return Err("HIP runtime missing hipFree")
+  rm = Int(c_call_i32("thea_sys_hip_tracker_remove", "ii", dev.owner_id, buf.ptr))
+  if rm < 0
+    return Err("HIP device is closed")
+  if rm == 0
+    return Err("HIP buffer has already been freed")
+  rc = call_c_i64(dev.hip_free, 1, buf.ptr, 0, 0, 0)
+  if rc != 0
+    return Err("hipFree failed: " + number_text(rc))
+  Ok(unit)
+
+close_buffer(dev: Device, buf: Buffer) -> Unit
+  _ = free_buffer(dev, buf)
+  unit
+
+close(dev: Device) -> Unit
+  closed_now = Int(c_call_i32("thea_sys_hip_tracker_close", "i", dev.owner_id))
+  if closed_now != 0
+    _ = dlclose(dev.lib)
+  unit

@@ -1,0 +1,340 @@
+from syntax import MicaToken, MicaLexed
+from syntax import MicaType, MicaInt, MicaBool, MicaString
+from syntax import MicaExpr, MicaIntExpr, MicaBoolExpr, MicaStringExpr, MicaNameExpr, MicaUnaryExpr, MicaBinaryExpr, MicaCallExpr
+from syntax import MicaStmt, MicaLetStmt, MicaSetStmt, MicaPrintStmt, MicaIfStmt, MicaWhileStmt, MicaReturnStmt, MicaExprStmt
+from syntax import MicaParam, MicaFunction, MicaProgram
+from syntax import reverse_exprs, reverse_stmts, reverse_params, reverse_functions
+from lex import lex_mica
+
+export parse_mica
+
+class Cursor
+  tokens: List[MicaToken]
+  index: Int
+  errors: List[String]
+
+class ParsedType
+  value: MicaType
+  cursor: Cursor
+  ok: Bool
+
+class ParsedExpr
+  value: MicaExpr
+  cursor: Cursor
+  ok: Bool
+
+class ParsedExprs
+  values: List[MicaExpr]
+  cursor: Cursor
+  ok: Bool
+
+class ParsedStmt
+  value: MicaStmt
+  cursor: Cursor
+  ok: Bool
+
+class ParsedBlock
+  values: List[MicaStmt]
+  cursor: Cursor
+  ok: Bool
+
+class ParsedParams
+  values: List[MicaParam]
+  cursor: Cursor
+  ok: Bool
+
+class ParsedFunction
+  value: MicaFunction
+  cursor: Cursor
+  ok: Bool
+
+peek(cursor: Cursor) -> MicaToken
+  if cursor.index >= len(cursor.tokens)
+    MicaToken("end", "", 0, 1, 1)
+  else
+    cursor.tokens[cursor.index]
+
+advance(cursor: Cursor) -> Cursor
+  if peek(cursor).kind == "end" then cursor else cursor.with(index = cursor.index + 1)
+
+location(token: MicaToken) -> String
+  "line " + number_text(token.line) + ":" + number_text(token.column) + ": "
+
+fail(cursor: Cursor, message: String) -> Cursor
+  token = peek(cursor)
+  cursor.with(errors = cursor.errors + [location(token) + message])
+
+expect(cursor: Cursor, kind: String, label: String) -> Cursor
+  token = peek(cursor)
+  if token.kind == kind
+    advance(cursor)
+  else
+    bad = fail(cursor, "expected " + label + ", got " + (if token.kind == "end" then "end of input" else "'" + token.text + "'"))
+    if token.kind == "end" then bad else advance(bad)
+
+word(token: MicaToken, value: String) -> Bool
+  token.kind == "name" and token.text == value
+
+dummy_expr(cursor: Cursor) -> MicaExpr = MicaIntExpr(0, peek(cursor).line)
+
+parse_type(cursor: Cursor) -> ParsedType
+  token = peek(cursor)
+  if word(token, "Int")
+    ParsedType(MicaInt(), advance(cursor), true)
+  elif word(token, "Bool")
+    ParsedType(MicaBool(), advance(cursor), true)
+  elif word(token, "String")
+    ParsedType(MicaString(), advance(cursor), true)
+  else
+    got = if token.kind == "end" then "end of input" else "'" + token.text + "'"
+    bad = fail(cursor, "expected a type (Int, Bool, or String), got " + got)
+    ParsedType(MicaInt(), if token.kind == "end" then bad else advance(bad), false)
+
+parse_arguments(cursor: Cursor, reversed: List[MicaExpr]) -> ParsedExprs
+  if peek(cursor).kind == ")"
+    ParsedExprs(reverse_exprs(reversed), advance(cursor), true)
+  else
+    item = parse_expression(cursor)
+    after = item.cursor
+    if not item.ok
+      ParsedExprs(reverse_exprs(reversed), after, false)
+    elif peek(after).kind == ","
+      parse_arguments(advance(after), [item.value] + reversed)
+    else
+      closed = expect(after, ")", "')'")
+      ParsedExprs(reverse_exprs([item.value] + reversed), closed, peek(after).kind == ")")
+
+parse_name_or_call(cursor: Cursor) -> ParsedExpr
+  name = peek(cursor)
+  after = advance(cursor)
+  if name.text == "true"
+    ParsedExpr(MicaBoolExpr(true, name.line), after, true)
+  elif name.text == "false"
+    ParsedExpr(MicaBoolExpr(false, name.line), after, true)
+  elif peek(after).kind == "("
+    parsed_args = parse_arguments(advance(after), [])
+    ParsedExpr(MicaCallExpr(name.text, parsed_args.values, name.line), parsed_args.cursor, parsed_args.ok)
+  else
+    ParsedExpr(MicaNameExpr(name.text, name.line), after, true)
+
+parse_primary(cursor: Cursor) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "int"
+    ParsedExpr(MicaIntExpr(token.int_value, token.line), advance(cursor), true)
+  elif token.kind == "string"
+    ParsedExpr(MicaStringExpr(token.text, token.line), advance(cursor), true)
+  elif token.kind == "name"
+    parse_name_or_call(cursor)
+  elif token.kind == "("
+    inside = parse_expression(advance(cursor))
+    closed = expect(inside.cursor, ")", "')'")
+    ParsedExpr(inside.value, closed, inside.ok and peek(inside.cursor).kind == ")")
+  else
+    ParsedExpr(dummy_expr(cursor), advance(fail(cursor, "expected an expression")), false)
+
+parse_unary(cursor: Cursor) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "!" or token.kind == "-"
+    operand = parse_unary(advance(cursor))
+    ParsedExpr(MicaUnaryExpr(token.kind, operand.value, token.line), operand.cursor, operand.ok)
+  else
+    parse_primary(cursor)
+
+parse_factor_tail(left: MicaExpr, cursor: Cursor, ok: Bool) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "*" or token.kind == "/" or token.kind == "%"
+    right = parse_unary(advance(cursor))
+    parse_factor_tail(MicaBinaryExpr(token.kind, left, right.value, token.line), right.cursor, ok and right.ok)
+  else
+    ParsedExpr(left, cursor, ok)
+
+parse_factor(cursor: Cursor) -> ParsedExpr
+  first = parse_unary(cursor)
+  parse_factor_tail(first.value, first.cursor, first.ok)
+
+parse_term_tail(left: MicaExpr, cursor: Cursor, ok: Bool) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "+" or token.kind == "-"
+    right = parse_factor(advance(cursor))
+    parse_term_tail(MicaBinaryExpr(token.kind, left, right.value, token.line), right.cursor, ok and right.ok)
+  else
+    ParsedExpr(left, cursor, ok)
+
+parse_term(cursor: Cursor) -> ParsedExpr
+  first = parse_factor(cursor)
+  parse_term_tail(first.value, first.cursor, first.ok)
+
+comparison_operator(kind: String) -> Bool
+  kind == "<" or kind == "<=" or kind == ">" or kind == ">="
+
+parse_comparison_tail(left: MicaExpr, cursor: Cursor, ok: Bool) -> ParsedExpr
+  token = peek(cursor)
+  if comparison_operator(token.kind)
+    right = parse_term(advance(cursor))
+    parse_comparison_tail(MicaBinaryExpr(token.kind, left, right.value, token.line), right.cursor, ok and right.ok)
+  else
+    ParsedExpr(left, cursor, ok)
+
+parse_comparison(cursor: Cursor) -> ParsedExpr
+  first = parse_term(cursor)
+  parse_comparison_tail(first.value, first.cursor, first.ok)
+
+parse_equality_tail(left: MicaExpr, cursor: Cursor, ok: Bool) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "==" or token.kind == "!="
+    right = parse_comparison(advance(cursor))
+    parse_equality_tail(MicaBinaryExpr(token.kind, left, right.value, token.line), right.cursor, ok and right.ok)
+  else
+    ParsedExpr(left, cursor, ok)
+
+parse_equality(cursor: Cursor) -> ParsedExpr
+  first = parse_comparison(cursor)
+  parse_equality_tail(first.value, first.cursor, first.ok)
+
+parse_and_tail(left: MicaExpr, cursor: Cursor, ok: Bool) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "&&"
+    right = parse_equality(advance(cursor))
+    parse_and_tail(MicaBinaryExpr("&&", left, right.value, token.line), right.cursor, ok and right.ok)
+  else
+    ParsedExpr(left, cursor, ok)
+
+parse_and(cursor: Cursor) -> ParsedExpr
+  first = parse_equality(cursor)
+  parse_and_tail(first.value, first.cursor, first.ok)
+
+parse_or_tail(left: MicaExpr, cursor: Cursor, ok: Bool) -> ParsedExpr
+  token = peek(cursor)
+  if token.kind == "||"
+    right = parse_and(advance(cursor))
+    parse_or_tail(MicaBinaryExpr("||", left, right.value, token.line), right.cursor, ok and right.ok)
+  else
+    ParsedExpr(left, cursor, ok)
+
+parse_expression(cursor: Cursor) -> ParsedExpr
+  first = parse_and(cursor)
+  parse_or_tail(first.value, first.cursor, first.ok)
+
+parse_let(cursor: Cursor, line: Int) -> ParsedStmt
+  name = peek(cursor)
+  after_name = expect(cursor, "name", "a binding name")
+  after_colon = expect(after_name, ":", "':'")
+  declared = parse_type(after_colon)
+  after_equal = expect(declared.cursor, "=", "'='")
+  value = parse_expression(after_equal)
+  ending = expect(value.cursor, ";", "';'")
+  ParsedStmt(MicaLetStmt(name.text, declared.value, value.value, line), ending, declared.ok and value.ok)
+
+parse_set(cursor: Cursor, line: Int) -> ParsedStmt
+  name = peek(cursor)
+  after_name = expect(cursor, "name", "a binding name")
+  after_equal = expect(after_name, "=", "'='")
+  value = parse_expression(after_equal)
+  ending = expect(value.cursor, ";", "';'")
+  ParsedStmt(MicaSetStmt(name.text, value.value, line), ending, value.ok)
+
+parse_print(cursor: Cursor, line: Int) -> ParsedStmt
+  value = parse_expression(cursor)
+  ending = expect(value.cursor, ";", "';'")
+  ParsedStmt(MicaPrintStmt(value.value, line), ending, value.ok)
+
+parse_return(cursor: Cursor, line: Int) -> ParsedStmt
+  value = parse_expression(cursor)
+  ending = expect(value.cursor, ";", "';'")
+  ParsedStmt(MicaReturnStmt(value.value, line), ending, value.ok)
+
+parse_if(cursor: Cursor, line: Int) -> ParsedStmt
+  condition = parse_expression(cursor)
+  consequent = parse_block(condition.cursor)
+  if word(peek(consequent.cursor), "else")
+    alternative = parse_block(advance(consequent.cursor))
+    ParsedStmt(MicaIfStmt(condition.value, consequent.values, alternative.values, line), alternative.cursor, condition.ok and consequent.ok and alternative.ok)
+  else
+    ParsedStmt(MicaIfStmt(condition.value, consequent.values, [], line), consequent.cursor, condition.ok and consequent.ok)
+
+parse_while(cursor: Cursor, line: Int) -> ParsedStmt
+  condition = parse_expression(cursor)
+  body = parse_block(condition.cursor)
+  ParsedStmt(MicaWhileStmt(condition.value, body.values, line), body.cursor, condition.ok and body.ok)
+
+parse_statement(cursor: Cursor) -> ParsedStmt
+  token = peek(cursor)
+  if word(token, "let")
+    parse_let(advance(cursor), token.line)
+  elif word(token, "set")
+    parse_set(advance(cursor), token.line)
+  elif word(token, "print")
+    parse_print(advance(cursor), token.line)
+  elif word(token, "return")
+    parse_return(advance(cursor), token.line)
+  elif word(token, "if")
+    parse_if(advance(cursor), token.line)
+  elif word(token, "while")
+    parse_while(advance(cursor), token.line)
+  else
+    value = parse_expression(cursor)
+    ending = expect(value.cursor, ";", "';'")
+    ParsedStmt(MicaExprStmt(value.value, token.line), ending, value.ok)
+
+parse_block_items(cursor: Cursor, reversed: List[MicaStmt], ok: Bool) -> ParsedBlock
+  token = peek(cursor)
+  if token.kind == "}"
+    ParsedBlock(reverse_stmts(reversed), advance(cursor), ok)
+  elif token.kind == "end"
+    ParsedBlock(reverse_stmts(reversed), fail(cursor, "expected '}' before end of input"), false)
+  else
+    statement = parse_statement(cursor)
+    parse_block_items(statement.cursor, [statement.value] + reversed, ok and statement.ok)
+
+parse_block(cursor: Cursor) -> ParsedBlock
+  if peek(cursor).kind == "{"
+    parse_block_items(advance(cursor), [], true)
+  else
+    ParsedBlock([], expect(cursor, "{", "'{'"), false)
+
+parse_params(cursor: Cursor, reversed: List[MicaParam], ok: Bool) -> ParsedParams
+  token = peek(cursor)
+  if token.kind == ")"
+    ParsedParams(reverse_params(reversed), advance(cursor), ok)
+  elif token.kind == "end"
+    ParsedParams(reverse_params(reversed), fail(cursor, "expected ')' before end of input"), false)
+  else
+    after_name = expect(cursor, "name", "a parameter name")
+    after_colon = expect(after_name, ":", "':'")
+    declared = parse_type(after_colon)
+    parameter = MicaParam(token.text, declared.value, token.line)
+    next = peek(declared.cursor)
+    if next.kind == ","
+      parse_params(advance(declared.cursor), [parameter] + reversed, ok and declared.ok)
+    else
+      closed = expect(declared.cursor, ")", "')'")
+      ParsedParams(reverse_params([parameter] + reversed), closed, ok and declared.ok and next.kind == ")")
+
+parse_function(cursor: Cursor) -> ParsedFunction
+  start = peek(cursor)
+  after_fn = advance(cursor)
+  name = peek(after_fn)
+  after_name = expect(after_fn, "name", "a function name")
+  after_open = expect(after_name, "(", "'('")
+  parameters = parse_params(after_open, [], true)
+  after_arrow = expect(parameters.cursor, "->", "'->'")
+  result = parse_type(after_arrow)
+  body = parse_block(result.cursor)
+  function = MicaFunction(name.text, parameters.values, result.value, body.values, start.line)
+  ParsedFunction(function, body.cursor, parameters.ok and result.ok and body.ok)
+
+parse_functions(cursor: Cursor, reversed: List[MicaFunction]) -> MicaProgram
+  token = peek(cursor)
+  if token.kind == "end"
+    MicaProgram(reverse_functions(reversed), cursor.errors)
+  elif word(token, "fn")
+    function = parse_function(cursor)
+    parse_functions(function.cursor, [function.value] + reversed)
+  else
+    bad = fail(cursor, "expected 'fn' at top level")
+    parse_functions(advance(bad), reversed)
+
+parse_lexed(lexed: MicaLexed) -> MicaProgram
+  parse_functions(Cursor(lexed.tokens, 0, lexed.errors), [])
+
+parse_mica(source: String) -> MicaProgram = parse_lexed(lex_mica(source))

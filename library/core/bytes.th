@@ -1,0 +1,173 @@
+// Immutable byte builder. Appends retain chunks without copying their bytes;
+// finish combines the reversed chunk spine as a balanced tree. Every visible
+// builder value keeps Thea's ordinary immutable semantics.
+
+private
+class PackedBytes
+  value: String
+  rest: List[Int]
+
+class JoinedBytes
+  value: String
+  rest: List[String]
+
+public
+opaque class ByteBuffer
+  reversed_chunks: List[String]
+
+  append(self, chunk: String) -> ByteBuffer
+    if len(chunk) == 0
+      self
+    else
+      ByteBuffer([chunk] + self.reversed_chunks)
+
+  append_byte(self, value: Int) -> ByteBuffer
+    self.append(byte_text(value))
+
+  append_ints(self, values: List[Int]) -> ByteBuffer
+    self.append(bytes_from_ints(values))
+
+  finish(self) -> String
+    join_reversed_list(self.reversed_chunks)
+
+join_reversed_list(chunks: List[String]) -> String
+  n = len(chunks)
+  if n == 0
+    ""
+  elif n == 1
+    head(chunks)
+  else
+    mut cur = list_compact(chunks)
+    while len(cur) > 1
+      m = len(cur)
+      mut next: List[String] = []
+      mut i = m - 1
+      while i >= 0
+        if i >= 15
+          next = [((((cur[i] + cur[i - 1]) + (cur[i - 2] + cur[i - 3])) + ((cur[i - 4] + cur[i - 5]) + (cur[i - 6] + cur[i - 7]))) + (((cur[i - 8] + cur[i - 9]) + (cur[i - 10] + cur[i - 11])) + ((cur[i - 12] + cur[i - 13]) + (cur[i - 14] + cur[i - 15]))))] + next
+          i = i - 16
+        elif i >= 7
+          next = [((cur[i] + cur[i - 1]) + (cur[i - 2] + cur[i - 3])) + ((cur[i - 4] + cur[i - 5]) + (cur[i - 6] + cur[i - 7]))] + next
+          i = i - 8
+        elif i >= 3
+          next = [(cur[i] + cur[i - 1]) + (cur[i - 2] + cur[i - 3])] + next
+          i = i - 4
+        elif i >= 1
+          next = [cur[i] + cur[i - 1]] + next
+          i = i - 2
+        else
+          next = [cur[i]] + next
+          i = i - 1
+      cur = list_compact(next)
+    cur[0]
+
+byte_buffer() -> ByteBuffer
+  ByteBuffer([])
+
+private
+pack_byte_prefix(values, count)
+  if count == 0
+    PackedBytes("", values)
+  else
+    if count == 1
+      PackedBytes(byte_text(head(values)), tail(values))
+    else
+      left_count = count / 2
+      right_count = count - left_count
+      match pack_byte_prefix(values, left_count)
+        PackedBytes(left, after_left)
+          match pack_byte_prefix(after_left, right_count)
+            PackedBytes(right, rest)
+              PackedBytes(left + right, rest)
+
+public
+bytes_from_ints(values: List[Int]) -> String
+  match pack_byte_prefix(values, len(values))
+    PackedBytes(value, rest)
+      value
+
+private
+join_reversed_chunks(chunks, count)
+  if count == 0
+    JoinedBytes("", chunks)
+  else
+    if count == 1
+      JoinedBytes(head(chunks), tail(chunks))
+    else
+      newer_count = count / 2
+      older_count = count - newer_count
+      match join_reversed_chunks(chunks, newer_count)
+        JoinedBytes(newer, after_newer)
+          match join_reversed_chunks(after_newer, older_count)
+            JoinedBytes(older, rest)
+              JoinedBytes(older + newer, rest)
+
+encode_unsigned_le_at(value, remaining, reversed)
+  if remaining == 0
+    bytes_from_ints(reverse_ints(reversed, []))
+  else
+    quotient = value / 256
+    byte = value - quotient * 256
+    encode_unsigned_le_at(quotient, remaining - 1, [byte] + reversed)
+
+reverse_ints(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+public
+encode_u32_le(value: Int) -> String
+  if value < 0 or value > 4294967295
+    abort("u32 byte encoding needs a value from 0 through 4294967295")
+  else
+    encode_unsigned_le_at(value, 4, [])
+
+private
+positive_byte(value)
+  if value < 0
+    value + 256
+  else
+    value
+
+encode_i64_at(value, remaining, reversed)
+  if remaining == 0
+    bytes_from_ints(reverse_ints(reversed, []))
+  else
+    quotient = value / 256
+    byte_remainder = value - quotient * 256
+    byte = positive_byte(byte_remainder)
+    next = (value - byte) / 256
+    encode_i64_at(next, remaining - 1, [byte] + reversed)
+
+public
+encode_i64_le(value: Int) -> String
+  encode_i64_at(value, 8, [])
+
+// A coalescing builder for many short pieces. Pending runs become a single
+// chunk before joining further output. Like ByteBuffer, this is immutable;
+// appending does not mutate aliases or require any process-global storage.
+opaque class ChunkedBuffer
+  output: ByteBuffer
+  pending: ByteBuffer
+  pending_size: Int
+  has_output: Bool
+
+  append(self, piece: String) -> ChunkedBuffer
+    width = len(piece)
+    if width == 0
+      self
+    elif width >= 256
+      if self.pending_size == 0
+        ChunkedBuffer(self.output.append(piece), self.pending, 0, true)
+      else
+        ChunkedBuffer(self.output.append(self.pending.finish()).append(piece), byte_buffer(), 0, true)
+    elif self.pending_size + width >= 256
+      ChunkedBuffer(self.output.append(self.pending.append(piece).finish()), byte_buffer(), 0, true)
+    else
+      ChunkedBuffer(self.output, self.pending.append(piece), self.pending_size + width, self.has_output)
+
+  finish(self) -> String
+    if not self.has_output then self.pending.finish() elif self.pending_size == 0 then self.output.finish() else self.output.append(self.pending.finish()).finish()
+
+chunked_buffer() -> ChunkedBuffer = ChunkedBuffer(byte_buffer(), byte_buffer(), 0, false)

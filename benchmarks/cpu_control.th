@@ -1,0 +1,78 @@
+// Dynamic inputs, dependent U64 state and observable output in every case.
+step(value: U64, factor: U64, offset: U64) -> U64 = value * factor + offset
+
+// Multi-statement helper. Both LLVM backends may inline it in release builds.
+opaque_step(value: U64, factor: U64, offset: U64) -> U64
+  product = value * factor
+  product + offset
+
+straight(rounds: Int, seed: U64) -> U64
+  mut value = seed
+  mut index = 0
+  while index < rounds
+    value = value * U64(6364136223846793005) + U64(1442695040888963407)
+    index = index + 1
+  value
+
+branches(rounds: Int, seed: U64) -> U64
+  mut value = seed
+  mut index = 0
+  while index < rounds
+    if index % 2 == 0
+      value = value * U64(6364136223846793005) + U64(1442695040888963407)
+    else
+      value = value * U64(2862933555777941757) + U64(3037000493)
+    index = index + 1
+  value
+
+nested(rounds: Int, seed: U64) -> U64
+  mut value = seed
+  mut index = 0
+  while index < rounds
+    mut inner = 0
+    while inner < 4
+      value = value * U64(6364136223846793005) + U64(1442695040888963407) + U64(inner)
+      inner = inner + 1
+    index = index + 1
+  value
+
+helpers(rounds: Int, seed: U64) -> U64
+  mut value = seed
+  mut index = 0
+  factor = U64(6364136223846793005)
+  offset = U64(1442695040888963407)
+  while index < rounds
+    value = step(value, factor, offset)
+    index = index + 1
+  value
+
+calls(rounds: Int, seed: U64) -> U64
+  mut value = seed
+  mut index = 0
+  factor = U64(6364136223846793005)
+  offset = U64(1442695040888963407)
+  while index < rounds
+    value = opaque_step(value, factor, offset)
+    index = index + 1
+  value
+
+args = arguments()
+mode = args[0]
+rounds = parse_number(args[1])
+seed = U64(parse_number(args[2]))
+if mode == "straight"
+  print(straight(rounds, seed))
+else
+  if mode == "branches"
+    print(branches(rounds, seed))
+  else
+    if mode == "nested"
+      print(nested(rounds, seed))
+    else
+      if mode == "helpers"
+        print(helpers(rounds, seed))
+      else
+        if mode == "calls"
+          print(calls(rounds, seed))
+        else
+          abort("unknown CPU control workload")

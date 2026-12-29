@@ -1,0 +1,164 @@
+// Exact decimal formatting of scaled Ints and f-string format specifiers.
+
+import strings
+from bigint import bigint_from_int, bigint_pow, bigint_one
+
+private
+zeroes(count: Int) -> String = strings.repeat("0", count)
+
+unsigned_decimal(digits: String, places: Int) -> String
+  if places == 0
+    digits
+  else
+    split = len(digits) - places
+    if split > 0
+      digits[:split] + "." + digits[split:]
+    else
+      "0." + zeroes(0 - split) + digits
+
+public
+// value is measured in units of 10 ** -places; places ranges from 0 to 18.
+decimal(value: Int, places: Int) -> String
+  if places < 0 or places > 18
+    abort("format.decimal: places must be from 0 through 18")
+  else
+    text = number_text(value)
+    if value < 0
+      "-" + unsigned_decimal(text[1:], places)
+    else
+      unsigned_decimal(text, places)
+
+// Two decimal places, with the sign before the caller-supplied currency symbol.
+money(cents: Int, symbol: String) -> String
+  text = decimal(cents, 2)
+  if cents < 0
+    "-" + symbol + text[1:]
+  else
+    symbol + text
+
+private
+class ParsedFmtSpec
+  fill: String
+  align: String
+  zero_pad: Bool
+  width: Int
+  precision: Int
+  kind: String
+
+fmt_is_align(ch: String) -> Bool = ch == "<" or ch == ">" or ch == "^"
+
+fmt_is_digit(b: Int) -> Bool = b >= 48 and b <= 57
+
+parse_fmt_spec(spec: String) -> ParsedFmtSpec
+  n = len(spec)
+  mut i = 0
+  mut fill = " "
+  mut align = ""
+  if n >= 2 and fmt_is_align(spec[1:2])
+    fill = spec[0:1]
+    align = spec[1:2]
+    i = 2
+  elif n >= 1 and fmt_is_align(spec[0:1])
+    align = spec[0:1]
+    i = 1
+  mut zero_pad = false
+  if i < n and spec[i:i + 1] == "0"
+    zero_pad = true
+    i = i + 1
+  mut width = 0
+  while i < n and fmt_is_digit(byte_at(spec, i))
+    width = width * 10 + (byte_at(spec, i) - 48)
+    if width > 16777216
+      abort("format width exceeds 16777216 bytes")
+    i = i + 1
+  mut precision = -1
+  if i < n and spec[i:i + 1] == "."
+    i = i + 1
+    precision = 0
+    while i < n and fmt_is_digit(byte_at(spec, i))
+      if precision < 16777216
+        precision = precision * 10 + (byte_at(spec, i) - 48)
+      i = i + 1
+  kind = if i < n then spec[i:i + 1] else ""
+  ParsedFmtSpec(fill, align, zero_pad, width, precision, kind)
+
+fmt_apply_align(text: String, ps: ParsedFmtSpec, default_right: Bool) -> String
+  if ps.width <= len(text)
+    text
+  else
+    pad = ps.width - len(text)
+    if ps.align == "<"
+      text + strings.repeat(ps.fill, pad)
+    elif ps.align == ">"
+      strings.repeat(ps.fill, pad) + text
+    elif ps.align == "^"
+      left = pad / 2
+      right = pad - left
+      strings.repeat(ps.fill, left) + text + strings.repeat(ps.fill, right)
+    elif ps.zero_pad
+      if len(text) > 0 and text[0:1] == "-"
+        "-" + zeroes(pad) + text[1:]
+      else
+        zeroes(pad) + text
+    elif default_right
+      strings.repeat(" ", pad) + text
+    else
+      text + strings.repeat(" ", pad)
+
+fmt_int_base(value: Int, base: Int, upper: Bool) -> String
+  if value == 0
+    "0"
+  else
+    digits = if upper then "0123456789ABCDEF" else "0123456789abcdef"
+    neg = value < 0
+    // Int.min has no positive Int counterpart. Extract negative remainders.
+    mut v = if neg then value else -value
+    mut out = ""
+    while v < 0
+      d = -(v % base)
+      out = digits[d:d + 1] + out
+      v = v / base
+    if neg then "-" + out else out
+
+public
+format_spec_int(value: Int, spec: String) -> String
+  ps = parse_fmt_spec(spec)
+  raw = if ps.kind == "x" then fmt_int_base(value, 16, false) elif ps.kind == "X" then fmt_int_base(value, 16, true) elif ps.kind == "b" then fmt_int_base(value, 2, false) elif ps.kind == "o" then fmt_int_base(value, 8, false) else number_text(value)
+  fmt_apply_align(raw, ps, true)
+
+private
+// Scale the binary64 significand exactly, then round once, ties to even.
+// Fixed precision is capped at twelve places as in the original API.
+fmt_fixed_float(value: Float, prec: Int) -> String
+  p = if prec < 0 then 6 elif prec > 12 then 12 else prec
+  bits = i64_bits(f64_bits(value))
+  sign = if bits < 0 then "-" else ""
+  exponent = (bits >> 52) & 2047
+  fraction = bits & 4503599627370495
+  if exponent == 2047
+    return if fraction == 0 then sign + "inf" else "nan"
+  shift = exponent - 1075 + p
+  // Even (2^53 - 1) * 5^12 is below 2^81. Subnormals also round to zero.
+  if shift < -81
+    return sign + unsigned_decimal("0", p)
+  scaled = bigint_from_int(fraction + 4503599627370496) * bigint_from_int(5 ** p)
+  two = bigint_from_int(2)
+  if shift >= 0
+    return sign + unsigned_decimal((scaled * bigint_pow(two, shift)).to_string(), p)
+  divisor = bigint_pow(two, -shift)
+  q = scaled / divisor
+  twice = (scaled - q * divisor) * two
+  odd = len(q.limbs) > 0 and (q.limbs[0] & 1) == 1
+  rounded = if twice > divisor or (twice == divisor and odd) then q + bigint_one() else q
+  sign + unsigned_decimal(rounded.to_string(), p)
+
+public
+format_spec_float(value: Float, spec: String) -> String
+  ps = parse_fmt_spec(spec)
+  raw = if value != value then "nan" elif ps.kind == "f" or ps.precision >= 0 then fmt_fixed_float(value, ps.precision) else float_text(value)
+  fmt_apply_align(raw, ps, true)
+
+format_spec_str(value: String, spec: String) -> String
+  ps = parse_fmt_spec(spec)
+  trimmed = if ps.precision >= 0 and ps.precision < len(value) then value[:ps.precision] else value
+  fmt_apply_align(trimmed, ps, false)

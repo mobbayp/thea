@@ -1,0 +1,83 @@
+from thea.compiler.parsing.parser import *
+from thea.compiler.parsing.parse_results import ParseOk, ParseError
+from thea.language.program.syntax import *
+from thea.language.source_location import Diagnostic, Span
+from thea.compiler.parsing.ast_cache import ast_enc_span, ast_dec_span, ast_enc_expr, encode_program_ast, decode_program_ast, ast_hash_128_hex
+from bytes import byte_buffer, encode_i64_le
+
+// Independent TAST05 wire checks: both varint boundaries, wide columns,
+// mixed lines, and explicit nondefault paths must survive the span fast paths.
+reference_uvar(n: Int) -> String
+  if n < 128 then byte_text(n) else byte_text((n & 127) | 128) + reference_uvar(n >> 7)
+
+check_span(s: Span)
+  prefix = if s.path == "p" then byte_text(0) else byte_text(1) + reference_uvar(len(s.path)) + s.path
+  expected = prefix + reference_uvar(s.start_line) + reference_uvar(s.start_col) + reference_uvar(s.end_line) + reference_uvar(s.end_col)
+  if ast_enc_span(byte_buffer(), s, "p").finish() != expected
+    abort("AST cache span bytes changed")
+  roundtrip = ast_dec_span("!" + expected + "?", 1, "p")
+  if roundtrip.pos != 1 + len(expected) or roundtrip.value != s
+    abort("AST cache span or cursor changed")
+
+check_cache()
+  for n in [1, 127, 128, 16383, 16384]
+    check_span(Span("p", n, 1, n, 3))
+    check_span(Span("p", n, n, n, n + 1))
+    check_span(Span("p", n, 1, n + 1, 2))
+    check_span(Span("other", n, n, n, n))
+  mark = Span("p", 1, 1, 1, 2)
+  for v in [0, 1, -1, 255, 256, 9223372036854775807, -9223372036854775807 - 1]
+    encoded = ast_enc_expr(byte_buffer(), NumberExpr(v, mark), "p").finish()
+    if encoded != byte_text(0) + encode_i64_le(v) + ast_enc_span(byte_buffer(), mark, "p").finish()
+      abort("AST cache integer bytes changed")
+
+check_cache()
+
+statement_tag(statement)
+  match statement
+    BindStmt(name, value, statement_span)
+      "B"
+    FunctionStmt(name, params, result, body, statement_span)
+      "F"
+    ExprStmt(value, statement_span)
+      "E"
+    IfStmt(condition, body, alternative, elif_branch, statement_span)
+      "I"
+    TypeStmt(name, variants, compact, statement_span)
+      "T"
+    ClassStmt(name, fields, methods, compact, statement_span)
+      "C"
+    MethodStmt(owner, name, params, result, body, _, statement_span)
+      "D"
+    MatchStmt(target, arms, statement_span)
+      "M"
+    _
+      abort("unexpected statement in tagged parser corpus")
+
+statement_signature(statements, output)
+  if len(statements) == 0
+    output
+  else
+    statement_signature(tail(statements), output + statement_tag(head(statements)))
+
+args = arguments()
+path = args[0]
+source = read_file(path)
+
+match parse_source(source, path)
+  ParseOk(program)
+    digest = ast_hash_128_hex(source)
+    wire = encode_program_ast(program, path, digest)
+    decoded = decode_program_ast(wire, path, digest)
+    if len(decoded) != 1 or encode_program_ast(head(decoded), path, digest) != wire
+      abort("AST cache program round trip failed")
+    match program
+      ProgramNode(imports, exports, statements, _)
+        print(len(imports))
+        print(len(exports))
+        print(len(statements))
+        print(statement_signature(statements, ""))
+  ParseError(error)
+    match error
+      Diagnostic(message, error_span)
+        abort(message)

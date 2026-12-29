@@ -1,0 +1,527 @@
+// Environment, clocks, randomness and dynamic library handles. The original
+// encoding and hash entry points share their implementation with crypto.
+from option import Optional, Some, None, Result, Ok, Err
+import crypto
+from strings import contains, split, starts_with, ends_with
+from bytes import byte_buffer
+import io
+public from crypto import hex_encode, hex_decode, base64_encode, base64_decode, sha256_bytes, sha256
+
+private
+// ============================================================================
+// Environment Variables
+// ============================================================================
+
+os_errno_message(code: Int) -> String
+  buf = c_call_ptr("thea_sys_errno_text", "I", I32(code))
+  msg = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  msg
+
+public
+getenv(name: String) -> Optional[String]
+  if contains(name, byte_text(0))
+    return None()
+  buf = c_call_ptr("thea_sys_env_get", "s", name)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status == 1
+    val = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Some(val)
+  else
+    c_call_void("thea_sys_buf_free", "p", buf)
+    None()
+
+home_dir() -> Optional[String]
+  for name in ["HOME", "USERPROFILE"]
+    match getenv(name)
+      Some(value)
+        if value != ""
+          return Some(value)
+      None() => unit
+  None()
+
+private
+ascii_lower_bytes(text: String) -> String
+  mut buf = byte_buffer()
+  for i in 0..len(text)
+    b = byte_at(text, i)
+    buf = buf.append_byte(if b >= 65 and b <= 90 then b + 32 else b)
+  buf.finish()
+
+executable_suffixes(program: String) -> List[String]
+  if not host_windows_paths()
+    return [""]
+  extensions = match getenv("PATHEXT")
+    Some(s) => if s == "" then ".COM;.EXE;.BAT;.CMD" else s
+    None() => ".COM;.EXE;.BAT;.CMD"
+  lower = ascii_lower_bytes(program)
+  mut suffixes: List[String] = []
+  for ext in split(extensions, ";")
+    if len(ext) > 1 and starts_with(ext, ".") and not contains(ext, "/") and not contains(ext, "\\") and not contains(ext, ":") and not contains(ext, byte_text(0))
+      if ends_with(lower, ascii_lower_bytes(ext))
+        return [""]
+      suffixes = [ext] + suffixes
+  list_reverse(suffixes)
+
+find_executable(base: String, suffixes: List[String]) -> Optional[String]
+  windows = host_windows_paths()
+  for suffix in suffixes
+    candidate = base + suffix
+    match io.stat(candidate)
+      Ok(st)
+        // Use the cross-platform thea_sys_path_access bridge (avoids linking
+        // POSIX-only access() on Windows) and require an execute mode bit on
+        // POSIX so root UID 0 never treats chmod 644 files as executable.
+        if st.is_file and (windows or ((st.mode & 73) != 0 and Int(c_call_i32("thea_sys_path_access", "sI", candidate, I32(1))) == 0))
+          return Some(candidate)
+      Err(_) => unit
+  None()
+
+public
+// Explicit paths bypass PATH. Preserve symlinks and ".." for the OS. Empty
+// POSIX entries mean cwd, Windows never searches cwd implicitly.
+which(program: String) -> Optional[String]
+  if program == "" or contains(program, byte_text(0))
+    return None()
+  windows = host_windows_paths()
+  suffixes = executable_suffixes(program)
+  if contains(program, "/") or (windows and (contains(program, "\\") or contains(program, ":")))
+    return find_executable(program, suffixes)
+  search = match getenv("PATH")
+    Some(s) => s
+    None()
+      return None()
+  if search == ""
+    return None()
+  for entry in split(search, if windows then ";" else ":")
+    quoted = windows and len(entry) >= 2 and starts_with(entry, "\"") and ends_with(entry, "\"")
+    dir = if quoted then entry[1:len(entry) - 1] else entry
+    if windows and dir == ""
+      continue
+    separated = dir == "" or ends_with(dir, "/") or (windows and ends_with(dir, "\\"))
+    sep = if separated then "" elif windows then "\\" else "/"
+    match find_executable(dir + sep + program, suffixes)
+      Some(found)
+        return Some(found)
+      None() => unit
+  None()
+
+setenv(name: String, value: String) -> Result[Unit, String]
+  if contains(name, byte_text(0)) or contains(value, byte_text(0))
+    return Err("NUL in environment variable")
+  rc = Int(c_call_i32("thea_sys_env_set", "ss", name, value))
+  if rc < 0 then Err(os_errno_message(rc)) else Ok(unit)
+
+unsetenv(name: String) -> Result[Unit, String]
+  if contains(name, byte_text(0))
+    return Err("NUL in environment variable name")
+  rc = Int(c_call_i32("thea_sys_env_unset", "s", name))
+  if rc < 0 then Err(os_errno_message(rc)) else Ok(unit)
+
+private
+split_env_pair(entry: String) -> (String, String)
+  mut i = 0
+  n = len(entry)
+  while i < n and byte_at(entry, i) != 61
+    i = i + 1
+  if i < n then (entry[0:i], entry[i + 1:n]) else (entry, "")
+
+public
+env_all() -> List[(String, String)]
+  buf = c_call_ptr("thea_sys_env_all", "")
+  raw = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  mut out: List[(String, String)] = []
+  mut start = 0
+  mut i = 0
+  n = len(raw)
+  while i < n
+    if byte_at(raw, i) == 0
+      out = [split_env_pair(raw[start:i])] + out
+      start = i + 1
+    i = i + 1
+  list_reverse(out)
+
+// ============================================================================
+// Host Identity, Executable Path, and Stdout Redirection
+// ============================================================================
+
+self_exe() -> Result[String, String]
+  buf = c_call_ptr("thea_sys_self_exe", "")
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(os_errno_message(status))
+  else
+    exe_path = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(exe_path)
+
+host_os() -> String
+  buf = c_call_ptr("thea_sys_host_os", "")
+  name = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  name
+
+host_arch() -> String
+  buf = c_call_ptr("thea_sys_host_arch", "")
+  name = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  name
+
+redirect_stdout_to_stderr() -> Result[Int, String]
+  saved_fd = Int(c_call_i32("thea_sys_stdio_redirect_stdout_to_stderr", ""))
+  if saved_fd < 0 then Err(os_errno_message(saved_fd)) else Ok(saved_fd)
+
+restore_stdout(saved_fd: Int) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_sys_stdio_restore_stdout", "I", I32(saved_fd)))
+  if rc < 0 then Err(os_errno_message(rc)) else Ok(unit)
+
+// ============================================================================
+// Time & ISO-8601 UTC Formatting / Parsing (Howard Hinnant civil calendar)
+// ============================================================================
+
+now_unix_ns() -> Int = c_call_i64("thea_sys_time_unix_ns", "")
+now_unix_ms() -> Int = now_unix_ns() / 1000000
+monotonic_ns() -> Int = c_call_i64("thea_sys_time_monotonic_ns", "")
+
+sleep_ms(ms: Int) -> Unit
+  rc = Int(c_call_i32("thea_sys_time_sleep_ms", "i", ms))
+  unit
+
+private
+pad_digits(value: Int, width: Int) -> String
+  mut s = number_text(value)
+  while len(s) < width
+    s = "0" + s
+  s
+
+floor_div(a: Int, b: Int) -> Int
+  q = a / b
+  r = a - q * b
+  if r != 0 and ((r < 0) != (b < 0)) then q - 1 else q
+
+public
+format_iso8601_utc(unix_ns: Int) -> String
+  total_secs = floor_div(unix_ns, 1000000000)
+  // Multiplying the floored seconds back overflows near Int.min.
+  rem_ns = unix_ns % 1000000000
+  sub_ns = if rem_ns < 0 then rem_ns + 1000000000 else rem_ns
+  days = floor_div(total_secs, 86400)
+  sec_of_day = total_secs - days * 86400
+  hour = sec_of_day / 3600
+  rem = sec_of_day - hour * 3600
+  minute = rem / 60
+  second = rem - minute * 60
+  z = days + 719468
+  era = floor_div(z, 146097)
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y0 = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  day = doy - (153 * mp + 2) / 5 + 1
+  month = if mp < 10 then mp + 3 else mp - 9
+  year = if month <= 2 then y0 + 1 else y0
+  base = pad_digits(year, 4) + "-" + pad_digits(month, 2) + "-" + pad_digits(day, 2) + "T" + pad_digits(hour, 2) + ":" + pad_digits(minute, 2) + ":" + pad_digits(second, 2)
+  if sub_ns == 0
+    base + "Z"
+  elif sub_ns % 1000000 == 0
+    base + "." + pad_digits(sub_ns / 1000000, 3) + "Z"
+  else
+    base + "." + pad_digits(sub_ns, 9) + "Z"
+
+private
+parse_uint_slice(text: String, start: Int, count: Int) -> Int
+  if start < 0 or start + count > len(text) or count <= 0
+    return -1
+  mut acc = 0
+  mut i = 0
+  while i < count
+    b = byte_at(text, start + i)
+    if b < 48 or b > 57
+      return -1
+    acc = acc * 10 + (b - 48)
+    i = i + 1
+  acc
+
+days_from_civil(year: Int, month: Int, day: Int) -> Int
+  y = if month <= 2 then year - 1 else year
+  era = floor_div(y, 400)
+  yoe = y - era * 400
+  m_adj = if month > 2 then month - 3 else month + 9
+  doy = (153 * m_adj + 2) / 5 + day - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+is_leap_year(year: Int) -> Bool
+  (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+
+days_in_month(year: Int, month: Int) -> Int
+  if month == 2
+    if is_leap_year(year) then 29 else 28
+  elif month == 4 or month == 6 or month == 9 or month == 11
+    30
+  else
+    31
+
+// The UTC compatibility entry also accepts a space. RFC 3339 allows lower
+// case T/Z and numeric offsets. Unix nanoseconds cannot encode leap seconds.
+parse_timestamp(text: String, rfc: Bool) -> Optional[Int]
+  n = len(text)
+  if n < 20 or n > 35
+    return None()
+  sep = byte_at(text, 10)
+  if sep != 84 and sep != (if rfc then 116 else 32)
+    return None()
+  if byte_at(text, 4) != 45 or byte_at(text, 7) != 45 or byte_at(text, 13) != 58 or byte_at(text, 16) != 58
+    return None()
+  year = parse_uint_slice(text, 0, 4)
+  month = parse_uint_slice(text, 5, 2)
+  day = parse_uint_slice(text, 8, 2)
+  hour = parse_uint_slice(text, 11, 2)
+  minute = parse_uint_slice(text, 14, 2)
+  second = parse_uint_slice(text, 17, 2)
+  if year < 0 or month < 1 or month > 12 or day < 1 or day > days_in_month(year, month) or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59
+    return None()
+  mut pos = 19
+  mut sub_ns = 0
+  if pos < n and byte_at(text, pos) == 46
+    pos = pos + 1
+    mut mult = 100000000
+    mut digits = 0
+    while pos < n and byte_at(text, pos) >= 48 and byte_at(text, pos) <= 57
+      if mult == 0
+        return None()
+      sub_ns = sub_ns + (byte_at(text, pos) - 48) * mult
+      mult = mult / 10
+      digits = digits + 1
+      pos = pos + 1
+    if digits == 0
+      return None()
+  if pos >= n
+    return None()
+  zone = byte_at(text, pos)
+  mut offset = 0
+  if rfc and (zone == 43 or zone == 45)
+    if n - pos != 6 or byte_at(text, pos + 3) != 58
+      return None()
+    hh = parse_uint_slice(text, pos + 1, 2)
+    mm = parse_uint_slice(text, pos + 4, 2)
+    if hh < 0 or hh > 23 or mm < 0 or mm > 59
+      return None()
+    offset = (hh * 3600 + mm * 60) * (if zone == 45 then -1 else 1)
+  elif pos != n - 1 or (zone != 90 and not (rfc and zone == 122))
+    return None()
+  days = days_from_civil(year, month, day)
+  secs = days * 86400 + hour * 3600 + minute * 60 + second - offset
+  // Bounds are the Euclidean quotient/remainder pairs of the signed limits.
+  if secs < -9223372037 or (secs == -9223372037 and sub_ns < 145224192)
+    return None()
+  if secs > 9223372036 or (secs == 9223372036 and sub_ns > 854775807)
+    return None()
+  if secs < 0
+    return Some((secs + 1) * 1000000000 - (1000000000 - sub_ns))
+  Some(secs * 1000000000 + sub_ns)
+
+public
+parse_iso8601_utc(text: String) -> Optional[Int] = parse_timestamp(text, false)
+
+parse_rfc3339(text: String) -> Optional[Int] = parse_timestamp(text, true)
+
+// ============================================================================
+// CSPRNG & xoshiro256** Deterministic PRNG
+// ============================================================================
+
+random_bytes(count: Int) -> String
+  if count < 0
+    abort("random_bytes count must be nonnegative")
+  buf = c_call_ptr("thea_sys_rand_bytes", "i", count)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    abort("CSPRNG failed")
+  out = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  out
+
+random_u64() -> U64
+  raw = random_bytes(8)
+  mut v = U64(0)
+  mut i = 0
+  while i < 8
+    v = (v << 8) | U64(byte_at(raw, i))
+    i = i + 1
+  v
+
+random_int(min_inclusive: Int, max_exclusive: Int) -> Int
+  if max_exclusive <= min_inclusive
+    abort("random_int requires min < max")
+  span = u64_bits(max_exclusive) - u64_bits(min_inclusive)
+  // Reject the short initial interval so each remainder has equal weight.
+  threshold = (U64(0) - span) % span
+  mut draw = random_u64()
+  while draw < threshold
+    draw = random_u64()
+  i64_bits(u64_bits(min_inclusive) + draw % span)
+
+private
+u64_pair(hi: Int, lo: Int) -> U64 = (U64(hi) << 32) | U64(lo)
+
+splitmix64_next(state: U64) -> (U64, U64)
+  s = state + u64_pair(2654435769, 2135587861)
+  mut z = s
+  z = (z ^ (z >> 30)) * u64_pair(3210233709, 484763065)
+  z = (z ^ (z >> 27)) * u64_pair(2496678331, 321982955)
+  (s, z ^ (z >> 31))
+
+rotl64(x: U64, k: Int) -> U64
+  (x << k) | (x >> (64 - k))
+
+public
+class Rng
+  s0: U64
+  s1: U64
+  s2: U64
+  s3: U64
+
+  next_u64(self) -> RngU64
+    if (self.s0 | self.s1 | self.s2 | self.s3) == U64(0)
+      abort("xoshiro state cannot be all zero")
+    res = rotl64(self.s1 * U64(5), 7) * U64(9)
+    t = self.s1 << 17
+    n2 = self.s2 ^ self.s0
+    n3 = self.s3 ^ self.s1
+    n1 = self.s1 ^ n2
+    n0 = self.s0 ^ n3
+    n2b = n2 ^ t
+    n3b = rotl64(n3, 45)
+    RngU64(res, Rng(n0, n1, n2b, n3b))
+
+  next_int(self, min_inclusive: Int, max_exclusive: Int) -> RngInt
+    if max_exclusive <= min_inclusive
+      abort("next_int requires min < max")
+    span = u64_bits(max_exclusive) - u64_bits(min_inclusive)
+    threshold = (U64(0) - span) % span
+    mut step = self.next_u64()
+    while step.value < threshold
+      step = step.rng.next_u64()
+    RngInt(i64_bits(u64_bits(min_inclusive) + step.value % span), step.rng)
+
+  next_float(self) -> RngFloat
+    step = self.next_u64()
+    top53 = Int(step.value >> 11)
+    RngFloat(Float(top53) / 9007199254740992.0, step.rng)
+
+class RngU64
+  value: U64
+  rng: Rng
+
+class RngInt
+  value: Int
+  rng: Rng
+
+class RngFloat
+  value: Float
+  rng: Rng
+
+rng_from_seed(seed: U64) -> Rng
+  p0 = splitmix64_next(seed)
+  p1 = splitmix64_next(p0.0)
+  p2 = splitmix64_next(p1.0)
+  p3 = splitmix64_next(p2.0)
+  Rng(p0.1, p1.1, p2.1, p3.1)
+
+// Preserve the original argument names for named callers.
+constant_time_eq(a: String, b: String) -> Bool = crypto.ct_eq(a, b)
+hmac_sha256(key: String, message: String) -> String = crypto.hmac_sha256(key, message)
+
+// ============================================================================
+// Dynamic FFI (dlopen / dlsym / dlclose / dynamic C function pointer dispatch)
+// ============================================================================
+
+class DynamicLibrary
+  handle: U64
+
+dlopen(path: String, flags: Int = 0) -> Result[DynamicLibrary, String]
+  if contains(path, byte_text(0))
+    return Err("NUL in library path")
+  buf = c_call_ptr("thea_sys_dlopen", "si", path, flags)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    msg = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(msg)
+  else
+    h = U64(c_call_i64("thea_sys_buf_extra_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(DynamicLibrary(h))
+
+dlsym(lib: DynamicLibrary, symbol: String) -> Result[U64, String]
+  if contains(symbol, byte_text(0))
+    return Err("NUL in symbol name")
+  buf = c_call_ptr("thea_sys_dlsym", "us", lib.handle, symbol)
+  status = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if status < 0
+    msg = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(msg)
+  else
+    addr = U64(c_call_i64("thea_sys_buf_extra_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(addr)
+
+dlclose(lib: DynamicLibrary) -> Result[Unit, String]
+  rc = c_call_i64("thea_sys_dlclose", "u", lib.handle)
+  if rc < 0 then Err("dlclose failed") else Ok(unit)
+
+call_c_i64(fn_ptr: U64, argc: Int, a0: Int = 0, a1: Int = 0, a2: Int = 0, a3: Int = 0, a4: Int = 0, a5: Int = 0) -> Int
+  c_call_i64("thea_sys_call_i64", "uiiiiiii", fn_ptr, argc, a0, a1, a2, a3, a4, a5)
+
+call_c_f64(fn_ptr: U64, argc: Int, d0: Float = 0.0, d1: Float = 0.0, d2: Float = 0.0, d3: Float = 0.0) -> Float
+  c_call_f64("thea_sys_call_f64", "uidddd", fn_ptr, argc, d0, d1, d2, d3)
+
+call_c_str1(fn_ptr: U64, s0: String) -> Int
+  c_call_i64("thea_sys_call_str1_i64", "us", fn_ptr, s0)
+
+call_c_str2(fn_ptr: U64, s0: String, s1: String) -> Int
+  c_call_i64("thea_sys_call_str2_i64", "uss", fn_ptr, s0, s1)
+
+// ============================================================================
+// Capturing & Async C Callback Trampolines
+// ============================================================================
+
+class CallbackClosure
+  handle: U64
+  fn_ptr: U64
+  ctx: U64
+
+callback_ctx_new(w0: U64 = U64(0), w1: U64 = U64(0), w2: U64 = U64(0), w3: U64 = U64(0)) -> U64
+  c_call_u64("thea_c_closure_ctx_alloc", "uuuu", w0, w1, w2, w3)
+
+callback_ctx_get(ctx: U64, index: Int) -> U64
+  c_call_u64("thea_c_closure_ctx_get", "ui", ctx, index)
+
+callback_ctx_set(ctx: U64, index: Int, value: U64) -> Unit
+  c_call_void("thea_c_closure_ctx_set", "uiu", ctx, index, value)
+  unit
+
+callback_ctx_free(ctx: U64) -> Unit
+  c_call_void("thea_c_closure_ctx_free", "u", ctx)
+  unit
+
+bind_c_closure(target_fn: U64, ctx: U64) -> Result[CallbackClosure, String]
+  h = c_call_u64("thea_c_bind_closure", "pu", target_fn, ctx)
+  if h == U64(0)
+    Err("no free C callback closure trampoline slots")
+  else
+    fp = c_call_ptr("thea_c_closure_fn_ptr", "u", h)
+    Ok(CallbackClosure(h, fp, ctx))
+
+unbind_c_closure(cb: CallbackClosure) -> Result[Unit, String]
+  rc = c_call_i64("thea_c_unbind_closure", "u", cb.handle)
+  if rc < 0 then Err("invalid or already released C callback closure") else Ok(unit)
+
+invoke_cb_async(fn_ptr: U64, a0: U64 = U64(0), a1: U64 = U64(0), a2: U64 = U64(0), a3: U64 = U64(0)) -> Int
+  c_call_i64("thea_sys_invoke_cb_async", "uuuuu", fn_ptr, a0, a1, a2, a3)

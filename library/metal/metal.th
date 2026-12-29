@@ -1,0 +1,1165 @@
+// Explicit Apple Silicon Metal compute package (`import metal`).
+// Same-file Thea compute kernels are lowered by the unified LLVM compiler to
+// clean Metal Shading Language (MSL) via metal.kernel(fn) / metal.msl(fn) and
+// compiled live at runtime via [MTLDevice newLibraryWithSource:options:error:]
+// with zero-copy unified MTLResourceStorageModeShared buffers and GPU timestamps.
+from option import Result, Ok, Err
+
+private
+
+metal_err_text() -> String
+  p = c_call_ptr("thea_metal_last_error", "")
+  n = c_call_i64("thea_metal_last_error_len", "")
+  if p == U64(0) or n <= 0 then "Metal operation failed" else c_copy_string(p, n)
+
+metal_take_str(s: U64) -> String
+  if s == U64(0)
+    return ""
+  p = c_call_ptr("thea_metal_str_data", "p", s)
+  n = c_call_i64("thea_metal_str_len", "p", s)
+  out = if p == U64(0) or n <= 0 then "" else c_copy_string(p, n)
+  c_call_void("thea_metal_str_free", "p", s)
+  out
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else (a + b - 1) / b
+
+fits_matrix(count: Int, rows: Int, cols: Int) -> Bool
+  rows > 0 and cols > 0 and rows <= count / cols
+
+pack_counts_flags(mode: Int, n_bufs: Int, n_ints: Int, n_floats: Int) -> Int
+  mode + n_bufs * 256 + n_ints * 65536 + n_floats * 16777216
+
+valid_packed_dims(gy: Int, gz: Int, bx: Int, by: Int, bz: Int) -> Bool
+  gy >= 1 and gy <= 2147483647 and gz >= 1 and gz <= 2147483647 and bx >= 1 and bx <= 65535 and by >= 1 and by <= 65535 and bz >= 1 and bz <= 65535
+
+pack_gy_gz(gy: Int, gz: Int) -> Int
+  gy + gz * 4294967296
+
+pack_bx_by_bz(bx: Int, by: Int, bz: Int) -> Int
+  bx + by * 65536 + bz * 4294967296
+
+OK_UNIT: Result[Unit, String] = Ok(unit)
+
+pack_buf_handles(buffers: List[Buffer]) -> U64
+  n = len(buffers)
+  if n == 0
+    return U64(0)
+  p = c_alloc_zero(n * 8)
+  if p == U64(0)
+    return U64(0)
+  mut i = 0
+  while i < n
+    b = buffers[i]
+    c_store_u64(p, i * 8, b.handle)
+    i = i + 1
+  p
+
+pack_buf_lens(buffers: List[Buffer]) -> U64
+  n = len(buffers)
+  if n == 0
+    return U64(0)
+  p = c_alloc_zero(n * 8)
+  if p == U64(0)
+    return U64(0)
+  mut i = 0
+  while i < n
+    b = buffers[i]
+    c_store_i64(p, i * 8, b.count)
+    i = i + 1
+  p
+
+pack_ints(ints: List[Int]) -> U64
+  n = len(ints)
+  if n == 0
+    return U64(0)
+  p = c_alloc_zero(n * 8)
+  if p == U64(0)
+    return U64(0)
+  mut i = 0
+  while i < n
+    c_store_i64(p, i * 8, ints[i])
+    i = i + 1
+  p
+
+pack_floats(floats: List[Float]) -> U64
+  n = len(floats)
+  if n == 0
+    return U64(0)
+  p = c_alloc_zero(n * 8)
+  if p == U64(0)
+    return U64(0)
+  mut i = 0
+  while i < n
+    c_store_f64(p, i * 8, floats[i])
+    i = i + 1
+  p
+
+// Shared parameter header matching src/compiler/codegen/device/metal_msl.th
+// and library/metal/thea_metal_runtime.m.
+MSL_HEADER = "#include <metal_stdlib>\nusing namespace metal;\nstruct TheaMetalParams { long ints[32]; float floats[32]; ulong int_count; ulong float_count; ulong buf_lens[16]; };\n"
+
+MSL_VEC_ADD = MSL_HEADER + "kernel void thea_mtl_vec_add(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n = p.ints[0];\n  long base = (long)gid * 8L;\n  if (base >= n) return;\n  if (base + 7L < n) {\n    device const float4 *a4 = (device const float4 *)a;\n    device const float4 *b4 = (device const float4 *)b;\n    device float4 *o4 = (device float4 *)out;\n    long i4 = (long)gid * 2L;\n    o4[i4] = a4[i4] + b4[i4];\n    o4[i4 + 1L] = a4[i4 + 1L] + b4[i4 + 1L];\n  } else {\n    long lim = (base + 8L < n) ? (base + 8L) : n;\n    for (long i = base; i < lim; i++) out[i] = a[i] + b[i];\n  }\n}\n"
+
+MSL_SAXPY = MSL_HEADER + "kernel void thea_mtl_saxpy(device const float *x [[buffer(0)]], device const float *y [[buffer(1)]], device float *out [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n = p.ints[0];\n  long base = (long)gid * 8L;\n  if (base >= n) return;\n  float a = p.floats[0];\n  if (base + 7L < n) {\n    device const float4 *x4 = (device const float4 *)x;\n    device const float4 *y4 = (device const float4 *)y;\n    device float4 *o4 = (device float4 *)out;\n    long i4 = (long)gid * 2L;\n    o4[i4] = fma(a, x4[i4], y4[i4]);\n    o4[i4 + 1L] = fma(a, x4[i4 + 1L], y4[i4 + 1L]);\n  } else {\n    long lim = (base + 8L < n) ? (base + 8L) : n;\n    for (long i = base; i < lim; i++) out[i] = fma(a, x[i], y[i]);\n  }\n}\n"
+
+MSL_SCALE = MSL_HEADER + "kernel void thea_mtl_scale(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n = p.ints[0];\n  long base = (long)gid * 8L;\n  if (base >= n) return;\n  float a = p.floats[0];\n  if (base + 7L < n) {\n    device const float4 *x4 = (device const float4 *)x;\n    device float4 *o4 = (device float4 *)out;\n    long i4 = (long)gid * 2L;\n    o4[i4] = x4[i4] * a;\n    o4[i4 + 1L] = x4[i4 + 1L] * a;\n  } else {\n    long lim = (base + 8L < n) ? (base + 8L) : n;\n    for (long i = base; i < lim; i++) out[i] = x[i] * a;\n  }\n}\n"
+
+MSL_REDUCE_SUM = MSL_HEADER + "kernel void thea_mtl_reduce_sum(device const float *x [[buffer(0)]], device float *partials [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint lid [[thread_position_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]], uint tg_sz [[threads_per_threadgroup]], uint n_grps [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  threadgroup float sg_sums[32];\n  long n = p.ints[0];\n  long idx = (long)tgid * (long)tg_sz * 2L + (long)lid;\n  long stride = (long)n_grps * (long)tg_sz * 2L;\n  float acc = 0.0f;\n  while (idx < n) {\n    acc += x[idx];\n    if (idx + (long)tg_sz < n) acc += x[idx + (long)tg_sz];\n    idx += stride;\n  }\n  float s = simd_sum(acc);\n  if (lane == 0) sg_sums[sg] = s;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0) {\n    float v = (lane < n_sg) ? sg_sums[lane] : 0.0f;\n    float tot = simd_sum(v);\n    if (lane == 0) partials[tgid] = tot;\n  }\n}\n"
+
+MSL_DOT = MSL_HEADER + "kernel void thea_mtl_dot(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *partials [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint lid [[thread_position_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]], uint tg_sz [[threads_per_threadgroup]], uint n_grps [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  threadgroup float sg_sums[32];\n  long n = p.ints[0];\n  long idx = (long)tgid * (long)tg_sz * 2L + (long)lid;\n  long stride = (long)n_grps * (long)tg_sz * 2L;\n  float acc = 0.0f;\n  while (idx < n) {\n    acc = fma(a[idx], b[idx], acc);\n    if (idx + (long)tg_sz < n) acc = fma(a[idx + (long)tg_sz], b[idx + (long)tg_sz], acc);\n    idx += stride;\n  }\n  float s = simd_sum(acc);\n  if (lane == 0) sg_sums[sg] = s;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0) {\n    float v = (lane < n_sg) ? sg_sums[lane] : 0.0f;\n    float tot = simd_sum(v);\n    if (lane == 0) partials[tgid] = tot;\n  }\n}\n"
+
+MSL_SOFTMAX = MSL_HEADER + "kernel void thea_mtl_softmax(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint lid [[thread_position_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]], uint tg_sz [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  long rows = p.ints[0];\n  long cols = p.ints[1];\n  long row = (long)tgid;\n  if (row >= rows) return;\n  threadgroup float scratch[32];\n  device const float *xr = x + row * cols;\n  device float *yr = out + row * cols;\n  float lmax = -3.402823466e+38f;\n  for (long j = (long)lid; j < cols; j += (long)tg_sz) {\n    lmax = max(lmax, xr[j]);\n  }\n  float smax = simd_max(lmax);\n  if (lane == 0) scratch[sg] = smax;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0) {\n    float v = (lane < n_sg) ? scratch[lane] : -3.402823466e+38f;\n    float rmax = simd_max(v);\n    if (lane == 0) scratch[0] = rmax;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float row_max = scratch[0];\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float lsum = 0.0f;\n  for (long j = (long)lid; j < cols; j += (long)tg_sz) {\n    float e = precise::exp(xr[j] - row_max);\n    yr[j] = e;\n    lsum += e;\n  }\n  float ssum = simd_sum(lsum);\n  if (lane == 0) scratch[sg] = ssum;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (sg == 0) {\n    float v = (lane < n_sg) ? scratch[lane] : 0.0f;\n    float rsum = simd_sum(v);\n    if (lane == 0) scratch[0] = rsum;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float rsum = scratch[0];\n  float inv_sum = (rsum > 0.0f && isfinite(rsum)) ? precise::divide(1.0f, rsum) : 0.0f;\n  for (long j = (long)lid; j < cols; j += (long)tg_sz) {\n    yr[j] *= inv_sum;\n  }\n}\n"
+
+MSL_RMSNORM = MSL_HEADER + "kernel void thea_mtl_rmsnorm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *out [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint lid [[thread_position_in_threadgroup]], uint tgid [[threadgroup_position_in_grid]], uint tg_sz [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n  long rows = p.ints[0];\n  long cols = p.ints[1];\n  float eps = p.floats[0];\n  long row = (long)tgid;\n  if (row >= rows) return;\n  threadgroup float scratch[32];\n  device const float *xr = x + row * cols;\n  device float *yr = out + row * cols;\n  float ss = 0.0f;\n  for (long j = (long)lid; j < cols; j += (long)tg_sz) {\n    float v = xr[j];\n    ss = fma(v, v, ss);\n  }\n  float ssum = simd_sum(ss);\n  if (lane == 0) scratch[sg] = ssum;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0) {\n    float v = (lane < n_sg) ? scratch[lane] : 0.0f;\n    float tot = simd_sum(v);\n    if (lane == 0) scratch[0] = tot;\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float inv_rms = precise::divide(1.0f, precise::sqrt(precise::divide(scratch[0], float(cols)) + eps));\n  for (long j = (long)lid; j < cols; j += (long)tg_sz) {\n    yr[j] = xr[j] * inv_rms * w[j];\n  }\n}\n"
+
+// Apple Silicon hardware-accelerated simdgroup_float8x8 GEMM (64x64 tile, 4 SIMD groups = 128 threads).
+// Interior tiles use direct L1/SLC-cached simdgroup_load with serpentine 2D band swizzling (W=4),
+// 4x4 MMA accumulators per simdgroup, ping-pong B streaming, K-unroll x4, and 0 bytes TG SRAM
+// (maximizing Apple Silicon Dynamic Caching register/L1 capacity and eliminating barrier stalls).
+// Arbitrary non-multiple-of-64/8 shapes use exact bounds-checked tail/edge paths.
+MSL_TILED_GEMM = MSL_HEADER + "[[max_total_threads_per_threadgroup(128)]] kernel void thea_mtl_tiled_gemm(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]], device float *C [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint2 tgid [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint simd_sz [[threads_per_simdgroup]]) {\n  long M = p.ints[0]; long N = p.ints[1]; long K = p.ints[2];\n  uint sbx = tgid.x; uint sby = tgid.y;\n  if (ntg.x > 1u && ntg.y > 1u && ntg.y <= 0x3FFFFFFFu && (ulong)ntg.x * (ulong)ntg.y <= 0xFFFFFFFFUL) {\n    uint tid2 = tgid.y * ntg.x + tgid.x;\n    uint tpb = ntg.y * 4u;\n    uint band = tid2 / tpb;\n    uint rem = tid2 - band * tpb;\n    uint bx0 = band * 4u;\n    uint weff = min(4u, ntg.x - bx0);\n    uint raw_y = rem / weff;\n    sby = (band & 1u) ? (ntg.y - 1u - raw_y) : raw_y;\n    sbx = bx0 + (rem - raw_y * weff);\n  }\n  long tile_r = (long)sby * 64L;\n  long tile_c = (long)sbx * 64L;\n  if (tile_r + 64L <= M && tile_c + 64L <= N && K >= 8L && simd_sz == 32u) {\n    long row0 = tile_r + (long)((sg >> 1) * 32u);\n    long col0 = tile_c + (long)((sg & 1u) * 32u);\n    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), c01 = c00, c02 = c00, c03 = c00;\n    simdgroup_float8x8 c10 = c00, c11 = c00, c12 = c00, c13 = c00;\n    simdgroup_float8x8 c20 = c00, c21 = c00, c22 = c00, c23 = c00;\n    simdgroup_float8x8 c30 = c00, c31 = c00, c32 = c00, c33 = c00;\n    device const float *Ap0 = A + (row0 + 0L) * K;\n    device const float *Ap1 = A + (row0 + 8L) * K;\n    device const float *Ap2 = A + (row0 + 16L) * K;\n    device const float *Ap3 = A + (row0 + 24L) * K;\n    device const float *Bp = B + col0;\n    ulong uK = (ulong)K; ulong uN = (ulong)N; ulong stepB = (ulong)(8L * N);\n    long k32 = K & ~31L; long kk = 0L;\n    for (; kk < k32; kk += 32L) {\n      #pragma clang loop unroll(full)\n      for (int s = 0; s < 4; s++) {\n        simdgroup_float8x8 a0, a1, a2, a3, bx, by;\n        simdgroup_load(a0, Ap0, uK); simdgroup_load(a1, Ap1, uK);\n        simdgroup_load(a2, Ap2, uK); simdgroup_load(a3, Ap3, uK);\n        simdgroup_load(bx, Bp, uN); simdgroup_load(by, Bp + 8, uN);\n        simdgroup_multiply_accumulate(c00, a0, bx, c00); simdgroup_multiply_accumulate(c10, a1, bx, c10);\n        simdgroup_multiply_accumulate(c20, a2, bx, c20); simdgroup_multiply_accumulate(c30, a3, bx, c30);\n        simdgroup_load(bx, Bp + 16, uN);\n        simdgroup_multiply_accumulate(c01, a0, by, c01); simdgroup_multiply_accumulate(c11, a1, by, c11);\n        simdgroup_multiply_accumulate(c21, a2, by, c21); simdgroup_multiply_accumulate(c31, a3, by, c31);\n        simdgroup_load(by, Bp + 24, uN);\n        simdgroup_multiply_accumulate(c02, a0, bx, c02); simdgroup_multiply_accumulate(c12, a1, bx, c12);\n        simdgroup_multiply_accumulate(c22, a2, bx, c22); simdgroup_multiply_accumulate(c32, a3, bx, c32);\n        simdgroup_multiply_accumulate(c03, a0, by, c03); simdgroup_multiply_accumulate(c13, a1, by, c13);\n        simdgroup_multiply_accumulate(c23, a2, by, c23); simdgroup_multiply_accumulate(c33, a3, by, c33);\n        Ap0 += 8; Ap1 += 8; Ap2 += 8; Ap3 += 8; Bp += stepB;\n      }\n    }\n    long k8 = K & ~7L;\n    for (; kk < k8; kk += 8L) {\n      simdgroup_float8x8 a0, a1, a2, a3, bx, by;\n      simdgroup_load(a0, Ap0, uK); simdgroup_load(a1, Ap1, uK);\n      simdgroup_load(a2, Ap2, uK); simdgroup_load(a3, Ap3, uK);\n      simdgroup_load(bx, Bp, uN); simdgroup_load(by, Bp + 8, uN);\n      simdgroup_multiply_accumulate(c00, a0, bx, c00); simdgroup_multiply_accumulate(c10, a1, bx, c10);\n      simdgroup_multiply_accumulate(c20, a2, bx, c20); simdgroup_multiply_accumulate(c30, a3, bx, c30);\n      simdgroup_load(bx, Bp + 16, uN);\n      simdgroup_multiply_accumulate(c01, a0, by, c01); simdgroup_multiply_accumulate(c11, a1, by, c11);\n      simdgroup_multiply_accumulate(c21, a2, by, c21); simdgroup_multiply_accumulate(c31, a3, by, c31);\n      simdgroup_load(by, Bp + 24, uN);\n      simdgroup_multiply_accumulate(c02, a0, bx, c02); simdgroup_multiply_accumulate(c12, a1, bx, c12);\n      simdgroup_multiply_accumulate(c22, a2, bx, c22); simdgroup_multiply_accumulate(c32, a3, bx, c32);\n      simdgroup_multiply_accumulate(c03, a0, by, c03); simdgroup_multiply_accumulate(c13, a1, by, c13);\n      simdgroup_multiply_accumulate(c23, a2, by, c23); simdgroup_multiply_accumulate(c33, a3, by, c33);\n      Ap0 += 8; Ap1 += 8; Ap2 += 8; Ap3 += 8; Bp += stepB;\n    }\n    simdgroup_store(c00, C + (row0 + 0L) * N + col0 + 0L, uN); simdgroup_store(c01, C + (row0 + 0L) * N + col0 + 8L, uN);\n    simdgroup_store(c02, C + (row0 + 0L) * N + col0 + 16L, uN); simdgroup_store(c03, C + (row0 + 0L) * N + col0 + 24L, uN);\n    simdgroup_store(c10, C + (row0 + 8L) * N + col0 + 0L, uN); simdgroup_store(c11, C + (row0 + 8L) * N + col0 + 8L, uN);\n    simdgroup_store(c12, C + (row0 + 8L) * N + col0 + 16L, uN); simdgroup_store(c13, C + (row0 + 8L) * N + col0 + 24L, uN);\n    simdgroup_store(c20, C + (row0 + 16L) * N + col0 + 0L, uN); simdgroup_store(c21, C + (row0 + 16L) * N + col0 + 8L, uN);\n    simdgroup_store(c22, C + (row0 + 16L) * N + col0 + 16L, uN); simdgroup_store(c23, C + (row0 + 16L) * N + col0 + 24L, uN);\n    simdgroup_store(c30, C + (row0 + 24L) * N + col0 + 0L, uN); simdgroup_store(c31, C + (row0 + 24L) * N + col0 + 8L, uN);\n    simdgroup_store(c32, C + (row0 + 24L) * N + col0 + 16L, uN); simdgroup_store(c33, C + (row0 + 24L) * N + col0 + 24L, uN);\n    if (k8 < K) {\n      threadgroup_barrier(mem_flags::mem_device);\n      for (uint e = tid; e < 4096u; e += 128u) {\n        long gr = tile_r + (long)(e >> 6);\n        long gc = tile_c + (long)(e & 63u);\n        float acc = C[gr * N + gc];\n        for (long k = k8; k < K; k++) acc = fma(A[gr * K + k], B[k * N + gc], acc);\n        C[gr * N + gc] = acc;\n      }\n    }\n  } else {\n    for (uint e = tid; e < 4096u; e += 128u) {\n      long gr = tile_r + (long)(e >> 6);\n      long gc = tile_c + (long)(e & 63u);\n      if (gr < M && gc < N) {\n        float acc = 0.0f;\n        device const float *ar = A + gr * K;\n        long k = 0L;\n        for (; k + 3L < K; k += 4L) {\n          acc = fma(ar[k + 0L], B[(k + 0L) * N + gc], acc);\n          acc = fma(ar[k + 1L], B[(k + 1L) * N + gc], acc);\n          acc = fma(ar[k + 2L], B[(k + 2L) * N + gc], acc);\n          acc = fma(ar[k + 3L], B[(k + 3L) * N + gc], acc);\n        }\n        for (; k < K; k++) acc = fma(ar[k], B[k * N + gc], acc);\n        C[gr * N + gc] = acc;\n      }\n    }\n  }\n}\n"
+
+MSL_UNPACK_4BIT = MSL_HEADER + "kernel void thea_mtl_unpack4(device const uint *packed [[buffer(0)]], device const float *scales [[buffer(1)]], device float4 *out4 [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n_words = p.ints[0];\n  long gs = p.ints[1];\n  long w = (long)gid;\n  if (w >= n_words || gs <= 0L) return;\n  uint word = packed[w];\n  if ((gs & 7L) == 0L) {\n    float s = scales[w / (gs >> 3L)];\n    out4[w * 2L + 0L] = float4(float(int((word >> 0u) & 0xFu) - 8), float(int((word >> 4u) & 0xFu) - 8), float(int((word >> 8u) & 0xFu) - 8), float(int((word >> 12u) & 0xFu) - 8)) * s;\n    out4[w * 2L + 1L] = float4(float(int((word >> 16u) & 0xFu) - 8), float(int((word >> 20u) & 0xFu) - 8), float(int((word >> 24u) & 0xFu) - 8), float(int((word >> 28u) & 0xFu) - 8)) * s;\n  } else {\n    long base = w * 8L;\n    out4[w * 2L + 0L] = float4(float(int((word >> 0u) & 0xFu) - 8) * scales[(base + 0L) / gs], float(int((word >> 4u) & 0xFu) - 8) * scales[(base + 1L) / gs], float(int((word >> 8u) & 0xFu) - 8) * scales[(base + 2L) / gs], float(int((word >> 12u) & 0xFu) - 8) * scales[(base + 3L) / gs]);\n    out4[w * 2L + 1L] = float4(float(int((word >> 16u) & 0xFu) - 8) * scales[(base + 4L) / gs], float(int((word >> 20u) & 0xFu) - 8) * scales[(base + 5L) / gs], float(int((word >> 24u) & 0xFu) - 8) * scales[(base + 6L) / gs], float(int((word >> 28u) & 0xFu) - 8) * scales[(base + 7L) / gs]);\n  }\n}\n"
+
+public
+
+class Size
+  x: Int
+  y: Int
+  z: Int
+
+size(x: Int, y: Int, z: Int) -> Size = Size(x, y, z)
+
+class Thread
+  x: Int
+  y: Int
+  z: Int
+  local_x: Int
+  local_y: Int
+  local_z: Int
+  group_x: Int
+  group_y: Int
+  group_z: Int
+  threads_x: Int
+  threads_y: Int
+  threads_z: Int
+  groups_x: Int
+  groups_y: Int
+  groups_z: Int
+  simd_lane: Int
+  simd_width: Int
+  simd_group: Int
+
+class Bindings
+  unused: Int
+
+// Typed GPU buffer handles for same-file Thea Metal compute kernels:
+//   saxpy_k(t: metal.Thread, x: metal.F32Buf, y: metal.F32Buf, out: metal.F32Buf, n: Int, alpha: Float) -> Unit
+class F32Buf
+  slot: Int
+  len(self) -> Int = abort("metal.F32Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> Float = abort("metal.F32Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: Float) -> Unit = abort("metal.F32Buf.set is only valid inside a Metal kernel")
+
+impl Index for F32Buf
+  index(self, i: Int) -> Float = self.get(i)
+
+class F16Buf
+  slot: Int
+  len(self) -> Int = abort("metal.F16Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> Float = abort("metal.F16Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: Float) -> Unit = abort("metal.F16Buf.set is only valid inside a Metal kernel")
+
+impl Index for F16Buf
+  index(self, i: Int) -> Float = self.get(i)
+
+class I32Buf
+  slot: Int
+  len(self) -> Int = abort("metal.I32Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> I32 = abort("metal.I32Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: I32) -> Unit = abort("metal.I32Buf.set is only valid inside a Metal kernel")
+
+impl Index for I32Buf
+  index(self, i: Int) -> I32 = self.get(i)
+
+class U32Buf
+  slot: Int
+  len(self) -> Int = abort("metal.U32Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> U32 = abort("metal.U32Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: U32) -> Unit = abort("metal.U32Buf.set is only valid inside a Metal kernel")
+
+impl Index for U32Buf
+  index(self, i: Int) -> U32 = self.get(i)
+
+class I64Buf
+  slot: Int
+  len(self) -> Int = abort("metal.I64Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> I64 = abort("metal.I64Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: I64) -> Unit = abort("metal.I64Buf.set is only valid inside a Metal kernel")
+
+impl Index for I64Buf
+  index(self, i: Int) -> I64 = self.get(i)
+
+class U64Buf
+  slot: Int
+  len(self) -> Int = abort("metal.U64Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> U64 = abort("metal.U64Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: U64) -> Unit = abort("metal.U64Buf.set is only valid inside a Metal kernel")
+
+impl Index for U64Buf
+  index(self, i: Int) -> U64 = self.get(i)
+
+class U8Buf
+  slot: Int
+  len(self) -> Int = abort("metal.U8Buf.len is only valid inside a Metal kernel")
+  get(self, index: Int) -> U8 = abort("metal.U8Buf.get is only valid inside a Metal kernel")
+  set(self, index: Int, value: U8) -> Unit = abort("metal.U8Buf.set is only valid inside a Metal kernel")
+
+impl Index for U8Buf
+  index(self, i: Int) -> U8 = self.get(i)
+
+// --- Device-side Metal kernel intrinsics (recognized during MSL lowering) ---
+
+int_arg(slot: Int) -> Int
+  abort("metal.int_arg may only execute inside a Metal kernel")
+  0
+
+float_arg(slot: Int) -> Float
+  abort("metal.float_arg may only execute inside a Metal kernel")
+  0.0
+
+buffer_length(slot: Int) -> Int
+  abort("metal.buffer_length may only execute inside a Metal kernel")
+  0
+
+load_f32(slot: Int, index: Int) -> Float
+  abort("metal.load_f32 may only execute inside a Metal kernel")
+  0.0
+
+store_f32(slot: Int, index: Int, value: Float) -> Unit
+  abort("metal.store_f32 may only execute inside a Metal kernel")
+  unit
+
+load_f16(slot: Int, index: Int) -> Float
+  abort("metal.load_f16 may only execute inside a Metal kernel")
+  0.0
+
+store_f16(slot: Int, index: Int, value: Float) -> Unit
+  abort("metal.store_f16 may only execute inside a Metal kernel")
+  unit
+
+load_u32(slot: Int, index: Int) -> U32
+  abort("metal.load_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+store_u32(slot: Int, index: Int, value: U32) -> Unit
+  abort("metal.store_u32 may only execute inside a Metal kernel")
+  unit
+
+load_i32(slot: Int, index: Int) -> I32
+  abort("metal.load_i32 may only execute inside a Metal kernel")
+  I32(0)
+
+store_i32(slot: Int, index: Int, value: I32) -> Unit
+  abort("metal.store_i32 may only execute inside a Metal kernel")
+  unit
+
+load_i64(slot: Int, index: Int) -> Int
+  abort("metal.load_i64 may only execute inside a Metal kernel")
+  0
+
+store_i64(slot: Int, index: Int, value: Int) -> Unit
+  abort("metal.store_i64 may only execute inside a Metal kernel")
+  unit
+
+load_u64(slot: Int, index: Int) -> U64
+  abort("metal.load_u64 may only execute inside a Metal kernel")
+  U64(0)
+
+store_u64(slot: Int, index: Int, value: U64) -> Unit
+  abort("metal.store_u64 may only execute inside a Metal kernel")
+  unit
+
+load_u8(slot: Int, index: Int) -> U8
+  abort("metal.load_u8 may only execute inside a Metal kernel")
+  U8(0)
+
+store_u8(slot: Int, index: Int, value: U8) -> Unit
+  abort("metal.store_u8 may only execute inside a Metal kernel")
+  unit
+
+shared_load_f32(index: Int) -> Float
+  abort("metal.shared_load_f32 may only execute inside a Metal kernel")
+  0.0
+
+shared_store_f32(index: Int, value: Float) -> Unit
+  abort("metal.shared_store_f32 may only execute inside a Metal kernel")
+  unit
+
+shared_load_u32(index: Int) -> U32
+  abort("metal.shared_load_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+shared_store_u32(index: Int, value: U32) -> Unit
+  abort("metal.shared_store_u32 may only execute inside a Metal kernel")
+  unit
+
+shared_load_i32(index: Int) -> I32
+  abort("metal.shared_load_i32 may only execute inside a Metal kernel")
+  I32(0)
+
+shared_store_i32(index: Int, value: I32) -> Unit
+  abort("metal.shared_store_i32 may only execute inside a Metal kernel")
+  unit
+
+barrier() -> Unit
+  abort("metal.barrier may only execute inside a Metal kernel")
+  unit
+
+simd_barrier() -> Unit
+  abort("metal.simd_barrier may only execute inside a Metal kernel")
+  unit
+
+simd_sum_f32(x: Float) -> Float
+  abort("metal.simd_sum_f32 may only execute inside a Metal kernel")
+  0.0
+
+simd_min_f32(x: Float) -> Float
+  abort("metal.simd_min_f32 may only execute inside a Metal kernel")
+  0.0
+
+simd_max_f32(x: Float) -> Float
+  abort("metal.simd_max_f32 may only execute inside a Metal kernel")
+  0.0
+
+simd_broadcast_f32(x: Float, lane: Int) -> Float
+  abort("metal.simd_broadcast_f32 may only execute inside a Metal kernel")
+  0.0
+
+simd_shuffle_down_f32(x: Float, delta: Int) -> Float
+  abort("metal.simd_shuffle_down_f32 may only execute inside a Metal kernel")
+  0.0
+
+simd_sum_u32(x: U32) -> U32
+  abort("metal.simd_sum_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+simd_min_u32(x: U32) -> U32
+  abort("metal.simd_min_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+simd_max_u32(x: U32) -> U32
+  abort("metal.simd_max_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+simd_broadcast_u32(x: U32, lane: Int) -> U32
+  abort("metal.simd_broadcast_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+simd_shuffle_down_u32(x: U32, delta: Int) -> U32
+  abort("metal.simd_shuffle_down_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+atomic_add_u32(slot: Int, index: Int, value: U32) -> U32
+  abort("metal.atomic_add_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+shared_atomic_add_u32(index: Int, value: U32) -> U32
+  abort("metal.shared_atomic_add_u32 may only execute inside a Metal kernel")
+  U32(0)
+
+fma(a: Float, b: Float, c: Float) -> Float
+  a * b + c
+
+f32(x: Float) -> Float = x
+f16(x: Float) -> Float = x
+trunc_int(x: Float) -> Int = trunc_to_int(x)
+
+// --- Runtime Device, Zero-Copy Unified Buffers, Kernels & Commands ---
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+opaque class Device
+  handle: U64
+
+  name(self) -> String
+    metal_take_str(c_call_ptr("thea_metal_device_name_buf", "p", self.handle))
+
+  max_working_set_mb(self) -> Int
+    c_call_i64("thea_metal_max_working_set", "p", self.handle) / (1024 * 1024)
+
+  has_unified_memory(self) -> Bool
+    Int(c_call_i32("thea_metal_has_unified_memory", "p", self.handle)) != 0
+
+  max_threadgroup_bytes(self) -> Int
+    c_call_i64("thea_metal_max_tg_mem", "p", self.handle)
+
+  last_gpu_ms(self) -> Float
+    c_call_f64("thea_metal_last_gpu_ms", "p", self.handle)
+
+  sync(self) -> Result[Unit, String]
+    sync(self)
+
+  begin_batch(self) -> Result[Int, String]
+    begin_batch(self)
+
+  end_batch(self) -> Result[Int, String]
+    end_batch(self)
+
+  batch_depth(self) -> Int
+    batch_depth(self)
+
+  close(self) -> Unit
+    close(self)
+
+opaque class Buffer
+  handle: U64
+  byte_len: Int
+  count: Int
+  dtype: String
+
+null_buffer() -> Buffer = Buffer(U64(0), 0, 0, "")
+
+opaque class CommandBatch
+  dev: Device
+
+  depth(self) -> Int
+    batch_depth(self.dev)
+
+  commit(self) -> Result[Unit, String]
+    end_batch_unit(self.dev)
+
+  end(self) -> Result[Unit, String]
+    end_batch_unit(self.dev)
+
+opaque class Pipeline
+  name: String
+  msl_code: String
+
+  kernel_name(self) -> String = self.name
+  msl(self) -> String = self.msl_code
+
+opaque class Kernel
+  name: String
+  handle: U64
+
+  max_threads(self) -> Int
+    c_call_i64("thea_metal_kernel_max_threads", "p", self.handle)
+
+  simd_width(self) -> Int
+    c_call_i64("thea_metal_kernel_simd_width", "p", self.handle)
+
+  free(self) -> Unit
+    free_kernel(self)
+
+opaque class Command
+  handle: U64
+
+  wait(self) -> Result[Unit, String]
+    wait(self)
+
+  elapsed_ms(self) -> Float
+    elapsed_ms(self)
+
+  close(self) -> Unit
+    close_command(self)
+
+// --- Ergonomic Zero-Copy Unified Typed Buffers (MTLResourceStorageModeShared) ---
+
+opaque class MetalF32
+  dev: Device
+  buf: Buffer
+
+  length(self) -> Int = self.buf.count
+  raw(self) -> Buffer = self.buf
+
+  get_host(self, index: Int) -> Float
+    c_call_f64("thea_metal_get_f32", "pi", self.buf.handle, index)
+
+  set_host(self, index: Int, value: Float) -> Unit
+    ignored = Int(c_call_i32("thea_metal_set_f32", "pid", self.buf.handle, index, value))
+    unit
+
+  to_array(self) -> Array[Float]
+    n = self.buf.count
+    if n == 0
+      return Array([])
+    ptr = c_call_ptr("thea_metal_read_f32_to_f64", "pi", self.buf.handle, n)
+    if ptr == U64(0)
+      return Array([])
+    out = c_copy_floats(ptr, n)
+    c_free(ptr)
+    out
+
+  to_list(self) -> List[Float]
+    arr = self.to_array()
+    mut out: List[Float] = []
+    mut i = len(arr) - 1
+    while i >= 0
+      out = [arr[i]] + out
+      i = i - 1
+    out
+
+  read_f32(self, index: Int) -> Result[Float, String]
+    if index < 0 or index >= self.buf.count
+      return Err("MetalF32.read_f32 index out of bounds")
+    v = c_call_f64("thea_metal_get_f32", "pi", self.buf.handle, index)
+    if c_call_i64("thea_metal_last_error_len", "") > 0
+      return Err(metal_err_text())
+    Ok(v)
+
+  write_f32(self, index: Int, value: Float) -> Result[Unit, String]
+    if index < 0 or index >= self.buf.count
+      return Err("MetalF32.write_f32 index out of bounds")
+    rc = Int(c_call_i32("thea_metal_set_f32", "pid", self.buf.handle, index, value))
+    if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+  fill_zero(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_metal_buf_zero", "p", self.buf.handle))
+    if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+  copy_to(self, dst: MetalF32) -> Result[Unit, String]
+    if self.buf.count != dst.buf.count
+      return Err("MetalF32.copy_to length mismatch")
+    rc = Int(c_call_i32("thea_metal_buf_copy", "ppi", self.buf.handle, dst.buf.handle, self.buf.byte_len))
+    if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+  free(self) -> Unit
+    close_buffer(self.buf)
+
+opaque class MetalU32
+  dev: Device
+  buf: Buffer
+
+  length(self) -> Int = self.buf.count
+  raw(self) -> Buffer = self.buf
+
+  get_host(self, index: Int) -> Int
+    c_call_i64("thea_metal_get_u32", "pi", self.buf.handle, index)
+
+  set_host(self, index: Int, value: Int) -> Unit
+    ignored = Int(c_call_i32("thea_metal_set_u32", "pii", self.buf.handle, index, value))
+    unit
+
+  to_list(self) -> List[Int]
+    n = self.buf.count
+    mut out: List[Int] = []
+    mut i = n - 1
+    while i >= 0
+      out = [c_call_i64("thea_metal_get_u32", "pi", self.buf.handle, i)] + out
+      i = i - 1
+    out
+
+  fill_zero(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_metal_buf_zero", "p", self.buf.handle))
+    if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+  copy_to(self, dst: MetalU32) -> Result[Unit, String]
+    if self.buf.count != dst.buf.count
+      return Err("MetalU32.copy_to length mismatch")
+    rc = Int(c_call_i32("thea_metal_buf_copy", "ppi", self.buf.handle, dst.buf.handle, self.buf.byte_len))
+    if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+  free(self) -> Unit
+    close_buffer(self.buf)
+
+// --- Compiler-Rewritten Same-File Metal Kernel Entries ---
+
+kernel_from_msl(name: String, msl_src: String) -> Pipeline
+  Pipeline(name, msl_src)
+
+kernel(entry: (Thread, Bindings) -> Unit) -> Pipeline
+  // Replaced by unified LLVM compiler with kernel_from_msl(name, emitted_msl).
+  abort("compiler intrinsic: metal.kernel must be lowered at compile time")
+  kernel_from_msl("", "")
+
+msl(entry: (Thread, Bindings) -> Unit) -> String
+  // Replaced by unified LLVM compiler with the emitted MSL source string.
+  abort("compiler intrinsic: metal.msl must be lowered at compile time")
+  ""
+
+pipeline_name(p: Pipeline) -> String = p.name
+pipeline_msl(p: Pipeline) -> String = p.msl_code
+
+// --- Device Discovery & Lifecycle ---
+
+available() -> Bool
+  Int(c_call_i32("thea_metal_available", "")) != 0
+
+device_name() -> String
+  metal_take_str(c_call_ptr("thea_metal_device_name_buf", "p", U64(0)))
+
+open() -> Result[Device, String]
+  h = c_call_ptr("thea_metal_open", "")
+  if h == U64(0) then Err(metal_err_text()) else Ok(Device(h))
+
+close(dev: Device) -> Unit
+  if dev.handle != U64(0)
+    c_call_void("thea_metal_close", "p", dev.handle)
+  unit
+
+device_info(dev: Device) -> String
+  nm = dev.name()
+  mem = dev.max_working_set_mb()
+  uni = if dev.has_unified_memory() then "unified" else "discrete"
+  nm + " (" + uni + ", " + number_text(mem) + " MiB working set)"
+
+vram_used_bytes(dev: Device) -> Int
+  c_call_i64("thea_metal_current_allocated_bytes", "p", dev.handle)
+
+vram_info(dev: Device) -> Result[VramInfo, String]
+  if dev.handle == U64(0)
+    return Err("metal.vram_info: invalid Metal device handle")
+  sync(dev)?
+  cells = c_alloc_zero(24)
+  if cells == U64(0)
+    return Err("metal.vram_info: host OOM")
+  defer c_free(cells)
+  rc = Int(c_call_i32("thea_metal_vram_info", "pppp", dev.handle, cells, cells + U64(8), cells + U64(16)))
+  if rc != 0
+    return Err(metal_err_text())
+  free_b = c_load_i64(cells, 0)
+  total_b = c_load_i64(cells, 8)
+  used_b = c_load_i64(cells, 16)
+  Ok(VramInfo(free_b, total_b, used_b))
+
+last_gpu_ms(dev: Device) -> Float
+  dev.last_gpu_ms()
+
+sync(dev: Device) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_metal_sync", "p", dev.handle))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+begin_batch(dev: Device) -> Result[Int, String]
+  depth = Int(c_call_i32("thea_metal_begin_batch", "p", dev.handle))
+  if depth >= 1 then Ok(depth) else Err(metal_err_text())
+
+begin_batch_unit(dev: Device) -> Result[Unit, String]
+  depth = Int(c_call_i32("thea_metal_begin_batch", "p", dev.handle))
+  if depth >= 1 then OK_UNIT else Err(metal_err_text())
+
+end_batch_unit(dev: Device) -> Result[Unit, String]
+  depth = Int(c_call_i32("thea_metal_end_batch", "p", dev.handle))
+  if depth >= 0 then OK_UNIT else Err(metal_err_text())
+
+end_batch(dev: Device) -> Result[Int, String]
+  depth = Int(c_call_i32("thea_metal_end_batch", "p", dev.handle))
+  if depth >= 0 then Ok(depth) else Err(metal_err_text())
+
+batch_depth(dev: Device) -> Int
+  Int(c_call_i32("thea_metal_batch_depth", "p", dev.handle))
+
+command_batch(dev: Device) -> Result[CommandBatch, String]
+  begin_batch_unit(dev)?
+  Ok(CommandBatch(dev))
+
+// --- Buffer Factories & Ergonomic Transfers ---
+
+close_buffer(buf: Buffer) -> Unit
+  if buf.handle != U64(0)
+    c_call_void("thea_metal_free", "p", buf.handle)
+  unit
+
+zero_buffer(dev: Device, dst: Buffer) -> Result[Unit, String]
+  if dev.handle == U64(0) or dst.handle == U64(0)
+    return Err("metal.zero_buffer: invalid device or buffer handle")
+  rc = Int(c_call_i32("thea_metal_buf_zero", "p", dst.handle))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+fill_zero(buf: MetalF32) -> Result[Unit, String]
+  buf.fill_zero()
+
+copy_buffer(dev: Device, src: Buffer, src_offset: Int, dst: Buffer, dst_offset: Int, byte_count: Int) -> Result[Unit, String]
+  if dev.handle == U64(0) or src.handle == U64(0) or dst.handle == U64(0)
+    return Err("metal.copy_buffer: invalid device or buffer handle")
+  if byte_count < 0 or src_offset < 0 or dst_offset < 0 or byte_count > src.byte_len or src_offset > src.byte_len - byte_count or byte_count > dst.byte_len or dst_offset > dst.byte_len - byte_count
+    return Err("metal.copy_buffer out of bounds")
+  rc = Int(c_call_i32("thea_metal_buf_copy_offset", "pipii", src.handle, src_offset, dst.handle, dst_offset, byte_count))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+copy_d2d(dev: Device, src: MetalF32, dst: MetalF32) -> Result[Unit, String]
+  if src.length() != dst.length()
+    return Err("metal.copy_d2d length mismatch: " + number_text(src.length()) + " vs " + number_text(dst.length()))
+  if src.dev.handle != dev.handle or dst.dev.handle != dev.handle
+    return Err("metal.copy_d2d buffer belongs to another device")
+  src.copy_to(dst)
+
+f32_zeros(dev: Device, count: Int) -> Result[MetalF32, String]
+  if count < 0 or count > 9223372036854775807 / 4
+    return Err("metal.f32_zeros: invalid or overflowing element count")
+  h = c_call_ptr("thea_metal_alloc_typed", "pii", dev.handle, count * 4, count)
+  if h == U64(0)
+    return Err(metal_err_text())
+  Ok(MetalF32(dev, Buffer(h, count * 4, count, "f32")))
+
+zeros(dev: Device, count: Int) -> Result[MetalF32, String]
+  f32_zeros(dev, count)
+
+f32_from_array(dev: Device, values: Array[Float]) -> Result[MetalF32, String]
+  n = len(values)
+  if n < 0 or n > 9223372036854775807 / 4
+    return Err("metal.f32_from_array: invalid or overflowing element count")
+  h = c_call_ptr("thea_metal_alloc_f32_from_f64", "pfi", dev.handle, values, n)
+  if h == U64(0)
+    return Err(metal_err_text())
+  Ok(MetalF32(dev, Buffer(h, n * 4, n, "f32")))
+
+from_f32_array(dev: Device, values: Array[Float]) -> Result[MetalF32, String]
+  f32_from_array(dev, values)
+
+to_f32_array(buf: MetalF32) -> Result[Array[Float], String]
+  if buf.buf.handle == U64(0)
+    return Err("metal.to_f32_array: invalid MetalF32 buffer")
+  n = buf.buf.count
+  if n == 0
+    return Ok(Array([]))
+  ptr = c_call_ptr("thea_metal_read_f32_to_f64", "pi", buf.buf.handle, n)
+  if ptr == U64(0)
+    return Err(metal_err_text())
+  out = c_copy_floats(ptr, n)
+  c_free(ptr)
+  Ok(out)
+
+read_f32(buf: MetalF32, index: Int) -> Result[Float, String]
+  buf.read_f32(index)
+
+write_f32(buf: MetalF32, index: Int, value: Float) -> Result[Unit, String]
+  buf.write_f32(index, value)
+
+f32_from_list(dev: Device, values: List[Float]) -> Result[MetalF32, String]
+  f32_from_array(dev, Array(values))
+
+u32_zeros(dev: Device, count: Int) -> Result[MetalU32, String]
+  if count < 0 or count > 9223372036854775807 / 4
+    return Err("metal.u32_zeros: invalid or overflowing element count")
+  h = c_call_ptr("thea_metal_alloc_typed", "pii", dev.handle, count * 4, count)
+  if h == U64(0)
+    return Err(metal_err_text())
+  Ok(MetalU32(dev, Buffer(h, count * 4, count, "u32")))
+
+u32_from_list(dev: Device, values: List[Int]) -> Result[MetalU32, String]
+  n = len(values)
+  buf = u32_zeros(dev, n)?
+  mut i = 0
+  while i < n
+    buf.set_host(i, values[i])
+    i = i + 1
+  Ok(buf)
+
+// --- Live Runtime MSL Compilation & 1-Line Compute Dispatch ---
+
+compile_kernel(dev: Device, entry_name: String, msl_src: String) -> Result[Kernel, String]
+  kh = c_call_ptr("thea_metal_compile_msl", "pss", dev.handle, entry_name, msl_src)
+  if kh == U64(0) then Err(metal_err_text()) else Ok(Kernel(entry_name, kh))
+
+compile_kernel_fast(dev: Device, entry_name: String, msl_src: String) -> Result[Kernel, String]
+  kh = c_call_ptr("thea_metal_compile_msl_fast", "pss", dev.handle, entry_name, msl_src)
+  if kh == U64(0) then Err(metal_err_text()) else Ok(Kernel(entry_name, kh))
+
+load_kernel(dev: Device, p: Pipeline) -> Result[Kernel, String]
+  compile_kernel(dev, p.name, p.msl_code)
+
+free_kernel(k: Kernel) -> Unit
+  if k.handle != U64(0)
+    c_call_void("thea_metal_free_kernel", "p", k.handle)
+  unit
+
+launch_1d(dev: Device, k: Kernel, n: Int, buffers: List[Buffer], ints: List[Int] = [], floats: List[Float] = [], block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if n <= 0
+    return OK_UNIT
+  bh = pack_buf_handles(buffers)
+  bl = pack_buf_lens(buffers)
+  ip = pack_ints(ints)
+  fp = pack_floats(floats)
+  if (len(buffers) > 0 and (bh == U64(0) or bl == U64(0))) or (len(ints) > 0 and ip == U64(0)) or (len(floats) > 0 and fp == U64(0))
+    if bh != U64(0)
+      c_free(bh)
+    if bl != U64(0)
+      c_free(bl)
+    if ip != U64(0)
+      c_free(ip)
+    if fp != U64(0)
+      c_free(fp)
+    return Err("Metal host OOM packing launch_1d args for kernel '" + k.name + "'")
+  rc = Int(c_call_i32("thea_metal_launch_1d", "ppiiippipipi", dev.handle, k.handle, n, block_size, shared_bytes, bh, bl, len(buffers), ip, len(ints), fp, len(floats)))
+  if bh != U64(0)
+    c_free(bh)
+  if bl != U64(0)
+    c_free(bl)
+  if ip != U64(0)
+    c_free(ip)
+  if fp != U64(0)
+    c_free(fp)
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, buffers: List[Buffer], ints: List[Int] = [], floats: List[Float] = [], shared_bytes: Int = 0) -> Result[Unit, String]
+  bh = pack_buf_handles(buffers)
+  bl = pack_buf_lens(buffers)
+  ip = pack_ints(ints)
+  fp = pack_floats(floats)
+  if (len(buffers) > 0 and (bh == U64(0) or bl == U64(0))) or (len(ints) > 0 and ip == U64(0)) or (len(floats) > 0 and fp == U64(0))
+    if bh != U64(0)
+      c_free(bh)
+    if bl != U64(0)
+      c_free(bl)
+    if ip != U64(0)
+      c_free(ip)
+    if fp != U64(0)
+      c_free(fp)
+    return Err("Metal host OOM packing launch_groups args for kernel '" + k.name + "'")
+  rc = Int(c_call_i32("thea_metal_launch_groups", "ppiiiiiiippipipi", dev.handle, k.handle, gx, gy, gz, bx, by, bz, shared_bytes, bh, bl, len(buffers), ip, len(ints), fp, len(floats)))
+  if bh != U64(0)
+    c_free(bh)
+  if bl != U64(0)
+    c_free(bl)
+  if ip != U64(0)
+    c_free(ip)
+  if fp != U64(0)
+    c_free(fp)
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+// General zero-alloc, zero-malloc fixed-arity direct Metal dispatchers (4/6/8 bufs + 4 ints + 2 floats!)
+// Works both standalone AND inside `begin_batch` / `end_batch` scopes with literal 0 host allocations!
+dispatch_4b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal dispatch_4b_4i_2f dimensions out of range")
+  if n_bufs < 0 or n_bufs > 4 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("Metal dispatch_4b_4i_2f arg count out of range")
+  cf = pack_counts_flags(0, n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_metal_dispatch_4b_4i_2f", "ppiiiiiuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+dispatch_6b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal dispatch_6b_4i_2f dimensions out of range")
+  if n_bufs < 0 or n_bufs > 6 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("Metal dispatch_6b_4i_2f arg count out of range")
+  cf = pack_counts_flags(0, n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_metal_dispatch_6b_4i_2f", "ppiiiiiuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+dispatch_8b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal dispatch_8b_4i_2f dimensions out of range")
+  if n_bufs < 0 or n_bufs > 8 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("Metal dispatch_8b_4i_2f arg count out of range")
+  cf = pack_counts_flags(0, n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_metal_dispatch_8b_4i_2f", "ppiiiiiuuuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, b6.handle, b7.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+// Symmetric CUDA-parity aliases (`launch_*b_4i_2f`)
+launch_4b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  dispatch_4b_4i_2f(dev, k, gx, gy, gz, bx, by, bz, b0, b1, b2, b3, n_bufs, i0, i1, i2, i3, n_ints, f0, f1, n_floats, shared_bytes)
+
+launch_6b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  dispatch_6b_4i_2f(dev, k, gx, gy, gz, bx, by, bz, b0, b1, b2, b3, b4, b5, n_bufs, i0, i1, i2, i3, n_ints, f0, f1, n_floats, shared_bytes)
+
+launch_8b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  dispatch_8b_4i_2f(dev, k, gx, gy, gz, bx, by, bz, b0, b1, b2, b3, b4, b5, b6, b7, n_bufs, i0, i1, i2, i3, n_ints, f0, f1, n_floats, shared_bytes)
+
+// Explicit batched zero-alloc encoders (enforce active `begin_batch`/`end_batch` scope!)
+batch_encode_4b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal batch_encode_4b_4i_2f dimensions out of range")
+  if n_bufs < 0 or n_bufs > 4 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("Metal batch_encode_4b_4i_2f arg count out of range")
+  cf = pack_counts_flags(2, n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_metal_dispatch_4b_4i_2f", "ppiiiiiuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+batch_encode_6b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal batch_encode_6b_4i_2f dimensions out of range")
+  if n_bufs < 0 or n_bufs > 6 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("Metal batch_encode_6b_4i_2f arg count out of range")
+  cf = pack_counts_flags(2, n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_metal_dispatch_6b_4i_2f", "ppiiiiiuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+batch_encode_8b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal batch_encode_8b_4i_2f dimensions out of range")
+  if n_bufs < 0 or n_bufs > 8 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("Metal batch_encode_8b_4i_2f arg count out of range")
+  cf = pack_counts_flags(2, n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_metal_dispatch_8b_4i_2f", "ppiiiiiuuuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, b6.handle, b7.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+// Fixed-arity zero-list, zero-malloc direct launch helpers (upgraded to by-value bridge!)
+launch_1d_1buf_1i(dev: Device, k: Kernel, n: Int, b0: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if n <= 0
+    return OK_UNIT
+  eff_bs = if block_size <= 0 then 256 else block_size
+  if eff_bs > 65535
+    return Err("Metal launch_1d_1buf_1i block_size out of range")
+  cf = pack_counts_flags(1, 1, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_4b_4i_2f", "ppiiiiiuuuuiiiidd", dev.handle, k.handle, cf, n, pack_gy_gz(1, 1), pack_bx_by_bz(eff_bs, 1, 1), shared_bytes, b0.handle, U64(0), U64(0), U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_1d_2buf_1i(dev: Device, k: Kernel, n: Int, b0: Buffer, b1: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if n <= 0
+    return OK_UNIT
+  eff_bs = if block_size <= 0 then 256 else block_size
+  if eff_bs > 65535
+    return Err("Metal launch_1d_2buf_1i block_size out of range")
+  cf = pack_counts_flags(1, 2, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_4b_4i_2f", "ppiiiiiuuuuiiiidd", dev.handle, k.handle, cf, n, pack_gy_gz(1, 1), pack_bx_by_bz(eff_bs, 1, 1), shared_bytes, b0.handle, b1.handle, U64(0), U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_1d_3buf_1i(dev: Device, k: Kernel, n: Int, b0: Buffer, b1: Buffer, b2: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if n <= 0
+    return OK_UNIT
+  eff_bs = if block_size <= 0 then 256 else block_size
+  if eff_bs > 65535
+    return Err("Metal launch_1d_3buf_1i block_size out of range")
+  cf = pack_counts_flags(1, 3, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_4b_4i_2f", "ppiiiiiuuuuiiiidd", dev.handle, k.handle, cf, n, pack_gy_gz(1, 1), pack_bx_by_bz(eff_bs, 1, 1), shared_bytes, b0.handle, b1.handle, b2.handle, U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_1d_msl_2buf_1i(dev: Device, entry_name: String, msl_src: String, n: Int, b0: Buffer, b1: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if n <= 0
+    return OK_UNIT
+  eff_bs = if block_size <= 0 then 256 else block_size
+  if eff_bs > 65535
+    return Err("Metal launch_1d_msl_2buf_1i block_size out of range")
+  cf = pack_counts_flags(1, 2, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, entry_name, msl_src, cf, n, pack_gy_gz(1, 1), pack_bx_by_bz(eff_bs, 1, 1), shared_bytes, b0.handle, b1.handle, U64(0), U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_1d_msl_3buf_1i(dev: Device, entry_name: String, msl_src: String, n: Int, b0: Buffer, b1: Buffer, b2: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if n <= 0
+    return OK_UNIT
+  eff_bs = if block_size <= 0 then 256 else block_size
+  if eff_bs > 65535
+    return Err("Metal launch_1d_msl_3buf_1i block_size out of range")
+  cf = pack_counts_flags(1, 3, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, entry_name, msl_src, cf, n, pack_gy_gz(1, 1), pack_bx_by_bz(eff_bs, 1, 1), shared_bytes, b0.handle, b1.handle, b2.handle, U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_2buf_2i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, i0: Int, i1: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_2buf_2i_2f dimensions out of range")
+  cf = pack_counts_flags(0, 2, 2, 2)
+  rc = Int(c_call_i32("thea_metal_dispatch_4b_4i_2f", "ppiiiiiuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, U64(0), U64(0), i0, i1, 0, 0, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_msl_2buf_2i_2f(dev: Device, entry_name: String, msl_src: String, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, i0: Int, i1: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_msl_2buf_2i_2f dimensions out of range")
+  cf = pack_counts_flags(0, 2, 2, 2)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, entry_name, msl_src, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, U64(0), U64(0), i0, i1, 0, 0, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_5buf_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_5buf_4i_2f dimensions out of range")
+  cf = pack_counts_flags(0, 5, 4, 2)
+  rc = Int(c_call_i32("thea_metal_dispatch_6b_4i_2f", "ppiiiiiuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, U64(0), i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_5buf_4i(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_5buf_4i dimensions out of range")
+  cf = pack_counts_flags(0, 5, 4, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_6b_4i_2f", "ppiiiiiuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, U64(0), i0, i1, i2, i3, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_6buf_4i(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_6buf_4i dimensions out of range")
+  cf = pack_counts_flags(0, 6, 4, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_6b_4i_2f", "ppiiiiiuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, i0, i1, i2, i3, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_8buf_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_8buf_4i_2f dimensions out of range")
+  cf = pack_counts_flags(0, 8, 4, 2)
+  rc = Int(c_call_i32("thea_metal_dispatch_8b_4i_2f", "ppiiiiiuuuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, b6.handle, b7.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_groups_9buf_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, b8: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  if gx <= 0 or not valid_packed_dims(gy, gz, bx, by, bz)
+    return Err("Metal launch_groups_9buf_4i_2f dimensions out of range")
+  cf = pack_counts_flags(0, 9, 4, 2)
+  rc = Int(c_call_i32("thea_metal_dispatch_9b_4i_2f", "ppiiiiiuuuuuuuuuiiiidd", dev.handle, k.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.handle, b1.handle, b2.handle, b3.handle, b4.handle, b5.handle, b6.handle, b7.handle, b8.handle, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+launch_1d_async(dev: Device, k: Kernel, n: Int, buffers: List[Buffer], ints: List[Int] = [], floats: List[Float] = [], block_size: Int = 256, shared_bytes: Int = 0) -> Result[Command, String]
+  bh = pack_buf_handles(buffers)
+  bl = pack_buf_lens(buffers)
+  ip = pack_ints(ints)
+  fp = pack_floats(floats)
+  if (len(buffers) > 0 and (bh == U64(0) or bl == U64(0))) or (len(ints) > 0 and ip == U64(0)) or (len(floats) > 0 and fp == U64(0))
+    if bh != U64(0)
+      c_free(bh)
+    if bl != U64(0)
+      c_free(bl)
+    if ip != U64(0)
+      c_free(ip)
+    if fp != U64(0)
+      c_free(fp)
+    return Err("Metal host OOM packing launch_1d_async args for kernel '" + k.name + "'")
+  ch = c_call_ptr("thea_metal_launch_1d_async", "ppiiippipipi", dev.handle, k.handle, n, block_size, shared_bytes, bh, bl, len(buffers), ip, len(ints), fp, len(floats))
+  if bh != U64(0)
+    c_free(bh)
+  if bl != U64(0)
+    c_free(bl)
+  if ip != U64(0)
+    c_free(ip)
+  if fp != U64(0)
+    c_free(fp)
+  if ch == U64(0) then Err(metal_err_text()) else Ok(Command(ch))
+
+wait(cmd: Command) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_metal_cmd_wait", "p", cmd.handle))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+elapsed_ms(cmd: Command) -> Float
+  c_call_f64("thea_metal_cmd_elapsed_ms", "p", cmd.handle)
+
+close_command(cmd: Command) -> Unit
+  if cmd.handle != U64(0)
+    c_call_void("thea_metal_cmd_free", "p", cmd.handle)
+  unit
+
+// --- High-Performance Zero-Alloc Built-in Apple Silicon Metal Compute Primitives ---
+
+vec_add(dev: Device, a: MetalF32, b: MetalF32, out: MetalF32) -> Result[Unit, String]
+  n = a.length()
+  if b.length() != n or out.length() != n
+    return Err("metal.vec_add length mismatch: a=" + number_text(n) + " b=" + number_text(b.length()) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  n_threads = ceil_div(n, 8)
+  grps = ceil_div(n_threads, 512)
+  cf = pack_counts_flags(4, 3, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_vec_add", MSL_VEC_ADD, cf, grps, pack_gy_gz(1, 1), pack_bx_by_bz(512, 1, 1), 0, a.raw().handle, b.raw().handle, out.raw().handle, U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+saxpy(dev: Device, alpha: Float, x: MetalF32, y: MetalF32, out: MetalF32) -> Result[Unit, String]
+  n = x.length()
+  if y.length() != n or out.length() != n
+    return Err("metal.saxpy length mismatch: x=" + number_text(n) + " y=" + number_text(y.length()) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  n_threads = ceil_div(n, 8)
+  grps = ceil_div(n_threads, 512)
+  cf = pack_counts_flags(4, 3, 1, 1)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_saxpy", MSL_SAXPY, cf, grps, pack_gy_gz(1, 1), pack_bx_by_bz(512, 1, 1), 0, x.raw().handle, y.raw().handle, out.raw().handle, U64(0), n, 0, 0, 0, alpha, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+scale(dev: Device, x: MetalF32, alpha: Float, out: MetalF32) -> Result[Unit, String]
+  n = x.length()
+  if out.length() != n
+    return Err("metal.scale length mismatch: x=" + number_text(n) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  n_threads = ceil_div(n, 8)
+  grps = ceil_div(n_threads, 512)
+  cf = pack_counts_flags(4, 2, 1, 1)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_scale", MSL_SCALE, cf, grps, pack_gy_gz(1, 1), pack_bx_by_bz(512, 1, 1), 0, x.raw().handle, out.raw().handle, U64(0), U64(0), n, 0, 0, 0, alpha, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+reduce_sum(dev: Device, x: MetalF32) -> Result[Float, String]
+  n = x.length()
+  if n == 0
+    return Ok(0.0)
+  raw_grps = ceil_div(n, 512)
+  grps = if raw_grps > 1024 then 1024 else raw_grps
+  partials = f32_zeros(dev, grps)?
+  defer partials.free()
+  cf = pack_counts_flags(4, 2, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_reduce_sum", MSL_REDUCE_SUM, cf, grps, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().handle, partials.raw().handle, U64(0), U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc != 0
+    return Err(metal_err_text())
+  arr = match to_f32_array(partials)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  mut total = 0.0
+  mut i = 0
+  while i < len(arr)
+    total = total + arr[i]
+    i = i + 1
+  Ok(total)
+
+dot(dev: Device, a: MetalF32, b: MetalF32) -> Result[Float, String]
+  n = a.length()
+  if b.length() != n
+    return Err("metal.dot length mismatch: a=" + number_text(n) + " b=" + number_text(b.length()))
+  if n == 0
+    return Ok(0.0)
+  raw_grps = ceil_div(n, 512)
+  grps = if raw_grps > 1024 then 1024 else raw_grps
+  partials = f32_zeros(dev, grps)?
+  defer partials.free()
+  cf = pack_counts_flags(4, 3, 1, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_dot", MSL_DOT, cf, grps, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, a.raw().handle, b.raw().handle, partials.raw().handle, U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc != 0
+    return Err(metal_err_text())
+  arr = match to_f32_array(partials)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  mut total = 0.0
+  mut i = 0
+  while i < len(arr)
+    total = total + arr[i]
+    i = i + 1
+  Ok(total)
+
+softmax(dev: Device, x: MetalF32, out: MetalF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if not fits_matrix(x.length(), rows, cols) or not fits_matrix(out.length(), rows, cols)
+    return Err("metal.softmax invalid shape: rows=" + number_text(rows) + " cols=" + number_text(cols))
+  cf = pack_counts_flags(0, 2, 2, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_softmax", MSL_SOFTMAX, cf, rows, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().handle, out.raw().handle, U64(0), U64(0), rows, cols, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+rmsnorm(dev: Device, x: MetalF32, weight: MetalF32, out: MetalF32, rows: Int, cols: Int, eps: Float = 0.00001) -> Result[Unit, String]
+  if not fits_matrix(x.length(), rows, cols) or weight.length() < cols or not fits_matrix(out.length(), rows, cols)
+    return Err("metal.rmsnorm invalid shape: rows=" + number_text(rows) + " cols=" + number_text(cols))
+  if not (eps > 0.0 and eps <= 3.4028234663852886e+38)
+    return Err("metal.rmsnorm requires finite eps > 0")
+  cf = pack_counts_flags(0, 3, 2, 1)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_rmsnorm", MSL_RMSNORM, cf, rows, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().handle, weight.raw().handle, out.raw().handle, U64(0), rows, cols, 0, 0, eps, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+tiled_gemm(dev: Device, a: MetalF32, b: MetalF32, c: MetalF32, m: Int, n: Int, k_dim: Int) -> Result[Unit, String]
+  if not fits_matrix(a.length(), m, k_dim) or not fits_matrix(b.length(), k_dim, n) or not fits_matrix(c.length(), m, n)
+    return Err("metal.tiled_gemm invalid shape: m=" + number_text(m) + " n=" + number_text(n) + " k=" + number_text(k_dim))
+  gx = ceil_div(n, 64)
+  gy = ceil_div(m, 64)
+  if gy > 2147483647
+    return Err("metal.tiled_gemm grid height out of range")
+  cf = pack_counts_flags(4, 3, 3, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_tiled_gemm", MSL_TILED_GEMM, cf, gx, pack_gy_gz(gy, 1), pack_bx_by_bz(128, 1, 1), 0, a.raw().handle, b.raw().handle, c.raw().handle, U64(0), m, n, k_dim, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+gemm(dev: Device, a: MetalF32, b: MetalF32, c: MetalF32, m: Int, n: Int, k_dim: Int) -> Result[Unit, String]
+  tiled_gemm(dev, a, b, c, m, n, k_dim)
+
+unpack_4bit(dev: Device, packed: MetalU32, scales: MetalF32, out: MetalF32, group_size: Int) -> Result[Unit, String]
+  n_words = packed.length()
+  if group_size <= 0 or n_words > 9223372036854775807 / 8
+    return Err("metal.unpack_4bit invalid group_size or overflowing packed length")
+  n_elems = n_words * 8
+  if out.length() < n_elems or scales.length() < ceil_div(n_elems, group_size)
+    return Err("metal.unpack_4bit buffer too small for " + number_text(n_elems) + " elements")
+  if n_words == 0
+    return OK_UNIT
+  cf = pack_counts_flags(5, 3, 2, 0)
+  rc = Int(c_call_i32("thea_metal_dispatch_msl_4b_4i_2f", "pssiiiiiuuuuiiiidd", dev.handle, "thea_mtl_unpack4", MSL_UNPACK_4BIT, cf, n_words, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, packed.raw().handle, scales.raw().handle, out.raw().handle, U64(0), n_words, group_size, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(metal_err_text())
+
+dequant_4bit(dev: Device, packed: MetalU32, scales: MetalF32, out: MetalF32, group_size: Int) -> Result[Unit, String]
+  unpack_4bit(dev, packed, scales, out, group_size)
+
+dequant_unpack(dev: Device, packed: MetalU32, scales: MetalF32, out: MetalF32, group_size: Int) -> Result[Unit, String]
+  unpack_4bit(dev, packed, scales, out, group_size)

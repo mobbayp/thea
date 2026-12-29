@@ -1,0 +1,33 @@
+from thea.compiler.codegen.native.arch.aarch64.assembly import *
+from thea.compiler.codegen.native.arch.aarch64.text_assembly import asm_runtime
+from thea.compiler.codegen.native.arch.aarch64.encode import aarch64_word
+from thea.compiler.codegen.native.macos.runtime_catalog import *
+from thea.compiler.codegen.native.macos.root_maps import native_root_u16, native_root_i32
+from thea.compiler.codegen.native.macos.compile_program import native_functions, native_runtime_layouts, native_runtime_bytes, native_runtime_calls, native_patch_assembly_calls, native_assembly_relocations, native_runtime_externals
+from thea.compiler.codegen.native.macos.write_macho_object import macho_main_object_with_relocations
+
+// Test-only machine code gives a scalar slot the exact address of a managed
+// allocation. Real source has no pointer reinterpretation. Mutable storage
+// must trace solely according to List[T], not pointer-shaped scalar bits.
+test_root_map(mode: Int) -> String
+  child = if mode == 0 then byte_text(0) else byte_text(1)
+  // The 128-byte frame stores the tracked slot at sp + 64, or fp - 64.
+  native_root_u16(1) + native_root_i32(-64) + byte_text(2) + child
+
+test_keeper(mode: Int) -> List[A64Assembly]
+  asm_runtime("const,0,1;const,1,0;call,<runtime typed_storage_new>;store,0,31,64;const,1,0;load,2,31,56;call,<runtime typed_storage_write>")
+
+test_program(mode: Int) -> List[A64Assembly]
+  prologue = asm_enter() + asm_runtime("store,24,31,16;store,25,31,24;store,26,31,32;store,27,31,40;store,28,31,48;const,24,0;const,25,0;const,26,0;const,0,96;call,<runtime managed allocate>;mov,26,0;store,31,26,0;store,31,26,8;store,31,26,16;store,31,26,24;store,31,26,32;store,31,26,40;store,31,26,48;store,31,26,56;store,29,26,64;address,9,empty globals;store,9,26,72;store,31,26,80;store,31,26,88;add_imm,26,26,96;const,0,64;call,<runtime managed allocate>;store,0,31,56;store,0,31,64")
+  collect = asm_runtime("address,9,test roots;sub_imm,10,29,8;store,9,10,0;mov,0,29;call,<runtime collect>;mov,0,24;call,<runtime print Int>;call,<runtime release program>;mov,0,24;load,24,31,16;load,25,31,24;load,26,31,32;load,27,31,40;load,28,31,48") + asm_leave()
+  replace = if mode == 2 then asm_runtime("load,0,31,64;const,1,0;const,2,0;call,<runtime typed_storage_write>") else if mode == 3 then asm_runtime("load,0,31,64;call,<runtime typed_storage_clear>") else []
+  metadata = [A64Label("test roots"), A64Bytes(asm_padding(test_root_map(mode))), A64Label("empty globals"), A64Bytes(aarch64_word(0)), A64Label("empty text"), A64Bytes(aarch64_word(0) + aarch64_word(0)), A64Label("record fields"), A64Bytes(aarch64_word(2) + aarch64_word(0) + byte_text(0) + byte_text(1) + byte_text(0) + byte_text(0))]
+  prologue + test_keeper(mode) + replace + collect + metadata
+
+mode = parse_number(arguments()[0])
+routines = [RuntimeRoutine("<test main>", test_program(mode))] + macos_diagnostic_routines(macos_runtime_routines())
+functions = native_functions(native_runtime_layouts(routines, 0, false))
+calls = native_runtime_calls(routines, 0, [])
+code = native_patch_assembly_calls(native_runtime_bytes(routines, ""), calls, functions, 0)
+bytes = macho_main_object_with_relocations(code, native_assembly_relocations(calls, 0, []), native_runtime_externals(calls, []))
+write_file(arguments()[1], bytes)

@@ -1,0 +1,51 @@
+// Packed scalar scratch space for numerical kernels. Unlike typed_buffer,
+// Array accepts only scalar elements and needs no managed slot intrinsics.
+// The backing array stays private. A snapshot is a detached, ordered List.
+public
+opaque class Buffer[T]
+  values: Array[T]
+  active: Array[Int]
+
+  length(self) -> Int
+    if self.active[0] == 0
+      abort("scalar buffer is outside its lifetime")
+    len(self.values)
+
+  at(self, index: Int) -> T
+    if index < 0 or index >= self.length()
+      abort("scalar buffer index is out of bounds")
+    self.values[index]
+
+  set(self, index: Int, value: T) -> Unit
+    if index < 0 or index >= self.length()
+      abort("scalar buffer index is out of bounds")
+    array_write(self.values, index, value)
+
+  fill(self, value: T) -> Unit
+    for i in 0..self.length()
+      array_write(self.values, i, value)
+    unit
+
+  snapshot(self) -> List[T]
+    mut out: List[T] = buffer()
+    for i in 0..self.length()
+      out = buffer_push(out, self.values[i])
+    freeze(out)
+
+private
+scoped[T, R](values: Array[T], body: (Buffer[T]) -> R) -> R
+  active = array_filled(1, 1)
+  result = body(Buffer(values, active))
+  array_write(active, 0, 0)
+  result
+
+public
+with_ints[R](count: Int, initial: Int, body: (Buffer[Int]) -> R) -> R
+  if count < 0
+    abort("scalar buffer length cannot be negative")
+  scoped(array_filled(count, initial), body)
+
+with_floats[R](count: Int, initial: Float, body: (Buffer[Float]) -> R) -> R
+  if count < 0
+    abort("scalar buffer length cannot be negative")
+  scoped(array_filled(count, initial), body)

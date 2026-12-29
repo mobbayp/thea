@@ -1,0 +1,758 @@
+// Strict UTF-8 JSON with exact decimal number lexemes and recoverable errors.
+// Offsets are zero-based bytes; line/column are one-based byte positions.
+import io
+from bytes import ChunkedBuffer, chunked_buffer
+from collections.ordered_sets import ordered_set
+from option import Result, Ok, Err, Optional, Some, None
+
+public
+type JsonValue
+  JsonNull()
+  JsonBool(value: Bool)
+  JsonNumber(lexeme: String)
+  JsonString(value: String)
+  JsonArray(values: List[JsonValue])
+  JsonObject(fields: List[JsonField])
+
+class JsonField
+  key: String
+  value: JsonValue
+
+class JsonError
+  message: String
+  offset: Int
+  line: Int
+  column: Int
+
+class JsonLimits
+  max_bytes: Int
+  max_depth: Int
+  max_values: Int
+  max_string_bytes: Int
+
+default_limits() -> JsonLimits = JsonLimits(8388608, 128, 100000, 1048576)
+
+private
+// An ordered set avoids adversarial collisions in a bounded hash bucket.
+key_less(left: String, right: String) -> Bool = left < right
+
+type Problem
+  NoProblem()
+  Failed(error: JsonError)
+
+type StringScan
+  StringDone(value: String, next: Int)
+  StringFailed(error: JsonError)
+
+type NumberScan
+  NumberDone(next: Int)
+  NumberFailed(error: JsonError)
+
+type ValueScan
+  ValueDone(value: JsonValue, next: Int, count: Int)
+  ValueFailed(error: JsonError)
+
+error_at(source: String, at: Int, message: String) -> JsonError
+  mut index = 0
+  mut line = 1
+  mut column = 1
+  while index < at and index < len(source)
+    if byte_at(source, index) == 10
+      line = line + 1
+      column = 1
+    else
+      column = column + 1
+    index = index + 1
+  JsonError(message, at, line, column)
+
+has_problem(problem: Problem) -> Bool
+  match problem
+    NoProblem()
+      false
+    Failed(error)
+      true
+
+valid_limits(limits: JsonLimits) -> Bool
+  limits.max_bytes >= 0 and limits.max_depth >= 0 and limits.max_depth <= 512 and limits.max_values >= 0 and limits.max_string_bytes >= 0
+
+continuation(source: String, index: Int) -> Bool
+  index < len(source) and byte_at(source, index) >= 128 and byte_at(source, index) <= 191
+
+// Reject overlong sequences, surrogate encodings, truncation and > U+10FFFF.
+utf8_error(source: String) -> Int
+  mut index = 0
+  mut invalid = -1
+  while index < len(source) and invalid == -1
+    first = byte_at(source, index)
+    mut width = 0
+    if first < 128
+      width = 1
+    elif first >= 194 and first <= 223
+      if continuation(source, index + 1)
+        width = 2
+    elif first >= 224 and first <= 239
+      if continuation(source, index + 1) and continuation(source, index + 2)
+        second = byte_at(source, index + 1)
+        if (first != 224 or second >= 160) and (first != 237 or second <= 159)
+          width = 3
+    elif first >= 240 and first <= 244
+      if continuation(source, index + 1) and continuation(source, index + 2) and continuation(source, index + 3)
+        second = byte_at(source, index + 1)
+        if (first != 240 or second >= 144) and (first != 244 or second <= 143)
+          width = 4
+    if width == 0
+      invalid = index
+    else
+      index = index + width
+  invalid
+
+skip_space(source: String, at: Int) -> Int
+  mut index = at
+  mut scanning = true
+  while index < len(source) and scanning
+    code = byte_at(source, index)
+    if code == 32 or code == 9 or code == 10 or code == 13
+      index = index + 1
+      ()
+    else
+      scanning = false
+      ()
+  index
+
+hex_digit(code: Int) -> Int
+  if code >= 48 and code <= 57 then code - 48 elif code >= 65 and code <= 70 then code - 55 elif code >= 97 and code <= 102 then code - 87 else -1
+
+unicode_unit(source: String, at: Int) -> Int
+  mut index = at
+  mut value = 0
+  mut valid = at <= len(source) - 4
+  while index < at + 4 and valid
+    digit = hex_digit(byte_at(source, index))
+    if digit < 0
+      valid = false
+      ()
+    else
+      value = value * 16 + digit
+      ()
+    index = index + 1
+  if valid then value else -1
+
+utf8_text(code: Int) -> String
+  if code < 128
+    byte_text(code)
+  elif code < 2048
+    byte_text(192 + code / 64) + byte_text(128 + code % 64)
+  elif code < 65536
+    byte_text(224 + code / 4096) + byte_text(128 + (code / 64) % 64) + byte_text(128 + code % 64)
+  else
+    byte_text(240 + code / 262144) + byte_text(128 + (code / 4096) % 64) + byte_text(128 + (code / 64) % 64) + byte_text(128 + code % 64)
+
+// Recursive doubling keeps a repeated escape run out of the chunk spine.
+// This is bounded-depth String construction, not a general linear join claim.
+repeat_text(piece: String, count: Int) -> String
+  if count == 0
+    ""
+  elif count == 1
+    piece
+  else
+    half = repeat_text(piece, count / 2)
+    if count % 2 == 0 then half + half else half + half + piece
+
+same_range(source: String, left: Int, right: Int, width: Int) -> Bool
+  mut index = 0
+  mut same = right <= len(source) - width
+  while index < width and same
+    if byte_at(source, left + index) != byte_at(source, right + index)
+      same = false
+    index = index + 1
+  same
+
+read_string(source: String, at: Int, limits: JsonLimits) -> StringScan
+  // The input has already passed UTF-8 validation. Plain strings need one
+  // slice. Allocate a decoder only when there is an escape to process.
+  first_byte = at + 1
+  mut index = first_byte
+  while index < len(source)
+    raw = byte_at(source, index)
+    if raw == 34
+      return StringDone(source[first_byte:index], index + 1)
+    if raw == 92 or raw < 32
+      break
+    index += 1
+    if index - first_byte > limits.max_string_bytes
+      return StringFailed(error_at(source, index, "JSON string exceeds configured byte limit"))
+  mut start = first_byte
+  mut output = chunked_buffer()
+  mut decoded = 0
+  mut done = false
+  mut problem = NoProblem()
+  while index < len(source) and not done and not has_problem(problem)
+    code = byte_at(source, index)
+    if code == 34
+      decoded = decoded + index - start
+      output = output.append(source[start:index])
+      index = index + 1
+      done = true
+      ()
+    elif code < 32
+      problem = Failed(error_at(source, index, "unescaped control byte in JSON string"))
+      ()
+    elif code == 92
+      decoded = decoded + index - start
+      output = output.append(source[start:index])
+      escape_at = index
+      index = index + 1
+      if index == len(source)
+        problem = Failed(error_at(source, index, "truncated JSON string escape"))
+        ()
+      else
+        escaped = byte_at(source, index)
+        mut piece = ""
+        if escaped == 34 or escaped == 47 or escaped == 92
+          piece = byte_text(escaped)
+          index = index + 1
+          ()
+        elif escaped == 98 or escaped == 102 or escaped == 110 or escaped == 114 or escaped == 116
+          piece = byte_text(if escaped == 98 then 8 elif escaped == 102 then 12 elif escaped == 110 then 10 elif escaped == 114 then 13 else 9)
+          index = index + 1
+          ()
+        elif escaped == 117
+          unit_at = index + 1
+          first = unicode_unit(source, unit_at)
+          if first < 0
+            problem = Failed(error_at(source, unit_at, "JSON Unicode escape needs four hexadecimal digits"))
+            ()
+          else
+            index = unit_at + 4
+            mut scalar = first
+            if first >= 55296 and first <= 56319
+              if index + 6 > len(source) or byte_at(source, index) != 92 or byte_at(source, index + 1) != 117
+                problem = Failed(error_at(source, index, "JSON high surrogate requires a low surrogate"))
+                ()
+              else
+                second = unicode_unit(source, index + 2)
+                if second < 56320 or second > 57343
+                  problem = Failed(error_at(source, index + 2, "invalid JSON low surrogate"))
+                  ()
+                else
+                  scalar = 65536 + (first - 55296) * 1024 + second - 56320
+                  index = index + 6
+                  ()
+                ()
+              ()
+            elif first >= 56320 and first <= 57343
+              problem = Failed(error_at(source, escape_at, "JSON low surrogate has no high surrogate"))
+              ()
+            if not has_problem(problem)
+              piece = utf8_text(scalar)
+            ()
+          ()
+        else
+          problem = Failed(error_at(source, index, "unknown JSON string escape"))
+          ()
+        if not has_problem(problem)
+          width = index - escape_at
+          available = limits.max_string_bytes - decoded
+          mut repeats = 1
+          if len(piece) > available
+            problem = Failed(error_at(source, index, "JSON string exceeds configured byte limit"))
+          while not has_problem(problem) and same_range(source, escape_at, index, width)
+            if repeats >= available / len(piece)
+              problem = Failed(error_at(source, index, "JSON string exceeds configured byte limit"))
+              ()
+            else
+              repeats = repeats + 1
+              index = index + width
+              ()
+          if not has_problem(problem)
+            output = output.append(repeat_text(piece, repeats))
+            decoded = decoded + len(piece) * repeats
+          start = index
+        ()
+      ()
+    else
+      index = index + 1
+      ()
+    if not has_problem(problem) and (decoded > limits.max_string_bytes or (not done and index - start > limits.max_string_bytes - decoded))
+      problem = Failed(error_at(source, index, "JSON string exceeds configured byte limit"))
+  if not done and not has_problem(problem)
+    problem = Failed(error_at(source, index, "unterminated JSON string"))
+  match problem
+    Failed(error)
+      StringFailed(error)
+    NoProblem()
+      StringDone(output.finish(), index)
+
+digit_at(source: String, index: Int) -> Bool
+  index < len(source) and byte_at(source, index) >= 48 and byte_at(source, index) <= 57
+
+read_number(source: String, at: Int) -> NumberScan
+  mut index = at
+  mut problem = NoProblem()
+  if index < len(source) and byte_at(source, index) == 45
+    index = index + 1
+  if not digit_at(source, index)
+    problem = Failed(error_at(source, index, "JSON number needs an integer digit"))
+    ()
+  elif byte_at(source, index) == 48
+    index = index + 1
+    if digit_at(source, index)
+      problem = Failed(error_at(source, index, "JSON number cannot have leading zeroes"))
+    ()
+  else
+    while digit_at(source, index)
+      index = index + 1
+    ()
+  if not has_problem(problem) and index < len(source) and byte_at(source, index) == 46
+    index = index + 1
+    if not digit_at(source, index)
+      problem = Failed(error_at(source, index, "JSON fraction needs a digit"))
+    while digit_at(source, index)
+      index = index + 1
+  if not has_problem(problem) and index < len(source) and (byte_at(source, index) == 69 or byte_at(source, index) == 101)
+    index = index + 1
+    if index < len(source) and (byte_at(source, index) == 43 or byte_at(source, index) == 45)
+      index = index + 1
+    if not digit_at(source, index)
+      problem = Failed(error_at(source, index, "JSON exponent needs a digit"))
+    while digit_at(source, index)
+      index = index + 1
+  match problem
+    Failed(error)
+      NumberFailed(error)
+    NoProblem()
+      NumberDone(index)
+
+read_array(source: String, at: Int, depth: Int, count: Int, limits: JsonLimits) -> ValueScan
+  mut index = skip_space(source, at + 1)
+  mut values = []
+  mut total = count
+  mut done = false
+  mut problem = NoProblem()
+  if index < len(source) and byte_at(source, index) == 93
+    index = index + 1
+    done = true
+  while not done and not has_problem(problem)
+    match read_value(source, index, depth, total, limits)
+      ValueFailed(error)
+        problem = Failed(error)
+        ()
+      ValueDone(value, next, updated)
+        values = [value] + values
+        total = updated
+        index = skip_space(source, next)
+        if index == len(source)
+          problem = Failed(error_at(source, index, "unterminated JSON array"))
+          ()
+        elif byte_at(source, index) == 93
+          index = index + 1
+          done = true
+          ()
+        elif byte_at(source, index) == 44
+          index = skip_space(source, index + 1)
+          if index < len(source) and byte_at(source, index) == 93
+            problem = Failed(error_at(source, index, "trailing comma in JSON array"))
+          ()
+        else
+          problem = Failed(error_at(source, index, "JSON array needs ',' or ']'"))
+          ()
+        ()
+  match problem
+    Failed(error)
+      ValueFailed(error)
+    NoProblem()
+      ValueDone(JsonArray(list_compact(list_reverse(values))), index, total)
+
+// Scan only a bounded number of fields. Larger objects switch once to
+// an ordered index so duplicate detection stays O(n log n).
+SMALL_OBJECT_KEYS = 12
+
+has_field(fields: List[JsonField], key: String) -> Bool
+  for field in fields
+    if field.key == key
+      return true
+  false
+
+read_object(source: String, at: Int, depth: Int, count: Int, limits: JsonLimits) -> ValueScan
+  mut index = skip_space(source, at + 1)
+  mut fields: List[JsonField] = []
+  mut keys = ordered_set(key_less)
+  mut total = count
+  mut done = false
+  mut problem = NoProblem()
+  if index < len(source) and byte_at(source, index) == 125
+    index = index + 1
+    done = true
+  while not done and not has_problem(problem)
+    if index == len(source) or byte_at(source, index) != 34
+      problem = Failed(error_at(source, index, "JSON object key must be a string"))
+      ()
+    else
+      key_at = index
+      match read_string(source, index, limits)
+        StringFailed(error)
+          problem = Failed(error)
+          ()
+        StringDone(key, next)
+          index = skip_space(source, next)
+          if len(fields) == SMALL_OBJECT_KEYS
+            for field in fields
+              keys = keys.add(field.key)
+          duplicate = if len(fields) < SMALL_OBJECT_KEYS then has_field(fields, key) else keys.contains(key)
+          if duplicate
+            problem = Failed(error_at(source, key_at, "duplicate JSON object key"))
+            ()
+          elif index == len(source) or byte_at(source, index) != 58
+            problem = Failed(error_at(source, index, "JSON object key needs ':'"))
+            ()
+          else
+            if len(fields) >= SMALL_OBJECT_KEYS
+              keys = keys.add(key)
+            index = skip_space(source, index + 1)
+            match read_value(source, index, depth, total, limits)
+              ValueFailed(error)
+                problem = Failed(error)
+                ()
+              ValueDone(value, after, updated)
+                fields = [JsonField(key, value)] + fields
+                total = updated
+                index = skip_space(source, after)
+                if index == len(source)
+                  problem = Failed(error_at(source, index, "unterminated JSON object"))
+                  ()
+                elif byte_at(source, index) == 125
+                  index = index + 1
+                  done = true
+                  ()
+                elif byte_at(source, index) == 44
+                  index = skip_space(source, index + 1)
+                  if index < len(source) and byte_at(source, index) == 125
+                    problem = Failed(error_at(source, index, "trailing comma in JSON object"))
+                  ()
+                else
+                  problem = Failed(error_at(source, index, "JSON object needs ',' or '}'"))
+                  ()
+                ()
+            ()
+          ()
+      ()
+  match problem
+    Failed(error)
+      ValueFailed(error)
+    NoProblem()
+      ValueDone(JsonObject(list_compact(list_reverse(fields))), index, total)
+
+read_value(source: String, at: Int, depth: Int, count: Int, limits: JsonLimits) -> ValueScan
+  index = skip_space(source, at)
+  if index == len(source)
+    ValueFailed(error_at(source, index, "expected a JSON value"))
+  elif count >= limits.max_values
+    ValueFailed(error_at(source, index, "JSON value count exceeds configured limit"))
+  else
+    code = byte_at(source, index)
+    if code == 34
+      match read_string(source, index, limits)
+        StringDone(value, next)
+          ValueDone(JsonString(value), next, count + 1)
+        StringFailed(error)
+          ValueFailed(error)
+    elif code == 91 or code == 123
+      if depth >= limits.max_depth
+        ValueFailed(error_at(source, index, "JSON nesting exceeds configured limit"))
+      elif code == 91
+        read_array(source, index, depth + 1, count + 1, limits)
+      else
+        read_object(source, index, depth + 1, count + 1, limits)
+    elif code == 45 or (code >= 48 and code <= 57)
+      match read_number(source, index)
+        NumberDone(next)
+          ValueDone(JsonNumber(source[index:next]), next, count + 1)
+        NumberFailed(error)
+          ValueFailed(error)
+    elif index + 4 <= len(source) and source[index:index + 4] == "null"
+      ValueDone(JsonNull(), index + 4, count + 1)
+    elif index + 4 <= len(source) and source[index:index + 4] == "true"
+      ValueDone(JsonBool(true), index + 4, count + 1)
+    elif index + 5 <= len(source) and source[index:index + 5] == "false"
+      ValueDone(JsonBool(false), index + 5, count + 1)
+    else
+      ValueFailed(error_at(source, index, "unexpected byte where JSON value was expected"))
+
+public
+parse_with_limits(source: String, limits: JsonLimits) -> Result[JsonValue, JsonError]
+  if not valid_limits(limits)
+    Err(error_at(source, 0, "invalid JSON limits (depth must be 0 through 512)"))
+  elif len(source) > limits.max_bytes
+    Err(error_at(source, 0, "JSON input exceeds configured byte limit"))
+  else
+    invalid = utf8_error(source)
+    if invalid >= 0
+      Err(error_at(source, invalid, "invalid UTF-8 in JSON input"))
+    else
+      match read_value(source, 0, 0, 0, limits)
+        ValueFailed(error)
+          Err(error)
+        ValueDone(value, next, count)
+          after = skip_space(source, next)
+          if after != len(source) then Err(error_at(source, after, "trailing bytes after JSON value")) else Ok(value)
+
+parse(source: String) -> Result[JsonValue, JsonError] = parse_with_limits(source, default_limits())
+
+private
+// A UTF-8 JSON value per physical LF-delimited line. Reuse the strict
+// single-value decoder; do not build or retain a whole-file JSON array.
+class JsonLinesFold[A]
+  value: A
+  partial: ChunkedBuffer
+  partial_bytes: Int
+  offset: Int
+  line: Int
+
+json_line_location(offset: Int, line: Int, column: Int, message: String) -> String
+  "JSON Lines byte " + number_text(offset) + " (line " + number_text(line) + ", column " + number_text(column) + "): " + message
+
+json_line_record[A](value: A, source: String, step: (A, Int, JsonValue) -> Result[A, String], limits: JsonLimits, max_records: Int, offset: Int, line: Int) -> Result[A, String]
+  if line > max_records
+    return Err(json_line_location(offset, line, 1, "JSON Lines record count exceeds configured limit"))
+  match parse_with_limits(source, limits)
+    Err(error)
+      Err(json_line_location(offset + error.offset, line, error.column, error.message))
+    Ok(record)
+      match step(value, line, record)
+        Err(error)
+          Err(json_line_location(offset, line, 1, "record callback failed: " + error))
+        Ok(next)
+          Ok(next)
+
+json_lines_chunk[A](state: JsonLinesFold[A], offset: Int, chunk: String, step: (A, Int, JsonValue) -> Result[A, String], limits: JsonLimits, max_records: Int) -> Result[JsonLinesFold[A], String]
+  mut value = state.value
+  mut partial = state.partial
+  mut partial_bytes = state.partial_bytes
+  mut record_offset = state.offset
+  mut line = state.line
+  mut start = 0
+  mut i = 0
+  while i < len(chunk)
+    if byte_at(chunk, i) == 10
+      source = partial.append(chunk[start:i]).finish()
+      match json_line_record(value, source, step, limits, max_records, record_offset, line)
+        Err(error)
+          return Err(error)
+        Ok(next)
+          value = next
+      start = i + 1
+      record_offset = offset + start
+      line += 1
+      partial = chunked_buffer()
+      partial_bytes = 0
+    else
+      if partial_bytes == limits.max_bytes
+        return Err(json_line_location(offset + i, line, partial_bytes + 1, "JSON Lines record exceeds configured byte limit"))
+      partial_bytes += 1
+    i += 1
+  Ok(JsonLinesFold(value, partial.append(chunk[start:]), partial_bytes, record_offset, line))
+
+public
+fold_lines[A](path: String, initial: A, step: (A, Int, JsonValue) -> Result[A, String], limits: JsonLimits = default_limits(), max_bytes: Int = 67108864, max_records: Int = 1000000, chunk_bytes: Int = 65536) -> Result[A, String]
+  if not valid_limits(limits) or max_bytes < 0 or max_records < 0
+    return Err("invalid JSON Lines limits (all must be nonnegative; depth 0..512)")
+  scan(state: JsonLinesFold[A], offset: Int, chunk: String) -> Result[JsonLinesFold[A], String]
+    json_lines_chunk(state, offset, chunk, step, limits, max_records)
+  match io.fold_file(path, JsonLinesFold(initial, chunked_buffer(), 0, 0, 1), scan, chunk_bytes, max_bytes)
+    Err(error)
+      Err(error)
+    Ok(state)
+      if state.partial_bytes == 0
+        Ok(state.value)
+      else
+        json_line_record(state.value, state.partial.finish(), step, limits, max_records, state.offset, state.line)
+
+private
+class Writer
+  output: ChunkedBuffer
+  size: Int
+  count: Int
+  problem: Problem
+
+write_error(writer: Writer, message: String) -> Writer
+  writer.with(problem = Failed(JsonError(message, 0, 1, 1)))
+
+append(writer: Writer, piece: String, limits: JsonLimits) -> Writer
+  if has_problem(writer.problem)
+    writer
+  elif len(piece) == 0
+    writer
+  elif len(piece) > limits.max_bytes - writer.size
+    write_error(writer, "JSON output exceeds configured byte limit")
+  else
+    writer.with(output = writer.output.append(piece), size = writer.size + len(piece))
+
+append_repeated(writer: Writer, piece: String, count: Int, limits: JsonLimits) -> Writer
+  if has_problem(writer.problem)
+    writer
+  elif count > (limits.max_bytes - writer.size) / len(piece)
+    write_error(writer, "JSON output exceeds configured byte limit")
+  else
+    append(writer, repeat_text(piece, count), limits)
+
+hex_byte(code: Int) -> String
+  digits = "0123456789abcdef"
+  "\\u00" + digits[code / 16:code / 16 + 1] + digits[code % 16:code % 16 + 1]
+
+write_string(value: String, writer: Writer, limits: JsonLimits) -> Writer
+  if len(value) > limits.max_string_bytes
+    write_error(writer, "JSON string exceeds configured byte limit")
+  else
+    invalid = utf8_error(value)
+    if invalid >= 0
+      writer.with(problem = Failed(error_at(value, invalid, "invalid UTF-8 in JSON string value")))
+    else
+      mut current = append(writer, "\"", limits)
+      mut index = 0
+      mut start = 0
+      while index < len(value) and not has_problem(current.problem)
+        code = byte_at(value, index)
+        if code == 34 or code == 92 or code < 32
+          current = append(current, value[start:index], limits)
+          piece = if code == 34 then "\\\"" elif code == 92 then "\\\\" elif code == 8 then "\\b" elif code == 9 then "\\t" elif code == 10 then "\\n" elif code == 12 then "\\f" elif code == 13 then "\\r" else hex_byte(code)
+          mut after = index + 1
+          while after < len(value) and byte_at(value, after) == code
+            after = after + 1
+          current = append_repeated(current, piece, after - index, limits)
+          index = after
+          start = index
+        else
+          index = index + 1
+      current = append(current, value[start:index], limits)
+      append(current, "\"", limits)
+
+public
+// Strict single-string encoder. Ordinary ASCII content needs no writer state
+// or per-fragment allocations. Escaped and UTF-8 content uses the same
+// validator, byte budget and renderer as stringify.
+quote_string(value: String, max_bytes: Int) -> Result[String, JsonError]
+  size = len(value)
+  if max_bytes < 2 or size > max_bytes - 2
+    return Err(JsonError("JSON output exceeds configured byte limit", 0, 1, 1))
+  mut index = 0
+  while index < size
+    code = byte_at(value, index)
+    if code < 32 or code == 34 or code == 92 or code >= 128
+      limits = JsonLimits(max_bytes, 1, 1, max_bytes)
+      written = write_string(value, Writer(chunked_buffer(), 0, 0, NoProblem()), limits)
+      match written.problem
+        Failed(error)
+          return Err(error)
+        NoProblem()
+          return Ok(written.output.finish())
+    index = index + 1
+  Ok("\"" + value + "\"")
+
+private
+write_value(value: JsonValue, depth: Int, writer: Writer, limits: JsonLimits) -> Writer
+  if has_problem(writer.problem)
+    writer
+  elif writer.count >= limits.max_values
+    write_error(writer, "JSON value count exceeds configured limit")
+  else
+    initial = writer.with(count = writer.count + 1)
+    match value
+      JsonNull()
+        append(initial, "null", limits)
+      JsonBool(flag)
+        append(initial, if flag then "true" else "false", limits)
+      JsonNumber(lexeme)
+        if len(lexeme) == 0
+          write_error(initial, "empty JSON number lexeme")
+        else
+          match read_number(lexeme, 0)
+            NumberFailed(error)
+              initial.with(problem = Failed(error))
+            NumberDone(next)
+              if next != len(lexeme) then write_error(initial, "invalid bytes in JSON number lexeme") else append(initial, lexeme, limits)
+      JsonString(text)
+        write_string(text, initial, limits)
+      JsonArray(values)
+        if depth >= limits.max_depth
+          write_error(initial, "JSON nesting exceeds configured limit")
+        else
+          mut current = append(initial, "[", limits)
+          mut remaining = values
+          mut first = true
+          while len(remaining) > 0 and not has_problem(current.problem)
+            if not first
+              current = append(current, ",", limits)
+            current = write_value(head(remaining), depth + 1, current, limits)
+            remaining = tail(remaining)
+            first = false
+          append(current, "]", limits)
+      JsonObject(fields)
+        if depth >= limits.max_depth
+          write_error(initial, "JSON nesting exceeds configured limit")
+        else
+          mut current = append(initial, "{", limits)
+          mut remaining = fields
+          mut keys = ordered_set(key_less)
+          mut first = true
+          while len(remaining) > 0 and not has_problem(current.problem)
+            field = head(remaining)
+            if keys.contains(field.key)
+              current = write_error(current, "duplicate JSON object key")
+            else
+              keys = keys.add(field.key)
+              if not first
+                current = append(current, ",", limits)
+              current = write_string(field.key, current, limits)
+              current = append(current, ":", limits)
+              current = write_value(field.value, depth + 1, current, limits)
+            remaining = tail(remaining)
+            first = false
+          append(current, "}", limits)
+
+public
+stringify_with_limits(value: JsonValue, limits: JsonLimits) -> Result[String, JsonError]
+  if not valid_limits(limits)
+    Err(JsonError("invalid JSON limits (depth must be 0 through 512)", 0, 1, 1))
+  else
+    final = write_value(value, 0, Writer(chunked_buffer(), 0, 0, NoProblem()), limits)
+    match final.problem
+      Failed(error)
+        Err(error)
+      NoProblem()
+        Ok(final.output.finish())
+
+stringify(value: JsonValue) -> Result[String, JsonError] = stringify_with_limits(value, default_limits())
+
+from_int(value: Int) -> JsonValue = JsonNumber(number_text(value))
+
+from_float(value: Float) -> Result[JsonValue, JsonError]
+  lexeme = float_text(value)
+  match read_number(lexeme, 0)
+    NumberFailed(error)
+      Err(JsonError("JSON requires a finite Float", 0, 1, 1))
+    NumberDone(next)
+      if next == len(lexeme) then Ok(JsonNumber(lexeme)) else Err(JsonError("JSON requires a finite Float", 0, 1, 1))
+
+get(value: JsonValue, key: String) -> Optional[JsonValue]
+  match value
+    JsonObject(fields)
+      mut remaining = fields
+      mut result = None()
+      mut found = false
+      while len(remaining) > 0 and not found
+        field = head(remaining)
+        if field.key == key
+          result = Some(field.value)
+          found = true
+        remaining = tail(remaining)
+      result
+    JsonNull()
+      None()
+    JsonBool(flag)
+      None()
+    JsonNumber(lexeme)
+      None()
+    JsonString(text)
+      None()
+    JsonArray(values)
+      None()

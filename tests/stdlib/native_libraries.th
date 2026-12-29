@@ -1,0 +1,199 @@
+import stdlib
+from sqlite import SqlValue, SqlNull, SqlInt, SqlFloat, SqlText, SqlBlob, Statement, Rows, QueryResult, QueryOk, QueryError, BatchOk, BatchError, query, query_limited, transaction, batch
+from http import HttpResponse, HttpError, get_with_limits, get_with_ca
+
+hex_bytes(text: String) -> String
+  digits = "0123456789abcdef"
+  mut result = ""
+  for byte in text
+    result = result + digits[byte / 16:byte / 16 + 1] + digits[byte % 16:byte % 16 + 1]
+  result
+
+render_value(value: SqlValue) -> String
+  match value
+    SqlNull()
+      "N"
+    SqlInt(number)
+      "I:" + number_text(number)
+    SqlFloat(number)
+      "F:" + float_text(number)
+    SqlText(text)
+      "T:" + hex_bytes(text)
+    SqlBlob(bytes)
+      "B:" + hex_bytes(bytes)
+
+show_rows(rows: Rows) -> Int
+  print("C:" + number_text(len(rows.columns)))
+  for name in rows.columns
+    print("K:" + hex_bytes(name))
+  for row in rows.values
+    mut line = "R"
+    for value in row
+      line = line + "|" + render_value(value)
+    print(line)
+  print("D:" + number_text(rows.changes))
+  0
+
+show_query(result: QueryResult) -> Int
+  match result
+    QueryOk(rows)
+      show_rows(rows)
+    QueryError(error)
+      print("E:" + number_text(error.code))
+      0
+
+empty_commands() -> List[Statement] = []
+
+write_rows(path: String, count: Int) -> Int
+  mut commands = empty_commands()
+  mut index = 0
+  while index < count
+    text = "row:" + number_text(index) + byte_text(0) + "é'; DROP TABLE records; --"
+    bytes = byte_text(index % 256) + byte_text(0) + byte_text(255)
+    commands = [Statement("INSERT INTO records VALUES (?, ?, ?, ?, ?)", [SqlInt(index), SqlFloat(Float(index) + 0.25), SqlText(text), SqlBlob(bytes), SqlNull()])] + commands
+    index = index + 1
+  ordered = [Statement("CREATE TABLE records (i INTEGER PRIMARY KEY, f REAL, t TEXT, b BLOB, n)", [])] + list_reverse(commands)
+  match transaction(path, ordered)
+    BatchOk(results)
+      if head(results).changes != 0
+        abort("DDL inherited a stale change counter")
+      mut rest = tail(results)
+      mut inserted = 0
+      while len(rest) > 0
+        if head(rest).changes != 1 or head(rest).last_insert_id != inserted
+          abort("SQLite per-statement counters changed")
+        inserted = inserted + 1
+        rest = tail(rest)
+      print("W:" + number_text(len(results)))
+      0
+    BatchError(error)
+      abort("SQLite write failed: " + error.message)
+
+guard_transaction(path: String, sql: String) -> Int
+  commands = [Statement("INSERT INTO records VALUES (999999, 0.25, 'must roll back', x'00', NULL)", []), Statement(sql, [])]
+  match transaction(path, commands)
+    BatchOk(results)
+      abort("transaction-control SQL was accepted")
+    BatchError(error)
+      print("E:" + number_text(error.code))
+      0
+
+batch_failure(path: String) -> Int
+  commands = [Statement("INSERT INTO records VALUES (999999, 0.25, 'batch keeps this write', x'00', NULL)", []), Statement("SELECT missing_column FROM records", [])]
+  match batch(path, commands)
+    BatchOk(results)
+      abort("bad batch SQL was accepted")
+    BatchError(error)
+      print("E:" + number_text(error.code))
+      0
+
+roundtrip() -> Int
+  values = [SqlInt(-9223372036854775807 - 1), SqlInt(9223372036854775807), SqlFloat(-0.25), SqlText(""), SqlText(byte_text(0)), SqlBlob(""), SqlNull()]
+  show_query(query(":memory:", "SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e, ? AS f, ? AS g", values))
+
+query_failures(path: String, count: Int) -> Int
+  mut index = 0
+  mut failures = 0
+  while index < count
+    // Every failure must finalize its prepared statement and close its DB.
+    match query(path, "SELECT ?", [])
+      QueryOk(rows)
+        abort("missing parameter accepted")
+      QueryError(error)
+        failures = failures + 1
+        ()
+    index = index + 1
+  print("ECOUNT:" + number_text(failures))
+  0
+
+payload(path: String, input_path: String) -> Int
+  bytes = read_file(input_path)
+  match query(path, "SELECT ? AS payload", [SqlBlob(bytes)])
+    QueryError(error)
+      abort(error.message)
+    QueryOk(rows)
+      match rows.values[0][0]
+        SqlBlob(copied)
+          if copied != bytes
+            abort("SQLite binary payload changed")
+          print("P:" + number_text(len(copied)) + ":" + number_text(checksum(copied)))
+          0
+        SqlNull()
+          abort("blob became NULL")
+        SqlText(text)
+          abort("blob became TEXT")
+        SqlInt(number)
+          abort("blob became INTEGER")
+        SqlFloat(number)
+          abort("blob became REAL")
+
+checksum(text: String) -> Int
+  mut result = 0
+  for byte in text
+    result = (result * 131 + byte) & 2147483647
+  result
+
+request(url: String, timeout: Int, limit: Int) -> Int
+  match get_with_limits(url, timeout, limit)
+    HttpResponse(response)
+      print("H:" + number_text(response.status) + ":" + number_text(len(response.body)) + ":" + number_text(checksum(response.body)))
+      if len(response.body) <= 1024
+        print("B:" + hex_bytes(response.body))
+      0
+    HttpError(code, message)
+      print("E:" + number_text(code))
+      0
+
+request_ca(url: String, ca: String) -> Int
+  match get_with_ca(url, 5000, 4096, ca)
+    HttpResponse(response)
+      print("H:" + number_text(response.status) + ":" + number_text(len(response.body)) + ":" + number_text(checksum(response.body)))
+      0
+    HttpError(code, message)
+      print("E:" + number_text(code))
+      0
+
+requests(url: String, count: Int) -> Int
+  mut index = 0
+  mut sum = 0
+  while index < count
+    match get_with_limits(url, 5000, 4096)
+      HttpResponse(response)
+        if response.status != 200 or len(response.body) != 256
+          abort("HTTP loop response changed")
+        sum = sum + checksum(response.body)
+        ()
+      HttpError(code, message)
+        abort("HTTP loop failed: " + message)
+    index = index + 1
+  print("SUM:" + number_text(sum))
+  0
+
+main(args: List[String]) -> Int
+  mode = args[0]
+  if mode == "read"
+    show_query(query(args[1], read_file(args[2]), []))
+  elif mode == "write"
+    write_rows(args[1], parse_number(args[2]))
+  elif mode == "guard"
+    guard_transaction(args[1], read_file(args[2]))
+  elif mode == "batch-failure"
+    batch_failure(args[1])
+  elif mode == "roundtrip"
+    roundtrip()
+  elif mode == "limit"
+    show_query(query_limited(args[1], read_file(args[2]), [], parse_number(args[3]), parse_number(args[4])))
+  elif mode == "failures"
+    query_failures(args[1], parse_number(args[2]))
+  elif mode == "payload"
+    payload(args[1], args[2])
+  elif mode == "http"
+    request(args[1], parse_number(args[2]), parse_number(args[3]))
+  elif mode == "http-ca"
+    request_ca(args[1], args[2])
+  elif mode == "http-loop"
+    requests(args[1], parse_number(args[2]))
+  else
+    abort("unknown native library fixture mode")
+
+exit(main(arguments()))

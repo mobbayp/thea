@@ -1,0 +1,305 @@
+// Dataset, DataLoader, training metrics, sampling utilities, and zero-copy
+// NumThea <-> Thorch Tensor interoperability.
+// Pure Thea, zero Python or Metal dependencies.
+import memory.scalar_buffer as scratch
+from numthea.ndarray import NDArray, ndarray, contiguous_copy
+from thorch.tensor import Tensor, tensor_from_array, zeros, t_argmax_last
+
+public
+// ============================================================================
+// Zero-Copy NumThea <-> Thorch Interop
+// ============================================================================
+
+from_numthea(arr: NDArray) -> Tensor
+  if arr.is_contiguous()
+    tensor_from_array(arr.shape, arr.data)
+  else
+    c = contiguous_copy(arr)
+    tensor_from_array(c.shape, c.data)
+
+to_numthea(t: Tensor) -> NDArray
+  ndarray(t.shape, t.data)
+
+private
+// ============================================================================
+// Deterministic SplitMix64 PRNG & Row Gathering Helpers
+// ============================================================================
+
+data_prng_step(state: Int) -> Int
+  wrapping_add(state, -7046029254386353131)
+
+data_prng_mix(s: Int) -> Int
+  z1 = wrapping_mul(s ^ ((s >> 30) & 17179869183), -4658895280553007687)
+  z2 = wrapping_mul(z1 ^ ((z1 >> 27) & 137438953471), -7723592293110705685)
+  z2 ^ ((z2 >> 31) & 8589934591)
+
+data_prng_unit_open(mixed: Int) -> Float
+  bits = mixed & 4503599627370495
+  (Float(bits) + 0.5) / 4503599627370496.0
+
+shuffled_indices(n: Int, seed: Int) -> List[Int]
+  if n <= 0
+    return []
+  make_perm(buf: scratch.Buffer[Int]) -> List[Int]
+    mut i = 0
+    while i < n
+      buf.set(i, i)
+      i = i + 1
+    mut st = seed
+    mut j = n - 1
+    while j > 0
+      st = data_prng_step(st)
+      raw = data_prng_mix(st) & 9223372036854775807
+      k = raw % (j + 1)
+      tmp = buf.at(j)
+      buf.set(j, buf.at(k))
+      buf.set(k, tmp)
+      j = j - 1
+    buf.snapshot()
+  list_compact(scratch.with_ints(n, 0, make_perm))
+
+sequential_indices(n: Int) -> List[Int]
+  mut out: List[Int] = buffer()
+  mut i = 0
+  while i < n
+    out = buffer_push(out, i)
+    i = i + 1
+  list_compact(freeze(out))
+
+gather_rows(t: Tensor, indices: List[Int]) -> Tensor
+  r = len(t.shape)
+  if r == 0
+    abort("gather_rows requires tensor of rank >= 1")
+  n_total = t.shape[0]
+  if n_total <= 0
+    abort("gather_rows requires non-empty first dimension")
+  row_size = t.numel / n_total
+  k = len(indices)
+  mut out_sh: List[Int] = buffer()
+  out_sh = buffer_push(out_sh, k)
+  mut d = 1
+  while d < r
+    out_sh = buffer_push(out_sh, t.shape[d])
+    d = d + 1
+  sh = list_compact(freeze(out_sh))
+  mut vals: List[Float] = buffer()
+  mut i = 0
+  while i < k
+    idx = indices[i]
+    if idx < 0 or idx >= n_total
+      abort("gather_rows sample index out of bounds: " + number_text(idx))
+    base = idx * row_size
+    mut j = 0
+    while j < row_size
+      vals = buffer_push(vals, t.data[base + j])
+      j = j + 1
+    i = i + 1
+  Tensor(Array(freeze(vals)), sh, k * row_size)
+
+gather_ints(xs: List[Int], indices: List[Int]) -> List[Int]
+  n = len(xs)
+  mut out: List[Int] = buffer()
+  for idx in indices
+    if idx < 0 or idx >= n
+      abort("gather_ints index out of bounds: " + number_text(idx))
+    out = buffer_push(out, xs[idx])
+  list_compact(freeze(out))
+
+public
+// ============================================================================
+// TensorDataset, DataBatch & DataLoader
+// ============================================================================
+
+class TensorDataset
+  x: Tensor
+  y_floats: Tensor
+  y_classes: List[Int]
+  is_classification: Bool
+
+  len(self) -> Int
+    if len(self.x.shape) == 0 then 0 else self.x.shape[0]
+
+class DataBatch
+  x: Tensor
+  y_floats: Tensor
+  y_classes: List[Int]
+
+class DataLoader
+  dataset: TensorDataset
+  batch_size: Int
+  shuffle: Bool
+  drop_last: Bool
+
+  num_batches(self) -> Int = num_batches(self)
+
+  epoch_order(self, seed: Int = 42) -> List[Int] = epoch_order(self, seed)
+
+  get_batch(self, order: List[Int], batch_idx: Int) -> DataBatch = get_batch(self, order, batch_idx)
+
+  train_val_split(self, val_ratio: Float, seed: Int = 42) -> (DataLoader, DataLoader) = train_val_split(self, val_ratio, seed)
+
+dataloader_regression(x: Tensor, y: Tensor, batch_size: Int, shuffle: Bool = true, drop_last: Bool = false) -> DataLoader
+  if len(x.shape) == 0 or len(y.shape) == 0
+    abort("dataloader_regression requires rank >= 1 tensors")
+  if x.shape[0] != y.shape[0]
+    abort("dataloader_regression x and y sample count mismatch")
+  if batch_size <= 0
+    abort("dataloader batch_size must be positive")
+  ds = TensorDataset(x, y, [], false)
+  DataLoader(ds, batch_size, shuffle, drop_last)
+
+dataloader_classification(x: Tensor, y_classes: List[Int], batch_size: Int, shuffle: Bool = true, drop_last: Bool = false) -> DataLoader
+  if len(x.shape) == 0
+    abort("dataloader_classification requires rank >= 1 input tensor")
+  yc = list_compact(y_classes)
+  if x.shape[0] != len(yc)
+    abort("dataloader_classification x and y_classes sample count mismatch")
+  if batch_size <= 0
+    abort("dataloader batch_size must be positive")
+  ds = TensorDataset(x, zeros([1]), yc, true)
+  DataLoader(ds, batch_size, shuffle, drop_last)
+
+num_batches(dl: DataLoader) -> Int
+  n = dl.dataset.len()
+  if n == 0
+    return 0
+  if dl.drop_last
+    n / dl.batch_size
+  else
+    (n + dl.batch_size - 1) / dl.batch_size
+
+epoch_order(dl: DataLoader, seed: Int = 42) -> List[Int]
+  n = dl.dataset.len()
+  if dl.shuffle
+    shuffled_indices(n, seed)
+  else
+    sequential_indices(n)
+
+get_batch(dl: DataLoader, order: List[Int], batch_idx: Int) -> DataBatch
+  nb = num_batches(dl)
+  if batch_idx < 0 or batch_idx >= nb
+    abort("DataLoader batch_idx out of bounds: " + number_text(batch_idx))
+  n = len(order)
+  start = batch_idx * dl.batch_size
+  raw_end = start + dl.batch_size
+  stop = if raw_end > n then n else raw_end
+  mut idxs: List[Int] = buffer()
+  mut i = start
+  while i < stop
+    idxs = buffer_push(idxs, order[i])
+    i = i + 1
+  batch_idxs = list_compact(freeze(idxs))
+  bx = gather_rows(dl.dataset.x, batch_idxs)
+  if dl.dataset.is_classification
+    DataBatch(bx, zeros([1]), gather_ints(dl.dataset.y_classes, batch_idxs))
+  else
+    DataBatch(bx, gather_rows(dl.dataset.y_floats, batch_idxs), [])
+
+train_val_split(dl: DataLoader, val_ratio: Float, seed: Int = 42) -> (DataLoader, DataLoader)
+  if val_ratio <= 0.0 or val_ratio >= 1.0
+    abort("train_val_split requires 0.0 < val_ratio < 1.0")
+  n = dl.dataset.len()
+  if n < 2
+    abort("train_val_split requires at least 2 samples")
+  raw_val = trunc_to_int(Float(n) * val_ratio + 0.5)
+  val_n = if raw_val < 1 then 1 else if raw_val >= n then n - 1 else raw_val
+  train_n = n - val_n
+  perm = shuffled_indices(n, seed)
+  mut tr_idx: List[Int] = buffer()
+  mut i = 0
+  while i < train_n
+    tr_idx = buffer_push(tr_idx, perm[i])
+    i = i + 1
+  mut va_idx: List[Int] = buffer()
+  mut j = train_n
+  while j < n
+    va_idx = buffer_push(va_idx, perm[j])
+    j = j + 1
+  tr_ids = list_compact(freeze(tr_idx))
+  va_ids = list_compact(freeze(va_idx))
+  tr_x = gather_rows(dl.dataset.x, tr_ids)
+  va_x = gather_rows(dl.dataset.x, va_ids)
+  if dl.dataset.is_classification
+    tr_ds = TensorDataset(tr_x, zeros([1]), gather_ints(dl.dataset.y_classes, tr_ids), true)
+    va_ds = TensorDataset(va_x, zeros([1]), gather_ints(dl.dataset.y_classes, va_ids), true)
+    (DataLoader(tr_ds, dl.batch_size, dl.shuffle, dl.drop_last), DataLoader(va_ds, dl.batch_size, false, false))
+  else
+    tr_ds = TensorDataset(tr_x, gather_rows(dl.dataset.y_floats, tr_ids), [], false)
+    va_ds = TensorDataset(va_x, gather_rows(dl.dataset.y_floats, va_ids), [], false)
+    (DataLoader(tr_ds, dl.batch_size, dl.shuffle, dl.drop_last), DataLoader(va_ds, dl.batch_size, false, false))
+
+// ============================================================================
+// Metrics & Top-K Temperature Sampling
+// ============================================================================
+
+classification_accuracy(logits: Tensor, targets: List[Int]) -> Float
+  preds = t_argmax_last(logits)
+  n = len(targets)
+  if n == 0 or len(preds) != n
+    abort("classification_accuracy predictions and targets length mismatch")
+  mut hits = 0
+  mut i = 0
+  while i < n
+    if preds[i] == targets[i]
+      hits = hits + 1
+    i = i + 1
+  Float(hits) / Float(n)
+
+perplexity(ce_loss: Float) -> Float = exp(ce_loss)
+
+top_k_sample(logits_1d: Tensor, k: Int, temperature: Float = 1.0, seed: Int = 42) -> Int
+  v = logits_1d.numel
+  if v <= 0
+    abort("top_k_sample requires non-empty logits")
+  if temperature <= 0.0 or k == 1
+    mut best_i = 0
+    mut best_v = logits_1d.data[0]
+    mut i = 1
+    while i < v
+      val = logits_1d.data[i]
+      if val > best_v
+        best_v = val
+        best_i = i
+      i = i + 1
+    return best_i
+  eff_k = if k <= 0 or k > v then v else k
+  pick_top_k(used: scratch.Buffer[Int]) -> List[Int]
+    mut picks: List[Int] = buffer()
+    mut p = 0
+    while p < eff_k
+      mut best_i = -1
+      mut best_v = -1.0e308
+      mut i = 0
+      while i < v
+        if used.at(i) == 0
+          val = logits_1d.data[i]
+          if best_i < 0 or val > best_v
+            best_v = val
+            best_i = i
+        i = i + 1
+      used.set(best_i, 1)
+      picks = buffer_push(picks, best_i)
+      p = p + 1
+    list_compact(freeze(picks))
+  top_idxs = scratch.with_ints(v, 0, pick_top_k)
+  max_v = logits_1d.data[top_idxs[0]]
+  inv_t = 1.0 / temperature
+  mut weights: List[Float] = buffer()
+  mut total_w = 0.0
+  mut j = 0
+  while j < eff_k
+    w = exp((logits_1d.data[top_idxs[j]] - max_v) * inv_t)
+    weights = buffer_push(weights, w)
+    total_w = total_w + w
+    j = j + 1
+  ws = list_compact(freeze(weights))
+  u = data_prng_unit_open(data_prng_mix(data_prng_step(seed)))
+  target = u * total_w
+  mut acc = 0.0
+  mut m = 0
+  while m < eff_k
+    acc = acc + ws[m]
+    if acc >= target
+      return top_idxs[m]
+    m = m + 1
+  top_idxs[eff_k - 1]

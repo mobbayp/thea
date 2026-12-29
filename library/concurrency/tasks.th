@@ -1,0 +1,838 @@
+// Monolithic cooperative async/await task and reactor runtime.
+// Tasks are pure, resumable Poll[T] state machines driven by block_on()
+// with non-blocking net.poll_fd I/O readiness and monotonic timer wakeups.
+from option import Optional, Some, None, Result, Ok, Err
+import threads
+import net
+import os
+
+public
+type Poll[T]
+  PollReady(value: T)
+  PollPending(next: Task[T], wait_fd: Int, wait_events: Int, wake_ms: Int)
+
+type LoopAction[S, R]
+  LoopContinue(state: S)
+  LoopDone(value: R)
+
+class Task[T]
+  step: () -> Poll[T]
+
+private
+now_monotonic_ms() -> Int
+  os.monotonic_ns() / 1000000
+
+public
+ready[T](value: T) -> Task[T]
+  s = || -> Poll[T]
+    PollReady(value)
+  Task(s)
+
+defer_task[T](body: () -> T) -> Task[T]
+  s = || -> Poll[T]
+    PollReady(body())
+  Task(s)
+
+lazy[T](body: () -> Task[T]) -> Task[T]
+  s = || -> Poll[T]
+    inner = body()
+    inner.step()
+  Task(s)
+
+then[A, B](task: Task[A], next_fn: (A) -> Task[B]) -> Task[B]
+  s = || -> Poll[B]
+    match task.step()
+      PollReady(v)
+        cont = next_fn(v)
+        cont.step()
+      PollPending(rem, wfd, wev, wms)
+        PollPending(then(rem, next_fn), wfd, wev, wms)
+  Task(s)
+
+map_task[A, B](task: Task[A], f: (A) -> B) -> Task[B]
+  s = || -> Poll[B]
+    match task.step()
+      PollReady(v)
+        PollReady(f(v))
+      PollPending(rem, wfd, wev, wms)
+        PollPending(map_task(rem, f), wfd, wev, wms)
+  Task(s)
+
+yield_now() -> Task[Unit]
+  s = || -> Poll[Unit]
+    PollPending(ready(unit), -1, 0, 0)
+  Task(s)
+
+private
+sleep_until_ms(deadline: Int) -> Task[Unit]
+  s = || -> Poll[Unit]
+    if now_monotonic_ms() >= deadline
+      PollReady(unit)
+    else
+      PollPending(sleep_until_ms(deadline), -1, 0, deadline)
+  Task(s)
+
+public
+sleep_ms(ms: Int) -> Task[Unit]
+  if ms <= 0
+    yield_now()
+  else
+    s = || -> Poll[Unit]
+      deadline = now_monotonic_ms() + ms
+      PollPending(sleep_until_ms(deadline), -1, 0, deadline)
+    Task(s)
+
+private
+merge_wait_ms(a: Int, b: Int) -> Int
+  if a <= 0
+    b
+  elif b <= 0
+    a
+  elif a < b
+    a
+  else
+    b
+
+merge_two_waits(fd_a: Int, ev_a: Int, ms_a: Int, fd_b: Int, ev_b: Int, ms_b: Int) -> (Int, Int, Int)
+  if fd_a < 0 and ms_a <= 0
+    (-1, 0, 0)
+  elif fd_b < 0 and ms_b <= 0
+    (-1, 0, 0)
+  elif fd_a >= 0 and fd_b >= 0
+    cap = now_monotonic_ms() + 2
+    (fd_a, ev_a, merge_wait_ms(merge_wait_ms(ms_a, ms_b), cap))
+  elif fd_a >= 0
+    (fd_a, ev_a, merge_wait_ms(ms_a, ms_b))
+  elif fd_b >= 0
+    (fd_b, ev_b, merge_wait_ms(ms_a, ms_b))
+  else
+    (-1, 0, merge_wait_ms(ms_a, ms_b))
+
+public
+join[A, B](ta: Task[A], tb: Task[B]) -> Task[(A, B)]
+  s = || -> Poll[(A, B)]
+    match ta.step()
+      PollReady(va)
+        match tb.step()
+          PollReady(vb)
+            PollReady((va, vb))
+          PollPending(rb, fdb, evb, msb)
+            PollPending(map_task(rb, |vb| (va, vb)), fdb, evb, msb)
+      PollPending(ra, fda, eva, msa)
+        match tb.step()
+          PollReady(vb)
+            PollPending(map_task(ra, |va| (va, vb)), fda, eva, msa)
+          PollPending(rb, fdb, evb, msb)
+            wfd, wev, wms = merge_two_waits(fda, eva, msa, fdb, evb, msb)
+            PollPending(join(ra, rb), wfd, wev, wms)
+  Task(s)
+
+private
+type JoinSlot[T]
+  SlotPending(task: Task[T])
+  SlotDone(value: T)
+
+join_slots_step[T](slots: List[JoinSlot[T]]) -> Task[List[T]]
+  s = || -> Poll[List[T]]
+    mut next_slots: List[JoinSlot[T]] = []
+    mut done_vals: List[T] = []
+    mut any_pending = false
+    mut any_yield = false
+    mut wait_fd_acc = -1
+    mut wait_ev_acc = 0
+    mut wait_ms_acc = 0
+    mut fd_count = 0
+    for slot in slots
+      match slot
+        SlotDone(v)
+          next_slots = [SlotDone(v)] + next_slots
+          done_vals = [v] + done_vals
+        SlotPending(t)
+          match t.step()
+            PollReady(v)
+              next_slots = [SlotDone(v)] + next_slots
+              done_vals = [v] + done_vals
+            PollPending(rem, wfd, wev, wms)
+              any_pending = true
+              next_slots = [SlotPending(rem)] + next_slots
+              if wfd < 0 and wms <= 0
+                any_yield = true
+              else
+                if wfd >= 0
+                  fd_count += 1
+                  if wait_fd_acc < 0
+                    wait_fd_acc = wfd
+                    wait_ev_acc = wev
+                wait_ms_acc = merge_wait_ms(wait_ms_acc, wms)
+    if not any_pending
+      PollReady(list_reverse(done_vals))
+    elif any_yield
+      PollPending(join_slots_step(list_reverse(next_slots)), -1, 0, 0)
+    else
+      final_ms = if fd_count > 1 then merge_wait_ms(wait_ms_acc, now_monotonic_ms() + 2) else wait_ms_acc
+      PollPending(join_slots_step(list_reverse(next_slots)), wait_fd_acc, wait_ev_acc, final_ms)
+  Task(s)
+
+public
+join_all[T](ts: List[Task[T]]) -> Task[List[T]]
+  mut slots: List[JoinSlot[T]] = []
+  for t in ts
+    slots = [SlotPending(t)] + slots
+  join_slots_step(list_reverse(slots))
+
+select_first[T](ta: Task[T], tb: Task[T]) -> Task[T]
+  s = || -> Poll[T]
+    match ta.step()
+      PollReady(v)
+        PollReady(v)
+      PollPending(ra, fda, eva, msa)
+        match tb.step()
+          PollReady(v)
+            PollReady(v)
+          PollPending(rb, fdb, evb, msb)
+            wfd, wev, wms = merge_two_waits(fda, eva, msa, fdb, evb, msb)
+            PollPending(select_first(ra, rb), wfd, wev, wms)
+  Task(s)
+
+loop_step[S, R](init: S, step_fn: (S) -> Task[LoopAction[S, R]]) -> Task[R]
+  cont = |act: LoopAction[S, R]| -> Task[R]
+    match act
+      LoopContinue(next_state)
+        loop_step(next_state, step_fn)
+      LoopDone(result)
+        ready(result)
+  then(step_fn(init), cont)
+
+for_each[T](items: List[T], body: (T) -> Task[Unit]) -> Task[Unit]
+  if len(items) == 0
+    ready(unit)
+  else
+    h = head(items)
+    rest = tail(items)
+    then(body(h), |_u| for_each(rest, body))
+
+wait_fd(fd: Int, events: Int) -> Task[Unit]
+  s = || -> Poll[Unit]
+    match net.poll_fd(fd, events, 0)
+      Ok(rev)
+        if rev != 0
+          PollReady(unit)
+        else
+          PollPending(wait_fd(fd, events), fd, events, 0)
+      Err(_e)
+        PollReady(unit)
+  Task(s)
+
+tcp_accept(listener: net.TcpListener) -> Task[Result[net.TcpStream, String]]
+  _ = listener.set_nonblocking(true)
+  then(wait_fd(listener.fd(), net.POLL_READ), |_u| defer_task(|| listener.accept(0)))
+
+tcp_connect(host: String, port: Int) -> Task[Result[net.TcpStream, String]]
+  then(yield_now(), |_u| defer_task(|| net.tcp_connect(host, port, 5000)))
+
+tcp_read(stream: net.TcpStream, max_bytes: Int = 65536) -> Task[Result[String, String]]
+  _ = stream.set_nonblocking(true)
+  then(wait_fd(stream.fd(), net.POLL_READ), |_u| defer_task(|| stream.read(max_bytes, 0)))
+
+tcp_write_all(stream: net.TcpStream, data: String) -> Task[Result[Int, String]]
+  then(wait_fd(stream.fd(), net.POLL_WRITE), |_u| defer_task(|| stream.write_all(data)))
+
+block_on[T](task: Task[T]) -> T
+  mut cur = task
+  while true
+    match cur.step()
+      PollReady(v)
+        return v
+      PollPending(next, wfd, wev, wms)
+        cur = next
+        if wfd >= 0
+          timeout = if wms > 0
+            rem = wms - now_monotonic_ms()
+            if rem <= 0 then 0 else rem
+          else
+            5
+          _ = net.poll_fd(wfd, wev, timeout)
+          unit
+        elif wms > 0
+          rem = wms - now_monotonic_ms()
+          if rem > 0
+            os.sleep_ms(if rem > 5 then 5 else rem)
+  abort("tasks.block_on exited unexpectedly")
+
+private
+// ============================================================================
+// Structured Concurrency: timeout_ms, race, join_n, retry_backoff
+// ============================================================================
+
+timeout_until_ms[T](task: Task[T], deadline: Int) -> Task[Result[T, String]]
+  s = || -> Poll[Result[T, String]]
+    match task.step()
+      PollReady(v)
+        PollReady(Ok(v))
+      PollPending(rem, wfd, wev, wms)
+        if now_monotonic_ms() >= deadline
+          PollReady(Err("task timed out"))
+        else
+          next_wms = if wfd < 0 and wms <= 0 then 0 else merge_wait_ms(wms, deadline)
+          PollPending(timeout_until_ms(rem, deadline), wfd, wev, next_wms)
+  Task(s)
+
+public
+timeout_ms[T](task: Task[T], ms: Int) -> Task[Result[T, String]]
+  lazy(|| timeout_until_ms(task, now_monotonic_ms() + ms))
+
+private
+race_step[T](tasks: List[Task[T]]) -> Task[T]
+  s = || -> Poll[T]
+    mut next_rev: List[Task[T]] = []
+    mut any_yield = false
+    mut wait_fd_acc = -1
+    mut wait_ev_acc = 0
+    mut wait_ms_acc = 0
+    mut fd_count = 0
+    for t in tasks
+      match t.step()
+        PollReady(v)
+          return PollReady(v)
+        PollPending(rem, wfd, wev, wms)
+          next_rev = [rem] + next_rev
+          if wfd < 0 and wms <= 0
+            any_yield = true
+          else
+            if wfd >= 0
+              fd_count += 1
+              if wait_fd_acc < 0
+                wait_fd_acc = wfd
+                wait_ev_acc = wev
+            wait_ms_acc = merge_wait_ms(wait_ms_acc, wms)
+    next_tasks = list_reverse(next_rev)
+    if any_yield
+      PollPending(race_step(next_tasks), -1, 0, 0)
+    else
+      final_ms = if fd_count > 1 then merge_wait_ms(wait_ms_acc, now_monotonic_ms() + 2) else wait_ms_acc
+      PollPending(race_step(next_tasks), wait_fd_acc, wait_ev_acc, final_ms)
+  Task(s)
+
+public
+race[T](tasks: List[Task[T]]) -> Task[T]
+  if len(tasks) == 0
+    abort("tasks.race requires at least one task")
+  race_step(tasks)
+
+private
+join_n_step[T](pending: List[Task[T]], completed_rev: List[T], target: Int) -> Task[List[T]]
+  s = || -> Poll[List[T]]
+    if len(completed_rev) >= target
+      return PollReady(list_reverse(completed_rev))
+    mut cur_done = completed_rev
+    mut next_rev: List[Task[T]] = []
+    mut any_yield = false
+    mut wait_fd_acc = -1
+    mut wait_ev_acc = 0
+    mut wait_ms_acc = 0
+    mut fd_count = 0
+    for t in pending
+      if len(cur_done) >= target
+        return PollReady(list_reverse(cur_done))
+      match t.step()
+        PollReady(v)
+          cur_done = [v] + cur_done
+        PollPending(rem, wfd, wev, wms)
+          next_rev = [rem] + next_rev
+          if wfd < 0 and wms <= 0
+            any_yield = true
+          else
+            if wfd >= 0
+              fd_count += 1
+              if wait_fd_acc < 0
+                wait_fd_acc = wfd
+                wait_ev_acc = wev
+            wait_ms_acc = merge_wait_ms(wait_ms_acc, wms)
+    if len(cur_done) >= target
+      PollReady(list_reverse(cur_done))
+    else
+      next_pending = list_reverse(next_rev)
+      if any_yield
+        PollPending(join_n_step(next_pending, cur_done, target), -1, 0, 0)
+      else
+        final_ms = if fd_count > 1 then merge_wait_ms(wait_ms_acc, now_monotonic_ms() + 2) else wait_ms_acc
+        PollPending(join_n_step(next_pending, cur_done, target), wait_fd_acc, wait_ev_acc, final_ms)
+  Task(s)
+
+public
+join_n[T](tasks: List[Task[T]], n: Int) -> Task[List[T]]
+  if n <= 0
+    ready([])
+  elif n > len(tasks)
+    abort("tasks.join_n: n exceeds task count")
+  else
+    join_n_step(tasks, [], n)
+
+private
+retry_handle_res[T, E](res: Result[T, E], make_task: () -> Task[Result[T, E]], attempt: Int, max_attempts: Int, delay_ms: Int, max_delay_ms: Int) -> Task[Result[T, E]]
+  match res
+    Ok(v)
+      ready(Ok(v))
+    Err(e)
+      if attempt + 1 >= max_attempts
+        ready(Err(e))
+      else
+        next_delay = if delay_ms * 2 > max_delay_ms then max_delay_ms else delay_ms * 2
+        then(sleep_ms(delay_ms), |_u| retry_backoff_step(make_task, attempt + 1, max_attempts, next_delay, max_delay_ms))
+
+retry_backoff_step[T, E](make_task: () -> Task[Result[T, E]], attempt: Int, max_attempts: Int, delay_ms: Int, max_delay_ms: Int) -> Task[Result[T, E]]
+  then(make_task(), |res| retry_handle_res(res, make_task, attempt, max_attempts, delay_ms, max_delay_ms))
+
+public
+retry_backoff[T, E](make_task: () -> Task[Result[T, E]], max_attempts: Int, initial_delay_ms: Int, max_delay_ms: Int = 5000) -> Task[Result[T, E]]
+  if max_attempts <= 0
+    abort("tasks.retry_backoff requires max_attempts >= 1")
+  d0 = if initial_delay_ms < 0 then 0 else initial_delay_ms
+  dmax = if max_delay_ms < d0 then d0 else max_delay_ms
+  lazy(|| retry_backoff_step(make_task, 0, max_attempts, d0, dmax))
+
+private
+// ============================================================================
+// Cooperative AsyncChannel[T]
+// ============================================================================
+
+send_poll_loop[T](ch: threads.TypedChannel[T], encoded: String, spins: Int) -> Task[Bool]
+  s = || -> Poll[Bool]
+    rc = ch.raw.try_send(encoded)
+    if rc == 1
+      PollReady(true)
+    elif rc < 0
+      PollReady(false)
+    else
+      wake = if spins < 32 then 0 else now_monotonic_ms() + 1
+      PollPending(send_poll_loop(ch, encoded, spins + 1), -1, 0, wake)
+  Task(s)
+
+recv_poll_loop[T](ch: threads.TypedChannel[T], spins: Int) -> Task[Optional[T]]
+  s = || -> Poll[Optional[T]]
+    match ch.try_recv()
+      Some(v)
+        PollReady(Some(v))
+      None()
+        if ch.is_closed()
+          match ch.try_recv()
+            Some(v2)
+              PollReady(Some(v2))
+            None()
+              PollReady(None())
+        else
+          wake = if spins < 32 then 0 else now_monotonic_ms() + 1
+          PollPending(recv_poll_loop(ch, spins + 1), -1, 0, wake)
+  Task(s)
+
+public
+class AsyncChannel[T]
+  raw: threads.TypedChannel[T]
+
+  send(self, value: T) -> Task[Bool]
+    send_poll_loop(self.raw, self.raw.encode_fn(value), 0)
+
+  recv(self) -> Task[Optional[T]]
+    recv_poll_loop(self.raw, 0)
+
+  try_recv(self) -> Optional[T]
+    self.raw.try_recv()
+
+  try_send(self, value: T) -> Int
+    self.raw.raw.try_send(self.raw.encode_fn(value))
+
+  close(self) -> Unit
+    self.raw.close()
+
+  is_closed(self) -> Bool
+    self.raw.is_closed()
+
+  len(self) -> Int
+    self.raw.raw.len()
+
+  release(self) -> Unit
+    self.raw.release()
+
+channel_new[T](capacity: Int, encode_fn: (T) -> String, decode_fn: (String) -> T) -> AsyncChannel[T]
+  AsyncChannel(threads.typed_channel(capacity, encode_fn, decode_fn))
+
+int_channel(capacity: Int = 0) -> AsyncChannel[Int]
+  channel_new(capacity, threads.wire_encode_int, threads.wire_decode_int)
+
+string_channel(capacity: Int = 0) -> AsyncChannel[String]
+  channel_new(capacity, threads.wire_encode_str, threads.wire_decode_str)
+
+float_channel(capacity: Int = 0) -> AsyncChannel[Float]
+  channel_new(capacity, threads.wire_encode_float, threads.wire_decode_float)
+
+u64_channel(capacity: Int = 0) -> AsyncChannel[U64]
+  channel_new(capacity, threads.wire_encode_u64, threads.wire_decode_u64)
+
+// ============================================================================
+// Sequential Compatibility `parallel_map` & Native Multi-Threaded Data-Parallel Primitives
+// ============================================================================
+
+// Backwards-compatible sequential map: because an arbitrary callback `f` may
+// mutate a captured local or return a managed value in strict index order,
+// `parallel_map` evaluates items in deterministic order on the caller thread
+// (the `workers` hint is preserved for API compatibility).
+//
+// For genuine multi-core parallel execution across OS threads backed by Thea's
+// native TSan-verified `ThreadPool`, use:
+//   - `parallel_for_range` / `parallel_for_chunks` / `parallel_for_chunks_range`
+//   - `parallel_map_int` / `parallel_map_int_array`
+//   - `parallel_map_float` / `parallel_map_float_list`
+//   - `parallel_reduce_int` / `parallel_reduce_int_range`
+//   - `parallel_reduce_float` / `parallel_reduce_float_range`
+parallel_map[A, B](items: List[A], workers: Int, f: (A) -> B) -> List[B]
+  mut out: List[B] = buffer()
+  for item in items
+    out = buffer_push(out, f(item))
+  list_compact(freeze(out))
+
+private
+par_range_count(start: Int, end: Int) -> Int
+  if end <= start
+    0
+  elif start >= 0
+    end - start
+  elif end <= 0
+    if start == (-9223372036854775807 - 1) and end == 0
+      9223372036854775807
+    else
+      end - start
+  elif end > 9223372036854775807 + start
+    9223372036854775807
+  else
+    end - start
+
+par_hw_threads_clamped() -> Int
+  hw = thread_pool_hardware_threads()
+  if hw < 1
+    1
+  elif hw > 256
+    256
+  else
+    hw
+
+par_effective_workers(workers: Int, count: Int) -> Int
+  if count <= 1
+    1
+  else
+    hw = par_hw_threads_clamped()
+    raw = if workers <= 0 then hw else workers
+    capped = if raw > hw then hw else raw
+    if capped < 1
+      1
+    elif capped > count
+      count
+    else
+      capped
+
+// Serial pairwise binary reduction tree matching `thea_ll_pool_reduce_i64`
+// chunk partitioning `(n - 1) / 256 + 1` so `workers = 1` produces identical
+// results without allocating a temporary thread pool.
+par_reduce_i64_serial_tree(start: Int, end: Int, count: Int, chunk_sum: (Int, Int) -> Int) -> Int
+  step = (count - 1) / 256 + 1
+  num_chunks = (count - 1) / step + 1
+  buf = array_filled(num_chunks, 0)
+  mut k = 0
+  mut cur = start
+  while k < num_chunks
+    rem = par_range_count(cur, end)
+    take = if rem > step then step else rem
+    array_write(buf, k, chunk_sum(cur, cur + take))
+    cur = cur + take
+    k = k + 1
+  mut stride = 1
+  while stride < num_chunks
+    mut i = 0
+    while i + stride < num_chunks
+      array_write(buf, i, wrapping_add(buf[i], buf[i + stride]))
+      i = i + (stride * 2)
+    stride = stride * 2
+  buf[0]
+
+// Serial pairwise binary reduction tree matching `thea_ll_pool_reduce_f64`
+// chunk partitioning `(n - 1) / 256 + 1` bit-for-bit across NaN/-0.0/Inf.
+par_reduce_f64_serial_tree(start: Int, end: Int, count: Int, chunk_sum: (Int, Int) -> Float) -> Float
+  step = (count - 1) / 256 + 1
+  num_chunks = (count - 1) / step + 1
+  buf = array_filled(num_chunks, 0.0)
+  mut k = 0
+  mut cur = start
+  while k < num_chunks
+    rem = par_range_count(cur, end)
+    take = if rem > step then step else rem
+    array_write(buf, k, chunk_sum(cur, cur + take))
+    cur = cur + take
+    k = k + 1
+  mut stride = 1
+  while stride < num_chunks
+    mut i = 0
+    while i + stride < num_chunks
+      array_write(buf, i, buf[i] + buf[i + stride])
+      i = i + (stride * 2)
+    stride = stride * 2
+  buf[0]
+
+public
+// Returns the host CPU hardware thread count (always >= 1).
+hardware_threads() -> Int
+  thread_pool_hardware_threads()
+
+// Executes `body(lo, hi)` concurrently over disjoint half-open contiguous chunks
+// partitioning `[start, end)` across OS threads.
+//   - `chunk_size <= 0`: auto-partitions into up to 256 balanced chunks.
+//   - `workers <= 0` or `workers >= hardware_threads()`: reuses the persistent default pool.
+//   - `end <= start`: no-op.
+parallel_for_chunks_range(start: Int, end: Int, chunk_size: Int, workers: Int, body: (Int, Int) -> Unit) -> Unit
+  count = par_range_count(start, end)
+  if count <= 0
+    return unit
+  eff_chunk = if chunk_size < 0 then 0 else chunk_size
+  eff_workers = par_effective_workers(workers, count)
+  if eff_workers <= 1
+    if eff_chunk == 0
+      body(start, end)
+    else
+      mut cur = start
+      while cur < end
+        rem = par_range_count(cur, end)
+        step = if rem > eff_chunk then eff_chunk else rem
+        body(cur, cur + step)
+        cur = cur + step
+    return unit
+  def_pool = thread_pool_default()
+  def_sz = thread_pool_size(def_pool)
+  if workers <= 0 or workers >= def_sz or eff_workers == def_sz
+    parallel_for(def_pool, start, end, eff_chunk, body)
+  else
+    pool = thread_pool_create(eff_workers)
+    parallel_for(pool, start, end, eff_chunk, body)
+    thread_pool_destroy(pool)
+  unit
+
+// Executes `body(lo, hi)` concurrently over disjoint half-open contiguous chunks
+// partitioning `[0, n)` across `workers` OS threads (`workers <= 0` = auto).
+parallel_for_chunks(n: Int, workers: Int, body: (Int, Int) -> Unit) -> Unit
+  parallel_for_chunks_range(0, n, 0, workers, body)
+
+// Executes `body(i)` for every `i` in `[start, end)` concurrently across
+// `workers` OS threads (`workers <= 0` = auto; `end <= start` = no-op).
+// Callers must ensure `body` has no unsynchronized shared writes (use disjoint
+// array indices or atomic primitives).
+parallel_for_range(start: Int, end: Int, workers: Int, body: (Int) -> Unit) -> Unit
+  count = par_range_count(start, end)
+  if count <= 0
+    return unit
+  if count == 1
+    body(start)
+    return unit
+  eff_workers = par_effective_workers(workers, count)
+  if eff_workers <= 1
+    mut i = start
+    while i < end
+      body(i)
+      i = i + 1
+    return unit
+  chunk_fn = |lo: Int, hi: Int| -> Unit
+    mut i = lo
+    while i < hi
+      body(i)
+      i = i + 1
+    unit
+  parallel_for_chunks_range(start, end, 0, workers, chunk_fn)
+
+// Maps `f` over a packed `Array[Int]` concurrently across `workers` OS threads,
+// returning a new `Array[Int]` with 100% deterministic index-exact output.
+parallel_map_int_array(xs: Array[Int], workers: Int, f: (Int) -> Int) -> Array[Int]
+  n = len(xs)
+  if n == 0
+    return array_filled(0, 0)
+  out = array_filled(n, 0)
+  if n == 1
+    array_write(out, 0, f(xs[0]))
+    return out
+  eff_workers = par_effective_workers(workers, n)
+  if eff_workers <= 1
+    mut i = 0
+    while i < n
+      array_write(out, i, f(xs[i]))
+      i = i + 1
+    return out
+  chunk_fn = |lo: Int, hi: Int| -> Unit
+    mut i = lo
+    while i < hi
+      array_write(out, i, f(xs[i]))
+      i = i + 1
+    unit
+  parallel_for_chunks_range(0, n, 0, workers, chunk_fn)
+  out
+
+// Maps `f` over a `List[Int]` concurrently across `workers` OS threads.
+// Compacts any rope-backed input list on the caller thread before dispatch so
+// worker reads are 100% read-only and TSan race-free.
+parallel_map_int(xs: List[Int], workers: Int, f: (Int) -> Int) -> List[Int]
+  n = len(xs)
+  if n == 0
+    return []
+  flat = list_compact(xs)
+  if n == 1
+    return [f(flat[0])]
+  eff_workers = par_effective_workers(workers, n)
+  out = array_filled(n, 0)
+  if eff_workers <= 1
+    mut i = 0
+    while i < n
+      array_write(out, i, f(flat[i]))
+      i = i + 1
+  else
+    chunk_fn = |lo: Int, hi: Int| -> Unit
+      mut i = lo
+      while i < hi
+        array_write(out, i, f(flat[i]))
+        i = i + 1
+      unit
+    parallel_for_chunks_range(0, n, 0, workers, chunk_fn)
+  mut res: List[Int] = buffer()
+  mut i = 0
+  while i < n
+    res = buffer_push(res, out[i])
+    i = i + 1
+  list_compact(freeze(res))
+
+// Maps `f` over a packed `Array[Float]` concurrently across `workers` OS threads,
+// returning a new `Array[Float]` with 100% deterministic bit-exact output.
+parallel_map_float(xs: Array[Float], workers: Int, f: (Float) -> Float) -> Array[Float]
+  n = len(xs)
+  if n == 0
+    return array_filled(0, 0.0)
+  out = array_filled(n, 0.0)
+  if n == 1
+    array_write(out, 0, f(xs[0]))
+    return out
+  eff_workers = par_effective_workers(workers, n)
+  if eff_workers <= 1
+    mut i = 0
+    while i < n
+      array_write(out, i, f(xs[i]))
+      i = i + 1
+    return out
+  chunk_fn = |lo: Int, hi: Int| -> Unit
+    mut i = lo
+    while i < hi
+      array_write(out, i, f(xs[i]))
+      i = i + 1
+    unit
+  parallel_for_chunks_range(0, n, 0, workers, chunk_fn)
+  out
+
+// Maps `f` over a `List[Float]` concurrently across `workers` OS threads.
+// Compacts any rope-backed input list on the caller thread before dispatch.
+parallel_map_float_list(xs: List[Float], workers: Int, f: (Float) -> Float) -> List[Float]
+  n = len(xs)
+  if n == 0
+    return []
+  flat = list_compact(xs)
+  if n == 1
+    return [f(flat[0])]
+  eff_workers = par_effective_workers(workers, n)
+  out = array_filled(n, 0.0)
+  if eff_workers <= 1
+    mut i = 0
+    while i < n
+      array_write(out, i, f(flat[i]))
+      i = i + 1
+  else
+    chunk_fn = |lo: Int, hi: Int| -> Unit
+      mut i = lo
+      while i < hi
+        array_write(out, i, f(flat[i]))
+        i = i + 1
+      unit
+    parallel_for_chunks_range(0, n, 0, workers, chunk_fn)
+  mut res: List[Float] = buffer()
+  mut i = 0
+  while i < n
+    res = buffer_push(res, out[i])
+    i = i + 1
+  list_compact(freeze(res))
+
+// Deterministic multi-threaded integer sum reduction over `[start, end)`:
+// computes `init + sum_{i=start}^{end-1} body(i)` using fixed pairwise tree
+// reduction so results are bit-identical across all `workers` counts.
+parallel_reduce_int_range(start: Int, end: Int, workers: Int, init: Int, body: (Int) -> Int) -> Int
+  count = par_range_count(start, end)
+  if count <= 0
+    return init
+  if count == 1
+    return init + body(start)
+  chunk_sum = |lo: Int, hi: Int| -> Int
+    mut acc = 0
+    mut i = lo
+    while i < hi
+      acc = acc + body(i)
+      i = i + 1
+    acc
+  eff_workers = par_effective_workers(workers, count)
+  if eff_workers <= 1
+    if count < 9223372036854775807
+      return init + par_reduce_i64_serial_tree(start, end, count, chunk_sum)
+    p1 = thread_pool_create(1)
+    total = parallel_reduce_i64(p1, start, end, 0, chunk_sum)
+    thread_pool_destroy(p1)
+    return init + total
+  def_pool = thread_pool_default()
+  def_sz = thread_pool_size(def_pool)
+  if workers <= 0 or workers >= def_sz or eff_workers == def_sz
+    init + parallel_reduce_i64(def_pool, start, end, 0, chunk_sum)
+  else
+    pool = thread_pool_create(eff_workers)
+    total = parallel_reduce_i64(pool, start, end, 0, chunk_sum)
+    thread_pool_destroy(pool)
+    init + total
+
+// Deterministic multi-threaded integer sum reduction over `[0, n)`:
+// computes `init + sum_{i=0}^{n-1} body(i)` across `workers` OS threads.
+parallel_reduce_int(n: Int, workers: Int, init: Int, body: (Int) -> Int) -> Int
+  parallel_reduce_int_range(0, n, workers, init, body)
+
+// Deterministic multi-threaded FP64 sum reduction over `[start, end)`:
+// computes `sum_{i=start}^{end-1} body(i)` using fixed chunk partitioning and
+// a deterministic pairwise binary reduction tree so `f64_bits` is 100% identical
+// across `workers = 1, 2, 4, 8, ...` and `workers = 0` (including NaN, -0.0, Inf).
+parallel_reduce_float_range(start: Int, end: Int, workers: Int, body: (Int) -> Float) -> Float
+  count = par_range_count(start, end)
+  if count <= 0
+    return 0.0
+  if count == 1
+    return body(start)
+  chunk_sum = |lo: Int, hi: Int| -> Float
+    mut acc = body(lo)
+    mut i = lo + 1
+    while i < hi
+      acc = acc + body(i)
+      i = i + 1
+    acc
+  eff_workers = par_effective_workers(workers, count)
+  if eff_workers <= 1
+    if count < 9223372036854775807
+      return par_reduce_f64_serial_tree(start, end, count, chunk_sum)
+    p1 = thread_pool_create(1)
+    total = parallel_reduce_f64(p1, start, end, 0, chunk_sum)
+    thread_pool_destroy(p1)
+    return total
+  def_pool = thread_pool_default()
+  def_sz = thread_pool_size(def_pool)
+  if workers <= 0 or workers >= def_sz or eff_workers == def_sz
+    parallel_reduce_f64(def_pool, start, end, 0, chunk_sum)
+  else
+    pool = thread_pool_create(eff_workers)
+    total = parallel_reduce_f64(pool, start, end, 0, chunk_sum)
+    thread_pool_destroy(pool)
+    total
+
+// Deterministic multi-threaded FP64 sum reduction over `[0, n)` across `workers` OS threads.
+parallel_reduce_float(n: Int, workers: Int, body: (Int) -> Float) -> Float
+  parallel_reduce_float_range(0, n, workers, body)

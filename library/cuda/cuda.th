@@ -1,0 +1,1409 @@
+// Explicit NVIDIA CUDA compute package (`import cuda`).
+// Same-file Thea compute kernels are lowered by the unified LLVM compiler to
+// PTX ISA 8.4/8.7 (sm_80 portable, sm_89 Ada RTX 4070, sm_120 Blackwell RTX 5090)
+// via cuda.kernel(fn) / cuda.ptx(fn) / cuda.kernel_f32(fn) / cuda.kernel_sm89(fn) / cuda.kernel_sm120(fn).
+// Runtime execution dynamically loads nvcuda.dll / libcuda.so.1, nvrtc64_130_0.dll,
+// and cublas64_13.dll with automatic per-device context switching for multi-GPU dispatch.
+from option import Result, Ok, Err
+
+private
+
+cuda_err_text() -> String
+  p = c_call_ptr("thea_cuda_last_error", "")
+  n = c_call_i64("thea_cuda_last_error_len", "")
+  if p == U64(0) or n <= 0 then "CUDA operation failed" else c_copy_string(p, n)
+
+cuda_take_buf_string(buf: U64) -> String
+  if buf == U64(0)
+    return ""
+  p = c_call_ptr("thea_cuda_buf_data", "p", buf)
+  n = c_call_i64("thea_cuda_buf_len", "p", buf)
+  s = if p == U64(0) or n <= 0 then "" else c_copy_string(p, n)
+  c_call_void("thea_cuda_buf_free", "p", buf)
+  s
+
+dtype_bytes(dtype: String) -> Int
+  if dtype == "f64" or dtype == "i64" or dtype == "u64"
+    8
+  elif dtype == "f32" or dtype == "i32" or dtype == "u32"
+    4
+  elif dtype == "bf16" or dtype == "f16" or dtype == "i16" or dtype == "u16"
+    2
+  elif dtype == "u8" or dtype == "i8"
+    1
+  else
+    0
+
+OK_UNIT: Result[Unit, String] = Ok(unit)
+
+launch_signature_matches(ptx_code: String, buffers: List[Buffer], ints: Int, floats: Int) -> Bool
+  marker = "// Thea CUDA arguments "
+  if len(ptx_code) < len(marker) or ptx_code[:len(marker)] != marker
+    return true
+  expected = marker + number_text(len(buffers)) + " " + number_text(ints) + " " + number_text(floats) + "\n"
+  if len(ptx_code) < len(expected) or ptx_code[:len(expected)] != expected
+    return false
+  types = "// Thea CUDA buffers"
+  mut pos = len(expected) + len(types)
+  if len(ptx_code) < pos or ptx_code[len(expected):pos] != types
+    return true
+  nb = len(buffers)
+  mut bi = 0
+  while bi < nb
+    b = buffers[bi]
+    if pos + 2 <= len(ptx_code) and ptx_code[pos:pos + 2] == " *"
+      pos = pos + 2
+    else
+      want = " " + b.dtype
+      if pos + len(want) > len(ptx_code) or ptx_code[pos:pos + len(want)] != want
+        return false
+      pos = pos + len(want)
+    bi = bi + 1
+  pos < len(ptx_code) and ptx_code[pos:pos + 1] == "\n"
+
+pack_launch_args(buffers: List[Buffer], ints: List[Int], floats: List[Float]) -> U64
+  nb = len(buffers)
+  ni = len(ints)
+  nf = len(floats)
+  argc = nb + ni + nf
+  if argc == 0
+    return U64(0)
+  frame = c_alloc_zero(argc * 8)
+  if frame == U64(0)
+    return U64(0)
+  mut slot = 0
+  mut bi = 0
+  while bi < nb
+    b = buffers[bi]
+    c_store_i64(frame, slot * 8, Int(b.ptr))
+    slot = slot + 1
+    bi = bi + 1
+  mut ii = 0
+  while ii < ni
+    c_store_i64(frame, slot * 8, ints[ii])
+    slot = slot + 1
+    ii = ii + 1
+  mut fi = 0
+  while fi < nf
+    c_store_f64(frame, slot * 8, floats[fi])
+    slot = slot + 1
+    fi = fi + 1
+  frame
+
+validate_direct_launch(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, shared_bytes: Int) -> Result[Unit, String]
+  if k.handle == U64(0) or k.owner != dev.handle
+    return Err("CUDA kernel is not loaded on this device")
+  if gx <= 0 or gy <= 0 or gz <= 0 or bx <= 0 or by <= 0 or bz <= 0
+    return Err("CUDA grid and block dimensions must be positive")
+  if gx > 2147483647 or gy > 65535 or gz > 65535 or shared_bytes < 0 or shared_bytes > 4294967295
+    return Err("CUDA grid or shared memory size out of range")
+  if bx > 1024 or by > 1024 or bz > 64 or bx * by * bz > 1024
+    return Err("CUDA block size out of range")
+  OK_UNIT
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else 1 + (a - 1) / b
+
+fits_matrix(count: Int, rows: Int, cols: Int) -> Bool
+  rows > 0 and cols > 0 and rows <= count / cols
+
+pack_counts_flags(n_bufs: Int, n_ints: Int, n_floats: Int) -> Int
+  n_bufs * 256 + n_ints * 65536 + n_floats * 16777216
+
+pack_gy_gz(gy: Int, gz: Int) -> Int
+  gy + gz * 4294967296
+
+pack_bx_by_bz(bx: Int, by: Int, bz: Int) -> Int
+  bx + by * 65536 + bz * 4294967296
+
+// Transfer ownership only after initialization succeeds.
+finish_buffer(dev: Device, b: Buffer, result: Result[Unit, String]) -> Result[Buffer, String]
+  match result
+    Ok(_)
+      Ok(b)
+    Err(e)
+      close_buffer(dev, b)
+      Err(e)
+
+// Built-in high-performance CUDA C kernels compiled via NVRTC for the exact
+// live GPU architecture (compute_120 on RTX 5090, compute_89 on RTX 4070)
+// and cached per-device inside cuda_bridge.c.
+
+CU_SRC_VEC_ADD = "extern \"C\" __global__ void thea_cu_vec_add(const float *a, const float *b, float *out, long long n) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) out[i] = a[i] + b[i];\n}\n"
+
+CU_SRC_SAXPY = "extern \"C\" __global__ void thea_cu_saxpy(const float *x, const float *y, float *out, long long n, double alpha_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) out[i] = fmaf((float)alpha_d, x[i], y[i]);\n}\n"
+
+CU_SRC_SCALE = "extern \"C\" __global__ void thea_cu_scale(const float *x, float *out, long long n, double alpha_d) {\n  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) out[i] = x[i] * (float)alpha_d;\n}\n"
+
+CU_SRC_REDUCE_SUM = "extern \"C\" __global__ void thea_cu_reduce_sum(const float *x, float *partials, long long n) {\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  long long idx = (long long)blockIdx.x * blockDim.x * 2 + tid;\n  float acc = 0.0f;\n  long long stride = (long long)gridDim.x * blockDim.x * 2;\n  while (idx < n) {\n    acc += x[idx];\n    if (idx + blockDim.x < n) acc += x[idx + blockDim.x];\n    idx += stride;\n  }\n  if (tid < 256u) smem[tid] = acc;\n  __syncthreads();\n  unsigned int bsz = blockDim.x < 256u ? blockDim.x : 256u;\n  for (unsigned int s = bsz >> 1; s > 32u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  if (tid < 32u) {\n    float v = (tid < bsz) ? smem[tid] : 0.0f;\n    if (tid + 32u < bsz) v += smem[tid + 32u];\n    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);\n    if (tid == 0u) partials[blockIdx.x] = v;\n  }\n}\n"
+
+CU_SRC_DOT = "extern \"C\" __global__ void thea_cu_dot(const float *a, const float *b, float *partials, long long n) {\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  long long idx = (long long)blockIdx.x * blockDim.x * 2 + tid;\n  float acc = 0.0f;\n  long long stride = (long long)gridDim.x * blockDim.x * 2;\n  while (idx < n) {\n    acc = fmaf(a[idx], b[idx], acc);\n    if (idx + blockDim.x < n) acc = fmaf(a[idx + blockDim.x], b[idx + blockDim.x], acc);\n    idx += stride;\n  }\n  if (tid < 256u) smem[tid] = acc;\n  __syncthreads();\n  unsigned int bsz = blockDim.x < 256u ? blockDim.x : 256u;\n  for (unsigned int s = bsz >> 1; s > 32u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  if (tid < 32u) {\n    float v = (tid < bsz) ? smem[tid] : 0.0f;\n    if (tid + 32u < bsz) v += smem[tid + 32u];\n    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);\n    if (tid == 0u) partials[blockIdx.x] = v;\n  }\n}\n"
+
+CU_SRC_SOFTMAX = "extern \"C\" __global__ void thea_cu_softmax(const float *x, float *out, long long rows, long long cols) {\n  long long row = blockIdx.x;\n  if (row >= rows) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  const float *xr = x + row * cols;\n  float *yr = out + row * cols;\n  float local_max = -3.402823466e+38f;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    float v = xr[j];\n    if (v > local_max) local_max = v;\n  }\n  smem[tid] = local_max;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s && smem[tid + s] > smem[tid]) smem[tid] = smem[tid + s];\n    __syncthreads();\n  }\n  float row_max = smem[0];\n  __syncthreads();\n  float local_sum = 0.0f;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    float e = expf(xr[j] - row_max);\n    yr[j] = e;\n    local_sum += e;\n  }\n  smem[tid] = local_sum;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float rsum = smem[0];\n  float inv_sum = (rsum > 0.0f && isfinite(rsum)) ? (1.0f / rsum) : 0.0f;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    yr[j] *= inv_sum;\n  }\n}\n"
+
+CU_SRC_RMSNORM = "extern \"C\" __global__ void thea_cu_rmsnorm(const float *x, const float *w, float *out, long long rows, long long cols, double eps_d) {\n  long long row = blockIdx.x;\n  if (row >= rows) return;\n  __shared__ float smem[256];\n  unsigned int tid = threadIdx.x;\n  const float *xr = x + row * cols;\n  float *yr = out + row * cols;\n  float ss = 0.0f;\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    float v = xr[j];\n    ss = fmaf(v, v, ss);\n  }\n  smem[tid] = ss;\n  __syncthreads();\n  for (unsigned int s = blockDim.x >> 1; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float inv_rms = 1.0f / sqrtf(smem[0] / (float)cols + (float)eps_d);\n  for (long long j = tid; j < cols; j += blockDim.x) {\n    yr[j] = xr[j] * inv_rms * w[j];\n  }\n}\n"
+
+CU_SRC_TILED_GEMM = "extern \"C\" __global__ void thea_cu_tiled_gemm(const float *A, const float *B, float *C, long long M, long long N, long long K) {\n  __shared__ float As[32][33];\n  __shared__ float Bs[32][33];\n  long long row = (long long)blockIdx.y * 32 + threadIdx.y;\n  long long col = (long long)blockIdx.x * 32 + threadIdx.x;\n  float acc = 0.0f;\n  long long tiles = (K + 31) / 32;\n  for (long long t = 0; t < tiles; ++t) {\n    long long ak = t * 32 + threadIdx.x;\n    long long bk = t * 32 + threadIdx.y;\n    As[threadIdx.y][threadIdx.x] = (row < M && ak < K) ? A[row * K + ak] : 0.0f;\n    Bs[threadIdx.y][threadIdx.x] = (bk < K && col < N) ? B[bk * N + col] : 0.0f;\n    __syncthreads();\n    #pragma unroll\n    for (int i = 0; i < 32; ++i) acc = fmaf(As[threadIdx.y][i], Bs[i][threadIdx.x], acc);\n    __syncthreads();\n  }\n  if (row < M && col < N) C[row * N + col] = acc;\n}\n"
+
+CU_SRC_DEQUANT_4BIT = "extern \"C\" __global__ void thea_cu_dequant4(const unsigned int *packed, const float *scales, float4 *out4, long long n_words, long long gs) {\n  long long w = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n  if (w >= n_words || gs <= 0LL) return;\n  unsigned int word = packed[w];\n  if ((gs & 7LL) == 0LL) {\n    float s = scales[w / (gs >> 3LL)];\n    out4[w * 2LL + 0LL] = make_float4((float)((int)((word >> 0u) & 0xFu) - 8) * s, (float)((int)((word >> 4u) & 0xFu) - 8) * s, (float)((int)((word >> 8u) & 0xFu) - 8) * s, (float)((int)((word >> 12u) & 0xFu) - 8) * s);\n    out4[w * 2LL + 1LL] = make_float4((float)((int)((word >> 16u) & 0xFu) - 8) * s, (float)((int)((word >> 20u) & 0xFu) - 8) * s, (float)((int)((word >> 24u) & 0xFu) - 8) * s, (float)((int)((word >> 28u) & 0xFu) - 8) * s);\n  } else {\n    long long base = w * 8LL;\n    out4[w * 2LL + 0LL] = make_float4((float)((int)((word >> 0u) & 0xFu) - 8) * scales[(base + 0LL) / gs], (float)((int)((word >> 4u) & 0xFu) - 8) * scales[(base + 1LL) / gs], (float)((int)((word >> 8u) & 0xFu) - 8) * scales[(base + 2LL) / gs], (float)((int)((word >> 12u) & 0xFu) - 8) * scales[(base + 3LL) / gs]);\n    out4[w * 2LL + 1LL] = make_float4((float)((int)((word >> 16u) & 0xFu) - 8) * scales[(base + 4LL) / gs], (float)((int)((word >> 20u) & 0xFu) - 8) * scales[(base + 5LL) / gs], (float)((int)((word >> 24u) & 0xFu) - 8) * scales[(base + 6LL) / gs], (float)((int)((word >> 28u) & 0xFu) - 8) * scales[(base + 7LL) / gs]);\n  }\n}\n"
+
+public
+
+class Thread
+  x: Int
+  y: Int
+  z: Int
+  local_x: Int
+  local_y: Int
+  local_z: Int
+  group_x: Int
+  group_y: Int
+  group_z: Int
+  threads_x: Int
+  threads_y: Int
+  threads_z: Int
+
+class Dim3
+  x: Int
+  y: Int
+  z: Int
+
+dim3(x: Int, y: Int, z: Int) -> Dim3 = Dim3(x, y, z)
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+opaque class Device
+  handle: U64
+  device_id: Int
+
+  id(self) -> Int = self.device_id
+
+  name(self) -> String
+    cuda_take_buf_string(c_call_ptr("thea_cuda_dev_name_buf", "p", self.handle))
+
+  cc(self) -> String
+    maj = Int(c_call_i32("thea_cuda_dev_cc_major", "p", self.handle))
+    min = Int(c_call_i32("thea_cuda_dev_cc_minor", "p", self.handle))
+    "sm_" + number_text(maj) + number_text(min)
+
+  sm_count(self) -> Int
+    Int(c_call_i32("thea_cuda_dev_sm_count", "p", self.handle))
+
+  vram_mb(self) -> Int
+    c_call_i64("thea_cuda_dev_total_mem", "p", self.handle) / (1024 * 1024)
+
+  sync(self) -> Result[Unit, String]
+    sync(self)
+
+  close(self) -> Unit
+    close(self)
+
+opaque class Buffer
+  ptr: U64
+  byte_len: Int
+  count: Int
+  dtype: String
+  owner: U64
+
+null_buffer() -> Buffer = Buffer(U64(0), 0, 0, "", U64(0))
+
+opaque class Kernel
+  name: String
+  ptx_code: String
+  handle: U64
+  owner: U64
+
+opaque class Stream
+  device: Device
+  handle: U64
+
+  sync(self) -> Result[Unit, String]
+    stream_sync(self)
+
+  wait_event(self, ev: Event) -> Result[Unit, String]
+    stream_wait_event(self, ev)
+
+  record_event(self) -> Result[Event, String]
+    record_event(self)
+
+  close(self) -> Result[Unit, String]
+    close_stream(self)
+
+opaque class Event
+  device: Device
+  handle: U64
+
+// --- Ergonomic Typed GPU Buffers ---
+
+opaque class GpuF32
+  dev: Device
+  buf: Buffer
+
+  length(self) -> Int = self.buf.count
+  raw(self) -> Buffer = self.buf
+
+  to_array(self) -> Result[Array[Float], String]
+    download_f32(self.dev, self.buf)
+
+  to_list(self) -> Result[List[Float], String]
+    arr = download_f32(self.dev, self.buf)?
+    mut out: List[Float] = []
+    mut i = len(arr) - 1
+    while i >= 0
+      out = [arr[i]] + out
+      i = i - 1
+    Ok(out)
+
+  read_f32(self, index: Int) -> Result[Float, String]
+    if index < 0 or index >= self.buf.count
+      return Err("GpuF32.read_f32 index out of bounds")
+    v = c_call_f64("thea_cuda_read_f32_at", "pui", self.dev.handle, self.buf.ptr, index)
+    if c_call_i64("thea_cuda_last_error_len", "") > 0
+      return Err(cuda_err_text())
+    Ok(v)
+
+  write_f32(self, index: Int, value: Float) -> Result[Unit, String]
+    if index < 0 or index >= self.buf.count
+      return Err("GpuF32.write_f32 index out of bounds")
+    rc = Int(c_call_i32("thea_cuda_write_f32_at", "puid", self.dev.handle, self.buf.ptr, index, value))
+    if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+  fill_zero(self) -> Result[Unit, String]
+    zero_buffer(self.dev, self.buf)
+
+  copy_to(self, dst: GpuF32) -> Result[Unit, String]
+    if self.buf.count != dst.buf.count
+      return Err("GpuF32.copy_to length mismatch")
+    copy_buffer(self.dev, self.buf, 0, dst.buf, 0, self.buf.byte_len)
+
+  free(self) -> Unit
+    close_buffer(self.dev, self.buf)
+
+opaque class GpuF64
+  dev: Device
+  buf: Buffer
+
+  length(self) -> Int = self.buf.count
+  raw(self) -> Buffer = self.buf
+
+  to_array(self) -> Result[Array[Float], String]
+    download_f64(self.dev, self.buf)
+
+  to_list(self) -> Result[List[Float], String]
+    arr = download_f64(self.dev, self.buf)?
+    mut out: List[Float] = []
+    mut i = len(arr) - 1
+    while i >= 0
+      out = [arr[i]] + out
+      i = i - 1
+    Ok(out)
+
+  copy_to(self, dst: GpuF64) -> Result[Unit, String]
+    if self.buf.count != dst.buf.count
+      return Err("GpuF64.copy_to length mismatch")
+    copy_buffer(self.dev, self.buf, 0, dst.buf, 0, self.buf.byte_len)
+
+  free(self) -> Unit
+    close_buffer(self.dev, self.buf)
+
+opaque class GpuU32
+  dev: Device
+  buf: Buffer
+
+  length(self) -> Int = self.buf.count
+  raw(self) -> Buffer = self.buf
+
+  to_list(self) -> Result[List[Int], String]
+    n = self.buf.count
+    if n == 0
+      return Ok([])
+    tmp = c_alloc_zero(n * 4)
+    if tmp == U64(0)
+      return Err("GpuU32.to_list host OOM")
+    rc = Int(c_call_i32("thea_cuda_download_raw_ptr", "pupi", self.dev.handle, self.buf.ptr, tmp, n * 4))
+    if rc != 0
+      c_free(tmp)
+      return Err(cuda_err_text())
+    mut out: List[Int] = []
+    mut i = n - 1
+    while i >= 0
+      v = Int(c_load_u32(tmp, i * 4))
+      out = [v] + out
+      i = i - 1
+    c_free(tmp)
+    Ok(out)
+
+  fill_zero(self) -> Result[Unit, String]
+    zero_buffer(self.dev, self.buf)
+
+  copy_to(self, dst: GpuU32) -> Result[Unit, String]
+    if self.buf.count != dst.buf.count
+      return Err("GpuU32.copy_to length mismatch")
+    copy_buffer(self.dev, self.buf, 0, dst.buf, 0, self.buf.byte_len)
+
+  free(self) -> Unit
+    close_buffer(self.dev, self.buf)
+
+opaque class GpuI64
+  dev: Device
+  buf: Buffer
+
+  length(self) -> Int = self.buf.count
+  raw(self) -> Buffer = self.buf
+
+  to_list(self) -> Result[List[Int], String]
+    n = self.buf.count
+    if n == 0
+      return Ok([])
+    tmp = c_alloc_zero(n * 8)
+    if tmp == U64(0)
+      return Err("GpuI64.to_list host OOM")
+    rc = Int(c_call_i32("thea_cuda_download_raw_ptr", "pupi", self.dev.handle, self.buf.ptr, tmp, n * 8))
+    if rc != 0
+      c_free(tmp)
+      return Err(cuda_err_text())
+    mut out: List[Int] = []
+    mut i = n - 1
+    while i >= 0
+      v = c_load_i64(tmp, i * 8)
+      out = [v] + out
+      i = i - 1
+    c_free(tmp)
+    Ok(out)
+
+  copy_to(self, dst: GpuI64) -> Result[Unit, String]
+    if self.buf.count != dst.buf.count
+      return Err("GpuI64.copy_to length mismatch")
+    copy_buffer(self.dev, self.buf, 0, dst.buf, 0, self.buf.byte_len)
+
+  free(self) -> Unit
+    close_buffer(self.dev, self.buf)
+
+// --- Device-side kernel intrinsics (recognized during PTX 8.4/8.7 lowering) ---
+
+shared_load_f64(capacity: Int, index: Int) -> Float
+  abort("cuda.shared_load_f64 may only execute inside a CUDA device kernel")
+  0.0
+
+shared_store_f64(capacity: Int, index: Int, value: Float) -> Unit
+  abort("cuda.shared_store_f64 may only execute inside a CUDA device kernel")
+  unit
+
+shared_load_real(capacity: Int, index: Int) -> Float
+  abort("cuda.shared_load_real may only execute inside a CUDA device kernel")
+  0.0
+
+shared_store_real(capacity: Int, index: Int, value: Float) -> Unit
+  abort("cuda.shared_store_real may only execute inside a CUDA device kernel")
+  unit
+
+shared_load_u32(capacity: Int, index: Int) -> Int
+  abort("cuda.shared_load_u32 may only execute inside a CUDA device kernel")
+  0
+
+shared_store_u32(capacity: Int, index: Int, value: Int) -> Unit
+  abort("cuda.shared_store_u32 may only execute inside a CUDA device kernel")
+  unit
+
+fast_exp(x: Float) -> Float
+  abort("cuda.fast_exp may only execute inside a CUDA device kernel")
+  0.0
+
+fast_log(x: Float) -> Float
+  abort("cuda.fast_log may only execute inside a CUDA device kernel")
+  0.0
+
+fast_sin(x: Float) -> Float
+  abort("cuda.fast_sin may only execute inside a CUDA device kernel")
+  0.0
+
+fast_cos(x: Float) -> Float
+  abort("cuda.fast_cos may only execute inside a CUDA device kernel")
+  0.0
+
+fma(a: Float, b: Float, c: Float) -> Float
+  abort("cuda.fma may only execute inside a CUDA device kernel")
+  0.0
+
+fast_rcp(x: Float) -> Float
+  abort("cuda.fast_rcp may only execute inside a CUDA device kernel")
+  0.0
+
+fast_div(a: Float, b: Float) -> Float
+  abort("cuda.fast_div may only execute inside a CUDA device kernel")
+  0.0
+
+load_bf16(slot: Int, index: Int) -> Float
+  abort("cuda.load_bf16 may only execute inside a CUDA device kernel")
+  0.0
+
+store_bf16(slot: Int, index: Int, value: Float) -> Unit
+  abort("cuda.store_bf16 may only execute inside a CUDA device kernel")
+  unit
+
+load_real(slot: Int, index: Int) -> Float
+  abort("cuda.load_real may only execute inside a CUDA device kernel")
+  0.0
+
+store_real(slot: Int, index: Int, value: Float) -> Unit
+  abort("cuda.store_real may only execute inside a CUDA device kernel")
+  unit
+
+load_ro_real(slot: Int, index: Int) -> Float
+  abort("cuda.load_ro_real may only execute inside a CUDA device kernel")
+  0.0
+
+load_ro_f32(slot: Int, index: Int) -> Float
+  abort("cuda.load_ro_f32 may only execute inside a CUDA device kernel")
+  0.0
+
+load_ro_f64(slot: Int, index: Int) -> Float
+  abort("cuda.load_ro_f64 may only execute inside a CUDA device kernel")
+  0.0
+
+load_ro_u32(slot: Int, index: Int) -> Int
+  abort("cuda.load_ro_u32 may only execute inside a CUDA device kernel")
+  0
+
+load_ro_i64(slot: Int, index: Int) -> Int
+  abort("cuda.load_ro_i64 may only execute inside a CUDA device kernel")
+  0
+
+load_f32(slot: Int, index: Int) -> Float
+  abort("cuda.load_f32 may only execute inside a CUDA device kernel")
+  0.0
+
+store_f32(slot: Int, index: Int, value: Float) -> Unit
+  abort("cuda.store_f32 may only execute inside a CUDA device kernel")
+  unit
+
+load_f64(slot: Int, index: Int) -> Float
+  abort("cuda.load_f64 may only execute inside a CUDA device kernel")
+  0.0
+
+store_f64(slot: Int, index: Int, value: Float) -> Unit
+  abort("cuda.store_f64 may only execute inside a CUDA device kernel")
+  unit
+
+load_i64(slot: Int, index: Int) -> Int
+  abort("cuda.load_i64 may only execute inside a CUDA device kernel")
+  0
+
+store_i64(slot: Int, index: Int, value: Int) -> Unit
+  abort("cuda.store_i64 may only execute inside a CUDA device kernel")
+  unit
+
+load_u32(slot: Int, index: Int) -> Int
+  abort("cuda.load_u32 may only execute inside a CUDA device kernel")
+  0
+
+store_u32(slot: Int, index: Int, value: Int) -> Unit
+  abort("cuda.store_u32 may only execute inside a CUDA device kernel")
+  unit
+
+atomic_add_u32(slot: Int, index: Int, value: Int) -> Int
+  abort("cuda.atomic_add_u32 may only execute inside a CUDA device kernel")
+  0
+
+atomic_add_f32(slot: Int, index: Int, value: Float) -> Float
+  abort("cuda.atomic_add_f32 may only execute inside a CUDA device kernel")
+  0.0
+
+warp_ballot(pred: Bool) -> Int
+  abort("cuda.warp_ballot may only execute inside a CUDA device kernel")
+  0
+
+popc_u32(x: Int) -> Int
+  abort("cuda.popc_u32 may only execute inside a CUDA device kernel")
+  0
+
+ctz_u32(x: Int) -> Int
+  abort("cuda.ctz_u32 may only execute inside a CUDA device kernel")
+  0
+
+lane_id() -> Int
+  abort("cuda.lane_id may only execute inside a CUDA device kernel")
+  0
+
+warp_broadcast_u32(val: Int, src_lane: Int) -> Int
+  abort("cuda.warp_broadcast_u32 may only execute inside a CUDA device kernel")
+  0
+
+warp_shfl_down_f32(val: Float, delta: Int) -> Float
+  abort("cuda.warp_shfl_down_f32 may only execute inside a CUDA device kernel")
+  0.0
+
+int_arg(slot: Int) -> Int
+  abort("cuda.int_arg may only execute inside a CUDA device kernel")
+  0
+
+float_arg(slot: Int) -> Float
+  abort("cuda.float_arg may only execute inside a CUDA device kernel")
+  0.0
+
+barrier() -> Unit
+  abort("cuda.barrier may only execute inside a CUDA device kernel")
+  unit
+
+// --- Compiler-rewritten same-file kernel entry points ---
+
+kernel_from_ptx(name: String, ptx_text: String) -> Kernel
+  Kernel(name, ptx_text, U64(0), U64(0))
+
+kernel(entry: (Thread) -> Unit) -> Kernel
+  abort("compiler intrinsic: cuda.kernel must be lowered at compile time")
+  kernel_from_ptx("", "")
+
+ptx(entry: (Thread) -> Unit) -> String
+  abort("compiler intrinsic: cuda.ptx must be lowered at compile time")
+  ""
+
+kernel_f32(entry: (Thread) -> Unit) -> Kernel
+  abort("compiler intrinsic: cuda.kernel_f32 must be lowered at compile time")
+  kernel_from_ptx("", "")
+
+ptx_f32(entry: (Thread) -> Unit) -> String
+  abort("compiler intrinsic: cuda.ptx_f32 must be lowered at compile time")
+  ""
+
+kernel_f32_fast(entry: (Thread) -> Unit) -> Kernel
+  abort("compiler intrinsic: cuda.kernel_f32_fast must be lowered at compile time")
+  kernel_from_ptx("", "")
+
+ptx_f32_fast(entry: (Thread) -> Unit) -> String
+  abort("compiler intrinsic: cuda.ptx_f32_fast must be lowered at compile time")
+  ""
+
+kernel_sm89(entry: (Thread) -> Unit) -> Kernel
+  abort("compiler intrinsic: cuda.kernel_sm89 must be lowered at compile time")
+  kernel_from_ptx("", "")
+
+ptx_sm89(entry: (Thread) -> Unit) -> String
+  abort("compiler intrinsic: cuda.ptx_sm89 must be lowered at compile time")
+  ""
+
+kernel_sm120(entry: (Thread) -> Unit) -> Kernel
+  abort("compiler intrinsic: cuda.kernel_sm120 must be lowered at compile time")
+  kernel_from_ptx("", "")
+
+ptx_sm120(entry: (Thread) -> Unit) -> String
+  abort("compiler intrinsic: cuda.ptx_sm120 must be lowered at compile time")
+  ""
+
+kernel_name(k: Kernel) -> String = k.name
+kernel_ptx(k: Kernel) -> String = k.ptx_code
+
+// --- Device Discovery & Lifecycle ---
+
+available() -> Bool
+  Int(c_call_i32("thea_cuda_available", "")) != 0
+
+nvrtc_available() -> Bool
+  Int(c_call_i32("thea_cuda_nvrtc_available", "")) != 0
+
+cublas_available() -> Bool
+  Int(c_call_i32("thea_cuda_cublas_available", "")) != 0
+
+device_count() -> Int
+  Int(c_call_i32("thea_cuda_device_count", ""))
+
+device_name(device_index: Int) -> String
+  cuda_take_buf_string(c_call_ptr("thea_cuda_device_name_buf", "I", I32(device_index)))
+
+device_cc(device_index: Int) -> String
+  maj = Int(c_call_i32("thea_cuda_device_cc_major", "I", I32(device_index)))
+  min = Int(c_call_i32("thea_cuda_device_cc_minor", "I", I32(device_index)))
+  "sm_" + number_text(maj) + number_text(min)
+
+device_sm_count(device_index: Int) -> Int
+  Int(c_call_i32("thea_cuda_device_sm_count", "I", I32(device_index)))
+
+device_vram_mb(device_index: Int) -> Int
+  c_call_i64("thea_cuda_device_total_mem", "I", I32(device_index)) / (1024 * 1024)
+
+open(device_index: Int) -> Result[Device, String]
+  if device_index < 0 or device_index > 2147483647
+    return Err("invalid CUDA device index")
+  h = c_call_ptr("thea_cuda_open", "I", I32(device_index))
+  if h == U64(0)
+    Err(cuda_err_text())
+  else
+    Ok(Device(h, device_index))
+
+open_ordered(device_index: Int) -> Result[Device, String]
+  open(device_index)
+
+device_info(dev: Device) -> Result[String, String]
+  nm = dev.name()
+  cc_s = dev.cc()
+  bytes = c_call_i64("thea_cuda_dev_total_mem", "p", dev.handle)
+  sms = dev.sm_count()
+  Ok(nm + " " + cc_s + " (" + number_text(sms) + " SMs, " + number_text(bytes / (1024 * 1024)) + " MiB)")
+
+// Cross-platform live VRAM query via cuda_bridge.c (dynamically loads
+// libcuda.so.1 on Linux and nvcuda.dll on Windows with per-device CUcontext
+// binding; returns a clean Err on macOS or when no CUDA driver is present).
+vram_info(dev: Device) -> Result[VramInfo, String]
+  if dev.handle == U64(0)
+    return Err("cuda.vram_info: invalid CUDA device handle")
+  sync(dev)?
+  free_b = c_call_i64("thea_cuda_mem_free_bytes", "p", dev.handle)
+  if free_b < 0
+    return Err(cuda_err_text())
+  total_b = c_call_i64("thea_cuda_mem_total_bytes", "p", dev.handle)
+  if total_b < 0
+    return Err(cuda_err_text())
+  used_b = if total_b > free_b then total_b - free_b else 0
+  Ok(VramInfo(free_b, total_b, used_b))
+
+vram_used_bytes(dev: Device) -> Int
+  if dev.handle == U64(0)
+    return 0
+  free_b = c_call_i64("thea_cuda_mem_free_bytes", "p", dev.handle)
+  total_b = c_call_i64("thea_cuda_mem_total_bytes", "p", dev.handle)
+  if free_b < 0 or total_b < 0 or total_b < free_b then 0 else total_b - free_b
+
+sync(dev: Device) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_cuda_sync", "p", dev.handle))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+close(dev: Device) -> Unit
+  if dev.handle != U64(0)
+    c_call_void("thea_cuda_close", "p", dev.handle)
+  unit
+
+// --- Low-level Buffer Allocation & Transfers ---
+
+alloc(dev: Device, count: Int, dtype: String) -> Result[Buffer, String]
+  es = dtype_bytes(dtype)
+  if es == 0
+    return Err("unknown CUDA dtype: " + dtype)
+  if count < 0
+    return Err("negative CUDA buffer size")
+  if count > 9223372036854775807 / es
+    return Err("CUDA buffer size overflow")
+  nbytes = count * es
+  dptr = c_call_u64("thea_cuda_alloc", "pi", dev.handle, nbytes)
+  if dptr == U64(0)
+    return Err(cuda_err_text())
+  Ok(Buffer(dptr, nbytes, count, dtype, dev.handle))
+
+buffer_length(b: Buffer) -> Int = b.byte_len
+buffer_dtype(b: Buffer) -> String = b.dtype
+
+// Compare allocation identity without exposing a device address. Two null
+// sentinels compare equal. Callers must keep both allocations live.
+same_buffer(a: Buffer, b: Buffer) -> Bool
+  a.owner == b.owner and a.ptr == b.ptr
+
+close_buffer(dev: Device, buf: Buffer) -> Unit
+  if buf.owner == dev.handle and buf.ptr != U64(0)
+    c_call_void("thea_cuda_free", "pu", dev.handle, buf.ptr)
+  unit
+
+zero_buffer(dev: Device, dst: Buffer) -> Result[Unit, String]
+  if dst.owner != dev.handle
+    return Err("CUDA buffer belongs to another device")
+  rc = Int(c_call_i32("thea_cuda_memset_zero", "pui", dev.handle, dst.ptr, dst.byte_len))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+zero_buffer_async(stream: Stream, dst: Buffer) -> Result[Unit, String]
+  dev = stream.device
+  if dst.owner != dev.handle
+    return Err("CUDA async zero requires buffer on the stream device")
+  rc = Int(c_call_i32("thea_cuda_memset_zero_async", "ppui", dev.handle, stream.handle, dst.ptr, dst.byte_len))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+fill_zero_async(stream: Stream, buf: GpuF32) -> Result[Unit, String]
+  zero_buffer_async(stream, buf.raw())
+
+copy_buffer_async(stream: Stream, src: Buffer, src_offset: Int, dst: Buffer, dst_offset: Int, byte_count: Int) -> Result[Unit, String]
+  dev = stream.device
+  if src.owner != dev.handle or dst.owner != dev.handle
+    return Err("CUDA async copy requires buffers on the stream device")
+  if byte_count < 0 or src_offset < 0 or dst_offset < 0 or byte_count > src.byte_len or src_offset > src.byte_len - byte_count or byte_count > dst.byte_len or dst_offset > dst.byte_len - byte_count
+    return Err("CUDA async copy out of bounds")
+  rc = Int(c_call_i32("thea_cuda_memcpy_dtod_async", "ppuui", dev.handle, stream.handle, dst.ptr + U64(dst_offset), src.ptr + U64(src_offset), byte_count))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+copy_buffer(dev: Device, src: Buffer, src_offset: Int, dst: Buffer, dst_offset: Int, byte_count: Int) -> Result[Unit, String]
+  if src.owner != dev.handle or dst.owner != dev.handle
+    return Err("CUDA copy requires buffers on the same device")
+  if byte_count < 0 or src_offset < 0 or dst_offset < 0 or byte_count > src.byte_len or src_offset > src.byte_len - byte_count or byte_count > dst.byte_len or dst_offset > dst.byte_len - byte_count
+    return Err("CUDA copy out of bounds")
+  rc = Int(c_call_i32("thea_cuda_memcpy_dtod", "puui", dev.handle, dst.ptr + U64(dst_offset), src.ptr + U64(src_offset), byte_count))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+copy_d2d(dev: Device, src: GpuF32, dst: GpuF32) -> Result[Unit, String]
+  if src.length() != dst.length()
+    return Err("cuda.copy_d2d length mismatch: " + number_text(src.length()) + " vs " + number_text(dst.length()))
+  copy_buffer(dev, src.raw(), 0, dst.raw(), 0, src.raw().byte_len)
+
+fill_zero(buf: GpuF32) -> Result[Unit, String]
+  buf.fill_zero()
+
+read_f32(buf: GpuF32, index: Int) -> Result[Float, String]
+  buf.read_f32(index)
+
+write_f32(buf: GpuF32, index: Int, value: Float) -> Result[Unit, String]
+  buf.write_f32(index, value)
+
+upload_bytes(dev: Device, buf: Buffer, data: String) -> Result[Unit, String]
+  if buf.owner != dev.handle
+    return Err("CUDA upload buffer belongs to another device")
+  if len(data) > buf.byte_len
+    return Err("upload_bytes exceeds CUDA buffer size")
+  rc = Int(c_call_i32("thea_cuda_upload_bytes", "puSi", dev.handle, buf.ptr, data, len(data)))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+download_bytes(dev: Device, buf: Buffer) -> Result[String, String]
+  if buf.owner != dev.handle
+    return Err("CUDA download buffer belongs to another device")
+  res = c_call_ptr("thea_cuda_download_buf", "pui", dev.handle, buf.ptr, buf.byte_len)
+  if res == U64(0)
+    return Err(cuda_err_text())
+  Ok(cuda_take_buf_string(res))
+
+upload_f32(dev: Device, buf: Buffer, values: Array[Float]) -> Result[Unit, String]
+  if buf.owner != dev.handle
+    return Err("CUDA upload buffer belongs to another device")
+  if buf.dtype != "f32" or len(values) != buf.count
+    return Err("CUDA upload_f32 requires one Float per f32 element")
+  rc = Int(c_call_i32("thea_cuda_upload_f32_from_f64", "pufi", dev.handle, buf.ptr, values, buf.count))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+download_f32(dev: Device, buf: Buffer) -> Result[Array[Float], String]
+  if buf.owner != dev.handle
+    return Err("CUDA download buffer belongs to another device")
+  if buf.dtype != "f32"
+    return Err("CUDA download_f32 requires an f32 buffer")
+  if buf.count == 0
+    return Ok(Array([]))
+  ptr = c_call_ptr("thea_cuda_download_f32_to_f64", "pui", dev.handle, buf.ptr, buf.count)
+  if ptr == U64(0)
+    return Err(cuda_err_text())
+  out = c_copy_floats(ptr, buf.count)
+  c_free(ptr)
+  Ok(out)
+
+upload_f64(dev: Device, buf: Buffer, values: Array[Float]) -> Result[Unit, String]
+  if buf.owner != dev.handle
+    return Err("CUDA upload buffer belongs to another device")
+  if buf.dtype != "f64" or len(values) != buf.count
+    return Err("CUDA upload_f64 requires one Float per f64 element")
+  rc = Int(c_call_i32("thea_cuda_upload_f64", "pufi", dev.handle, buf.ptr, values, buf.count))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+download_f64(dev: Device, buf: Buffer) -> Result[Array[Float], String]
+  if buf.owner != dev.handle
+    return Err("CUDA download buffer belongs to another device")
+  if buf.dtype != "f64"
+    return Err("CUDA download_f64 requires an f64 buffer")
+  if buf.count == 0
+    return Ok(Array([]))
+  ptr = c_call_ptr("thea_cuda_download_f64", "pui", dev.handle, buf.ptr, buf.count)
+  if ptr == U64(0)
+    return Err(cuda_err_text())
+  out = c_copy_floats(ptr, buf.count)
+  c_free(ptr)
+  Ok(out)
+
+// --- Ergonomic Typed GPU Buffer Factories ---
+
+f32_zeros(dev: Device, count: Int) -> Result[GpuF32, String]
+  b = alloc(dev, count, "f32")?
+  ready = finish_buffer(dev, b, zero_buffer(dev, b))?
+  Ok(GpuF32(dev, ready))
+
+zeros(dev: Device, count: Int) -> Result[GpuF32, String]
+  f32_zeros(dev, count)
+
+f32_from_array(dev: Device, values: Array[Float]) -> Result[GpuF32, String]
+  b = alloc(dev, len(values), "f32")?
+  ready = finish_buffer(dev, b, upload_f32(dev, b, values))?
+  Ok(GpuF32(dev, ready))
+
+from_f32_array(dev: Device, values: Array[Float]) -> Result[GpuF32, String]
+  f32_from_array(dev, values)
+
+to_f32_array(buf: GpuF32) -> Result[Array[Float], String]
+  buf.to_array()
+
+f32_from_list(dev: Device, values: List[Float]) -> Result[GpuF32, String]
+  if len(values) == 0
+    return Err("f32_from_list requires non-empty values")
+  f32_from_array(dev, Array(values))
+
+f64_zeros(dev: Device, count: Int) -> Result[GpuF64, String]
+  b = alloc(dev, count, "f64")?
+  ready = finish_buffer(dev, b, zero_buffer(dev, b))?
+  Ok(GpuF64(dev, ready))
+
+f64_from_array(dev: Device, values: Array[Float]) -> Result[GpuF64, String]
+  b = alloc(dev, len(values), "f64")?
+  ready = finish_buffer(dev, b, upload_f64(dev, b, values))?
+  Ok(GpuF64(dev, ready))
+
+f64_from_list(dev: Device, values: List[Float]) -> Result[GpuF64, String]
+  if len(values) == 0
+    return Err("f64_from_list requires non-empty values")
+  f64_from_array(dev, Array(values))
+
+u32_zeros(dev: Device, count: Int) -> Result[GpuU32, String]
+  b = alloc(dev, count, "u32")?
+  ready = finish_buffer(dev, b, zero_buffer(dev, b))?
+  Ok(GpuU32(dev, ready))
+
+u32_from_list(dev: Device, values: List[Int]) -> Result[GpuU32, String]
+  n = len(values)
+  if n == 0 or n > 9223372036854775807 / 4
+    return Err("u32_from_list requires non-empty values within safe size bounds")
+  b = alloc(dev, n, "u32")?
+  tmp = c_alloc_zero(n * 4)
+  if tmp == U64(0)
+    close_buffer(dev, b)
+    return Err("u32_from_list host OOM")
+  mut i = 0
+  while i < n
+    c_store_u32(tmp, i * 4, U32(values[i]))
+    i = i + 1
+  rc = Int(c_call_i32("thea_cuda_upload_raw_ptr", "pupi", dev.handle, b.ptr, tmp, n * 4))
+  c_free(tmp)
+  if rc != 0
+    close_buffer(dev, b)
+    return Err(cuda_err_text())
+  Ok(GpuU32(dev, b))
+
+i64_zeros(dev: Device, count: Int) -> Result[GpuI64, String]
+  b = alloc(dev, count, "i64")?
+  ready = finish_buffer(dev, b, zero_buffer(dev, b))?
+  Ok(GpuI64(dev, ready))
+
+i64_from_list(dev: Device, values: List[Int]) -> Result[GpuI64, String]
+  n = len(values)
+  if n == 0 or n > 9223372036854775807 / 8
+    return Err("i64_from_list requires non-empty values within safe size bounds")
+  b = alloc(dev, n, "i64")?
+  tmp = c_alloc_zero(n * 8)
+  if tmp == U64(0)
+    close_buffer(dev, b)
+    return Err("i64_from_list host OOM")
+  mut i = 0
+  while i < n
+    c_store_i64(tmp, i * 8, values[i])
+    i = i + 1
+  rc = Int(c_call_i32("thea_cuda_upload_raw_ptr", "pupi", dev.handle, b.ptr, tmp, n * 8))
+  c_free(tmp)
+  if rc != 0
+    close_buffer(dev, b)
+    return Err(cuda_err_text())
+  Ok(GpuI64(dev, b))
+
+// --- Kernel Loading, NVRTC Live Compilation & Dispatch ---
+
+load_kernel(dev: Device, k: Kernel) -> Result[Kernel, String]
+  if len(k.ptx_code) == 0
+    return Err("CUDA kernel has empty PTX source")
+  kh = c_call_ptr("thea_cuda_load_ptx", "pss", dev.handle, k.name, k.ptx_code)
+  if kh == U64(0)
+    return Err(cuda_err_text())
+  Ok(Kernel(k.name, k.ptx_code, kh, dev.handle))
+
+compile_cuda_c(dev: Device, entry_name: String, cuda_c_src: String) -> Result[Kernel, String]
+  kh = c_call_ptr("thea_cuda_compile_nvrtc", "pss", dev.handle, entry_name, cuda_c_src)
+  if kh == U64(0)
+    return Err(cuda_err_text())
+  Ok(Kernel(entry_name, "", kh, dev.handle))
+
+nvrtc_ptx(dev: Device, cuda_c_src: String) -> Result[String, String]
+  buf = c_call_ptr("thea_cuda_nvrtc_to_ptx", "ps", dev.handle, cuda_c_src)
+  if buf == U64(0)
+    return Err(cuda_err_text())
+  Ok(cuda_take_buf_string(buf))
+
+close_kernel(dev: Device, k: Kernel) -> Unit
+  if k.owner == dev.handle and k.handle != U64(0)
+    c_call_void("thea_cuda_unload_kernel", "p", k.handle)
+  unit
+
+default_stream(dev: Device) -> Stream = Stream(dev, U64(0))
+
+open_stream(dev: Device) -> Result[Stream, String]
+  h = c_call_ptr("thea_cuda_stream_create", "p", dev.handle)
+  if h == U64(0) then Err(cuda_err_text()) else Ok(Stream(dev, h))
+
+stream_sync(stream: Stream) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_cuda_stream_sync", "pp", stream.device.handle, stream.handle))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+stream_wait_event(stream: Stream, ev: Event) -> Result[Unit, String]
+  if stream.device.handle != ev.device.handle
+    return Err("CUDA stream and event belong to different devices")
+  rc = Int(c_call_i32("thea_cuda_stream_wait_event", "ppp", stream.device.handle, stream.handle, ev.handle))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+close_stream(stream: Stream) -> Result[Unit, String]
+  if stream.handle == U64(0)
+    return Err("the default CUDA stream is borrowed")
+  c_call_void("thea_cuda_stream_destroy", "pp", stream.device.handle, stream.handle)
+  OK_UNIT
+
+record_event(stream: Stream) -> Result[Event, String]
+  dev = stream.device
+  ev = c_call_ptr("thea_cuda_event_create", "p", dev.handle)
+  if ev == U64(0)
+    return Err(cuda_err_text())
+  rc = Int(c_call_i32("thea_cuda_event_record", "ppp", dev.handle, ev, stream.handle))
+  if rc != 0
+    c_call_void("thea_cuda_event_destroy", "pp", dev.handle, ev)
+    return Err(cuda_err_text())
+  Ok(Event(dev, ev))
+
+wait(ev: Event) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_cuda_event_sync", "pp", ev.device.handle, ev.handle))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+elapsed_ms(start: Event, stop: Event) -> Result[Float, String]
+  if start.device.handle != stop.device.handle
+    return Err("CUDA timing requires two events from the same device")
+  ms = c_call_f64("thea_cuda_event_elapsed_ms", "ppp", start.device.handle, start.handle, stop.handle)
+  if ms < 0.0 then Err(cuda_err_text()) else Ok(ms)
+
+close_event(ev: Event) -> Result[Unit, String]
+  c_call_void("thea_cuda_event_destroy", "pp", ev.device.handle, ev.handle)
+  OK_UNIT
+
+launch_on_stream(stream: Stream, k: Kernel, grid: Dim3, block: Dim3, buffers: List[Buffer], ints: List[Int], floats: List[Float] = [], shared_bytes: Int = 0) -> Result[Unit, String]
+  dev = stream.device
+  if k.handle == U64(0) or k.owner != dev.handle
+    return Err("CUDA kernel is not loaded on this device")
+  if grid.x <= 0 or grid.y <= 0 or grid.z <= 0 or block.x <= 0 or block.y <= 0 or block.z <= 0
+    return Err("CUDA grid and block dimensions must be positive")
+  if grid.x > 2147483647 or grid.y > 65535 or grid.z > 65535 or shared_bytes < 0 or shared_bytes > 4294967295
+    return Err("CUDA grid or shared memory size out of range")
+  if block.x > 1024 or block.y > 1024 or block.z > 64 or block.x * block.y * block.z > 1024
+    return Err("CUDA block size out of range")
+  if not launch_signature_matches(k.ptx_code, buffers, len(ints), len(floats))
+    return Err("CUDA launch argument signature does not match kernel '" + k.name + "'")
+  nb = len(buffers)
+  mut bi = 0
+  while bi < nb
+    b = buffers[bi]
+    if b.owner != dev.handle
+      return Err("CUDA launch buffer belongs to a different device")
+    bi = bi + 1
+  argc = nb + len(ints) + len(floats)
+  if argc > 64
+    return Err("CUDA launch exceeds 64 arguments")
+  frame = pack_launch_args(buffers, ints, floats)
+  if argc > 0 and frame == U64(0)
+    return Err("CUDA launch argument allocation failed")
+  rc = Int(c_call_i32("thea_cuda_launch", "ppiiiiiiippi", dev.handle, k.handle, grid.x, grid.y, grid.z, block.x, block.y, block.z, shared_bytes, stream.handle, frame, argc))
+  if frame != U64(0)
+    c_free(frame)
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+// General zero-alloc, zero-malloc fixed-arity direct CUDA launchers (4/6/8 bufs + 4 ints + 2 floats!)
+launch_stream_4b_4i_2f(stream: Stream, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  dev = stream.device
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if n_bufs < 0 or n_bufs > 4 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("CUDA launch_stream_4b_4i_2f arg count out of range")
+  if (n_bufs >= 1 and b0.owner != dev.handle) or (n_bufs >= 2 and b1.owner != dev.handle) or (n_bufs >= 3 and b2.owner != dev.handle) or (n_bufs >= 4 and b3.owner != dev.handle)
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_cuda_launch_4b_4i_2f", "pppiiiiiuuuuiiiidd", dev.handle, k.handle, stream.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_stream_6b_4i_2f(stream: Stream, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  dev = stream.device
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if n_bufs < 0 or n_bufs > 6 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("CUDA launch_stream_6b_4i_2f arg count out of range")
+  if (n_bufs >= 1 and b0.owner != dev.handle) or (n_bufs >= 2 and b1.owner != dev.handle) or (n_bufs >= 3 and b2.owner != dev.handle) or (n_bufs >= 4 and b3.owner != dev.handle) or (n_bufs >= 5 and b4.owner != dev.handle) or (n_bufs >= 6 and b5.owner != dev.handle)
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_cuda_launch_6b_4i_2f", "pppiiiiiuuuuuuiiiidd", dev.handle, k.handle, stream.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_stream_8b_4i_2f(stream: Stream, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  dev = stream.device
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if n_bufs < 0 or n_bufs > 8 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("CUDA launch_stream_8b_4i_2f arg count out of range")
+  if (n_bufs >= 1 and b0.owner != dev.handle) or (n_bufs >= 2 and b1.owner != dev.handle) or (n_bufs >= 3 and b2.owner != dev.handle) or (n_bufs >= 4 and b3.owner != dev.handle) or (n_bufs >= 5 and b4.owner != dev.handle) or (n_bufs >= 6 and b5.owner != dev.handle) or (n_bufs >= 7 and b6.owner != dev.handle) or (n_bufs >= 8 and b7.owner != dev.handle)
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_cuda_launch_8b_4i_2f", "pppiiiiiuuuuuuuuiiiidd", dev.handle, k.handle, stream.handle, cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, b6.ptr, b7.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_4b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if n_bufs < 0 or n_bufs > 4 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("CUDA launch_4b_4i_2f arg count out of range")
+  if (n_bufs >= 1 and b0.owner != dev.handle) or (n_bufs >= 2 and b1.owner != dev.handle) or (n_bufs >= 3 and b2.owner != dev.handle) or (n_bufs >= 4 and b3.owner != dev.handle)
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_cuda_launch_4b_4i_2f", "pppiiiiiuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_6b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if n_bufs < 0 or n_bufs > 6 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("CUDA launch_6b_4i_2f arg count out of range")
+  if (n_bufs >= 1 and b0.owner != dev.handle) or (n_bufs >= 2 and b1.owner != dev.handle) or (n_bufs >= 3 and b2.owner != dev.handle) or (n_bufs >= 4 and b3.owner != dev.handle) or (n_bufs >= 5 and b4.owner != dev.handle) or (n_bufs >= 6 and b5.owner != dev.handle)
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_cuda_launch_6b_4i_2f", "pppiiiiiuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_8b_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, n_bufs: Int, i0: Int, i1: Int, i2: Int, i3: Int, n_ints: Int, f0: Float, f1: Float, n_floats: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if n_bufs < 0 or n_bufs > 8 or n_ints < 0 or n_ints > 4 or n_floats < 0 or n_floats > 2
+    return Err("CUDA launch_8b_4i_2f arg count out of range")
+  if (n_bufs >= 1 and b0.owner != dev.handle) or (n_bufs >= 2 and b1.owner != dev.handle) or (n_bufs >= 3 and b2.owner != dev.handle) or (n_bufs >= 4 and b3.owner != dev.handle) or (n_bufs >= 5 and b4.owner != dev.handle) or (n_bufs >= 6 and b5.owner != dev.handle) or (n_bufs >= 7 and b6.owner != dev.handle) or (n_bufs >= 8 and b7.owner != dev.handle)
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(n_bufs, n_ints, n_floats)
+  rc = Int(c_call_i32("thea_cuda_launch_8b_4i_2f", "pppiiiiiuuuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, b6.ptr, b7.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+// Fixed-arity zero-list, zero-malloc direct CUDA launch helpers (upgraded to by-value bridge!)
+launch_1d_1buf_1i(dev: Device, k: Kernel, n: Int, b0: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if block_size <= 0 or n < 0
+    return Err("invalid CUDA launch size")
+  if n == 0
+    return OK_UNIT
+  gx = ceil_div(n, block_size)
+  validate_direct_launch(dev, k, gx, 1, 1, block_size, 1, 1, shared_bytes)?
+  if b0.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(1, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_4b_4i_2f", "pppiiiiiuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(block_size, 1, 1), shared_bytes, b0.ptr, U64(0), U64(0), U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_1d_2buf_1i(dev: Device, k: Kernel, n: Int, b0: Buffer, b1: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if block_size <= 0 or n < 0
+    return Err("invalid CUDA launch size")
+  if n == 0
+    return OK_UNIT
+  gx = ceil_div(n, block_size)
+  validate_direct_launch(dev, k, gx, 1, 1, block_size, 1, 1, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(2, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_4b_4i_2f", "pppiiiiiuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(block_size, 1, 1), shared_bytes, b0.ptr, b1.ptr, U64(0), U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_1d_3buf_1i(dev: Device, k: Kernel, n: Int, b0: Buffer, b1: Buffer, b2: Buffer, i0: Int, block_size: Int = 256, shared_bytes: Int = 0) -> Result[Unit, String]
+  if block_size <= 0 or n < 0
+    return Err("invalid CUDA launch size")
+  if n == 0
+    return OK_UNIT
+  gx = ceil_div(n, block_size)
+  validate_direct_launch(dev, k, gx, 1, 1, block_size, 1, 1, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle or b2.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(3, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_4b_4i_2f", "pppiiiiiuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(block_size, 1, 1), shared_bytes, b0.ptr, b1.ptr, b2.ptr, U64(0), i0, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_groups_2buf_2i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, i0: Int, i1: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(2, 2, 2)
+  rc = Int(c_call_i32("thea_cuda_launch_4b_4i_2f", "pppiiiiiuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, U64(0), U64(0), i0, i1, 0, 0, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_groups_5buf_4i(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle or b2.owner != dev.handle or b3.owner != dev.handle or b4.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(5, 4, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_6b_4i_2f", "pppiiiiiuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, U64(0), i0, i1, i2, i3, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_groups_5buf_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle or b2.owner != dev.handle or b3.owner != dev.handle or b4.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(5, 4, 2)
+  rc = Int(c_call_i32("thea_cuda_launch_6b_4i_2f", "pppiiiiiuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, U64(0), i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_groups_6buf_4i(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle or b2.owner != dev.handle or b3.owner != dev.handle or b4.owner != dev.handle or b5.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(6, 4, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_6b_4i_2f", "pppiiiiiuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, i0, i1, i2, i3, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_groups_8buf_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle or b2.owner != dev.handle or b3.owner != dev.handle or b4.owner != dev.handle or b5.owner != dev.handle or b6.owner != dev.handle or b7.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(8, 4, 2)
+  rc = Int(c_call_i32("thea_cuda_launch_8b_4i_2f", "pppiiiiiuuuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, b6.ptr, b7.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_groups_9buf_4i_2f(dev: Device, k: Kernel, gx: Int, gy: Int, gz: Int, bx: Int, by: Int, bz: Int, b0: Buffer, b1: Buffer, b2: Buffer, b3: Buffer, b4: Buffer, b5: Buffer, b6: Buffer, b7: Buffer, b8: Buffer, i0: Int, i1: Int, i2: Int, i3: Int, f0: Float, f1: Float, shared_bytes: Int = 0) -> Result[Unit, String]
+  validate_direct_launch(dev, k, gx, gy, gz, bx, by, bz, shared_bytes)?
+  if b0.owner != dev.handle or b1.owner != dev.handle or b2.owner != dev.handle or b3.owner != dev.handle or b4.owner != dev.handle or b5.owner != dev.handle or b6.owner != dev.handle or b7.owner != dev.handle or b8.owner != dev.handle
+    return Err("CUDA launch buffer belongs to a different device")
+  cf = pack_counts_flags(9, 4, 2)
+  rc = Int(c_call_i32("thea_cuda_launch_9b_4i_2f", "pppiiiiiuuuuuuuuuiiiidd", dev.handle, k.handle, U64(0), cf, gx, pack_gy_gz(gy, gz), pack_bx_by_bz(bx, by, bz), shared_bytes, b0.ptr, b1.ptr, b2.ptr, b3.ptr, b4.ptr, b5.ptr, b6.ptr, b7.ptr, b8.ptr, i0, i1, i2, i3, f0, f1))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+launch_with_floats(dev: Device, k: Kernel, grid: Dim3, block: Dim3, buffers: List[Buffer], ints: List[Int], floats: List[Float]) -> Result[Unit, String]
+  launch_on_stream(default_stream(dev), k, grid, block, buffers, ints, floats, 0)
+
+launch(dev: Device, k: Kernel, grid: Dim3, block: Dim3, buffers: List[Buffer], ints: List[Int]) -> Result[Unit, String]
+  launch_on_stream(default_stream(dev), k, grid, block, buffers, ints, [], 0)
+
+submit(stream: Stream, k: Kernel, grid: Dim3, block: Dim3, buffers: List[Buffer], ints: List[Int], floats: List[Float] = []) -> Result[Event, String]
+  launch_on_stream(stream, k, grid, block, buffers, ints, floats, 0)?
+  record_event(stream)
+
+// --- Simple 1-line 1D / 2D Kernel Launches ---
+
+launch_1d(dev: Device, k: Kernel, n: Int, buffers: List[Buffer], ints: List[Int] = [], floats: List[Float] = [], block_size: Int = 256) -> Result[Unit, String]
+  if block_size <= 0 or n < 0
+    return Err("invalid CUDA launch size")
+  if n == 0
+    return OK_UNIT
+  grid_x = ceil_div(n, block_size)
+  launch_on_stream(default_stream(dev), k, Dim3(grid_x, 1, 1), Dim3(block_size, 1, 1), buffers, ints, floats, 0)
+
+launch_1d_stream(stream: Stream, k: Kernel, n: Int, buffers: List[Buffer], ints: List[Int] = [], floats: List[Float] = [], block_size: Int = 256) -> Result[Unit, String]
+  if block_size <= 0 or n < 0
+    return Err("invalid CUDA launch size")
+  if n == 0
+    return OK_UNIT
+  grid_x = ceil_div(n, block_size)
+  launch_on_stream(stream, k, Dim3(grid_x, 1, 1), Dim3(block_size, 1, 1), buffers, ints, floats, 0)
+
+launch_2d(dev: Device, k: Kernel, width: Int, height: Int, buffers: List[Buffer], ints: List[Int] = [], floats: List[Float] = [], tile_x: Int = 16, tile_y: Int = 16) -> Result[Unit, String]
+  if tile_x <= 0 or tile_y <= 0 or width < 0 or height < 0
+    return Err("invalid CUDA launch size")
+  if width == 0 or height == 0
+    return OK_UNIT
+  gx = ceil_div(width, tile_x)
+  gy = ceil_div(height, tile_y)
+  launch_on_stream(default_stream(dev), k, Dim3(gx, gy, 1), Dim3(tile_x, tile_y, 1), buffers, ints, floats, 0)
+
+// --- Ready-to-Use Zero-Alloc High-Performance Built-in GPU Primitives ---
+
+vec_add_stream(stream: Stream, a: GpuF32, b: GpuF32, out: GpuF32) -> Result[Unit, String]
+  n = a.length()
+  if b.length() != n or out.length() != n
+    return Err("cuda.vec_add length mismatch: a=" + number_text(n) + " b=" + number_text(b.length()) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  owner = stream.device.handle
+  if a.raw().owner != owner or b.raw().owner != owner or out.raw().owner != owner
+    return Err("cuda.vec_add buffers must belong to stream device")
+  gx = ceil_div(n, 256)
+  cf = pack_counts_flags(3, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", owner, "thea_cu_vec_add", CU_SRC_VEC_ADD, stream.handle, cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, a.raw().ptr, b.raw().ptr, out.raw().ptr, U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+vec_add(dev: Device, a: GpuF32, b: GpuF32, out: GpuF32) -> Result[Unit, String]
+  n = a.length()
+  if b.length() != n or out.length() != n
+    return Err("cuda.vec_add length mismatch: a=" + number_text(n) + " b=" + number_text(b.length()) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  if a.raw().owner != dev.handle or b.raw().owner != dev.handle or out.raw().owner != dev.handle
+    return Err("cuda.vec_add buffers must belong to device")
+  gx = ceil_div(n, 256)
+  cf = pack_counts_flags(3, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_vec_add", CU_SRC_VEC_ADD, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, a.raw().ptr, b.raw().ptr, out.raw().ptr, U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+saxpy_stream(stream: Stream, alpha: Float, x: GpuF32, y: GpuF32, out: GpuF32) -> Result[Unit, String]
+  n = x.length()
+  if y.length() != n or out.length() != n
+    return Err("cuda.saxpy length mismatch: x=" + number_text(n) + " y=" + number_text(y.length()) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  owner = stream.device.handle
+  if x.raw().owner != owner or y.raw().owner != owner or out.raw().owner != owner
+    return Err("cuda.saxpy buffers must belong to stream device")
+  gx = ceil_div(n, 256)
+  cf = pack_counts_flags(3, 1, 1)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", owner, "thea_cu_saxpy", CU_SRC_SAXPY, stream.handle, cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().ptr, y.raw().ptr, out.raw().ptr, U64(0), n, 0, 0, 0, alpha, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+saxpy(dev: Device, alpha: Float, x: GpuF32, y: GpuF32, out: GpuF32) -> Result[Unit, String]
+  n = x.length()
+  if y.length() != n or out.length() != n
+    return Err("cuda.saxpy length mismatch: x=" + number_text(n) + " y=" + number_text(y.length()) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  if x.raw().owner != dev.handle or y.raw().owner != dev.handle or out.raw().owner != dev.handle
+    return Err("cuda.saxpy buffers must belong to device")
+  gx = ceil_div(n, 256)
+  cf = pack_counts_flags(3, 1, 1)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_saxpy", CU_SRC_SAXPY, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().ptr, y.raw().ptr, out.raw().ptr, U64(0), n, 0, 0, 0, alpha, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+scale(dev: Device, x: GpuF32, alpha: Float, out: GpuF32) -> Result[Unit, String]
+  n = x.length()
+  if out.length() != n
+    return Err("cuda.scale length mismatch: x=" + number_text(n) + " out=" + number_text(out.length()))
+  if n == 0
+    return OK_UNIT
+  if x.raw().owner != dev.handle or out.raw().owner != dev.handle
+    return Err("cuda.scale buffers must belong to device")
+  gx = ceil_div(n, 256)
+  cf = pack_counts_flags(2, 1, 1)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_scale", CU_SRC_SCALE, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().ptr, out.raw().ptr, U64(0), U64(0), n, 0, 0, 0, alpha, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+reduce_sum(dev: Device, x: GpuF32) -> Result[Float, String]
+  n = x.length()
+  if n == 0
+    return Ok(0.0)
+  if x.raw().owner != dev.handle
+    return Err("cuda.reduce_sum buffer must belong to device")
+  raw_blocks = ceil_div(n, 512)
+  blocks = if raw_blocks > 1024 then 1024 else raw_blocks
+  partials = f32_zeros(dev, blocks)?
+  defer partials.free()
+  cf = pack_counts_flags(2, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_reduce_sum", CU_SRC_REDUCE_SUM, U64(0), cf, blocks, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().ptr, partials.raw().ptr, U64(0), U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc != 0
+    return Err(cuda_err_text())
+  arr = match partials.to_array()
+    Ok(a)
+      a
+    Err(e)
+      return Err(e)
+  mut total = 0.0
+  mut i = 0
+  while i < len(arr)
+    total = total + arr[i]
+    i = i + 1
+  Ok(total)
+
+dot(dev: Device, a: GpuF32, b: GpuF32) -> Result[Float, String]
+  n = a.length()
+  if b.length() != n
+    return Err("cuda.dot length mismatch: a=" + number_text(n) + " b=" + number_text(b.length()))
+  if n == 0
+    return Ok(0.0)
+  if a.raw().owner != dev.handle or b.raw().owner != dev.handle
+    return Err("cuda.dot buffers must belong to device")
+  raw_blocks = ceil_div(n, 512)
+  blocks = if raw_blocks > 1024 then 1024 else raw_blocks
+  partials = f32_zeros(dev, blocks)?
+  defer partials.free()
+  cf = pack_counts_flags(3, 1, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_dot", CU_SRC_DOT, U64(0), cf, blocks, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, a.raw().ptr, b.raw().ptr, partials.raw().ptr, U64(0), n, 0, 0, 0, 0.0, 0.0))
+  if rc != 0
+    return Err(cuda_err_text())
+  arr = match partials.to_array()
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  mut total = 0.0
+  mut i = 0
+  while i < len(arr)
+    total = total + arr[i]
+    i = i + 1
+  Ok(total)
+
+softmax(dev: Device, x: GpuF32, out: GpuF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if not fits_matrix(x.length(), rows, cols) or not fits_matrix(out.length(), rows, cols)
+    return Err("cuda.softmax invalid shape: rows=" + number_text(rows) + " cols=" + number_text(cols))
+  if x.raw().owner != dev.handle or out.raw().owner != dev.handle
+    return Err("cuda.softmax buffers must belong to device")
+  cf = pack_counts_flags(2, 2, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_softmax", CU_SRC_SOFTMAX, U64(0), cf, rows, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().ptr, out.raw().ptr, U64(0), U64(0), rows, cols, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+rmsnorm(dev: Device, x: GpuF32, weight: GpuF32, out: GpuF32, rows: Int, cols: Int, eps: Float = 0.00001) -> Result[Unit, String]
+  if not fits_matrix(x.length(), rows, cols) or weight.length() < cols or not fits_matrix(out.length(), rows, cols)
+    return Err("cuda.rmsnorm invalid shape: rows=" + number_text(rows) + " cols=" + number_text(cols))
+  if not (eps > 0.0 and eps <= 3.4028234663852886e+38)
+    return Err("cuda.rmsnorm requires finite eps > 0")
+  if x.raw().owner != dev.handle or weight.raw().owner != dev.handle or out.raw().owner != dev.handle
+    return Err("cuda.rmsnorm buffers must belong to device")
+  cf = pack_counts_flags(3, 2, 1)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_rmsnorm", CU_SRC_RMSNORM, U64(0), cf, rows, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, x.raw().ptr, weight.raw().ptr, out.raw().ptr, U64(0), rows, cols, 0, 0, eps, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+tiled_gemm_stream(stream: Stream, a: GpuF32, b: GpuF32, c: GpuF32, m: Int, n: Int, k_dim: Int) -> Result[Unit, String]
+  if not fits_matrix(a.length(), m, k_dim) or not fits_matrix(b.length(), k_dim, n) or not fits_matrix(c.length(), m, n)
+    return Err("cuda.tiled_gemm invalid shape: m=" + number_text(m) + " n=" + number_text(n) + " k=" + number_text(k_dim))
+  owner = stream.device.handle
+  if a.raw().owner != owner or b.raw().owner != owner or c.raw().owner != owner
+    return Err("cuda.tiled_gemm buffers must belong to stream device")
+  gx = ceil_div(n, 32)
+  gy = ceil_div(m, 32)
+  if gy > 65535
+    return Err("cuda.tiled_gemm grid height out of range")
+  cf = pack_counts_flags(3, 3, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", owner, "thea_cu_tiled_gemm", CU_SRC_TILED_GEMM, stream.handle, cf, gx, pack_gy_gz(gy, 1), pack_bx_by_bz(32, 32, 1), 0, a.raw().ptr, b.raw().ptr, c.raw().ptr, U64(0), m, n, k_dim, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+tiled_gemm(dev: Device, a: GpuF32, b: GpuF32, c: GpuF32, m: Int, n: Int, k_dim: Int) -> Result[Unit, String]
+  if not fits_matrix(a.length(), m, k_dim) or not fits_matrix(b.length(), k_dim, n) or not fits_matrix(c.length(), m, n)
+    return Err("cuda.tiled_gemm invalid shape: m=" + number_text(m) + " n=" + number_text(n) + " k=" + number_text(k_dim))
+  if a.raw().owner != dev.handle or b.raw().owner != dev.handle or c.raw().owner != dev.handle
+    return Err("cuda.tiled_gemm buffers must belong to device")
+  gx = ceil_div(n, 32)
+  gy = ceil_div(m, 32)
+  if gy > 65535
+    return Err("cuda.tiled_gemm grid height out of range")
+  cf = pack_counts_flags(3, 3, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_tiled_gemm", CU_SRC_TILED_GEMM, U64(0), cf, gx, pack_gy_gz(gy, 1), pack_bx_by_bz(32, 32, 1), 0, a.raw().ptr, b.raw().ptr, c.raw().ptr, U64(0), m, n, k_dim, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+gemm_stream(stream: Stream, a: GpuF32, b: GpuF32, c: GpuF32, m: Int, n: Int, k_dim: Int, alpha: Float = 1.0, beta: Float = 0.0) -> Result[Unit, String]
+  if not fits_matrix(a.length(), m, k_dim) or not fits_matrix(b.length(), k_dim, n) or not fits_matrix(c.length(), m, n)
+    return Err("cuda.gemm invalid shape: m=" + number_text(m) + " n=" + number_text(n) + " k=" + number_text(k_dim))
+  owner = stream.device.handle
+  if a.raw().owner != owner or b.raw().owner != owner or c.raw().owner != owner
+    return Err("CUDA GEMM buffers must belong to the stream device")
+  if m > 2147483647 or n > 2147483647 or k_dim > 2147483647
+    return Err("CUDA GEMM dimensions out of range")
+  if cublas_available()
+    rc = Int(c_call_i32("thea_cuda_sgemm", "ppIIIduudu", stream.device.handle, stream.handle, I32(m), I32(n), I32(k_dim), alpha, a.raw().ptr, b.raw().ptr, beta, c.raw().ptr))
+    if rc == 0
+      return OK_UNIT
+    return Err(cuda_err_text())
+  if alpha == 1.0 and beta == 0.0
+    tiled_gemm_stream(stream, a, b, c, m, n, k_dim)
+  else
+    Err("cuBLAS not available for non-unit alpha/beta GEMM")
+
+gemm(dev: Device, a: GpuF32, b: GpuF32, c: GpuF32, m: Int, n: Int, k_dim: Int, alpha: Float = 1.0, beta: Float = 0.0) -> Result[Unit, String]
+  gemm_stream(default_stream(dev), a, b, c, m, n, k_dim, alpha, beta)
+
+dequant_unpack(dev: Device, packed: GpuU32, scales: GpuF32, out: GpuF32, group_size: Int) -> Result[Unit, String]
+  n_words = packed.length()
+  if group_size <= 0 or n_words > 9223372036854775807 / 8
+    return Err("cuda.dequant_unpack invalid group_size or overflowing packed length")
+  n_elems = n_words * 8
+  if out.length() < n_elems or scales.length() < ceil_div(n_elems, group_size)
+    return Err("cuda.dequant_unpack buffer too small for " + number_text(n_elems) + " elements")
+  if n_words == 0
+    return OK_UNIT
+  if packed.raw().owner != dev.handle or scales.raw().owner != dev.handle or out.raw().owner != dev.handle
+    return Err("cuda.dequant_unpack buffers must belong to device")
+  gx = ceil_div(n_words, 256)
+  cf = pack_counts_flags(3, 2, 0)
+  rc = Int(c_call_i32("thea_cuda_launch_nvrtc_4b_4i_2f", "psspiiiiiuuuuiiiidd", dev.handle, "thea_cu_dequant4", CU_SRC_DEQUANT_4BIT, U64(0), cf, gx, pack_gy_gz(1, 1), pack_bx_by_bz(256, 1, 1), 0, packed.raw().ptr, scales.raw().ptr, out.raw().ptr, U64(0), n_words, group_size, 0, 0, 0.0, 0.0))
+  if rc == 0 then OK_UNIT else Err(cuda_err_text())
+
+dequant_4bit(dev: Device, packed: GpuU32, scales: GpuF32, out: GpuF32, group_size: Int) -> Result[Unit, String]
+  dequant_unpack(dev, packed, scales, out, group_size)
+
+unpack_4bit(dev: Device, packed: GpuU32, scales: GpuF32, out: GpuF32, group_size: Int) -> Result[Unit, String]
+  dequant_unpack(dev, packed, scales, out, group_size)

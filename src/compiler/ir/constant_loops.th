@@ -1,0 +1,806 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.ir.optimizer import optimize_ir_expr, OptimizedExpr, literal_key, IntegerLiteralKey, native_immediate_integer_kind
+from thea.compiler.ir.lower import reverse_ir_statements
+from thea.compiler.ir.scalar_inlining import scalar_inline_type
+from thea.compiler.analysis.type_system import *
+from thea.language.program.exact_width import *
+
+// One visit to original control flow; each expansion has at most eight trips
+// and 256 emitted nodes, with at most 4096 charged nodes in the whole program.
+// No arbitrary calls, allocations, declarations or changed induction bindings.
+class ConstantLoopResult
+  program: IrProgram
+  rewrites: Int
+
+class ConstantLoopWalk
+  values: List[IrStmt]
+  rewrites: Int
+  remaining: Int
+
+class ConstantLoopStatement
+  value: IrStmt
+  rewrites: Int
+  remaining: Int
+
+class ConstantLoopArms
+  values: List[IrMatchArm]
+  rewrites: Int
+  remaining: Int
+
+type ConstantLoopExpansion
+  NoConstantLoopExpansion()
+  ExpandedConstantLoop(values: List[IrStmt], charge: Int)
+
+type ConstantLoopAffine
+  NotConstantLoopAffine()
+  ConstantLoopAffine(scale: Int, offset: Int)
+
+constant_loop_name(value: IrExpr) -> String
+  match value
+    IrName(name, value_type, span)
+      name
+    IrNumber(number, value_type, span)
+      ""
+    IrFloat(text, value_type, span)
+      ""
+    IrBool(flag, value_type, span)
+      ""
+    IrString(text, value_type, span)
+      ""
+    IrList(values, value_type, span)
+      ""
+    IrConstructor(owner, name, fields, layout, value_type, span)
+      ""
+    IrUnary(op, right, value_type, span)
+      ""
+    IrBinary(op, left, right, value_type, span)
+      ""
+    IrCall(callee, args, value_type, span)
+      ""
+    IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+      ""
+    IrFieldAccess(target, index, name, layout, value_type, span)
+      ""
+    IrIndex(sequence, target, index, value_type, span)
+      ""
+    IrSlice(sequence, target, start, end, value_type, span)
+      ""
+    IrConditional(condition, yes, no, value_type, span)
+      ""
+    IrBlockExpr(body, value_type, span)
+      ""
+
+constant_loop_expr_cost(value: IrExpr, budget: Int) -> Int
+  if budget <= 0 or not scalar_inline_type(ir_expr_type(value))
+    -1
+  else
+    match value
+      IrNumber(number, value_type, span)
+        1
+      IrBool(flag, value_type, span)
+        1
+      IrName(name, value_type, span)
+        1
+      IrUnary(op, right, value_type, span)
+        cost = constant_loop_expr_cost(right, budget - 1)
+        if cost < 0 then -1 else cost + 1
+      IrBinary(op, left, right, value_type, span)
+        first = constant_loop_expr_cost(left, budget - 1)
+        second = if first < 0 then -1 else constant_loop_expr_cost(right, budget - first - 1)
+        if first < 0 or second < 0 then -1 else first + second + 1
+      IrConditional(condition, yes, no, value_type, span)
+        first = constant_loop_expr_cost(condition, budget - 1)
+        second = if first < 0 then -1 else constant_loop_expr_cost(yes, budget - first - 1)
+        third = if second < 0 then -1 else constant_loop_expr_cost(no, budget - first - second - 1)
+        if first < 0 or second < 0 or third < 0 then -1 else first + second + third + 1
+      IrCall(callee, args, value_type, span)
+        // The checked frontend reserves these names in every binding position.
+        name = constant_loop_name(callee)
+        if len(args) != 1 or not (name == "Int" or exact_width_kind(name) >= 0)
+          -1
+        else
+          cost = constant_loop_expr_cost(head(args), budget - 2)
+          if cost < 0 then -1 else cost + 2
+      IrFloat(text, value_type, span)
+        -1
+      IrString(text, value_type, span)
+        -1
+      IrList(values, value_type, span)
+        -1
+      IrConstructor(owner, name, fields, layout, value_type, span)
+        -1
+      IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+        -1
+      IrFieldAccess(target, index, name, layout, value_type, span)
+        -1
+      IrIndex(sequence, target, index, value_type, span)
+        -1
+      IrSlice(sequence, target, start, end, value_type, span)
+        -1
+      IrBlockExpr(body, value_type, span)
+        -1
+
+constant_loop_step(value: IrStmt, counter: String) -> Bool
+  match value
+    IrAssign(assigned_name, expression, assigned_type, statement_span)
+      if assigned_name != counter or assigned_type != NumberType()
+        false
+      else
+        match expression
+          IrBinary(op, left, right, result_type, expression_span)
+            op == IR_ADD_NUMBER and result_type == NumberType() and ir_expr_type(left) == NumberType() and constant_loop_name(left) == counter and ir_expr_type(right) == NumberType() and literal_key(right) == IntegerLiteralKey(0, 1)
+          IrNumber(number, value_type, span)
+            false
+          IrFloat(text, value_type, span)
+            false
+          IrBool(flag, value_type, span)
+            false
+          IrString(text, value_type, span)
+            false
+          IrList(values, value_type, span)
+            false
+          IrName(name, value_type, span)
+            false
+          IrConstructor(owner, name, fields, layout, value_type, span)
+            false
+          IrUnary(op, right, value_type, span)
+            false
+          IrCall(callee, args, value_type, span)
+            false
+          IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+            false
+          IrFieldAccess(target, index, name, layout, value_type, span)
+            false
+          IrIndex(sequence, target, index, value_type, span)
+            false
+          IrSlice(sequence, target, start, end, value_type, span)
+            false
+          IrConditional(condition, yes, no, value_type, span)
+            false
+          IrBlockExpr(body, value_type, span)
+            false
+    IrBind(name, expression, value_type, span)
+      false
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      false
+    IrExprStmt(expression, value_type, span)
+      false
+    IrIf(condition, body, alternative, value_type, span)
+      false
+    IrType(name, variants, layout, value_type, span)
+      false
+    IrMatch(target, arms, value_type, span)
+      false
+    IrWhile(condition, body, value_type, span)
+      false
+    IrReturn(expression, value_type, span)
+      false
+    IrBreak(value_type, span)
+      false
+    IrContinue(value_type, span)
+      false
+
+constant_loop_prefix_cost(values: List[IrStmt], counter: String, budget: Int) -> Int
+  if len(values) == 0
+    0
+  elif budget <= 0
+    -1
+  else
+    cost = constant_loop_body_statement_cost(head(values), counter, budget)
+    remaining = if cost < 0 then -1 else constant_loop_prefix_cost(tail(values), counter, budget - cost)
+    if cost < 0 or remaining < 0 then -1 else cost + remaining
+
+constant_loop_body_statement_cost(value: IrStmt, counter: String, budget: Int) -> Int
+  match value
+    IrAssign(name, expression, value_type, span)
+      cost = if name == counter then -1 else constant_loop_expr_cost(expression, budget - 1)
+      if cost < 0 then -1 else cost + 1
+    IrExprStmt(expression, value_type, span)
+      cost = constant_loop_expr_cost(expression, budget - 1)
+      if cost < 0 then -1 else cost + 1
+    IrBind(name, expression, value_type, span)
+      -1
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      -1
+    IrIf(condition, body, alternative, value_type, span)
+      -1
+    IrType(name, variants, layout, value_type, span)
+      -1
+    IrMatch(target, arms, value_type, span)
+      -1
+    IrWhile(condition, body, value_type, span)
+      -1
+    IrReturn(expression, value_type, span)
+      -1
+    IrBreak(value_type, span)
+      -1
+    IrContinue(value_type, span)
+      -1
+
+constant_loop_substitute(value: IrExpr, counter: String, cursor: Int) -> IrExpr
+  match value
+    IrName(name, value_type, span)
+      if name == counter and value_type == NumberType() then IrNumber(cursor, value_type, span) else value
+    IrUnary(op, right, value_type, span)
+      IrUnary(op, constant_loop_substitute(right, counter, cursor), value_type, span)
+    IrBinary(op, left, right, value_type, span)
+      IrBinary(op, constant_loop_substitute(left, counter, cursor), constant_loop_substitute(right, counter, cursor), value_type, span)
+    IrConditional(condition, yes, no, value_type, span)
+      IrConditional(constant_loop_substitute(condition, counter, cursor), constant_loop_substitute(yes, counter, cursor), constant_loop_substitute(no, counter, cursor), value_type, span)
+    IrCall(callee, args, value_type, span)
+      IrCall(callee, [constant_loop_substitute(head(args), counter, cursor)], value_type, span)
+    IrNumber(number, value_type, span)
+      value
+    IrBool(flag, value_type, span)
+      value
+    IrFloat(text, value_type, span)
+      value
+    IrString(text, value_type, span)
+      value
+    IrList(values, value_type, span)
+      value
+    IrConstructor(owner, name, fields, layout, value_type, span)
+      value
+    IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+      value
+    IrFieldAccess(target, index, name, layout, value_type, span)
+      value
+    IrIndex(sequence, target, index, value_type, span)
+      value
+    IrSlice(sequence, target, start, end, value_type, span)
+      value
+    IrBlockExpr(body, value_type, span)
+      value
+
+constant_loop_substituted(value: IrExpr, counter: String, cursor: Int) -> IrExpr
+  match optimize_ir_expr(constant_loop_substitute(value, counter, cursor))
+    OptimizedExpr(optimized, rewrites)
+      optimized
+
+constant_loop_copy_statement(value: IrStmt, counter: String, cursor: Int) -> IrStmt
+  match value
+    IrAssign(name, expression, value_type, span)
+      IrAssign(name, constant_loop_substituted(expression, counter, cursor), value_type, span)
+    IrExprStmt(expression, value_type, span)
+      IrExprStmt(constant_loop_substituted(expression, counter, cursor), value_type, span)
+    IrBind(name, expression, value_type, span)
+      value
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      value
+    IrIf(condition, body, alternative, value_type, span)
+      value
+    IrType(name, variants, layout, value_type, span)
+      value
+    IrMatch(target, arms, value_type, span)
+      value
+    IrWhile(condition, body, value_type, span)
+      value
+    IrReturn(expression, value_type, span)
+      value
+    IrBreak(value_type, span)
+      value
+    IrContinue(value_type, span)
+      value
+
+constant_loop_copy_body(values: List[IrStmt], counter: String, cursor: Int) -> List[IrStmt]
+  if len(values) == 0 then [] else [constant_loop_copy_statement(head(values), counter, cursor)] + constant_loop_copy_body(tail(values), counter, cursor)
+
+constant_loop_trip_count(start: Int, limit: Int) -> Int
+  mut cursor = start
+  mut count = 0
+  while cursor < limit and count < 9
+    // cursor < limit <= Int.maximum proves this increment cannot overflow.
+    cursor = cursor + 1
+    count = count + 1
+  if count <= 8 then count else -1
+
+constant_loop_affine_combine(op: Int, left: ConstantLoopAffine, right: ConstantLoopAffine, kind: Int) -> ConstantLoopAffine
+  match left
+    NotConstantLoopAffine()
+      NotConstantLoopAffine()
+    ConstantLoopAffine(a, b)
+      match right
+        NotConstantLoopAffine()
+          NotConstantLoopAffine()
+        ConstantLoopAffine(c, d)
+          if op == IR_ADD_FIXED
+            ConstantLoopAffine(exact_width_normalize(kind, wrapping_add(a, c)), exact_width_normalize(kind, wrapping_add(b, d)))
+          elif op == IR_SUB_FIXED
+            ConstantLoopAffine(exact_width_normalize(kind, wrapping_sub(a, c)), exact_width_normalize(kind, wrapping_sub(b, d)))
+          elif op == IR_MUL_FIXED and (a == 0 or c == 0)
+            ConstantLoopAffine(exact_width_normalize(kind, wrapping_add(wrapping_mul(a, d), wrapping_mul(c, b))), exact_width_normalize(kind, wrapping_mul(b, d)))
+          else
+            NotConstantLoopAffine()
+
+constant_loop_affine(value: IrExpr, target: String, kind: Int, budget: Int) -> ConstantLoopAffine
+  if budget <= 0 or ir_expr_type(value) != FixedIntType(kind)
+    NotConstantLoopAffine()
+  else
+    match value
+      IrNumber(number, value_type, span)
+        ConstantLoopAffine(0, exact_width_normalize(kind, number))
+      IrName(name, value_type, span)
+        if name == target then ConstantLoopAffine(1, 0) else NotConstantLoopAffine()
+      IrBinary(op, left, right, value_type, span)
+        first = constant_loop_affine(left, target, kind, budget / 2)
+        second = constant_loop_affine(right, target, kind, budget / 2)
+        constant_loop_affine_combine(op, first, second, kind)
+      IrFloat(text, value_type, span)
+        NotConstantLoopAffine()
+      IrBool(flag, value_type, span)
+        NotConstantLoopAffine()
+      IrString(text, value_type, span)
+        NotConstantLoopAffine()
+      IrList(values, value_type, span)
+        NotConstantLoopAffine()
+      IrConstructor(owner, name, fields, layout, value_type, span)
+        NotConstantLoopAffine()
+      IrUnary(op, right, value_type, span)
+        NotConstantLoopAffine()
+      IrCall(callee, args, value_type, span)
+        NotConstantLoopAffine()
+      IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+        NotConstantLoopAffine()
+      IrFieldAccess(base, index, name, layout, value_type, span)
+        NotConstantLoopAffine()
+      IrIndex(sequence, base, index, value_type, span)
+        NotConstantLoopAffine()
+      IrSlice(sequence, base, start, end, value_type, span)
+        NotConstantLoopAffine()
+      IrConditional(condition, yes, no, value_type, span)
+        NotConstantLoopAffine()
+      IrBlockExpr(body, value_type, span)
+        NotConstantLoopAffine()
+
+constant_loop_composed(expression: IrExpr, target: String, kind: Int, counter: String, start: Int, trips: Int) -> ConstantLoopAffine
+  mut combined = ConstantLoopAffine(1, 0)
+  mut index = 0
+  while index < trips
+    current = constant_loop_affine(constant_loop_substituted(expression, counter, start + index), target, kind, 128)
+    match current
+      NotConstantLoopAffine()
+        combined = NotConstantLoopAffine()
+      ConstantLoopAffine(a, b)
+        match combined
+          NotConstantLoopAffine()
+            combined = NotConstantLoopAffine()
+          ConstantLoopAffine(c, d)
+            combined = ConstantLoopAffine(exact_width_normalize(kind, wrapping_mul(a, c)), exact_width_normalize(kind, wrapping_add(wrapping_mul(a, d), b)))
+    index = index + 1
+  combined
+
+constant_loop_affine_expression(target: String, kind: Int, scale: Int, offset: Int, span) -> IrExpr
+  ty = FixedIntType(kind)
+  input = IrName(target, ty, span)
+  product = if scale == 0 then IrNumber(0, ty, span) else (if scale == 1 then input else IrBinary(IR_MUL_FIXED, input, IrNumber(scale, ty, span), ty, span))
+  if scale == 0 then IrNumber(offset, ty, span) else (if offset == 0 then product else IrBinary(IR_ADD_FIXED, product, IrNumber(offset, ty, span), ty, span))
+
+constant_loop_generic(body: List[IrStmt], counter: String, start: Int, trips: Int) -> List[IrStmt]
+  mut values = []
+  mut index = 0
+  while index < trips
+    values = values + constant_loop_copy_body(body, counter, start + index)
+    index = index + 1
+  values
+
+constant_loop_emit(body: List[IrStmt], counter: String, start: Int, trips: Int) -> List[IrStmt]
+  // Only a single fixed-width affine update is collapsed. Every operand is
+  // a literal or this initialized local; +,-,* wrap and cannot trap. Other
+  // bodies retain all statements, checked operations and per-iteration writes.
+  generic = constant_loop_generic(body, counter, start, trips)
+  if len(body) != 2 or trips == 0
+    generic
+  else
+    match head(body)
+      IrAssign(target, expression, value_type, span)
+        match value_type
+          FixedIntType(kind)
+            match constant_loop_composed(expression, target, kind, counter, start, trips)
+              NotConstantLoopAffine()
+                generic
+              ConstantLoopAffine(scale, offset)
+                [IrAssign(target, constant_loop_affine_expression(target, kind, scale, offset, span), value_type, span), constant_loop_copy_statement(body[1], counter, start + trips - 1)]
+          VariableType(id)
+            generic
+          NumberType()
+            generic
+          FloatType()
+            generic
+          F32Type()
+            generic
+          SimdType(sk)
+            generic
+          BoolType()
+            generic
+          StringType()
+            generic
+          ListType(element)
+            generic
+          ArrayType(element)
+            generic
+          FixedArrayType(element, length)
+            generic
+          FunctionType(params, result)
+            generic
+          NominalType(name)
+            generic
+          AppliedNominalType(owner, args)
+            generic
+      IrBind(name, expression, value_type, span)
+        generic
+      IrFunction(name, params, statements, value_type, fn_no_alloc, span)
+        generic
+      IrExprStmt(expression, value_type, span)
+        generic
+      IrIf(condition, statements, alternative, value_type, span)
+        generic
+      IrType(name, variants, layout, value_type, span)
+        generic
+      IrMatch(target, arms, value_type, span)
+        generic
+      IrWhile(condition, statements, value_type, span)
+        generic
+      IrReturn(expression, value_type, span)
+        generic
+      IrBreak(value_type, span)
+        generic
+      IrContinue(value_type, span)
+        generic
+
+constant_loop_bound(condition: IrExpr, counter: String, start: Int) -> Int
+  match condition
+    IrBinary(op, left, right, condition_type, condition_span)
+      if op != IR_LESS_NUMBER or ir_expr_type(left) != NumberType() or constant_loop_name(left) != counter
+        -1
+      else
+        match right
+          IrNumber(limit, right_type, right_span)
+            if right_type == NumberType() then constant_loop_trip_count(start, limit) else -1
+          IrFloat(text, value_type, span)
+            -1
+          IrBool(flag, value_type, span)
+            -1
+          IrString(text, value_type, span)
+            -1
+          IrList(values, value_type, span)
+            -1
+          IrName(name, value_type, span)
+            -1
+          IrConstructor(owner, name, fields, layout, value_type, span)
+            -1
+          IrUnary(unary_op, operand, value_type, span)
+            -1
+          IrBinary(binary_op, binary_left, binary_right, value_type, span)
+            -1
+          IrCall(callee, args, value_type, span)
+            -1
+          IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+            -1
+          IrFieldAccess(target, index, name, layout, value_type, span)
+            -1
+          IrIndex(sequence, target, index, value_type, span)
+            -1
+          IrSlice(sequence, target, range_start, range_end, value_type, span)
+            -1
+          IrConditional(test, yes, no, value_type, span)
+            -1
+          IrBlockExpr(body, value_type, span)
+            -1
+    IrNumber(number, value_type, span)
+      -1
+    IrFloat(text, value_type, span)
+      -1
+    IrBool(flag, value_type, span)
+      -1
+    IrString(text, value_type, span)
+      -1
+    IrList(values, value_type, span)
+      -1
+    IrName(name, value_type, span)
+      -1
+    IrConstructor(owner, name, fields, layout, value_type, span)
+      -1
+    IrUnary(unary_op, operand, value_type, span)
+      -1
+    IrCall(callee, args, value_type, span)
+      -1
+    IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+      -1
+    IrFieldAccess(target, index, name, layout, value_type, span)
+      -1
+    IrIndex(sequence, target, index, value_type, span)
+      -1
+    IrSlice(sequence, target, range_start, range_end, value_type, span)
+      -1
+    IrConditional(test, yes, no, value_type, span)
+      -1
+    IrBlockExpr(body, value_type, span)
+      -1
+
+constant_loop_attempt(binding: IrStmt, condition: IrExpr, body: List[IrStmt], budget: Int) -> ConstantLoopExpansion
+  match binding
+    IrBind(counter, initial, binding_type, binding_span)
+      match initial
+        IrNumber(start, initial_type, initial_span)
+          trips = if binding_type == NumberType() and initial_type == NumberType() then constant_loop_bound(condition, counter, start) else -1
+          if trips < 0 or len(body) == 0 or len(body) > 32
+            NoConstantLoopExpansion()
+          else
+            prefix = body[0:len(body) - 1]
+            cost = constant_loop_prefix_cost(prefix, counter, 256)
+            // Reserve a terminal Unit statement as well, even when this loop
+            // is not in value position and that statement will be unnecessary.
+            charge = if cost < 0 then 257 else 4 + trips * (cost + 2)
+            if charge > 256 or charge > budget or not constant_loop_step(body[len(body) - 1], counter)
+              NoConstantLoopExpansion()
+            else
+              ExpandedConstantLoop([binding] + constant_loop_emit(body, counter, start, trips), charge)
+        IrFloat(text, value_type, span)
+          NoConstantLoopExpansion()
+        IrBool(flag, value_type, span)
+          NoConstantLoopExpansion()
+        IrString(text, value_type, span)
+          NoConstantLoopExpansion()
+        IrList(values, value_type, span)
+          NoConstantLoopExpansion()
+        IrName(name, value_type, span)
+          NoConstantLoopExpansion()
+        IrConstructor(owner, name, fields, layout, value_type, span)
+          NoConstantLoopExpansion()
+        IrUnary(op, right, value_type, span)
+          NoConstantLoopExpansion()
+        IrBinary(op, left, right, value_type, span)
+          NoConstantLoopExpansion()
+        IrCall(callee, args, value_type, span)
+          NoConstantLoopExpansion()
+        IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+          NoConstantLoopExpansion()
+        IrFieldAccess(target, index, name, layout, value_type, span)
+          NoConstantLoopExpansion()
+        IrIndex(sequence, target, index, value_type, span)
+          NoConstantLoopExpansion()
+        IrSlice(sequence, target, start, end, value_type, span)
+          NoConstantLoopExpansion()
+        IrConditional(test, yes, no, value_type, span)
+          NoConstantLoopExpansion()
+        IrBlockExpr(block_body, value_type, span)
+          NoConstantLoopExpansion()
+    IrAssign(name, expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrFunction(name, params, statements, value_type, fn_no_alloc, span)
+      NoConstantLoopExpansion()
+    IrExprStmt(expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrIf(test, statements, alternative, value_type, span)
+      NoConstantLoopExpansion()
+    IrType(name, variants, layout, value_type, span)
+      NoConstantLoopExpansion()
+    IrMatch(target, arms, value_type, span)
+      NoConstantLoopExpansion()
+    IrWhile(test, statements, value_type, span)
+      NoConstantLoopExpansion()
+    IrReturn(expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrBreak(value_type, span)
+      NoConstantLoopExpansion()
+    IrContinue(value_type, span)
+      NoConstantLoopExpansion()
+
+constant_loop_arms(values: List[IrMatchArm], budget: Int) -> ConstantLoopArms
+  if len(values) == 0
+    ConstantLoopArms([], 0, budget)
+  else
+    item = head(values)
+    body = constant_loop_walk(item.body, budget)
+    rest = constant_loop_arms(tail(values), body.remaining)
+    ConstantLoopArms([IrMatchArm(item.variant, item.bindings, body.values, item.span)] + rest.values, body.rewrites + rest.rewrites, rest.remaining)
+
+constant_loop_statement(value: IrStmt, budget: Int) -> ConstantLoopStatement
+  match value
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      result = constant_loop_walk(body, budget)
+      ConstantLoopStatement(IrFunction(name, params, result.values, value_type, fn_no_alloc, span), result.rewrites, result.remaining)
+    IrIf(condition, body, alternative, value_type, span)
+      yes = constant_loop_walk(body, budget)
+      no = constant_loop_walk(alternative, yes.remaining)
+      ConstantLoopStatement(IrIf(condition, yes.values, no.values, value_type, span), yes.rewrites + no.rewrites, no.remaining)
+    IrWhile(condition, body, value_type, span)
+      result = constant_loop_walk(body, budget)
+      ConstantLoopStatement(IrWhile(condition, result.values, value_type, span), result.rewrites, result.remaining)
+    IrMatch(target, arms, value_type, span)
+      result = constant_loop_arms(arms, budget)
+      ConstantLoopStatement(IrMatch(target, result.values, value_type, span), result.rewrites, result.remaining)
+    IrBind(name, expression, value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+    IrAssign(name, expression, value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+    IrExprStmt(expression, value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+    IrType(name, variants, layout, value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+    IrReturn(expression, value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+    IrBreak(value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+    IrContinue(value_type, span)
+      ConstantLoopStatement(value, 0, budget)
+
+constant_loop_pair(first: IrStmt, second: IrStmt, budget: Int) -> ConstantLoopExpansion
+  match second
+    IrWhile(condition, body, value_type, span)
+      constant_loop_attempt(first, condition, body, budget)
+    IrBind(name, expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrAssign(name, expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      NoConstantLoopExpansion()
+    IrExprStmt(expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrIf(condition, body, alternative, value_type, span)
+      NoConstantLoopExpansion()
+    IrType(name, variants, layout, value_type, span)
+      NoConstantLoopExpansion()
+    IrMatch(target, arms, value_type, span)
+      NoConstantLoopExpansion()
+    IrReturn(expression, value_type, span)
+      NoConstantLoopExpansion()
+    IrBreak(value_type, span)
+      NoConstantLoopExpansion()
+    IrContinue(value_type, span)
+      NoConstantLoopExpansion()
+
+constant_loop_written_name(value: IrStmt) -> String
+  match value
+    IrBind(name, expression, value_type, span)
+      name
+    IrAssign(name, expression, value_type, span)
+      name
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      ""
+    IrExprStmt(expression, value_type, span)
+      ""
+    IrIf(condition, body, alternative, value_type, span)
+      ""
+    IrType(name, variants, layout, value_type, span)
+      ""
+    IrMatch(target, arms, value_type, span)
+      ""
+    IrWhile(condition, body, value_type, span)
+      ""
+    IrReturn(expression, value_type, span)
+      ""
+    IrBreak(value_type, span)
+      ""
+    IrContinue(value_type, span)
+      ""
+
+constant_loop_statement_ignores(value: IrStmt, counter: String) -> Bool
+  match value
+    IrAssign(name, expression, value_type, span)
+      constant_loop_substitute(expression, counter, 0) == expression
+    IrExprStmt(expression, value_type, span)
+      constant_loop_substitute(expression, counter, 0) == expression
+    IrBind(name, expression, value_type, span)
+      false
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      false
+    IrIf(condition, body, alternative, value_type, span)
+      false
+    IrType(name, variants, layout, value_type, span)
+      false
+    IrMatch(target, arms, value_type, span)
+      false
+    IrWhile(condition, body, value_type, span)
+      false
+    IrReturn(expression, value_type, span)
+      false
+    IrBreak(value_type, span)
+      false
+    IrContinue(value_type, span)
+      false
+
+constant_loop_remainder_ignores(values: List[IrStmt], counter: String) -> Bool
+  if len(values) == 0 then true else constant_loop_statement_ignores(head(values), counter) and constant_loop_remainder_ignores(tail(values), counter)
+
+constant_loop_dead_counter(values: List[IrStmt], following: List[IrStmt]) -> List[IrStmt]
+  // A fused update cannot trap or expose the induction local. Remove only its
+  // literal initializer/final write, and only with a bounded no-future-use proof.
+  // Unknown control, bindings, captures or calls in the remainder fail closed.
+  if len(values) != 3 or len(following) > 16
+    values
+  else
+    counter = constant_loop_written_name(values[0])
+    if counter == "" or constant_loop_written_name(values[2]) != counter or constant_loop_prefix_cost(following, counter, 128) < 0 or not constant_loop_remainder_ignores(following, counter)
+      values
+    else
+      update = values[1]
+      match update
+        IrAssign(target, expression, value_type, span)
+          kind = native_immediate_integer_kind(value_type)
+          if target == counter or kind < 0
+            values
+          else
+            match constant_loop_affine(expression, target, kind, 128)
+              NotConstantLoopAffine()
+                values
+              ConstantLoopAffine(scale, offset)
+                [update]
+        IrBind(name, expression, value_type, span)
+          values
+        IrFunction(name, params, body, value_type, fn_no_alloc, span)
+          values
+        IrExprStmt(expression, value_type, span)
+          values
+        IrIf(condition, body, alternative, value_type, span)
+          values
+        IrType(name, variants, layout, value_type, span)
+          values
+        IrMatch(target, arms, value_type, span)
+          values
+        IrWhile(condition, body, value_type, span)
+          values
+        IrReturn(expression, value_type, span)
+          values
+        IrBreak(value_type, span)
+          values
+        IrContinue(value_type, span)
+          values
+
+constant_loop_terminal_unit(value: IrStmt) -> IrStmt
+  match value
+    IrWhile(condition, body, value_type, span)
+      IrExprStmt(IrNumber(0, value_type, span), value_type, span)
+    IrBind(name, expression, value_type, span)
+      value
+    IrAssign(name, expression, value_type, span)
+      value
+    IrFunction(name, params, body, value_type, fn_no_alloc, span)
+      value
+    IrExprStmt(expression, value_type, span)
+      value
+    IrIf(condition, body, alternative, value_type, span)
+      value
+    IrType(name, variants, layout, value_type, span)
+      value
+    IrMatch(target, arms, value_type, span)
+      value
+    IrReturn(expression, value_type, span)
+      value
+    IrBreak(value_type, span)
+      value
+    IrContinue(value_type, span)
+      value
+
+constant_loop_walk(values: List[IrStmt], budget: Int) -> ConstantLoopWalk
+  mut rest = values
+  mut reversed = []
+  mut rewrites = 0
+  mut remaining = budget
+  while len(rest) > 0
+    current = constant_loop_statement(head(rest), remaining)
+    remaining = current.remaining
+    rewrites = rewrites + current.rewrites
+    // Process child control flow exactly once. A successful lookbehind pair
+    // always starts at the immediately preceding original binding.
+    if len(reversed) == 0
+      reversed = [current.value] + reversed
+      unit
+    else
+      match constant_loop_pair(head(reversed), current.value, remaining)
+        NoConstantLoopExpansion()
+          reversed = [current.value] + reversed
+          unit
+        ExpandedConstantLoop(expanded, charge)
+          pruned = constant_loop_dead_counter(expanded, tail(rest))
+          replacement = if len(rest) == 1 then pruned + [constant_loop_terminal_unit(current.value)] else pruned
+          reversed = reverse_ir_statements(replacement, tail(reversed))
+          remaining = remaining - charge
+          rewrites = rewrites + 1
+          unit
+    rest = tail(rest)
+  ConstantLoopWalk(reverse_ir_statements(reversed, []), rewrites, remaining)
+
+optimize_constant_loops(program: IrProgram) -> ConstantLoopResult
+  result = constant_loop_walk(program.statements, 4096)
+  ConstantLoopResult(IrProgram(result.values, program.state), result.rewrites)

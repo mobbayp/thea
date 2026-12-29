@@ -1,0 +1,255 @@
+// Language-owned identity and scalar rules for exact-width integers.
+//
+// Values are currently widened scalars in native registers and frame slots.
+// These helpers define value semantics only; they make no packed-layout claim.
+EXACT_U8 = 0
+EXACT_U16 = 1
+EXACT_U32 = 2
+EXACT_U64 = 3
+EXACT_I8 = 4
+EXACT_I16 = 5
+EXACT_I32 = 6
+EXACT_I64 = 7
+
+exact_width_kind(name)
+  if name == "U8" or name == "Byte"
+    EXACT_U8
+  else
+    if name == "U16"
+      EXACT_U16
+    else
+      if name == "U32"
+        EXACT_U32
+      else
+        if name == "U64"
+          EXACT_U64
+        else
+          if name == "I8"
+            EXACT_I8
+          else
+            if name == "I16"
+              EXACT_I16
+            else
+              if name == "I32"
+                EXACT_I32
+              else
+                if name == "I64"
+                  EXACT_I64
+                else
+                  -1
+
+exact_width_name(kind)
+  if kind == EXACT_U8
+    "U8"
+  else
+    if kind == EXACT_U16
+      "U16"
+    else
+      if kind == EXACT_U32
+        "U32"
+      else
+        if kind == EXACT_U64
+          "U64"
+        else
+          if kind == EXACT_I8
+            "I8"
+          else
+            if kind == EXACT_I16
+              "I16"
+            else
+              if kind == EXACT_I32
+                "I32"
+              else
+                if kind == EXACT_I64
+                  "I64"
+                else
+                  abort("internal: invalid exact-width integer kind")
+
+exact_width_is_unsigned(kind) = kind >= EXACT_U8 and kind <= EXACT_U64
+
+exact_width_bits(kind)
+  if kind == EXACT_U8 or kind == EXACT_I8
+    8
+  else
+    if kind == EXACT_U16 or kind == EXACT_I16
+      16
+    else
+      if kind == EXACT_U32 or kind == EXACT_I32
+        32
+      else
+        64
+
+exact_width_mask(kind)
+  bits = exact_width_bits(kind)
+  if bits == 8
+    255
+  else
+    if bits == 16
+      65535
+    else
+      if bits == 32
+        4294967295
+      else
+        -1
+
+exact_width_minimum(kind)
+  if kind == EXACT_U8 or kind == EXACT_U16 or kind == EXACT_U32 or kind == EXACT_U64
+    0
+  else
+    if kind == EXACT_I8
+      -128
+    else
+      if kind == EXACT_I16
+        -32768
+      else
+        if kind == EXACT_I32
+          -2147483648
+        else
+          -9223372036854775807 - 1
+
+exact_width_maximum(kind)
+  if kind == EXACT_U8
+    255
+  else
+    if kind == EXACT_U16
+      65535
+    else
+      if kind == EXACT_U32
+        4294967295
+      else
+        if kind == EXACT_U64
+          // Source Int arguments cannot spell the upper half of U64. Bitwise
+          // closure can still reach it, and runtimes retain all 64 bits.
+          9223372036854775807
+        else
+          if kind == EXACT_I8
+            127
+          else
+            if kind == EXACT_I16
+              32767
+            else
+              if kind == EXACT_I32
+                2147483647
+              else
+                9223372036854775807
+
+exact_width_accepts_int(kind, value)
+  value >= exact_width_minimum(kind) and value <= exact_width_maximum(kind)
+
+exact_width_normalize(kind, value)
+  masked = value & exact_width_mask(kind)
+  if exact_width_is_unsigned(kind)
+    masked
+  else
+    bits = exact_width_bits(kind)
+    if bits == 64
+      value
+    else
+      sign_bit = 1 << (bits - 1)
+      if (masked & sign_bit) == 0
+        masked
+      else
+        masked - (1 << bits)
+
+exact_width_u64_less(left, right)
+  left_high = left < 0
+  right_high = right < 0
+  if left_high == right_high
+    left < right
+  else
+    right_high
+
+exact_width_less(kind, left, right)
+  if kind == EXACT_U64
+    exact_width_u64_less(left, right)
+  else
+    left < right
+
+// Subtract unsigned bit patterns in a signed carrier without overflowing Int.
+// Each limb difference and its borrow fit in Int; shifts reassemble all 64 bits.
+// Keep this expressed in old-seed operations because the compiler imports it.
+exact_width_subtract_bits(left: Int, right: Int) -> Int
+  mask = 4294967295
+  low = (left & mask) - (right & mask)
+  borrow = if low < 0 then 1 else 0
+  high = ((left >> 32) & mask) - ((right >> 32) & mask) - borrow
+  ((high & mask) << 32) | (low & mask)
+
+// U64 values keep all 64 bits in Thea's signed Int carrier. Restoring division
+// therefore compares and subtracts raw unsigned bit patterns without asking the
+// carrier for a value above signed Int's maximum. `high` is the 65th remainder
+// bit that would otherwise be lost by the wrapping left shift.
+exact_width_u64_division_at(dividend: Int, divisor: Int, bit: Int, quotient: Int, partial: Int, want_remainder: Bool) -> Int
+  if bit < 0
+    if want_remainder
+      partial
+    else
+      quotient
+  else
+    high = partial < 0
+    incoming = (dividend >> bit) & 1
+    shifted = (partial << 1) | incoming
+    if high or not exact_width_u64_less(shifted, divisor)
+      exact_width_u64_division_at(dividend, divisor, bit - 1, quotient | (1 << bit), exact_width_subtract_bits(shifted, divisor), want_remainder)
+    else
+      exact_width_u64_division_at(dividend, divisor, bit - 1, quotient, shifted, want_remainder)
+
+exact_width_u64_divide(dividend, divisor)
+  exact_width_u64_division_at(dividend, divisor, 63, 0, 0, false)
+
+exact_width_u64_remainder(dividend, divisor)
+  exact_width_u64_division_at(dividend, divisor, 63, 0, 0, true)
+
+exact_width_divide(kind, left, right)
+  if right == 0
+    abort(exact_width_name(kind) + " division by zero")
+  else
+    if exact_width_is_unsigned(kind)
+      if kind == EXACT_U64
+        exact_width_u64_divide(left, right)
+      else
+        left / right
+    else
+      if left == exact_width_minimum(kind) and right == -1
+        abort(exact_width_name(kind) + " division overflow")
+      else
+        left / right
+
+exact_width_remainder(kind, left, right)
+  if right == 0
+    abort(exact_width_name(kind) + " remainder by zero")
+  else
+    if exact_width_is_unsigned(kind)
+      if kind == EXACT_U64
+        exact_width_u64_remainder(left, right)
+      else
+        left % right
+    else
+      // C makes min % -1 undefined because its unrepresentable quotient poisons
+      // both operators. Thea specifies the representable mathematical answer.
+      if left == exact_width_minimum(kind) and right == -1
+        0
+      else
+        left % right
+
+exact_width_shift_count(kind, count)
+  bits = exact_width_bits(kind)
+  if count < 0 or count >= bits
+    abort(exact_width_name(kind) + " shift count must be between 0 and " + number_text(bits - 1))
+  else
+    count
+
+exact_width_shift_left(kind, value, count)
+  checked = exact_width_shift_count(kind, count)
+  exact_width_normalize(kind, value << checked)
+
+exact_width_shift_right(kind, value, count)
+  checked = exact_width_shift_count(kind, count)
+  if exact_width_is_unsigned(kind)
+    if kind == EXACT_U64 and checked > 0
+      // Mask away the sign fill introduced by the signed Int carrier.
+      (value >> checked) & (9223372036854775807 >> (checked - 1))
+    else
+      exact_width_normalize(kind, value >> checked)
+  else
+    exact_width_normalize(kind, value >> checked)

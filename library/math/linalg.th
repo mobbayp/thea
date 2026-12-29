@@ -1,0 +1,804 @@
+// Pure-Thea Dense Numerical Linear Algebra & DSP Library (`import linalg`).
+// 100% pure Thea Language v2 — zero C FFI, zero legacy `export`, flat row-major
+// `Array[Float]` (IEEE-754 F64) storage with overflow-safe bounds checks:
+//   - Dense `Matrix` ops (`zeros`, `identity`, `from_array`, `from_rows`, `get`/`set`,
+//     cache-tiled `transpose`, `add`, `sub`, `scale`, cache-blocked `ikj` `matmul`,
+//     `matvec`, `frobenius_norm`)
+//   - Vector ops (`dot`, overflow-safe `norm_l2`, `vec_sub`)
+//   - Partial-pivoting LU decomposition (`lu_decompose`, `lu_solve`, `det`) with
+//     strict singular/NaN `Err(...)` guards (zero NaN / div-by-0!)
+//   - Cholesky decomposition (`cholesky`, `cholesky_solve`) with strict symmetry
+//     and positive-definiteness `Err(...)` guards
+//   - In-place iterative Radix-2 Cooley-Tukey 1D complex FFT & IFFT (`fft_radix2`,
+//     `ifft_radix2`, `parseval_energy`) with power-of-two validation
+from option import Result, Ok, Err
+
+private
+
+PI_F = 3.14159265358979323846
+TAU_F = 6.28318530717958647692
+
+@inline
+abs_f(x: Float) -> Float = if x < 0.0 then 0.0 - x else x
+
+@inline
+is_nan(x: Float) -> Bool = x != x
+
+@inline
+pos_inf() -> Float = from_f64_bits(U64(0x7ff0000000000000))
+
+@inline
+is_inf(x: Float) -> Bool = (f64_bits(x) & U64(0x7fffffffffffffff)) == U64(0x7ff0000000000000)
+
+@inline
+is_finite(x: Float) -> Bool = (f64_bits(x) & U64(0x7ff0000000000000)) != U64(0x7ff0000000000000)
+
+// Exact binary64 decomposition for finite x > 0: returns (mant, exp2)
+// with 1.0 <= mant < 2.0 and x == mant * 2^exp2 (handles subnormals cleanly).
+split_pos_f64(x: Float) -> (Float, Int)
+  bits = f64_bits(x)
+  raw_exp = Int((bits >> 52) & U64(2047))
+  if raw_exp == 0
+    scaled = x * from_f64_bits(U64(0x4350000000000000))
+    sbits = f64_bits(scaled)
+    sexp = Int((sbits >> 52) & U64(2047))
+    mant = from_f64_bits((sbits & U64(0x000fffffffffffff)) | U64(0x3ff0000000000000))
+    (mant, sexp - 1023 - 54)
+  else
+    mant = from_f64_bits((bits & U64(0x000fffffffffffff)) | U64(0x3ff0000000000000))
+    (mant, raw_exp - 1023)
+
+// Exact binary64 power-of-two scaling x * 2^exp2 without intermediate
+// overflow, underflow, or subnormal double-rounding.
+ldexp_f64(x: Float, exp_in: Int) -> Float
+  if x == 0.0 or not is_finite(x) or exp_in == 0
+    return x
+  if exp_in > 2100
+    return if x < 0.0 then (0.0 - pos_inf()) else pos_inf()
+  if exp_in < -2100
+    return if x < 0.0 then from_f64_bits(U64(1) << 63) else 0.0
+  mut val = x
+  mut k = exp_in
+  p1023 = from_f64_bits(U64(0x7fe0000000000000))
+  m1022 = from_f64_bits(U64(0x0010000000000000))
+  while k > 1023
+    val = val * p1023
+    k = k - 1023
+  while k < -1022
+    val = val * m1022
+    k = k + 1022
+  factor = from_f64_bits(U64(1023 + k) << 52)
+  val * factor
+
+// Internal LU error classification so `det` only maps proven exact
+// singularity to `Ok(0.0)` while propagating invalid inputs and overflow.
+type LuCoreErr
+  LuInvalid(msg: String)
+  LuSingular(msg: String)
+  LuOverflow(msg: String)
+
+lu_err_message(e: LuCoreErr) -> String
+  match e
+    LuInvalid(m) => m
+    LuSingular(m) => m
+    LuOverflow(m) => m
+
+@inline
+min_i(a: Int, b: Int) -> Int = if a < b then a else b
+
+check_dims(rows: Int, cols: Int) -> Result[Int, String]
+  if rows < 0 or cols < 0
+    return Err("linalg: negative matrix dimension")
+  if rows > 0 and cols > 2147483647 / rows
+    return Err("linalg: matrix element count overflow")
+  Ok(rows * cols)
+
+copy_f64_array(src: Array[Float]) -> Array[Float]
+  n = len(src)
+  mut out = array_filled(n, 0.0)
+  mut i = 0
+  while i < n
+    array_write(out, i, src[i])
+    i = i + 1
+  out
+
+fft_core(re: Array[Float], im: Array[Float], inverse: Bool) -> Result[Unit, String]
+  n = len(re)
+  if n != len(im)
+    return Err("linalg.fft_radix2: real and imaginary array lengths differ")
+  if n <= 0 or (n & (n - 1)) != 0
+    return Err("linalg.fft_radix2: length must be a positive power of two")
+  if n == 1
+    return Ok(unit)
+
+  // Step 1: In-place bit-reversal permutation (O(N))
+  mut j = 0
+  mut i = 1
+  while i < n
+    mut bit = n >> 1
+    while (j & bit) != 0
+      j = j ^ bit
+      bit = bit >> 1
+    j = j ^ bit
+    if i < j
+      tr = re[i]
+      ti = im[i]
+      array_write(re, i, re[j])
+      array_write(im, i, im[j])
+      array_write(re, j, tr)
+      array_write(im, j, ti)
+    i = i + 1
+
+  // Step 2: Precompute N/2 unit-circle twiddle factors once (zero recurrence drift!)
+  half_n = n >> 1
+  mut tw_re = array_filled(half_n, 0.0)
+  mut tw_im = array_filled(half_n, 0.0)
+  base_angle = (if inverse then TAU_F else (0.0 - TAU_F)) / Float(n)
+  mut tk = 0
+  while tk < half_n
+    ang = base_angle * Float(tk)
+    array_write(tw_re, tk, cos(ang))
+    array_write(tw_im, tk, sin(ang))
+    tk = tk + 1
+
+  // Step 3: Iterative radix-2 Cooley-Tukey butterfly stages
+  mut size = 2
+  while size <= n
+    half = size >> 1
+    stride = n / size
+    mut start = 0
+    while start < n
+      mut k = 0
+      mut tw_idx = 0
+      while k < half
+        u_idx = start + k
+        v_idx = u_idx + half
+        wr = tw_re[tw_idx]
+        wi = tw_im[tw_idx]
+        vr = re[v_idx]
+        vi = im[v_idx]
+        tr = wr * vr - wi * vi
+        ti = wr * vi + wi * vr
+        ur = re[u_idx]
+        ui = im[u_idx]
+        array_write(re, u_idx, ur + tr)
+        array_write(im, u_idx, ui + ti)
+        array_write(re, v_idx, ur - tr)
+        array_write(im, v_idx, ui - ti)
+        k = k + 1
+        tw_idx = tw_idx + stride
+      start = start + size
+    size = size << 1
+
+  // Step 4: Normalize inverse FFT by 1/N
+  if inverse
+    inv_n = 1.0 / Float(n)
+    mut idx = 0
+    while idx < n
+      array_write(re, idx, re[idx] * inv_n)
+      array_write(im, idx, im[idx] * inv_n)
+      idx = idx + 1
+
+  Ok(unit)
+
+public
+
+// --- Vector Operations ---
+
+vec(xs: List[Float]) -> Array[Float]
+  n = len(xs)
+  mut out = array_filled(n, 0.0)
+  mut i = 0
+  for v in xs
+    array_write(out, i, v)
+    i = i + 1
+  out
+
+dot(a: Array[Float], b: Array[Float]) -> Result[Float, String]
+  n = len(a)
+  if n != len(b)
+    return Err("linalg.dot: vector length mismatch")
+  mut s = 0.0
+  mut i = 0
+  while i < n
+    s = s + a[i] * b[i]
+    i = i + 1
+  Ok(s)
+
+// Overflow- and underflow-safe scaled Euclidean L2 norm.
+norm_l2(v: Array[Float]) -> Float
+  n = len(v)
+  if n == 0
+    return 0.0
+  mut scale = 0.0
+  mut has_inf = false
+  mut has_nan = false
+  mut nan_val = 0.0
+  mut i = 0
+  while i < n
+    x = v[i]
+    if is_nan(x)
+      has_nan = true
+      nan_val = x
+    elif is_inf(x)
+      has_inf = true
+    else
+      a = abs_f(x)
+      if a > scale
+        scale = a
+    i = i + 1
+  if has_nan
+    return nan_val
+  if has_inf
+    return pos_inf()
+  if scale == 0.0
+    return 0.0
+  mut sum_sq = 0.0
+  mut j = 0
+  while j < n
+    r = v[j] / scale
+    sum_sq = sum_sq + r * r
+    j = j + 1
+  scale * sqrt(sum_sq)
+
+vec_sub(a: Array[Float], b: Array[Float]) -> Result[Array[Float], String]
+  n = len(a)
+  if n != len(b)
+    return Err("linalg.vec_sub: vector length mismatch")
+  mut out = array_filled(n, 0.0)
+  mut i = 0
+  while i < n
+    array_write(out, i, a[i] - b[i])
+    i = i + 1
+  Ok(out)
+
+// --- Dense Row-Major Matrix (IEEE-754 F64) ---
+
+class Matrix
+  rows: Int
+  cols: Int
+  data: Array[Float]
+
+  shape(self) -> (Int, Int) = (self.rows, self.cols)
+
+  clone(self) -> Matrix = Matrix(self.rows, self.cols, copy_f64_array(self.data))
+
+  @inline
+  get(self, r: Int, c: Int) -> Result[Float, String]
+    if r < 0 or r >= self.rows or c < 0 or c >= self.cols
+      return Err("linalg.Matrix.get: index out of bounds")
+    Ok(self.data[r * self.cols + c])
+
+  @inline
+  set(mut self, r: Int, c: Int, v: Float) -> Result[Unit, String]
+    if r < 0 or r >= self.rows or c < 0 or c >= self.cols
+      return Err("linalg.Matrix.set: index out of bounds")
+    array_write(self.data, r * self.cols + c, v)
+    Ok(unit)
+
+  // Cache-tiled transpose (32x32 tiles)
+  transpose(self) -> Matrix
+    m = self.rows
+    n = self.cols
+    mut out = array_filled(m * n, 0.0)
+    src = self.data
+    bs = 32
+    mut ii = 0
+    while ii < m
+      i_end = min_i(ii + bs, m)
+      mut jj = 0
+      while jj < n
+        j_end = min_i(jj + bs, n)
+        mut i = ii
+        while i < i_end
+          row_off = i * n
+          mut j = jj
+          while j < j_end
+            array_write(out, j * m + i, src[row_off + j])
+            j = j + 1
+          i = i + 1
+        jj = jj + bs
+      ii = ii + bs
+    Matrix(n, m, out)
+
+  add(self, other: Matrix) -> Result[Matrix, String]
+    if self.rows != other.rows or self.cols != other.cols
+      return Err("linalg.Matrix.add: shape mismatch")
+    total = self.rows * self.cols
+    mut out = array_filled(total, 0.0)
+    a = self.data
+    b = other.data
+    mut i = 0
+    while i < total
+      array_write(out, i, a[i] + b[i])
+      i = i + 1
+    Ok(Matrix(self.rows, self.cols, out))
+
+  sub(self, other: Matrix) -> Result[Matrix, String]
+    if self.rows != other.rows or self.cols != other.cols
+      return Err("linalg.Matrix.sub: shape mismatch")
+    total = self.rows * self.cols
+    mut out = array_filled(total, 0.0)
+    a = self.data
+    b = other.data
+    mut i = 0
+    while i < total
+      array_write(out, i, a[i] - b[i])
+      i = i + 1
+    Ok(Matrix(self.rows, self.cols, out))
+
+  scale(self, alpha: Float) -> Matrix
+    total = self.rows * self.cols
+    mut out = array_filled(total, 0.0)
+    a = self.data
+    mut i = 0
+    while i < total
+      array_write(out, i, a[i] * alpha)
+      i = i + 1
+    Matrix(self.rows, self.cols, out)
+
+  // Cache-blocked `ikj` matrix multiplication (contiguous unit-stride inner FMA loop!)
+  matmul(self, other: Matrix) -> Result[Matrix, String]
+    if self.cols != other.rows
+      return Err("linalg.Matrix.matmul: incompatible dimensions")
+    m = self.rows
+    k_dim = self.cols
+    n = other.cols
+    total = check_dims(m, n)?
+    mut c = array_filled(total, 0.0)
+    a = self.data
+    b = other.data
+    bs = 64
+    mut ii = 0
+    while ii < m
+      i_end = min_i(ii + bs, m)
+      mut kk = 0
+      while kk < k_dim
+        k_end = min_i(kk + bs, k_dim)
+        mut jj = 0
+        while jj < n
+          j_end = min_i(jj + bs, n)
+          mut i = ii
+          while i < i_end
+            a_row = i * k_dim
+            c_row = i * n
+            mut k = kk
+            while k < k_end
+              aik = a[a_row + k]
+              if aik != 0.0
+                b_row = k * n
+                mut j = jj
+                while j < j_end
+                  array_write(c, c_row + j, c[c_row + j] + aik * b[b_row + j])
+                  j = j + 1
+              k = k + 1
+            i = i + 1
+          jj = jj + bs
+        kk = kk + bs
+      ii = ii + bs
+    Ok(Matrix(m, n, c))
+
+  matvec(self, x: Array[Float]) -> Result[Array[Float], String]
+    if self.cols != len(x)
+      return Err("linalg.Matrix.matvec: dimension mismatch")
+    m = self.rows
+    n = self.cols
+    a = self.data
+    mut y = array_filled(m, 0.0)
+    mut i = 0
+    while i < m
+      row_off = i * n
+      mut s = 0.0
+      mut j = 0
+      while j < n
+        s = s + a[row_off + j] * x[j]
+        j = j + 1
+      array_write(y, i, s)
+      i = i + 1
+    Ok(y)
+
+  frobenius_norm(self) -> Float = norm_l2(self.data)
+
+// --- Matrix Constructors & Functional Helpers ---
+
+zeros(rows: Int, cols: Int) -> Result[Matrix, String]
+  total = check_dims(rows, cols)?
+  Ok(Matrix(rows, cols, array_filled(total, 0.0)))
+
+identity(n: Int) -> Result[Matrix, String]
+  total = check_dims(n, n)?
+  mut data = array_filled(total, 0.0)
+  mut i = 0
+  while i < n
+    array_write(data, i * n + i, 1.0)
+    i = i + 1
+  Ok(Matrix(n, n, data))
+
+from_array(rows: Int, cols: Int, data: Array[Float]) -> Result[Matrix, String]
+  total = check_dims(rows, cols)?
+  if len(data) != total
+    return Err("linalg.from_array: data length does not match rows * cols")
+  Ok(Matrix(rows, cols, copy_f64_array(data)))
+
+from_rows(rows_in: List[List[Float]]) -> Result[Matrix, String]
+  r = len(rows_in)
+  if r == 0
+    return Ok(Matrix(0, 0, array_filled(0, 0.0)))
+  c = len(head(rows_in))
+  total = check_dims(r, c)?
+  mut data = array_filled(total, 0.0)
+  mut i = 0
+  for row in rows_in
+    if len(row) != c
+      return Err("linalg.from_rows: ragged row lengths")
+    row_off = i * c
+    mut j = 0
+    for val in row
+      array_write(data, row_off + j, val)
+      j = j + 1
+    i = i + 1
+  Ok(Matrix(r, c, data))
+
+transpose(a: Matrix) -> Matrix = a.transpose()
+add(a: Matrix, b: Matrix) -> Result[Matrix, String] = a.add(b)
+sub(a: Matrix, b: Matrix) -> Result[Matrix, String] = a.sub(b)
+scale(a: Matrix, alpha: Float) -> Matrix = a.scale(alpha)
+matmul(a: Matrix, b: Matrix) -> Result[Matrix, String] = a.matmul(b)
+
+// --- Row-Equilibrated Partial-Pivoting LU Decomposition, Linear Solve & Determinant ---
+
+class LuFactor
+  n: Int
+  lu: Array[Float]
+  piv: Array[Int]
+  sign: Int
+  row_exp: Array[Int]
+
+private
+
+lu_factor_core(a: Matrix, pivot_tol: Float) -> Result[LuFactor, LuCoreErr]
+  if a.rows != a.cols
+    return Err(LuInvalid("linalg.lu_decompose: matrix must be square"))
+  n = a.rows
+  if n <= 0
+    return Err(LuInvalid("linalg.lu_decompose: matrix must be non-empty"))
+  src = a.data
+  total = n * n
+  // Pass 1: validate finiteness across the entire matrix before checking zero rows
+  mut t = 0
+  while t < total
+    v = src[t]
+    if is_nan(v)
+      return Err(LuInvalid("linalg.lu_decompose: matrix contains NaN"))
+    if not is_finite(v)
+      return Err(LuInvalid("linalg.lu_decompose: matrix contains non-finite entry"))
+    t = t + 1
+
+  // Pass 2: exact power-of-two row equilibration (0-ULP scaling so every row
+  // has infinity norm in [1.0, 2.0), eliminating scale-disparity overflow/rejection)
+  mut lu = array_filled(total, 0.0)
+  mut piv = array_filled(n, 0)
+  mut row_exp = array_filled(n, 0)
+  mut r_init = 0
+  while r_init < n
+    r_off = r_init * n
+    mut row_max = 0.0
+    mut c_scan = 0
+    while c_scan < n
+      av = abs_f(src[r_off + c_scan])
+      if av > row_max
+        row_max = av
+      c_scan = c_scan + 1
+    if row_max == 0.0
+      return Err(LuSingular("linalg.lu_decompose: singular matrix (zero row)"))
+    sp = split_pos_f64(row_max)
+    rexp = sp.1
+    array_write(row_exp, r_init, rexp)
+    mut c_scale = 0
+    while c_scale < n
+      array_write(lu, r_off + c_scale, ldexp_f64(src[r_off + c_scale], 0 - rexp))
+      c_scale = c_scale + 1
+    array_write(piv, r_init, r_init)
+    r_init = r_init + 1
+
+  mut sign = 1
+  mut k = 0
+  while k < n
+    // Partial pivoting on equilibrated rows: select row p >= k with max |lu[p, k]|
+    mut p = k
+    mut max_v = abs_f(lu[k * n + k])
+    if not is_finite(max_v)
+      return Err(LuOverflow("linalg.lu_decompose: non-finite pivot encountered"))
+    mut r = k + 1
+    while r < n
+      cand = abs_f(lu[r * n + k])
+      if not is_finite(cand)
+        return Err(LuOverflow("linalg.lu_decompose: non-finite pivot encountered"))
+      if cand > max_v
+        max_v = cand
+        p = r
+      r = r + 1
+    if max_v == 0.0
+      return Err(LuSingular("linalg.lu_decompose: singular matrix"))
+    if pivot_tol > 0.0 and max_v <= pivot_tol
+      return Err(LuSingular("linalg.lu_decompose: singular matrix"))
+
+    if p != k
+      k_off = k * n
+      p_off = p * n
+      mut c = 0
+      while c < n
+        tmp = lu[k_off + c]
+        array_write(lu, k_off + c, lu[p_off + c])
+        array_write(lu, p_off + c, tmp)
+        c = c + 1
+      tp = piv[k]
+      array_write(piv, k, piv[p])
+      array_write(piv, p, tp)
+      sign = 0 - sign
+
+    piv_val = lu[k * n + k]
+    k_row = k * n
+    mut i = k + 1
+    while i < n
+      i_row = i * n
+      mult = lu[i_row + k] / piv_val
+      if not is_finite(mult)
+        return Err(LuOverflow("linalg.lu_decompose: arithmetic overflow in elimination multiplier"))
+      array_write(lu, i_row + k, mult)
+      if mult != 0.0
+        mut j = k + 1
+        while j < n
+          updated = lu[i_row + j] - mult * lu[k_row + j]
+          if not is_finite(updated)
+            return Err(LuOverflow("linalg.lu_decompose: arithmetic overflow during elimination"))
+          array_write(lu, i_row + j, updated)
+          j = j + 1
+      i = i + 1
+    k = k + 1
+
+  Ok(LuFactor(n, lu, piv, sign, row_exp))
+
+public
+
+lu_decompose(a: Matrix) -> Result[LuFactor, String]
+  match lu_factor_core(a, 1.0e-14)
+    Ok(f) => Ok(f)
+    Err(e) => Err(lu_err_message(e))
+
+lu_solve_factored(f: LuFactor, b: Array[Float]) -> Result[Array[Float], String]
+  n = f.n
+  if len(b) != n
+    return Err("linalg.lu_solve: RHS vector length mismatch")
+  lu = f.lu
+  piv = f.piv
+  row_exp = f.row_exp
+  mut x = array_filled(n, 0.0)
+  // Apply permutation and matching exact power-of-two row equilibration: x = P * D^-1 * b
+  mut i = 0
+  while i < n
+    orig = piv[i]
+    bi = b[orig]
+    if not is_finite(bi)
+      return Err("linalg.lu_solve: RHS vector contains non-finite entry")
+    scaled_b = ldexp_f64(bi, 0 - row_exp[orig])
+    if not is_finite(scaled_b)
+      return Err("linalg.lu_solve: arithmetic overflow scaling RHS")
+    array_write(x, i, scaled_b)
+    i = i + 1
+  // Forward substitution: L * y = P * D^-1 * b (unit diagonal)
+  mut r = 0
+  while r < n
+    r_row = r * n
+    mut s = x[r]
+    mut c = 0
+    while c < r
+      s = s - lu[r_row + c] * x[c]
+      if not is_finite(s)
+        return Err("linalg.lu_solve: arithmetic overflow during forward substitution")
+      c = c + 1
+    array_write(x, r, s)
+    r = r + 1
+  // Backward substitution: U * x = y
+  mut br = n - 1
+  while br >= 0
+    r_row = br * n
+    mut s = x[br]
+    mut c = br + 1
+    while c < n
+      s = s - lu[r_row + c] * x[c]
+      if not is_finite(s)
+        return Err("linalg.lu_solve: arithmetic overflow during backward substitution")
+      c = c + 1
+    diag = lu[r_row + br]
+    if diag == 0.0 or not is_finite(diag)
+      return Err("linalg.lu_solve: singular or non-finite upper-triangular factor")
+    sol = s / diag
+    if not is_finite(sol)
+      return Err("linalg.lu_solve: arithmetic overflow in solution")
+    array_write(x, br, sol)
+    br = br - 1
+  Ok(x)
+
+lu_solve(a: Matrix, b: Array[Float]) -> Result[Array[Float], String]
+  f = lu_decompose(a)?
+  lu_solve_factored(f, b)
+
+det(a: Matrix) -> Result[Float, String]
+  if a.rows != a.cols
+    return Err("linalg.det: matrix must be square")
+  n = a.rows
+  if n == 0
+    return Ok(1.0)
+  match lu_factor_core(a, 0.0)
+    Err(LuSingular(_))
+      // Proven exact singularity has determinant 0.0
+      Ok(0.0)
+    Err(LuInvalid(m))
+      Err(m)
+    Err(LuOverflow(m))
+      Err(m)
+    Ok(f)
+      // Accumulate normalized signed significand in [1.0, 2.0) + exact integer base-2
+      // exponent so diagonal permutations never suffer intermediate overflow/underflow.
+      mut det_sign = f.sign
+      mut mant = 1.0
+      mut det_exp = 0
+      mut i = 0
+      while i < n
+        det_exp = det_exp + f.row_exp[i]
+        d = f.lu[i * n + i]
+        if d == 0.0
+          return Ok(0.0)
+        if not is_finite(d)
+          return Err("linalg.det: arithmetic overflow in diagonal factor")
+        mut ad = d
+        if ad < 0.0
+          det_sign = 0 - det_sign
+          ad = 0.0 - ad
+        sp = split_pos_f64(ad)
+        mant = mant * sp.0
+        det_exp = det_exp + sp.1
+        if mant >= 2.0
+          mant = mant * 0.5
+          det_exp = det_exp + 1
+        i = i + 1
+      signed_mant = if det_sign < 0 then (0.0 - mant) else mant
+      Ok(ldexp_f64(signed_mant, det_exp))
+
+// --- Cholesky Decomposition (A = L * L^T) & SPD Linear Solve ---
+
+cholesky(a: Matrix) -> Result[Matrix, String]
+  if a.rows != a.cols
+    return Err("linalg.cholesky: matrix must be square")
+  n = a.rows
+  if n <= 0
+    return Err("linalg.cholesky: matrix must be non-empty")
+  src = a.data
+  // Pass 1: validate finiteness and compute matrix max-norm scale
+  total = n * n
+  mut max_abs = 0.0
+  mut t = 0
+  while t < total
+    v = src[t]
+    if is_nan(v)
+      return Err("linalg.cholesky: matrix contains NaN")
+    if not is_finite(v)
+      return Err("linalg.cholesky: matrix contains non-finite entry")
+    av = abs_f(v)
+    if av > max_abs
+      max_abs = av
+    t = t + 1
+  if max_abs == 0.0
+    return Err("linalg.cholesky: matrix is not symmetric positive-definite")
+
+  // Pass 2: scale-invariant symmetry check relative to matrix max-norm (no fixed 1e-14 floor)
+  mut si = 0
+  while si < n
+    mut sj = si + 1
+    while sj < n
+      vij = src[si * n + sj]
+      vji = src[sj * n + si]
+      if abs_f(vij / max_abs - vji / max_abs) > 1.0e-12
+        return Err("linalg.cholesky: matrix is not symmetric")
+      sj = sj + 1
+    si = si + 1
+
+  mut l = array_filled(n * n, 0.0)
+  mut i = 0
+  while i < n
+    i_row = i * n
+    mut j = 0
+    while j < i
+      j_row = j * n
+      mut s = src[i_row + j]
+      mut k = 0
+      while k < j
+        s = s - l[i_row + k] * l[j_row + k]
+        k = k + 1
+      lv = s / l[j_row + j]
+      if not is_finite(lv)
+        return Err("linalg.cholesky: arithmetic overflow during factorization")
+      array_write(l, i_row + j, lv)
+      j = j + 1
+    mut diag = src[i_row + i]
+    mut dk = 0
+    while dk < i
+      v = l[i_row + dk]
+      diag = diag - v * v
+      dk = dk + 1
+    if not is_finite(diag) or diag <= 0.0 or diag <= 1.0e-15 * abs_f(src[i_row + i])
+      return Err("linalg.cholesky: matrix is not symmetric positive-definite")
+    array_write(l, i_row + i, sqrt(diag))
+    i = i + 1
+  Ok(Matrix(n, n, l))
+
+cholesky_solve_factored(l_mat: Matrix, b: Array[Float]) -> Result[Array[Float], String]
+  if l_mat.rows != l_mat.cols
+    return Err("linalg.cholesky_solve: factor must be square")
+  n = l_mat.rows
+  if n <= 0
+    return Err("linalg.cholesky_solve: factor must be non-empty")
+  if len(b) != n
+    return Err("linalg.cholesky_solve: RHS vector length mismatch")
+  l = l_mat.data
+  mut y = array_filled(n, 0.0)
+  // Forward substitution: L * y = b
+  mut i = 0
+  while i < n
+    i_row = i * n
+    mut s = b[i]
+    if not is_finite(s)
+      return Err("linalg.cholesky_solve: RHS vector contains non-finite entry")
+    mut j = 0
+    while j < i
+      s = s - l[i_row + j] * y[j]
+      j = j + 1
+    diag = l[i_row + i]
+    if not is_finite(diag) or diag <= 0.0
+      return Err("linalg.cholesky_solve: invalid non-positive diagonal")
+    yv = s / diag
+    if not is_finite(yv)
+      return Err("linalg.cholesky_solve: arithmetic overflow in forward substitution")
+    array_write(y, i, yv)
+    i = i + 1
+  // Backward substitution: L^T * x = y
+  mut x = array_filled(n, 0.0)
+  mut bi = n - 1
+  while bi >= 0
+    mut s = y[bi]
+    mut j = bi + 1
+    while j < n
+      s = s - l[j * n + bi] * x[j]
+      j = j + 1
+    diag = l[bi * n + bi]
+    xv = s / diag
+    if not is_finite(xv)
+      return Err("linalg.cholesky_solve: arithmetic overflow in backward substitution")
+    array_write(x, bi, xv)
+    bi = bi - 1
+  Ok(x)
+
+cholesky_solve(a: Matrix, b: Array[Float]) -> Result[Array[Float], String]
+  l = cholesky(a)?
+  cholesky_solve_factored(l, b)
+
+// --- In-Place Iterative Radix-2 Cooley-Tukey 1D Complex FFT & IFFT ---
+
+fft_radix2(re: Array[Float], im: Array[Float]) -> Result[Unit, String]
+  fft_core(re, im, false)
+
+ifft_radix2(re: Array[Float], im: Array[Float]) -> Result[Unit, String]
+  fft_core(re, im, true)
+
+// Parseval energy sum_{k} (re[k]^2 + im[k]^2): satisfies E_freq == N * E_time.
+parseval_energy(re: Array[Float], im: Array[Float]) -> Result[Float, String]
+  n = len(re)
+  if n != len(im)
+    return Err("linalg.parseval_energy: real and imaginary array lengths differ")
+  mut e = 0.0
+  mut i = 0
+  while i < n
+    e = e + re[i] * re[i] + im[i] * im[i]
+    i = i + 1
+  Ok(e)

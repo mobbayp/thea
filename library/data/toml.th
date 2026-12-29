@@ -1,0 +1,1120 @@
+// Pure-Thea TOML 1.0 Parser & Serializer.
+// Supports tables ([sec], [a.b]), arrays of tables ([[items]]), dotted keys,
+// inline tables ({k = "v"}), basic/literal/multiline strings, dec/hex/oct/bin
+// integers, floats (incl. inf/nan), booleans, comments, and structured Result errors.
+from option import Optional, Some, None, Result, Ok, Err
+from bytes import byte_buffer
+from strings import utf8_encode_scalar, is_valid_utf8, contains
+from collections.maps import HashMap, hash_map
+
+public
+class TomlEntry
+  key: String
+  value: TomlValue
+
+type TomlValue
+  TomlBool(value: Bool)
+  TomlInt(value: Int)
+  TomlFloat(value: Float)
+  TomlString(value: String)
+  TomlArray(items: List[TomlValue])
+  TomlTable(entries: List[TomlEntry])
+
+private
+// ============================================================================
+// Lookup Helpers
+// ============================================================================
+
+toml_lookup(entries: List[TomlEntry], key: String) -> Optional[TomlValue]
+  for e in entries
+    if e.key == key
+      return Some(e.value)
+  None()
+
+public
+toml_get(v: TomlValue, key: String) -> Optional[TomlValue]
+  match v
+    TomlTable(entries)
+      toml_lookup(entries, key)
+    _
+      None()
+
+toml_get_str(v: TomlValue, key: String) -> Optional[String]
+  match toml_get(v, key)
+    Some(inner)
+      match inner
+        TomlString(s)
+          Some(s)
+        _
+          None()
+    None()
+      None()
+
+toml_get_int(v: TomlValue, key: String) -> Optional[Int]
+  match toml_get(v, key)
+    Some(inner)
+      match inner
+        TomlInt(n)
+          Some(n)
+        _
+          None()
+    None()
+      None()
+
+toml_get_float(v: TomlValue, key: String) -> Optional[Float]
+  match toml_get(v, key)
+    Some(inner)
+      match inner
+        TomlFloat(f)
+          Some(f)
+        TomlInt(n)
+          Some(Float(n))
+        _
+          None()
+    None()
+      None()
+
+toml_get_bool(v: TomlValue, key: String) -> Optional[Bool]
+  match toml_get(v, key)
+    Some(inner)
+      match inner
+        TomlBool(b)
+          Some(b)
+        _
+          None()
+    None()
+      None()
+
+toml_get_list(v: TomlValue, key: String) -> Optional[List[TomlValue]]
+  match toml_get(v, key)
+    Some(inner)
+      match inner
+        TomlArray(xs)
+          Some(xs)
+        _
+          None()
+    None()
+      None()
+
+toml_get_table(v: TomlValue, key: String) -> Optional[TomlValue]
+  match toml_get(v, key)
+    Some(inner)
+      match inner
+        TomlTable(_es)
+          Some(inner)
+        _
+          None()
+    None()
+      None()
+
+private
+// ============================================================================
+// Mutable Scanner Cursor & Character Predicates
+// ============================================================================
+
+class TomlCursor
+  src: String
+  n: Int
+  pos: Int
+  line: Int
+
+cursor_eof(c: TomlCursor) -> Bool = c.pos >= c.n
+
+cursor_peek(c: TomlCursor, off: Int = 0) -> Int
+  idx = c.pos + off
+  if idx >= 0 and idx < c.n then byte_at(c.src, idx) else -1
+
+cursor_advance(c: TomlCursor, count: Int = 1) -> TomlCursor
+  mut p = c.pos
+  mut lnum = c.line
+  mut k = 0
+  while k < count and p < c.n
+    if byte_at(c.src, p) == 10
+      lnum += 1
+    p += 1
+    k += 1
+  TomlCursor(c.src, c.n, p, lnum)
+
+cursor_starts_with(c: TomlCursor, lit: String) -> Bool
+  m = len(lit)
+  if c.pos + m > c.n
+    return false
+  c.src[c.pos:c.pos + m] == lit
+
+is_inline_ws(b: Int) -> Bool = b == 32 or b == 9
+
+is_bare_key_byte(b: Int) -> Bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45
+
+hex_val(b: Int) -> Int
+  if b >= 48 and b <= 57
+    b - 48
+  elif b >= 97 and b <= 102
+    b - 87
+  elif b >= 65 and b <= 70
+    b - 55
+  else
+    -1
+
+skip_inline_ws(c0: TomlCursor) -> TomlCursor
+  mut c = c0
+  while not cursor_eof(c) and is_inline_ws(cursor_peek(c))
+    c = cursor_advance(c, 1)
+  c
+
+skip_newline_opt(c0: TomlCursor) -> Result[TomlCursor, String]
+  if cursor_eof(c0)
+    return Ok(c0)
+  b = cursor_peek(c0)
+  if b == 10
+    Ok(cursor_advance(c0, 1))
+  elif b == 13 and cursor_peek(c0, 1) == 10
+    Ok(cursor_advance(c0, 2))
+  else
+    Err(f"TOML error on line {c0.line}: expected newline")
+
+skip_ws_and_comments(c0: TomlCursor) -> Result[TomlCursor, String]
+  mut c = c0
+  while not cursor_eof(c)
+    b = cursor_peek(c)
+    if b == 32 or b == 9 or b == 10
+      c = cursor_advance(c, 1)
+    elif b == 13
+      if cursor_peek(c, 1) == 10
+        c = cursor_advance(c, 2)
+      else
+        return Err(f"TOML error on line {c.line}: bare CR is not valid")
+    elif b == 35
+      c = cursor_advance(c, 1)
+      while not cursor_eof(c) and cursor_peek(c) != 10 and cursor_peek(c) != 13
+        cb = cursor_peek(c)
+        if (cb < 32 and cb != 9) or cb == 127
+          return Err(f"TOML error on line {c.line}: invalid control char in comment")
+        c = cursor_advance(c, 1)
+    else
+      return Ok(c)
+  Ok(c)
+
+skip_to_eol(c0: TomlCursor) -> Result[TomlCursor, String]
+  mut c = skip_inline_ws(c0)
+  if cursor_eof(c)
+    return Ok(c)
+  if cursor_peek(c) == 35
+    c = cursor_advance(c, 1)
+    while not cursor_eof(c) and cursor_peek(c) != 10 and cursor_peek(c) != 13
+      cb = cursor_peek(c)
+      if (cb < 32 and cb != 9) or cb == 127
+        return Err(f"TOML error on line {c.line}: invalid control char in comment")
+      c = cursor_advance(c, 1)
+  if cursor_eof(c)
+    return Ok(c)
+  skip_newline_opt(c)
+
+// ============================================================================
+// String Parsing (Basic, Multiline Basic, Literal, Multiline Literal)
+// ============================================================================
+
+parse_unicode_escape(c0: TomlCursor, digits: Int) -> Result[(String, TomlCursor), String]
+  if c0.pos + digits > c0.n
+    return Err(f"TOML error on line {c0.line}: incomplete unicode escape")
+  mut cp = 0
+  mut i = 0
+  while i < digits
+    d = hex_val(byte_at(c0.src, c0.pos + i))
+    if d < 0
+      return Err(f"TOML error on line {c0.line}: invalid hex digit in unicode escape")
+    cp = (cp << 4) | d
+    i += 1
+  if (cp >= 0xD800 and cp <= 0xDFFF) or cp > 0x10FFFF
+    return Err(f"TOML error on line {c0.line}: invalid unicode scalar value")
+  Ok((utf8_encode_scalar(cp), cursor_advance(c0, digits)))
+
+parse_basic_escape(c0: TomlCursor) -> Result[(String, TomlCursor), String]
+  if cursor_eof(c0)
+    return Err(f"TOML error on line {c0.line}: trailing backslash in string")
+  esc = cursor_peek(c0)
+  c1 = cursor_advance(c0, 1)
+  if esc == 98
+    Ok((byte_text(8), c1))
+  elif esc == 116
+    Ok(("\t", c1))
+  elif esc == 110
+    Ok(("\n", c1))
+  elif esc == 102
+    Ok((byte_text(12), c1))
+  elif esc == 114
+    Ok(("\r", c1))
+  elif esc == 34
+    Ok(("\"", c1))
+  elif esc == 92
+    Ok(("\\", c1))
+  elif esc == 117
+    parse_unicode_escape(c1, 4)
+  elif esc == 85
+    parse_unicode_escape(c1, 8)
+  else
+    Err(f"TOML error on line {c0.line}: unknown escape sequence")
+
+parse_basic_string(c0: TomlCursor) -> Result[(String, TomlCursor), String]
+  mut c = cursor_advance(c0, 1)
+  mut buf = byte_buffer()
+  while not cursor_eof(c)
+    b = cursor_peek(c)
+    if b == 34
+      return Ok((buf.finish(), cursor_advance(c, 1)))
+    elif b == 92
+      match parse_basic_escape(cursor_advance(c, 1))
+        Ok(pair)
+          buf = buf.append(pair.0)
+          c = pair.1
+        Err(e)
+          return Err(e)
+    elif b == 10 or b == 13 or (b >= 0 and b < 32 and b != 9) or b == 127
+      return Err(f"TOML error on line {c.line}: invalid character in basic string")
+    else
+      buf = buf.append_byte(b)
+      c = cursor_advance(c, 1)
+  Err(f"TOML error on line {c0.line}: unterminated basic string")
+
+parse_ml_basic_string(c0: TomlCursor) -> Result[(String, TomlCursor), String]
+  mut c = cursor_advance(c0, 3)
+  if cursor_peek(c) == 10
+    c = cursor_advance(c, 1)
+  elif cursor_peek(c) == 13 and cursor_peek(c, 1) == 10
+    c = cursor_advance(c, 2)
+  mut buf = byte_buffer()
+  while not cursor_eof(c)
+    if cursor_starts_with(c, "\"\"\"")
+      c = cursor_advance(c, 3)
+      // Up to 2 extra quotes right before closing delimiter
+      mut extra = 0
+      while extra < 2 and cursor_peek(c) == 34
+        buf = buf.append_byte(34)
+        c = cursor_advance(c, 1)
+        extra += 1
+      if cursor_peek(c) == 34
+        return Err(f"TOML error on line {c.line}: too many quotes in multiline string")
+      return Ok((buf.finish(), c))
+    b = cursor_peek(c)
+    if b == 92
+      c1 = cursor_advance(c, 1)
+      // Check line-ending backslash
+      mut probe = skip_inline_ws(c1)
+      pb = cursor_peek(probe)
+      if pb == 10 or (pb == 13 and cursor_peek(probe, 1) == 10)
+        // Line-ending backslash trims all following whitespace and newlines
+        c = probe
+        mut trimming = true
+        while trimming and not cursor_eof(c)
+          tb = cursor_peek(c)
+          if tb == 32 or tb == 9 or tb == 10
+            c = cursor_advance(c, 1)
+          elif tb == 13 and cursor_peek(c, 1) == 10
+            c = cursor_advance(c, 2)
+          else
+            trimming = false
+      else
+        match parse_basic_escape(c1)
+          Ok(pair)
+            buf = buf.append(pair.0)
+            c = pair.1
+          Err(e)
+            return Err(e)
+    elif b == 13 and cursor_peek(c, 1) == 10
+      buf = buf.append("\n")
+      c = cursor_advance(c, 2)
+    elif b == 10
+      buf = buf.append("\n")
+      c = cursor_advance(c, 1)
+    elif (b >= 0 and b < 32 and b != 9) or b == 127
+      return Err(f"TOML error on line {c.line}: invalid control char in multiline string")
+    else
+      buf = buf.append_byte(b)
+      c = cursor_advance(c, 1)
+  Err(f"TOML error on line {c0.line}: unterminated multiline basic string")
+
+parse_literal_string(c0: TomlCursor) -> Result[(String, TomlCursor), String]
+  mut c = cursor_advance(c0, 1)
+  mut buf = byte_buffer()
+  while not cursor_eof(c)
+    b = cursor_peek(c)
+    if b == 39
+      return Ok((buf.finish(), cursor_advance(c, 1)))
+    elif b == 10 or b == 13 or (b >= 0 and b < 32 and b != 9) or b == 127
+      return Err(f"TOML error on line {c.line}: invalid character in literal string")
+    else
+      buf = buf.append_byte(b)
+      c = cursor_advance(c, 1)
+  Err(f"TOML error on line {c0.line}: unterminated literal string")
+
+parse_ml_literal_string(c0: TomlCursor) -> Result[(String, TomlCursor), String]
+  mut c = cursor_advance(c0, 3)
+  if cursor_peek(c) == 10
+    c = cursor_advance(c, 1)
+  elif cursor_peek(c) == 13 and cursor_peek(c, 1) == 10
+    c = cursor_advance(c, 2)
+  mut buf = byte_buffer()
+  while not cursor_eof(c)
+    if cursor_starts_with(c, "'''")
+      c = cursor_advance(c, 3)
+      mut extra = 0
+      while extra < 2 and cursor_peek(c) == 39
+        buf = buf.append_byte(39)
+        c = cursor_advance(c, 1)
+        extra += 1
+      if cursor_peek(c) == 39
+        return Err(f"TOML error on line {c.line}: too many quotes in multiline literal string")
+      return Ok((buf.finish(), c))
+    b = cursor_peek(c)
+    if b == 13 and cursor_peek(c, 1) == 10
+      buf = buf.append("\n")
+      c = cursor_advance(c, 2)
+    elif b == 10
+      buf = buf.append("\n")
+      c = cursor_advance(c, 1)
+    elif (b >= 0 and b < 32 and b != 9) or b == 127
+      return Err(f"TOML error on line {c.line}: invalid control char in multiline literal string")
+    else
+      buf = buf.append_byte(b)
+      c = cursor_advance(c, 1)
+  Err(f"TOML error on line {c0.line}: unterminated multiline literal string")
+
+// ============================================================================
+// Keys & Numbers
+// ============================================================================
+
+parse_single_key(c0: TomlCursor) -> Result[(String, TomlCursor), String]
+  c = skip_inline_ws(c0)
+  if cursor_eof(c)
+    return Err(f"TOML error on line {c.line}: expected key")
+  b = cursor_peek(c)
+  if b == 34
+    if cursor_starts_with(c, "\"\"\"")
+      return Err(f"TOML error on line {c.line}: multiline string cannot be a key")
+    parse_basic_string(c)
+  elif b == 39
+    if cursor_starts_with(c, "'''")
+      return Err(f"TOML error on line {c.line}: multiline literal string cannot be a key")
+    parse_literal_string(c)
+  elif is_bare_key_byte(b)
+    mut end = c.pos
+    while end < c.n and is_bare_key_byte(byte_at(c.src, end))
+      end += 1
+    Ok((c.src[c.pos:end], cursor_advance(c, end - c.pos)))
+  else
+    Err(f"TOML error on line {c.line}: invalid key character")
+
+parse_dotted_key(c0: TomlCursor) -> Result[(List[String], TomlCursor), String]
+  mut keys: List[String] = []
+  mut c = c0
+  mut more = true
+  while more
+    match parse_single_key(c)
+      Err(e)
+        return Err(e)
+      Ok(pair)
+        if len(keys) >= 128
+          return Err(f"TOML error on line {c.line}: key nesting exceeds 128")
+        keys = [pair.0] + keys
+        c = skip_inline_ws(pair.1)
+        if cursor_peek(c) == 46
+          c = cursor_advance(c, 1)
+        else
+          more = false
+  Ok((list_reverse(keys), c))
+
+radix_digit(b: Int, base: Int) -> Int
+  if base == 16
+    hex_val(b)
+  elif base == 8
+    if b >= 48 and b <= 55 then b - 48 else -1
+  elif base == 2
+    if b == 48 or b == 49 then b - 48 else -1
+  else
+    if b >= 48 and b <= 57 then b - 48 else -1
+
+parse_radix_int(raw: String, base: Int, line: Int) -> Result[Int, String]
+  n = len(raw)
+  if n == 0
+    return Err(f"TOML error on line {line}: empty radix integer")
+  mut acc = 0
+  mut prev_us = true
+  mut has_digit = false
+  mut i = 0
+  while i < n
+    b = byte_at(raw, i)
+    if b == 95
+      if prev_us or i + 1 == n
+        return Err(f"TOML error on line {line}: misplaced underscore in integer")
+      prev_us = true
+    else
+      d = radix_digit(b, base)
+      if d < 0
+        return Err(f"TOML error on line {line}: invalid digit in radix integer")
+      if acc > (9223372036854775807 - d) / base
+        return Err(f"TOML error on line {line}: integer overflow")
+      acc = acc * base + d
+      prev_us = false
+      has_digit = true
+    i += 1
+  if not has_digit
+    return Err(f"TOML error on line {line}: empty radix integer")
+  Ok(acc)
+
+validate_dec_digits(s: String, start: Int, end: Int, line: Int) -> Result[String, String]
+  if start >= end
+    return Err(f"TOML error on line {line}: missing digits in number")
+  mut buf = byte_buffer()
+  mut prev_us = true
+  mut i = start
+  while i < end
+    b = byte_at(s, i)
+    if b == 95
+      if prev_us or i + 1 == end
+        return Err(f"TOML error on line {line}: invalid underscore in number")
+      prev_us = true
+    elif b >= 48 and b <= 57
+      buf = buf.append_byte(b)
+      prev_us = false
+    else
+      return Err(f"TOML error on line {line}: invalid character in number")
+    i += 1
+  Ok(buf.finish())
+
+parse_toml_number(tok: String, line: Int) -> Result[TomlValue, String]
+  if tok == "inf" or tok == "+inf"
+    return Ok(TomlFloat(1.0 / 0.0))
+  if tok == "-inf"
+    return Ok(TomlFloat(-1.0 / 0.0))
+  if tok == "nan" or tok == "+nan" or tok == "-nan"
+    return Ok(TomlFloat(0.0 / 0.0))
+  n = len(tok)
+  if n >= 3 and tok[0:2] == "0x"
+    return match parse_radix_int(tok[2:n], 16, line)
+      Ok(v)
+        Ok(TomlInt(v))
+      Err(e)
+        Err(e)
+  if n >= 3 and tok[0:2] == "0o"
+    return match parse_radix_int(tok[2:n], 8, line)
+      Ok(v)
+        Ok(TomlInt(v))
+      Err(e)
+        Err(e)
+  if n >= 3 and tok[0:2] == "0b"
+    return match parse_radix_int(tok[2:n], 2, line)
+      Ok(v)
+        Ok(TomlInt(v))
+      Err(e)
+        Err(e)
+  // Check for float markers '.' or 'e' or 'E'
+  mut dot_pos = -1
+  mut exp_pos = -1
+  mut i = 0
+  while i < n
+    b = byte_at(tok, i)
+    if b == 46 and dot_pos < 0 and exp_pos < 0
+      dot_pos = i
+    elif (b == 101 or b == 69) and exp_pos < 0
+      exp_pos = i
+    elif b == 46 or b == 101 or b == 69
+      return Err(f"TOML error on line {line}: malformed number '{tok}'")
+    i += 1
+  mut sign = 1
+  mut body_start = 0
+  if byte_at(tok, 0) == 43
+    body_start = 1
+  elif byte_at(tok, 0) == 45
+    sign = -1
+    body_start = 1
+  if dot_pos < 0 and exp_pos < 0
+    // Integer
+    digits = match validate_dec_digits(tok, body_start, n, line)
+      Ok(d)
+        d
+      Err(e)
+        return Err(e)
+    if len(digits) > 1 and byte_at(digits, 0) == 48
+      return Err(f"TOML error on line {line}: leading zero in integer")
+    mut acc = 0
+    mut k = 0
+    if sign == 1
+      while k < len(digits)
+        d = byte_at(digits, k) - 48
+        if acc > (9223372036854775807 - d) / 10
+          return Err(f"TOML error on line {line}: integer overflow")
+        acc = acc * 10 + d
+        k += 1
+      return Ok(TomlInt(acc))
+    else
+      mut nacc = 0
+      while k < len(digits)
+        d = byte_at(digits, k) - 48
+        if nacc < (-9223372036854775807 - 1 + d) / 10
+          return Err(f"TOML error on line {line}: integer underflow")
+        nacc = nacc * 10 - d
+        k += 1
+      return Ok(TomlInt(nacc))
+  // Float
+  int_end = if dot_pos >= 0 then dot_pos else exp_pos
+  int_digits = match validate_dec_digits(tok, body_start, int_end, line)
+    Ok(d)
+      d
+    Err(e)
+      return Err(e)
+  if len(int_digits) > 1 and byte_at(int_digits, 0) == 48
+    return Err(f"TOML error on line {line}: leading zero in float")
+  mut clean = (if sign < 0 then "-" else "") + int_digits
+  if dot_pos >= 0
+    frac_end = if exp_pos >= 0 then exp_pos else n
+    frac_digits = match validate_dec_digits(tok, dot_pos + 1, frac_end, line)
+      Ok(d)
+        d
+      Err(e)
+        return Err(e)
+    clean = clean + "." + frac_digits
+  if exp_pos >= 0
+    mut e_start = exp_pos + 1
+    mut e_sign = ""
+    if e_start < n and (byte_at(tok, e_start) == 43 or byte_at(tok, e_start) == 45)
+      e_sign = tok[e_start:e_start + 1]
+      e_start += 1
+    exp_digits = match validate_dec_digits(tok, e_start, n, line)
+      Ok(d)
+        d
+      Err(e)
+        return Err(e)
+    clean = clean + "e" + e_sign + exp_digits
+  Ok(TomlFloat(parse_float(clean)))
+
+// ============================================================================
+// Value, Array, and Inline Table Parsing
+// ============================================================================
+
+is_value_delim(b: Int) -> Bool
+  b < 0 or b == 32 or b == 9 or b == 10 or b == 13 or b == 35 or b == 44 or b == 93 or b == 125
+
+parse_toml_value(c0: TomlCursor, depth: Int) -> Result[(TomlValue, TomlCursor), String]
+  c = skip_inline_ws(c0)
+  if cursor_eof(c)
+    return Err(f"TOML error on line {c.line}: expected value")
+  if cursor_starts_with(c, "\"\"\"")
+    return match parse_ml_basic_string(c)
+      Ok(p)
+        Ok((TomlString(p.0), p.1))
+      Err(e)
+        Err(e)
+  if cursor_starts_with(c, "'''")
+    return match parse_ml_literal_string(c)
+      Ok(p)
+        Ok((TomlString(p.0), p.1))
+      Err(e)
+        Err(e)
+  b = cursor_peek(c)
+  if b == 34
+    return match parse_basic_string(c)
+      Ok(p)
+        Ok((TomlString(p.0), p.1))
+      Err(e)
+        Err(e)
+  if b == 39
+    return match parse_literal_string(c)
+      Ok(p)
+        Ok((TomlString(p.0), p.1))
+      Err(e)
+        Err(e)
+  if depth > 128
+    return Err(f"TOML error on line {c.line}: value nesting exceeds 128")
+  if b == 91
+    return parse_toml_array(c, depth)
+  if b == 123
+    return parse_toml_inline_table(c, depth)
+  mut end = c.pos
+  while end < c.n and not is_value_delim(byte_at(c.src, end))
+    end += 1
+  if end == c.pos
+    return Err(f"TOML error on line {c.line}: unexpected character in value")
+  tok = c.src[c.pos:end]
+  c_after = cursor_advance(c, end - c.pos)
+  if tok == "true"
+    Ok((TomlBool(true), c_after))
+  elif tok == "false"
+    Ok((TomlBool(false), c_after))
+  else
+    match parse_toml_number(tok, c.line)
+      Ok(v)
+        Ok((v, c_after))
+      Err(e)
+        Err(e)
+
+parse_toml_array(c0: TomlCursor, depth: Int) -> Result[(TomlValue, TomlCursor), String]
+  mut c = match skip_ws_and_comments(cursor_advance(c0, 1))
+    Ok(nx)
+      nx
+    Err(e)
+      return Err(e)
+  mut items: List[TomlValue] = []
+  if cursor_peek(c) == 93
+    return Ok((TomlArray([]), cursor_advance(c, 1)))
+  mut loop_on = true
+  while loop_on
+    match parse_toml_value(c, depth + 1)
+      Err(e)
+        return Err(e)
+      Ok(pair)
+        items = [pair.0] + items
+        c = match skip_ws_and_comments(pair.1)
+          Ok(nx)
+            nx
+          Err(e)
+            return Err(e)
+        b = cursor_peek(c)
+        if b == 44
+          c = match skip_ws_and_comments(cursor_advance(c, 1))
+            Ok(nx)
+              nx
+            Err(e)
+              return Err(e)
+          if cursor_peek(c) == 93
+            loop_on = false
+        elif b == 93
+          loop_on = false
+        else
+          return Err(f"TOML error on line {c.line}: expected ',' or ']' in array")
+  if cursor_peek(c) != 93
+    return Err(f"TOML error on line {c.line}: unterminated array")
+  Ok((TomlArray(list_reverse(items)), cursor_advance(c, 1)))
+
+parse_toml_inline_table(c0: TomlCursor, depth: Int) -> Result[(TomlValue, TomlCursor), String]
+  mut c = skip_inline_ws(cursor_advance(c0, 1))
+  mut entries: List[TomlEntry] = []
+  mut names: HashMap[String, Int] = hash_map()
+  if cursor_peek(c) == 125
+    return Ok((TomlTable([]), cursor_advance(c, 1)))
+  mut loop_on = true
+  while loop_on
+    kres = parse_dotted_key(c)
+    kpath, c_after_k = match kres
+      Ok(p)
+        p
+      Err(e)
+        return Err(e)
+    c_eq = skip_inline_ws(c_after_k)
+    if cursor_peek(c_eq) != 61
+      return Err(f"TOML error on line {c_eq.line}: expected '=' in inline table")
+    c_val = skip_inline_ws(cursor_advance(c_eq, 1))
+    vres = parse_toml_value(c_val, depth + len(kpath))
+    val, c_after_v = match vres
+      Ok(p)
+        p
+      Err(e)
+        return Err(e)
+    names = register_value(names, "", kpath, val, 1, c.line)?
+    entries = match insert_kv_in_table(entries, kpath, val, c0.line)
+      Ok(es)
+        es
+      Err(e)
+        return Err(e)
+    c = skip_inline_ws(c_after_v)
+    b = cursor_peek(c)
+    if b == 44
+      c = skip_inline_ws(cursor_advance(c, 1))
+      if cursor_peek(c) == 125
+        return Err(f"TOML error on line {c.line}: trailing comma in inline table")
+    elif b == 125
+      loop_on = false
+    else
+      return Err(f"TOML error on line {c.line}: expected ',' or '}}' in inline table")
+  Ok((TomlTable(entries), cursor_advance(c, 1)))
+
+// ============================================================================
+// Table Tree Manipulation & Validation
+// ============================================================================
+
+replace_entry(entries: List[TomlEntry], key: String, val: TomlValue) -> List[TomlEntry]
+  mut out: List[TomlEntry] = []
+  mut found = false
+  for e in entries
+    if e.key == key
+      out = [TomlEntry(key, val)] + out
+      found = true
+    else
+      out = [e] + out
+  if not found
+    out = [TomlEntry(key, val)] + out
+  list_reverse(out)
+
+insert_kv_in_table(entries: List[TomlEntry], kpath: List[String], val: TomlValue, line: Int) -> Result[List[TomlEntry], String]
+  if len(kpath) == 0
+    return Err(f"TOML error on line {line}: empty key")
+  k = head(kpath)
+  rest = tail(kpath)
+  if len(rest) == 0
+    match toml_lookup(entries, k)
+      Some(_)
+        Err(f"TOML error on line {line}: duplicate key '{k}'")
+      None()
+        Ok(replace_entry(entries, k, val))
+  else
+    sub_entries = match toml_lookup(entries, k)
+      Some(existing)
+        match existing
+          TomlTable(es)
+            es
+          _
+            return Err(f"TOML error on line {line}: key '{k}' is not a table")
+      None()
+        []
+    match insert_kv_in_table(sub_entries, rest, val, line)
+      Err(e)
+        Err(e)
+      Ok(updated)
+        Ok(replace_entry(entries, k, TomlTable(updated)))
+
+// Navigate into path through tables (or last element of array-of-tables for intermediate segments)
+set_at_section(entries: List[TomlEntry], sec_path: List[String], kpath: List[String], val: TomlValue, line: Int) -> Result[List[TomlEntry], String]
+  if len(sec_path) == 0
+    return insert_kv_in_table(entries, kpath, val, line)
+  s = head(sec_path)
+  rest = tail(sec_path)
+  match toml_lookup(entries, s)
+    None()
+      match set_at_section([], rest, kpath, val, line)
+        Err(e)
+          Err(e)
+        Ok(sub)
+          Ok(replace_entry(entries, s, TomlTable(sub)))
+    Some(existing)
+      match existing
+        TomlTable(sub_es)
+          match set_at_section(sub_es, rest, kpath, val, line)
+            Err(e)
+              Err(e)
+            Ok(updated)
+              Ok(replace_entry(entries, s, TomlTable(updated)))
+        TomlArray(items)
+          if len(items) == 0
+            return Err(f"TOML error on line {line}: invalid section path '{s}'")
+          last_item = items[len(items) - 1]
+          last_es = match last_item
+            TomlTable(es)
+              es
+            _
+              return Err(f"TOML error on line {line}: '{s}' is not an array of tables")
+          match set_at_section(last_es, rest, kpath, val, line)
+            Err(e)
+              Err(e)
+            Ok(updated)
+              new_items = items[0:len(items) - 1] + [TomlTable(updated)]
+              Ok(replace_entry(entries, s, TomlArray(new_items)))
+        _
+          Err(f"TOML error on line {line}: '{s}' is already defined as a non-table")
+
+ensure_table_section(entries: List[TomlEntry], sec_path: List[String], line: Int) -> Result[List[TomlEntry], String]
+  if len(sec_path) == 0
+    return Ok(entries)
+  s = head(sec_path)
+  rest = tail(sec_path)
+  match toml_lookup(entries, s)
+    None()
+      match ensure_table_section([], rest, line)
+        Err(e)
+          Err(e)
+        Ok(sub)
+          Ok(replace_entry(entries, s, TomlTable(sub)))
+    Some(existing)
+      match existing
+        TomlTable(sub_es)
+          if len(rest) == 0
+            Ok(entries)
+          else
+            match ensure_table_section(sub_es, rest, line)
+              Err(e)
+                Err(e)
+              Ok(updated)
+                Ok(replace_entry(entries, s, TomlTable(updated)))
+        TomlArray(items)
+          if len(rest) == 0 or len(items) == 0
+            return Err(f"TOML error on line {line}: cannot redefine array of tables '{s}' as a table")
+          last_es = match items[len(items) - 1]
+            TomlTable(es)
+              es
+            _
+              return Err(f"TOML error on line {line}: '{s}' is not an array of tables")
+          match ensure_table_section(last_es, rest, line)
+            Err(e)
+              Err(e)
+            Ok(updated)
+              new_items = items[0:len(items) - 1] + [TomlTable(updated)]
+              Ok(replace_entry(entries, s, TomlArray(new_items)))
+        _
+          Err(f"TOML error on line {line}: '{s}' is already defined as a non-table")
+
+append_array_table(entries: List[TomlEntry], sec_path: List[String], line: Int) -> Result[List[TomlEntry], String]
+  if len(sec_path) == 0
+    return Err(f"TOML error on line {line}: empty array-of-tables name")
+  s = head(sec_path)
+  rest = tail(sec_path)
+  if len(rest) == 0
+    match toml_lookup(entries, s)
+      None()
+        Ok(replace_entry(entries, s, TomlArray([TomlTable([])])))
+      Some(existing)
+        match existing
+          TomlArray(items)
+            Ok(replace_entry(entries, s, TomlArray(items + [TomlTable([])])))
+          _
+            Err(f"TOML error on line {line}: '{s}' is not an array of tables")
+  else
+    match toml_lookup(entries, s)
+      None()
+        match append_array_table([], rest, line)
+          Err(e)
+            Err(e)
+          Ok(sub)
+            Ok(replace_entry(entries, s, TomlTable(sub)))
+      Some(existing)
+        match existing
+          TomlTable(sub_es)
+            match append_array_table(sub_es, rest, line)
+              Err(e)
+                Err(e)
+              Ok(updated)
+                Ok(replace_entry(entries, s, TomlTable(updated)))
+          TomlArray(items)
+            if len(items) == 0
+              return Err(f"TOML error on line {line}: invalid array-of-tables path")
+            last_es = match items[len(items) - 1]
+              TomlTable(es)
+                es
+              _
+                return Err(f"TOML error on line {line}: '{s}' is not an array of tables")
+            match append_array_table(last_es, rest, line)
+              Err(e)
+                Err(e)
+              Ok(updated)
+                new_items = items[0:len(items) - 1] + [TomlTable(updated)]
+                Ok(replace_entry(entries, s, TomlArray(new_items)))
+          _
+            Err(f"TOML error on line {line}: '{s}' is not a table or array of tables")
+
+// Private parse state distinguishes inline values (sealed), explicit tables,
+// dotted parents (reusable only in the current section), and array elements.
+// Length prefixes distinguish quoted dots and empty keys. Each [[header]]
+// gets a new child namespace, so its subtable names can be used again.
+SEALED = -1
+DECLARED = -2
+
+child_path(prefix: String, key: String) -> String
+  prefix + number_text(len(key)) + ":" + key
+
+register_value(names: HashMap[String, Int], prefix: String, keys: List[String], value: TomlValue, section: Int, line: Int) -> Result[HashMap[String, Int], String]
+  mut out = names
+  mut path = prefix
+  mut rest = keys
+  while len(rest) > 1
+    key = head(rest)
+    path = child_path(path, key)
+    prior = out.get_or(path, 0)
+    if prior != 0 and prior != section
+      return Err(f"TOML error on line {line}: cannot extend '{key}' with a dotted key")
+    out = out.set(path, section)
+    rest = tail(rest)
+  match value
+    TomlArray(_) => Ok(out.set(child_path(path, head(rest)), SEALED))
+    TomlTable(_) => Ok(out.set(child_path(path, head(rest)), SEALED))
+    _ => Ok(out)
+
+public
+parse(source: String) -> Result[TomlValue, String]
+  if not is_valid_utf8(source)
+    return Err("TOML input is not valid UTF-8")
+  mut c = TomlCursor(source, len(source), 0, 1)
+  mut root: List[TomlEntry] = []
+  mut cur_sec: List[String] = []
+  mut names: HashMap[String, Int] = hash_map()
+  mut prefix = ""
+  mut section = 1
+  while true
+    c = skip_ws_and_comments(c)?
+    if cursor_eof(c)
+      return Ok(TomlTable(root))
+    line = c.line
+    if cursor_peek(c) == 91
+      array = cursor_starts_with(c, "[[")
+      width = if array then 2 else 1
+      header = parse_dotted_key(cursor_advance(c, width))?
+      keys = header.0
+      close = if array then "]]" else "]"
+      if not cursor_starts_with(header.1, close)
+        return Err(f"TOML error on line {line}: expected '{close}'")
+      c = skip_to_eol(cursor_advance(header.1, width))?
+      section += 1
+      prefix = ""
+      for i in 0..len(keys)
+        prefix = child_path(prefix, keys[i])
+        prior = names.get_or(prefix, 0)
+        if prior == SEALED
+          return Err(f"TOML error on line {line}: cannot extend an inline value")
+        if i + 1 == len(keys)
+          if array
+            names = names.set(prefix, -section - 2)
+            prefix = prefix + "#" + number_text(section) + ":"
+            root = append_array_table(root, keys, line)?
+          else
+            if prior != 0
+              return Err(f"TOML error on line {line}: duplicate table")
+            names = names.set(prefix, DECLARED)
+            root = ensure_table_section(root, keys, line)?
+        elif prior < DECLARED
+          prefix = prefix + "#" + number_text(-prior - 2) + ":"
+      cur_sec = keys
+    else
+      pair = parse_dotted_key(c)?
+      keys = pair.0
+      if cursor_peek(pair.1) != 61
+        return Err(f"TOML error on line {line}: expected '='")
+      parsed = parse_toml_value(cursor_advance(pair.1), len(cur_sec) + len(keys))?
+      c = skip_to_eol(parsed.1)?
+      names = register_value(names, prefix, keys, parsed.0, section, line)?
+      root = set_at_section(root, cur_sec, keys, parsed.0, line)?
+  Ok(TomlTable(root))
+
+parse_toml(source: String) -> Result[TomlValue, String] = parse(source)
+
+private
+// ============================================================================
+// TOML Serializer
+// ============================================================================
+
+is_bare_key_str(s: String) -> Bool
+  n = len(s)
+  if n == 0
+    return false
+  mut i = 0
+  while i < n
+    if not is_bare_key_byte(byte_at(s, i))
+      return false
+    i += 1
+  true
+
+escape_toml_string(s: String) -> String
+  mut buf = byte_buffer().append("\"")
+  n = len(s)
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 34
+      buf = buf.append("\\\"")
+    elif b == 92
+      buf = buf.append("\\\\")
+    elif b == 8
+      buf = buf.append("\\b")
+    elif b == 9
+      buf = buf.append("\\t")
+    elif b == 10
+      buf = buf.append("\\n")
+    elif b == 12
+      buf = buf.append("\\f")
+    elif b == 13
+      buf = buf.append("\\r")
+    elif b < 32 or b == 127
+      digits = "0123456789abcdef"
+      buf = buf.append("\\u00").append(digits[b / 16:b / 16 + 1]).append(digits[b % 16:b % 16 + 1])
+    else
+      buf = buf.append_byte(b)
+    i += 1
+  buf.append("\"").finish()
+
+format_key(k: String) -> String
+  if is_bare_key_str(k) then k else escape_toml_string(k)
+
+is_array_of_tables(items: List[TomlValue]) -> Bool
+  if len(items) == 0
+    return false
+  for it in items
+    match it
+      TomlTable(_es)
+        unit
+      _
+        return false
+  true
+
+stringify_inline_val(v: TomlValue) -> String
+  match v
+    TomlBool(b)
+      if b then "true" else "false"
+    TomlInt(n)
+      number_text(n)
+    TomlFloat(f)
+      if f != f
+        "nan"
+      elif f == 1.0 / 0.0
+        "inf"
+      elif f == -1.0 / 0.0
+        "-inf"
+      else
+        text = float_text(f)
+        if contains(text, ".") or contains(text, "e") or contains(text, "E") then text else text + ".0"
+    TomlString(s)
+      escape_toml_string(s)
+    TomlArray(items)
+      mut buf = byte_buffer().append("[")
+      mut first = true
+      for it in items
+        if not first
+          buf = buf.append(", ")
+        first = false
+        buf = buf.append(stringify_inline_val(it))
+      buf.append("]").finish()
+    TomlTable(entries)
+      mut buf = byte_buffer().append("{ ")
+      mut first = true
+      for e in entries
+        if not first
+          buf = buf.append(", ")
+        first = false
+        buf = buf.append(format_key(e.key)).append(" = ").append(stringify_inline_val(e.value))
+      buf.append(" }").finish()
+
+stringify_table_body(entries: List[TomlEntry], prefix: String) -> String
+  mut buf = byte_buffer()
+  // Scalars and regular arrays first
+  for e in entries
+    fk = format_key(e.key)
+    match e.value
+      TomlTable(_sub)
+        unit
+      TomlArray(items)
+        if not is_array_of_tables(items)
+          buf = buf.append(fk).append(" = ").append(stringify_inline_val(e.value)).append("\n")
+      _
+        buf = buf.append(fk).append(" = ").append(stringify_inline_val(e.value)).append("\n")
+  // Sub-tables
+  for e in entries
+    fk = format_key(e.key)
+    full = if len(prefix) == 0 then fk else prefix + "." + fk
+    match e.value
+      TomlTable(sub)
+        buf = buf.append("\n[").append(full).append("]\n").append(stringify_table_body(sub, full))
+      TomlArray(items)
+        if is_array_of_tables(items)
+          for item in items
+            match item
+              TomlTable(sub)
+                buf = buf.append("\n[[").append(full).append("]]\n").append(stringify_table_body(sub, full))
+              _
+                unit
+      _
+        unit
+  buf.finish()
+
+public
+stringify(v: TomlValue) -> String
+  match v
+    TomlTable(entries)
+      stringify_table_body(entries, "")
+    _
+      stringify_inline_val(v) + "\n"
+
+stringify_toml(v: TomlValue) -> String = stringify(v)

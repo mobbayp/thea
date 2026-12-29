@@ -1,0 +1,164 @@
+// Requires CUDA unless --cpu or --ptx is passed.
+import cuda
+import numthea.ndarray as nd
+import numthea.fft as cpu
+import numthea.cuda_fft as cf
+from memory.typed_buffer import Buffer, with_buffer
+from option import Result, Ok, Err
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(value)
+      value
+    Err(e)
+      abort(e)
+
+reject[T](result: Result[T, String]) -> Unit
+  match result
+    Ok(_)
+      abort("invalid CUDA FFT request succeeded")
+    Err(_)
+      unit
+
+// A complex tone with unequal phases plus deterministic broadband content.
+// Both components are strided views into interleaved data.
+fixture(n: Int) -> cpu.ComplexArray
+  fill(buf: Buffer[Float]) -> Array[Float]
+    for i in 0..n
+      angle = 6.283185307179586 * Float(i) / Float(n)
+      re = 0.625 * cos(3.0 * angle + 0.23) + Float((i * 17 + 9) % 103 - 51) / 128.0
+      im = 0.375 * sin(5.0 * angle - 0.71) + Float((i * 31 + 3) % 97 - 48) / 256.0
+      buf.set(i * 2, re)
+      buf.set(i * 2 + 1, im)
+    Array(buf.snapshot())
+  packed = with_buffer(n * 2, 0.0, fill)
+  re = nd.NDArray(packed, [n], [2], 0)
+  im = nd.NDArray(packed, [n], [2], 1)
+  cpu.ComplexArray(re, im)
+
+compare(got: cpu.ComplexArray, expected: cpu.ComplexArray, tolerance: Float) -> Float
+  mut worst = 0.0
+  for pair in [(got.real, expected.real), (got.imag, expected.imag)]
+    if pair.0.shape != pair.1.shape
+      abort("CUDA FFT shape mismatch")
+    a = nd.to_array(pair.0)
+    b = nd.to_array(pair.1)
+    for i in 0..len(a)
+      err = abs_float(a[i] - b[i])
+      if not (err <= tolerance)
+        abort("FFT mismatch at " + number_text(i) + " error=" + float_text(err))
+      if err > worst
+        worst = err
+  worst
+
+// Independently sum the defining series. Check every bin for small signals,
+// selected DC, nonsymmetric and Nyquist bins for larger signals.
+check_dft(x: cpu.ComplexArray, y: cpu.ComplexArray, inverse: Bool) -> Unit
+  n = x.size()
+  re = nd.to_array(x.real)
+  im = nd.to_array(x.imag)
+  yr = nd.to_array(y.real)
+  yi = nd.to_array(y.imag)
+  sign = if inverse then 1.0 else -1.0
+  norm = if inverse then 1.0 / Float(n) else 1.0
+  for k in 0..n
+    if n <= 64 or k == 0 or k == 3 or k == 5 or k == n / 2 or k == n - 1
+      mut sr = 0.0
+      mut si = 0.0
+      for j in 0..n
+        angle = sign * 6.283185307179586 * Float((j * k) % n) / Float(n)
+        c = cos(angle)
+        s = sin(angle)
+        sr = sr + (re[j] * c - im[j] * s)
+        si = si + (re[j] * s + im[j] * c)
+      if not (abs_float(yr[k] - norm * sr) <= 0.0000000001 and abs_float(yi[k] - norm * si) <= 0.0000000001)
+        abort("direct DFT mismatch at bin " + number_text(k))
+  unit
+
+check_gpu(dev: cuda.Device, n: Int) -> Unit
+  p = must(cf.open(dev, n))
+  x = fixture(n)
+  src = must(cf.upload(p, x))
+  freq = must(cf.fft(p, src))
+  inv = must(cf.ifft(p, src))
+  back = must(cf.ifft(p, freq))
+  got = must(cf.download(freq))
+  got_inv = must(cf.download(inv))
+  check_dft(x, got, false)
+  check_dft(x, got_inv, true)
+  error = compare(got, cpu.fft_complex(x), 0.0000000001)
+  compare(got_inv, cpu.ifft(x), 0.000000000001)
+  compare(must(cf.download(back)), x, 0.000000000001)
+  compare(must(cf.download(src)), x, 0.0)
+  reject(cf.fft_into(p, cuda.default_stream(dev), src, src))
+  for signal in [back, inv, freq, src]
+    cf.free(signal)
+  cf.close(p)
+  print("PASS CUDA FFT and inverse N=" + number_text(n) + " max error=" + float_text(error))
+
+check_graph(dev: cuda.Device) -> Unit
+  n = 1024
+  p = must(cf.open(dev, n))
+  stream = must(cuda.open_stream(dev))
+  input = fixture(n)
+  x = must(cf.upload(p, input))
+  y = must(cf.empty(p))
+  z = must(cf.empty(p))
+  reject(cf.upload(p, fixture(16)))
+  reject(cf.upload(p, cpu.ComplexArray(input.real, nd.zeros([n, 1]))))
+  reject(cf.upload(p, cpu.ComplexArray(nd.zeros([n / 2, 2]), input.imag)))
+  // Each replay replaces x by its forward transform, through an inverse
+  // round trip. Two replays give F(F(x))[k] = N * x[-k mod N].
+  record(s: cuda.Stream) -> Result[Unit, String]
+    cf.fft_into(p, s, x, y)?
+    cf.ifft_into(p, s, y, z)?
+    cf.fft_into(p, s, z, x)
+  graph = must(cuda.capture(stream, record))
+  must(cuda.launch_graph(stream, graph))
+  must(cuda.launch_graph(stream, graph))
+  must(cuda.stream_sync(stream))
+  must(cuda.close_graph(graph))
+  must(cuda.close_stream(stream))
+  compare(must(cf.download(z)), cpu.fft_complex(input), 0.0000000001)
+  got = must(cf.download(x))
+  for pair in [(got.real, input.real), (got.imag, input.imag)]
+    expected = nd.to_array(pair.1)
+    for k in 0..n
+      if not (abs_float(pair.0.data[k] - Float(n) * expected[(n - k) % n]) <= 0.0000000001)
+        abort("CUDA FFT graph replay mismatch")
+  for signal in [z, y, x]
+    cf.free(signal)
+  cf.close(p)
+  print("PASS CUDA FFT graph replay and validation")
+
+main() -> Unit
+  args = arguments()
+  if len(args) == 1 and args[0] == "--ptx"
+    for module in cf.modules()
+      print(module)
+    return unit
+  lengths = [1, 2, 8, 64, 512, 1024, 4096]
+  for n in [-1, 0, 3, 510, 513, 536870912]
+    if cf.valid_length(n)
+      abort("invalid FFT length accepted")
+  if len(args) == 1 and args[0] == "--cpu"
+    for n in lengths
+      if not cf.valid_length(n)
+        abort("valid FFT length rejected")
+      x = fixture(n)
+      f = cpu.fft_complex(x)
+      check_dft(x, f, false)
+      check_dft(x, cpu.ifft(x), true)
+      compare(cpu.ifft(f), x, 0.000000000001)
+    print("PASS CPU FFT and inverse against direct DFT")
+    return unit
+  dev = must(cuda.open(0))
+  reject(cf.open(dev, 0))
+  reject(cf.open(dev, 6))
+  for n in lengths
+    check_gpu(dev, n)
+  check_graph(dev)
+  cuda.close(dev)
+  print("PASS NumThea CUDA FFT")
+
+main()

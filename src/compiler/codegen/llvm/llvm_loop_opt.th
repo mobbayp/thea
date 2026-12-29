@@ -1,0 +1,1630 @@
+// General, sound loop bounds & integer-range/overflow guard versioning analysis
+// for Thea's unified LLVM IR backend.
+//
+// Proves entry preconditions under which a counted ascending loop
+// (`while iv + C < bound` or `while iv + C <= bound`, C >= 0, step >= 1)
+// cannot perform negative/out-of-bounds Array indexing or signed i64 overflow
+// on induction steps, affine index arithmetic (including loop-invariant base + iv),
+// invariant multiplications (iv * inv), or monotonic accumulators of constants and loop indices.
+// Whenever any precondition might fail at runtime, control flows to the exact
+// unmodified checked slow loop, preserving 100% trap fidelity.
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.llvm.llvm_types import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.builtins import thea_bit_cast_name
+from thea.language.program.exact_width import exact_width_kind
+from thea.language.source_location import Span
+
+LL_I64_MAX = 9223372036854775807
+
+// --- Active Fast-Loop Proven Facts (carried in LlvmFnState) ---
+
+class LlvmFastIv
+  name: String
+  has_const_bound: Bool
+  const_bound: Int
+  bound_name: String
+  cond_offset: Int       // C in `iv + C < bound` or `iv + C <= bound` (C >= 0)
+  is_le: Bool            // false for `<`, true for `<=`
+  is_desc: Bool          // true for descending `iv >= lo` / `iv > lo`, `iv = iv - step`
+  has_const_step: Bool
+  const_step: Int
+  step_name: String
+  max_val: Int           // exact inclusive upper bound when has_const_bound
+  need_init_zero: Bool
+
+class LlvmAffineAlias
+  alias_name: String
+  iv_name: String
+  base_name: String      // "" or loop-invariant i64 local name
+  scale: Int
+  offset: Int
+
+class LlvmProvenArrayLen
+  arr_name: String
+  has_const_min: Bool
+  const_min_len: Int
+  base_name: String      // "" or loop-invariant i64 base variable
+  has_const_bound: Bool
+  const_bound: Int
+  dyn_bound_name: String
+  extra: Int             // proven: (base_name or 0) + bound + extra <= arr.len (extra >= 0)
+  is_desc: Bool
+
+class LlvmProvenArrayPtr
+  arr_name: String
+  data_reg: String       // SSA register holding hoisted `arr->data` ptr
+
+class LlvmProvenAcc
+  acc_name: String
+  delta: Int  // upper bound on the per-iteration increment when iv_name is empty
+  iv_name: String  // nonempty when adding the induction variable
+  cursor_array: String  // destination guarded for a store followed by a 0/1 increment
+
+class LlvmProvenInvAffine
+  inv_name: String
+  iv_name: String
+  scale: Int
+
+class LlvmProvenInvMul
+  inv_name: String
+  iv_name: String
+
+class LlvmProvenIvArith
+  iv_name: String
+  max_scale: Int
+  max_offset: Int
+
+class LlvmFastLoopFacts
+  ivs: List[LlvmFastIv]
+  aliases: List[LlvmAffineAlias]
+  arrays: List[LlvmProvenArrayLen]
+  arr_ptrs: List[LlvmProvenArrayPtr]
+  accs: List[LlvmProvenAcc]
+  inv_affines: List[LlvmProvenInvAffine]
+  inv_muls: List[LlvmProvenInvMul]
+  iv_ariths: List[LlvmProvenIvArith]
+  in_slow_loop: Bool
+  pending_cursor: String  // only while emitting the statement before its increment
+
+ll_empty_fast_facts() -> LlvmFastLoopFacts
+  LlvmFastLoopFacts([], [], [], [], [], [], [], [], false, "")
+
+// --- Loop Analysis Plan ---
+
+class LlvmConstArrayReq
+  arr_name: String
+  min_len: Int
+
+class LlvmDynArrayReq
+  arr_name: String
+  base_name: String      // "" or loop-invariant i64 local
+  has_const_bound: Bool
+  const_bound: Int
+  bound_name: String
+  extra: Int             // >= 0; requires (base or 0) + bound + extra <= arr.len
+
+class LlvmLoopVersionPlan
+  eligible: Bool
+  iv_name: String
+  has_const_bound: Bool
+  const_bound: Int
+  bound_name: String
+  cond_offset: Int
+  is_le: Bool
+  is_desc: Bool
+  has_const_step: Bool
+  const_step: Int
+  step_name: String
+  max_iv: Int
+  need_init_zero: Bool
+  const_arrays: List[LlvmConstArrayReq]
+  dyn_arrays: List[LlvmDynArrayReq]
+  accs: List[LlvmProvenAcc]
+  inv_affines: List[LlvmProvenInvAffine]
+  inv_muls: List[LlvmProvenInvMul]
+  max_scale: Int
+  max_offset: Int
+  need_step_guard: Bool
+
+ll_no_loop_plan() -> LlvmLoopVersionPlan
+  LlvmLoopVersionPlan(false, "", false, 0, "", 0, false, false, false, 0, "", 0, false, [], [], [], [], [], 1, 0, false)
+
+// --- Small AST & Scan Helpers ---
+
+ll_ir_name(expr: IrExpr) -> String
+  match expr
+    IrName(n, _, _)
+      n
+    _
+      ""
+
+ll_ir_number(expr: IrExpr) -> (Bool, Int)
+  match expr
+    IrNumber(v, _, _)
+      (true, v)
+    _
+      (false, 0)
+
+ll_ir_is_false_bool(expr: IrExpr) -> Bool
+  match expr
+    IrBool(flag, _, _)
+      flag == 0
+    _
+      false
+
+ll_lo_expr_nodes(expr: IrExpr) -> Int
+  match expr
+    IrUnary(_, r, _, _)
+      1 + ll_lo_expr_nodes(r)
+    IrBinary(_, l, r, _, _)
+      1 + ll_lo_expr_nodes(l) + ll_lo_expr_nodes(r)
+    IrCall(c, args, _, _)
+      mut n = 1 + ll_lo_expr_nodes(c)
+      for a in args
+        n = n + ll_lo_expr_nodes(a)
+      n
+    IrIndex(_, t, ix, _, _)
+      1 + ll_lo_expr_nodes(t) + ll_lo_expr_nodes(ix)
+    IrSlice(_, t, s, e, _, _)
+      sn = match s
+        SomeIrExpr(se)
+          ll_lo_expr_nodes(se)
+        NoIrExpr()
+          0
+      en = match e
+        SomeIrExpr(ee)
+          ll_lo_expr_nodes(ee)
+        NoIrExpr()
+          0
+      1 + ll_lo_expr_nodes(t) + sn + en
+    IrFieldAccess(t, _, _, _, _, _)
+      1 + ll_lo_expr_nodes(t)
+    IrConditional(c, y, n, _, _)
+      1 + ll_lo_expr_nodes(c) + ll_lo_expr_nodes(y) + ll_lo_expr_nodes(n)
+    IrBlockExpr(b, _, _)
+      1 + ll_lo_stmts_nodes(b)
+    _
+      1
+
+ll_lo_stmts_nodes(stmts: List[IrStmt]) -> Int
+  mut n = 0
+  for st in stmts
+    n = n + 1
+    match st
+      IrBind(_, e, _, _)
+        n = n + ll_lo_expr_nodes(e)
+        unit
+      IrAssign(_, e, _, _)
+        n = n + ll_lo_expr_nodes(e)
+        unit
+      IrExprStmt(e, _, _)
+        n = n + ll_lo_expr_nodes(e)
+        unit
+      IrIf(c, b, a, _, _)
+        n = n + ll_lo_expr_nodes(c) + ll_lo_stmts_nodes(b) + ll_lo_stmts_nodes(a)
+        unit
+      IrMatch(t, arms, _, _)
+        n = n + ll_lo_expr_nodes(t)
+        for arm in arms
+          n = n + ll_lo_stmts_nodes(arm.body)
+        unit
+      IrWhile(c, b, _, _)
+        n = n + ll_lo_expr_nodes(c) + ll_lo_stmts_nodes(b)
+        unit
+      IrReturn(e, _, _)
+        n = n + ll_lo_expr_nodes(e)
+        unit
+      _
+        unit
+  n
+
+ll_lo_has_unscoped_continue_expr(expr: IrExpr) -> Bool
+  match expr
+    IrUnary(_, r, _, _)
+      ll_lo_has_unscoped_continue_expr(r)
+    IrBinary(_, l, r, _, _)
+      ll_lo_has_unscoped_continue_expr(l) or ll_lo_has_unscoped_continue_expr(r)
+    IrCall(c, args, _, _)
+      if ll_lo_has_unscoped_continue_expr(c)
+        true
+      else
+        mut hit = false
+        for a in args
+          if ll_lo_has_unscoped_continue_expr(a)
+            hit = true
+        hit
+    IrList(elems, _, _)
+      mut hit = false
+      for e in elems
+        if ll_lo_has_unscoped_continue_expr(e)
+          hit = true
+      hit
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      mut hit = match base
+        SomeIrExpr(be)
+          ll_lo_has_unscoped_continue_expr(be)
+        NoIrExpr()
+          false
+      for nv in vals
+        if ll_lo_has_unscoped_continue_expr(nv.value)
+          hit = true
+      hit
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_lo_has_unscoped_continue_expr(t)
+    IrIndex(_, t, ix, _, _)
+      ll_lo_has_unscoped_continue_expr(t) or ll_lo_has_unscoped_continue_expr(ix)
+    IrSlice(_, t, s, e, _, _)
+      sh = match s
+        SomeIrExpr(se)
+          ll_lo_has_unscoped_continue_expr(se)
+        NoIrExpr()
+          false
+      eh = match e
+        SomeIrExpr(ee)
+          ll_lo_has_unscoped_continue_expr(ee)
+        NoIrExpr()
+          false
+      ll_lo_has_unscoped_continue_expr(t) or sh or eh
+    IrConditional(c, y, n, _, _)
+      ll_lo_has_unscoped_continue_expr(c) or ll_lo_has_unscoped_continue_expr(y) or ll_lo_has_unscoped_continue_expr(n)
+    IrBlockExpr(b, _, _)
+      ll_lo_has_unscoped_continue(b)
+    _
+      false
+
+ll_lo_has_unscoped_continue(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    hit = match st
+      IrContinue(_, _)
+        true
+      IrIf(c, b, a, _, _)
+        ll_lo_has_unscoped_continue_expr(c) or ll_lo_has_unscoped_continue(b) or ll_lo_has_unscoped_continue(a)
+      IrMatch(t, arms, _, _)
+        if ll_lo_has_unscoped_continue_expr(t)
+          true
+        else
+          mut any_c = false
+          for arm in arms
+            if ll_lo_has_unscoped_continue(arm.body)
+              any_c = true
+          any_c
+      IrWhile(c, _, _, _)
+        ll_lo_has_unscoped_continue_expr(c)
+      IrBind(_, e, _, _)
+        ll_lo_has_unscoped_continue_expr(e)
+      IrAssign(_, e, _, _)
+        ll_lo_has_unscoped_continue_expr(e)
+      IrExprStmt(e, _, _)
+        ll_lo_has_unscoped_continue_expr(e)
+      IrReturn(e, _, _)
+        ll_lo_has_unscoped_continue_expr(e)
+      _
+        false
+    if hit
+      return true
+  false
+
+ll_lo_assign_count_expr(expr: IrExpr, target: String) -> Int
+  match expr
+    IrUnary(_, r, _, _)
+      ll_lo_assign_count_expr(r, target)
+    IrBinary(_, l, r, _, _)
+      ll_lo_assign_count_expr(l, target) + ll_lo_assign_count_expr(r, target)
+    IrCall(c, args, _, _)
+      mut n = ll_lo_assign_count_expr(c, target)
+      for a in args
+        n = n + ll_lo_assign_count_expr(a, target)
+      n
+    IrList(elems, _, _)
+      mut n = 0
+      for e in elems
+        n = n + ll_lo_assign_count_expr(e, target)
+      n
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      mut n = match base
+        SomeIrExpr(be)
+          ll_lo_assign_count_expr(be, target)
+        NoIrExpr()
+          0
+      for nv in vals
+        n = n + ll_lo_assign_count_expr(nv.value, target)
+      n
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_lo_assign_count_expr(t, target)
+    IrIndex(_, t, ix, _, _)
+      ll_lo_assign_count_expr(t, target) + ll_lo_assign_count_expr(ix, target)
+    IrSlice(_, t, s, e, _, _)
+      sn = match s
+        SomeIrExpr(se)
+          ll_lo_assign_count_expr(se, target)
+        NoIrExpr()
+          0
+      en = match e
+        SomeIrExpr(ee)
+          ll_lo_assign_count_expr(ee, target)
+        NoIrExpr()
+          0
+      ll_lo_assign_count_expr(t, target) + sn + en
+    IrConditional(c, y, n, _, _)
+      ll_lo_assign_count_expr(c, target) + ll_lo_assign_count_expr(y, target) + ll_lo_assign_count_expr(n, target)
+    IrBlockExpr(b, _, _)
+      ll_lo_assign_count_stmts(b, target)
+    _
+      0
+
+ll_lo_assign_count_stmts(stmts: List[IrStmt], target: String) -> Int
+  mut n = 0
+  for st in stmts
+    match st
+      IrAssign(an, e, _, _)
+        if an == target
+          n = n + 1
+        n = n + ll_lo_assign_count_expr(e, target)
+        unit
+      IrBind(_, e, _, _)
+        n = n + ll_lo_assign_count_expr(e, target)
+        unit
+      IrExprStmt(e, _, _)
+        n = n + ll_lo_assign_count_expr(e, target)
+        unit
+      IrIf(c, b, a, _, _)
+        n = n + ll_lo_assign_count_expr(c, target) + ll_lo_assign_count_stmts(b, target) + ll_lo_assign_count_stmts(a, target)
+        unit
+      IrMatch(t, arms, _, _)
+        n = n + ll_lo_assign_count_expr(t, target)
+        for arm in arms
+          n = n + ll_lo_assign_count_stmts(arm.body, target)
+        unit
+      IrWhile(c, b, _, _)
+        // An assignment inside a nested loop can run multiple times per outer iteration.
+        inner = ll_lo_assign_count_expr(c, target) + ll_lo_assign_count_stmts(b, target)
+        if inner > 0
+          n = n + 2
+        unit
+      IrReturn(e, _, _)
+        n = n + ll_lo_assign_count_expr(e, target)
+        unit
+      _
+        unit
+  n
+
+ll_lo_scan_assigned_expr(expr: IrExpr, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match expr
+    IrUnary(_, r, _, _)
+      ll_lo_scan_assigned_expr(r, acc)
+    IrBinary(_, l, r, _, _)
+      ll_lo_scan_assigned_expr(r, ll_lo_scan_assigned_expr(l, acc))
+    IrCall(c, args, _, _)
+      mut cur = ll_lo_scan_assigned_expr(c, acc)
+      for a in args
+        cur = ll_lo_scan_assigned_expr(a, cur)
+      cur
+    IrList(elems, _, _)
+      mut cur = acc
+      for e in elems
+        cur = ll_lo_scan_assigned_expr(e, cur)
+      cur
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      mut cur = match base
+        SomeIrExpr(be)
+          ll_lo_scan_assigned_expr(be, acc)
+        NoIrExpr()
+          acc
+      for nv in vals
+        cur = ll_lo_scan_assigned_expr(nv.value, cur)
+      cur
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_lo_scan_assigned_expr(t, acc)
+    IrIndex(_, t, ix, _, _)
+      ll_lo_scan_assigned_expr(ix, ll_lo_scan_assigned_expr(t, acc))
+    IrSlice(_, t, s, e, _, _)
+      mut cur = ll_lo_scan_assigned_expr(t, acc)
+      cur = match s
+        SomeIrExpr(se)
+          ll_lo_scan_assigned_expr(se, cur)
+        NoIrExpr()
+          cur
+      match e
+        SomeIrExpr(ee)
+          ll_lo_scan_assigned_expr(ee, cur)
+        NoIrExpr()
+          cur
+    IrConditional(c, y, n, _, _)
+      ll_lo_scan_assigned_expr(n, ll_lo_scan_assigned_expr(y, ll_lo_scan_assigned_expr(c, acc)))
+    IrBlockExpr(b, _, _)
+      ll_lo_scan_assigned_stmts(b, acc)
+    _
+      acc
+
+ll_lo_scan_assigned_stmts(stmts: List[IrStmt], acc: LlvmIdxTrie) -> LlvmIdxTrie
+  mut cur = acc
+  for st in stmts
+    match st
+      IrAssign(name, val, _, _)
+        if llvm_idx_lookup(name, cur) < 0
+          cur = llvm_idx_put(name, 1, cur)
+        cur = ll_lo_scan_assigned_expr(val, cur)
+        unit
+      IrBind(_, val, _, _)
+        cur = ll_lo_scan_assigned_expr(val, cur)
+        unit
+      IrExprStmt(val, _, _)
+        cur = ll_lo_scan_assigned_expr(val, cur)
+        unit
+      IrIf(c, b, a, _, _)
+        cur = ll_lo_scan_assigned_stmts(a, ll_lo_scan_assigned_stmts(b, ll_lo_scan_assigned_expr(c, cur)))
+        unit
+      IrMatch(t, arms, _, _)
+        cur = ll_lo_scan_assigned_expr(t, cur)
+        for arm in arms
+          cur = ll_lo_scan_assigned_stmts(arm.body, cur)
+        unit
+      IrWhile(c, b, _, _)
+        cur = ll_lo_scan_assigned_stmts(b, ll_lo_scan_assigned_expr(c, cur))
+        unit
+      IrReturn(val, _, _)
+        cur = ll_lo_scan_assigned_expr(val, cur)
+        unit
+      _
+        unit
+  cur
+
+// Collects every variable name introduced by `IrBind` anywhere in `stmts`
+// (for sound shadowing detection).
+ll_lo_scan_bound_expr(expr: IrExpr, acc: LlvmIdxTrie) -> LlvmIdxTrie
+  match expr
+    IrUnary(_, r, _, _)
+      ll_lo_scan_bound_expr(r, acc)
+    IrBinary(_, l, r, _, _)
+      ll_lo_scan_bound_expr(r, ll_lo_scan_bound_expr(l, acc))
+    IrCall(c, args, _, _)
+      mut cur = ll_lo_scan_bound_expr(c, acc)
+      for a in args
+        cur = ll_lo_scan_bound_expr(a, cur)
+      cur
+    IrList(elems, _, _)
+      mut cur = acc
+      for e in elems
+        cur = ll_lo_scan_bound_expr(e, cur)
+      cur
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      mut cur = match base
+        SomeIrExpr(be)
+          ll_lo_scan_bound_expr(be, acc)
+        NoIrExpr()
+          acc
+      for nv in vals
+        cur = ll_lo_scan_bound_expr(nv.value, cur)
+      cur
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_lo_scan_bound_expr(t, acc)
+    IrIndex(_, t, ix, _, _)
+      ll_lo_scan_bound_expr(ix, ll_lo_scan_bound_expr(t, acc))
+    IrSlice(_, t, s, e, _, _)
+      mut cur = ll_lo_scan_bound_expr(t, acc)
+      cur = match s
+        SomeIrExpr(se)
+          ll_lo_scan_bound_expr(se, cur)
+        NoIrExpr()
+          cur
+      match e
+        SomeIrExpr(ee)
+          ll_lo_scan_bound_expr(ee, cur)
+        NoIrExpr()
+          cur
+    IrConditional(c, y, n, _, _)
+      ll_lo_scan_bound_expr(n, ll_lo_scan_bound_expr(y, ll_lo_scan_bound_expr(c, acc)))
+    IrBlockExpr(b, _, _)
+      ll_lo_scan_bound_stmts(b, acc)
+    _
+      acc
+
+ll_lo_scan_bound_stmts(stmts: List[IrStmt], acc: LlvmIdxTrie) -> LlvmIdxTrie
+  mut cur = acc
+  for st in stmts
+    match st
+      IrBind(name, val, _, _)
+        if name != "_" and llvm_idx_lookup(name, cur) < 0
+          cur = llvm_idx_put(name, 1, cur)
+        cur = ll_lo_scan_bound_expr(val, cur)
+        unit
+      IrAssign(_, val, _, _)
+        cur = ll_lo_scan_bound_expr(val, cur)
+        unit
+      IrExprStmt(val, _, _)
+        cur = ll_lo_scan_bound_expr(val, cur)
+        unit
+      IrIf(c, b, a, _, _)
+        cur = ll_lo_scan_bound_stmts(a, ll_lo_scan_bound_stmts(b, ll_lo_scan_bound_expr(c, cur)))
+        unit
+      IrMatch(t, arms, _, _)
+        cur = ll_lo_scan_bound_expr(t, cur)
+        for arm in arms
+          for bname in arm.bindings
+            if bname != "_" and llvm_idx_lookup(bname, cur) < 0
+              cur = llvm_idx_put(bname, 1, cur)
+          cur = ll_lo_scan_bound_stmts(arm.body, cur)
+        unit
+      IrWhile(c, b, _, _)
+        cur = ll_lo_scan_bound_stmts(b, ll_lo_scan_bound_expr(c, cur))
+        unit
+      IrReturn(val, _, _)
+        cur = ll_lo_scan_bound_expr(val, cur)
+        unit
+      _
+        unit
+  cur
+
+// --- Affine Expression Decomposition ((base or 0) + scale * iv + offset, scale >= 1, offset >= 0) ---
+
+ll_lookup_alias(name: String, aliases: List[LlvmAffineAlias]) -> List[LlvmAffineAlias]
+  for al in aliases
+    if al.alias_name == name
+      return [al]
+  []
+
+ll_aliases_remove(name: String, aliases: List[LlvmAffineAlias]) -> List[LlvmAffineAlias]
+  mut out: List[LlvmAffineAlias] = []
+  for al in aliases
+    if al.alias_name != name
+      out = out + [al]
+  out
+
+ll_lookup_fast_iv(name: String, ivs: List[LlvmFastIv]) -> List[LlvmFastIv]
+  for iv in ivs
+    if iv.name == name
+      return [iv]
+  []
+
+ll_lookup_proven_arr_ptr(arr_name: String, arr_ptrs: List[LlvmProvenArrayPtr]) -> String
+  for p in arr_ptrs
+    if p.arr_name == arr_name
+      return p.data_reg
+  ""
+
+ll_lookup_proven_arr_ptr_expr(target: IrExpr, arr_ptrs: List[LlvmProvenArrayPtr]) -> String
+  if len(arr_ptrs) == 0
+    return ""
+  n = ll_ir_name(target)
+  if n == "" then "" else ll_lookup_proven_arr_ptr(n, arr_ptrs)
+
+// Removes any active fact that depends on `name` (soundness guard on local shadowing).
+ll_facts_invalidate_name(name: String, facts: LlvmFastLoopFacts) -> LlvmFastLoopFacts
+  if len(facts.ivs) == 0 and len(facts.arrays) == 0 and len(facts.arr_ptrs) == 0 and len(facts.aliases) == 0 and len(facts.accs) == 0 and len(facts.inv_affines) == 0 and len(facts.inv_muls) == 0 and len(facts.iv_ariths) == 0
+    return facts
+  mut ivs: List[LlvmFastIv] = []
+  for iv in facts.ivs
+    if iv.name != name and iv.bound_name != name and iv.step_name != name
+      ivs = ivs + [iv]
+  mut aliases: List[LlvmAffineAlias] = []
+  for al in facts.aliases
+    if al.alias_name != name and al.iv_name != name and al.base_name != name
+      aliases = aliases + [al]
+  mut arrays: List[LlvmProvenArrayLen] = []
+  for a in facts.arrays
+    if a.arr_name != name and a.base_name != name and a.dyn_bound_name != name
+      arrays = arrays + [a]
+  mut arr_ptrs: List[LlvmProvenArrayPtr] = []
+  for p in facts.arr_ptrs
+    if p.arr_name != name
+      arr_ptrs = arr_ptrs + [p]
+  mut accs: List[LlvmProvenAcc] = []
+  for ac in facts.accs
+    if ac.acc_name != name and ac.iv_name != name and ac.cursor_array != name
+      accs = accs + [ac]
+  mut inv_affines: List[LlvmProvenInvAffine] = []
+  for ia in facts.inv_affines
+    if ia.inv_name != name and ia.iv_name != name
+      inv_affines = inv_affines + [ia]
+  mut inv_muls: List[LlvmProvenInvMul] = []
+  for im in facts.inv_muls
+    if im.inv_name != name and im.iv_name != name
+      inv_muls = inv_muls + [im]
+  mut iv_ariths: List[LlvmProvenIvArith] = []
+  for iar in facts.iv_ariths
+    if iar.iv_name != name
+      iv_ariths = iv_ariths + [iar]
+  LlvmFastLoopFacts(ivs, aliases, arrays, arr_ptrs, accs, inv_affines, inv_muls, iv_ariths, facts.in_slow_loop, facts.pending_cursor)
+
+// Decomposes pure `scale * iv + offset` (no invariant base) into (ok, scale, offset).
+ll_decompose_for_iv(expr: IrExpr, iv_name: String, aliases: List[LlvmAffineAlias]) -> (Bool, Int, Int)
+  match expr
+    IrName(n, _, _)
+      if n == iv_name
+        (true, 1, 0)
+      else
+        al = ll_lookup_alias(n, aliases)
+        if len(al) > 0 and head(al).iv_name == iv_name and head(al).base_name == ""
+          a = head(al)
+          (true, a.scale, a.offset)
+        else
+          (false, 0, 0)
+    IrBinary(op, l, r, _, _)
+      if op == IR_ADD_NUMBER
+        rn = ll_ir_number(r)
+        if rn.0
+          if rn.1 >= 0
+            base = ll_decompose_for_iv(l, iv_name, aliases)
+            if base.0 and base.2 <= LL_I64_MAX - rn.1 then (true, base.1, base.2 + rn.1) else (false, 0, 0)
+          else
+            (false, 0, 0)
+        else
+          l_num = ll_ir_number(l)
+          if l_num.0 and l_num.1 >= 0
+            base = ll_decompose_for_iv(r, iv_name, aliases)
+            if base.0 and base.2 <= LL_I64_MAX - l_num.1 then (true, base.1, base.2 + l_num.1) else (false, 0, 0)
+          else
+            (false, 0, 0)
+      elif op == IR_MUL_NUMBER
+        rn = ll_ir_number(r)
+        if rn.0
+          if rn.1 >= 1
+            base = ll_decompose_for_iv(l, iv_name, aliases)
+            if base.0 and base.1 <= LL_I64_MAX / rn.1 and base.2 <= LL_I64_MAX / rn.1 then (true, base.1 * rn.1, base.2 * rn.1) else (false, 0, 0)
+          else
+            (false, 0, 0)
+        else
+          l_num = ll_ir_number(l)
+          if l_num.0 and l_num.1 >= 1
+            base = ll_decompose_for_iv(r, iv_name, aliases)
+            if base.0 and base.1 <= LL_I64_MAX / l_num.1 and base.2 <= LL_I64_MAX / l_num.1 then (true, base.1 * l_num.1, base.2 * l_num.1) else (false, 0, 0)
+          else
+            (false, 0, 0)
+      else
+        (false, 0, 0)
+    _
+      (false, 0, 0)
+
+// Unified flat affine decomposer: `(base or 0) + scale * iv + offset` -> (ok, base_name, scale, offset).
+// When `check_inv` is true (planning), verifies `base_name` is an unmodified local i64.
+ll_decompose_affine(expr: IrExpr, iv_name: String, aliases: List[LlvmAffineAlias], check_inv: Bool, local_i64s: LlvmIdxTrie, body_modified: LlvmIdxTrie) -> (Bool, String, Int, Int)
+  match expr
+    IrName(n, _, _)
+      if n == iv_name
+        (true, "", 1, 0)
+      else
+        al = ll_lookup_alias(n, aliases)
+        if len(al) > 0 and head(al).iv_name == iv_name
+          a = head(al)
+          (true, a.base_name, a.scale, a.offset)
+        else
+          (false, "", 0, 0)
+    IrBinary(op, l, r, _, _)
+      if op == IR_ADD_NUMBER
+        rn = ll_ir_number(r)
+        if rn.0
+          if rn.1 >= 0
+            base = ll_decompose_affine(l, iv_name, aliases, check_inv, local_i64s, body_modified)
+            if base.0 and base.3 <= LL_I64_MAX - rn.1 then (true, base.1, base.2, base.3 + rn.1) else (false, "", 0, 0)
+          else
+            (false, "", 0, 0)
+        else
+          l_num = ll_ir_number(l)
+          if l_num.0
+            if l_num.1 >= 0
+              base = ll_decompose_affine(r, iv_name, aliases, check_inv, local_i64s, body_modified)
+              if base.0 and base.3 <= LL_I64_MAX - l_num.1 then (true, base.1, base.2, base.3 + l_num.1) else (false, "", 0, 0)
+            else
+              (false, "", 0, 0)
+          else
+            l_bn = ll_ir_name(l)
+            l_ok = l_bn != "" and l_bn != iv_name and len(ll_lookup_alias(l_bn, aliases)) == 0 and ((not check_inv) or (llvm_idx_lookup(l_bn, local_i64s) >= 0 and llvm_idx_lookup(l_bn, body_modified) < 0))
+            if l_ok
+              rd = ll_decompose_for_iv(r, iv_name, aliases)
+              if rd.0 and rd.1 == 1
+                return (true, l_bn, 1, rd.2)
+            r_bn = ll_ir_name(r)
+            r_ok = r_bn != "" and r_bn != iv_name and len(ll_lookup_alias(r_bn, aliases)) == 0 and ((not check_inv) or (llvm_idx_lookup(r_bn, local_i64s) >= 0 and llvm_idx_lookup(r_bn, body_modified) < 0))
+            if r_ok
+              ld = ll_decompose_for_iv(l, iv_name, aliases)
+              if ld.0 and ld.1 == 1
+                return (true, r_bn, 1, ld.2)
+            (false, "", 0, 0)
+      elif op == IR_MUL_NUMBER
+        pure = ll_decompose_for_iv(expr, iv_name, aliases)
+        if pure.0 then (true, "", pure.1, pure.2) else (false, "", 0, 0)
+      else
+        (false, "", 0, 0)
+    _
+      (false, "", 0, 0)
+
+ll_decompose_for_iv_plan(expr: IrExpr, iv_name: String, aliases: List[LlvmAffineAlias], local_i64s: LlvmIdxTrie, body_modified: LlvmIdxTrie) -> (Bool, String, Int, Int)
+  ll_decompose_affine(expr, iv_name, aliases, true, local_i64s, body_modified)
+
+ll_decompose_for_iv_query(expr: IrExpr, iv_name: String, aliases: List[LlvmAffineAlias]) -> (Bool, String, Int, Int)
+  ll_decompose_affine(expr, iv_name, aliases, false, LlvmIdxEmpty(), LlvmIdxEmpty())
+
+// Decomposes expr against ANY active IV in fast_facts into (ok, iv_name, base_name, scale, offset).
+ll_decompose_in_facts(expr: IrExpr, facts: LlvmFastLoopFacts) -> (Bool, String, String, Int, Int)
+  for iv in facts.ivs
+    d = ll_decompose_for_iv_query(expr, iv.name, facts.aliases)
+    if d.0
+      return (true, iv.name, d.1, d.2, d.3)
+  (false, "", "", 0, 0)
+
+// --- Fast-Loop Proof Queries (Used Directly by emit_llvm & llvm_builtins) ---
+
+ll_need_extra(offset: Int, cond_offset: Int, is_le: Bool) -> Int
+  raw = offset - cond_offset + (if is_le then 1 else 0)
+  if raw > 0 then raw else 0
+
+ll_array_len_satisfies_const(arr_name: String, need_len: Int, arrays: List[LlvmProvenArrayLen]) -> Bool
+  for a in arrays
+    if a.arr_name == arr_name and a.has_const_min and a.const_min_len >= need_len
+      return true
+  false
+
+ll_array_len_satisfies_dyn(arr_name: String, base_name: String, has_const_bound: Bool, const_bound: Int, bound_name: String, need_extra: Int, is_desc: Bool, arrays: List[LlvmProvenArrayLen]) -> Bool
+  for a in arrays
+    if a.arr_name == arr_name and not a.has_const_min and a.base_name == base_name and a.has_const_bound == has_const_bound and a.is_desc == is_desc and a.extra >= need_extra
+      if has_const_bound
+        if a.const_bound >= const_bound
+          return true
+      elif a.dyn_bound_name == bound_name
+        return true
+  false
+
+ll_base_is_proven_safe_in_arrays(base_name: String, iv: LlvmFastIv, need_extra: Int, arrays: List[LlvmProvenArrayLen]) -> Bool
+  for a in arrays
+    if not a.has_const_min and a.base_name == base_name and a.is_desc == iv.is_desc and a.extra >= need_extra
+      if iv.is_desc
+        if not a.has_const_bound and a.dyn_bound_name == iv.name
+          return true
+      elif a.has_const_bound == iv.has_const_bound
+        if iv.has_const_bound
+          if a.const_bound >= iv.const_bound
+            return true
+        elif a.dyn_bound_name == iv.bound_name
+          return true
+  false
+
+ll_dyn_arrays_cover_base(base_name: String, reqs: List[LlvmDynArrayReq]) -> Bool
+  for r in reqs
+    if r.base_name == base_name
+      return true
+  false
+
+ll_array_access_is_proven_safe(target: IrExpr, index: IrExpr, facts: LlvmFastLoopFacts) -> Bool
+  if len(facts.arrays) == 0 or len(facts.ivs) == 0
+    return false
+  arr_name = ll_ir_name(target)
+  if arr_name == ""
+    return false
+  // At most one increment per iteration. Only the store immediately
+  // before that increment can use the strict upper bound here.
+  if facts.pending_cursor != "" and ll_ir_name(index) == facts.pending_cursor
+    for ac in facts.accs
+      if ac.acc_name == facts.pending_cursor and ac.cursor_array == arr_name
+        return true
+  for iv in facts.ivs
+    dec = ll_decompose_for_iv_query(index, iv.name, facts.aliases)
+    if dec.0
+      base_name = dec.1
+      scale = dec.2
+      offset = dec.3
+      if not iv.is_desc and base_name == "" and iv.has_const_bound
+        if iv.max_val >= 0 and scale >= 1 and offset >= 0 and offset < LL_I64_MAX - 1 and iv.max_val <= (LL_I64_MAX - 1 - offset) / scale
+          max_idx = scale * iv.max_val + offset
+          if ll_array_len_satisfies_const(arr_name, max_idx + 1, facts.arrays)
+            return true
+      if scale == 1 and offset >= 0
+        if iv.is_desc
+          if ll_array_len_satisfies_dyn(arr_name, base_name, false, 0, iv.name, offset + 1, true, facts.arrays)
+            return true
+        else
+          need_ex = ll_need_extra(offset, iv.cond_offset, iv.is_le)
+          if ll_array_len_satisfies_dyn(arr_name, base_name, iv.has_const_bound, iv.const_bound, iv.bound_name, need_ex, false, facts.arrays)
+            return true
+  false
+
+// Returns 0 (checked), 1 (nsw nuw), or 2 (nsw).
+ll_binary_proven_arith_mode(op: Int, left: IrExpr, right: IrExpr, facts: LlvmFastLoopFacts) -> Int
+  if len(facts.ivs) == 0
+    return 0
+  if op == IR_MUL_NUMBER
+    // Case 1a: scale * iv (pure affine constant scale)
+    for iv in facts.ivs
+      dec = ll_decompose_for_iv(IrBinary(op, left, right, NumberType(), Span("", 0, 0, 0, 0)), iv.name, facts.aliases)
+      if dec.0
+        for ia in facts.iv_ariths
+          if ia.iv_name == iv.name and dec.1 <= ia.max_scale and dec.2 <= ia.max_offset
+            return 1
+    // Case 1b: inv * iv or iv * inv (proven 0 <= iv * inv <= bound * inv <= INT64_MAX)
+    lname = ll_ir_name(left)
+    rname = ll_ir_name(right)
+    for im in facts.inv_muls
+      if lname == im.inv_name
+        rd = ll_decompose_for_iv(right, im.iv_name, facts.aliases)
+        if rd.0 and rd.1 == 1 and rd.2 == 0
+          return 1
+      if rname == im.inv_name
+        ld = ll_decompose_for_iv(left, im.iv_name, facts.aliases)
+        if ld.0 and ld.1 == 1 and ld.2 == 0
+          return 1
+    return 0
+  if op == IR_ADD_NUMBER
+    // Case 2a: pure affine(iv) + const_offset (e.g., i + 1, j + 7)
+    for iv in facts.ivs
+      dec = ll_decompose_for_iv(IrBinary(op, left, right, NumberType(), Span("", 0, 0, 0, 0)), iv.name, facts.aliases)
+      if dec.0
+        for ia in facts.iv_ariths
+          if ia.iv_name == iv.name and dec.1 <= ia.max_scale and dec.2 <= ia.max_offset
+            return 1
+    // Case 2b: base + iv + offset proven via array guard (0 <= base + iv + offset < arr.len <= INT64_MAX)
+    for iv in facts.ivs
+      dec = ll_decompose_for_iv_query(IrBinary(op, left, right, NumberType(), Span("", 0, 0, 0, 0)), iv.name, facts.aliases)
+      if dec.0 and dec.1 != "" and dec.2 == 1 and dec.3 >= 0
+        need_ex = if iv.is_desc then dec.3 + 1 else ll_need_extra(dec.3, iv.cond_offset, iv.is_le)
+        if ll_base_is_proven_safe_in_arrays(dec.1, iv, need_ex, facts.arrays)
+          return 1
+    // Case 2c: inv + (iv * K) or (iv * K) + inv (e.g., low + i * 2)
+    lname = ll_ir_name(left)
+    rname = ll_ir_name(right)
+    for pf in facts.inv_affines
+      if lname == pf.inv_name
+        rd = ll_decompose_for_iv(right, pf.iv_name, facts.aliases)
+        if rd.0 and rd.1 == pf.scale and rd.2 == 0
+          return 2
+      if rname == pf.inv_name
+        ld = ll_decompose_for_iv(left, pf.iv_name, facts.aliases)
+        if ld.0 and ld.1 == pf.scale and ld.2 == 0
+          return 2
+    return 0
+  0
+
+// Return an upper bound on a nonnegative increment. Preserve the
+// original expression when emitting it, including evaluation of a predicate.
+ll_increment_limit(expr: IrExpr) -> Int
+  match expr
+    IrNumber(v, _, _)
+      if v >= 1 and v <= 1024 then v else 0
+    IrConditional(_, IrNumber(a, _, _), IrNumber(b, _, _), _, _)
+      if (a == 1 and b == 0) or (a == 0 and b == 1) then 1 else 0
+    _
+      0
+
+ll_proven_acc_increment(acc_name: String, expr: IrExpr, facts: LlvmFastLoopFacts) -> (Bool, IrExpr)
+  if len(facts.accs) == 0
+    return (false, expr)
+  match expr
+    IrBinary(op, l, r, _, _)
+      if op == IR_ADD_NUMBER and ll_ir_name(l) == acc_name
+        for pa in facts.accs
+          if pa.acc_name == acc_name
+            if pa.iv_name != "" and ll_ir_name(r) == pa.iv_name
+              return (true, r)
+            if pa.iv_name == "" and pa.delta > 0 and ll_increment_limit(r) == pa.delta
+              return (true, r)
+      (false, expr)
+    _
+      (false, expr)
+
+// --- Loop Body Requirement Collector ---
+
+class LlvmLoopScanAcc
+  const_arrays: List[LlvmConstArrayReq]
+  dyn_arrays: List[LlvmDynArrayReq]
+  accs: List[LlvmProvenAcc]
+  inv_affines: List[LlvmProvenInvAffine]
+  inv_muls: List[LlvmProvenInvMul]
+  max_scale: Int
+  max_offset: Int
+  need_init_zero: Bool
+
+ll_merge_const_arr(reqs: List[LlvmConstArrayReq], arr_name: String, min_len: Int) -> List[LlvmConstArrayReq]
+  mut found = false
+  mut out: List[LlvmConstArrayReq] = []
+  for r in reqs
+    if r.arr_name == arr_name
+      found = true
+      nl = if min_len > r.min_len then min_len else r.min_len
+      out = out + [LlvmConstArrayReq(arr_name, nl)]
+    else
+      out = out + [r]
+  if not found
+    out = out + [LlvmConstArrayReq(arr_name, min_len)]
+  out
+
+ll_merge_dyn_arr(reqs: List[LlvmDynArrayReq], arr_name: String, base_name: String, has_const_bound: Bool, const_bound: Int, bound_name: String, extra: Int) -> List[LlvmDynArrayReq]
+  mut found = false
+  mut out: List[LlvmDynArrayReq] = []
+  for r in reqs
+    if r.arr_name == arr_name and r.base_name == base_name and r.has_const_bound == has_const_bound and r.const_bound == const_bound and r.bound_name == bound_name
+      found = true
+      ne = if extra > r.extra then extra else r.extra
+      out = out + [LlvmDynArrayReq(arr_name, base_name, has_const_bound, const_bound, bound_name, ne)]
+    else
+      out = out + [r]
+  if not found
+    out = out + [LlvmDynArrayReq(arr_name, base_name, has_const_bound, const_bound, bound_name, extra)]
+  out
+
+ll_merge_inv_affine(reqs: List[LlvmProvenInvAffine], inv_name: String, iv_name: String, scale: Int) -> List[LlvmProvenInvAffine]
+  for r in reqs
+    if r.inv_name == inv_name and r.iv_name == iv_name and r.scale == scale
+      return reqs
+  reqs + [LlvmProvenInvAffine(inv_name, iv_name, scale)]
+
+ll_merge_inv_mul(reqs: List[LlvmProvenInvMul], inv_name: String, iv_name: String) -> List[LlvmProvenInvMul]
+  for r in reqs
+    if r.inv_name == inv_name and r.iv_name == iv_name
+      return reqs
+  reqs + [LlvmProvenInvMul(inv_name, iv_name)]
+
+ll_merge_acc(reqs: List[LlvmProvenAcc], acc_name: String, delta: Int, iv_name: String, cursor_array: String) -> List[LlvmProvenAcc]
+  for r in reqs
+    if r.acc_name == acc_name
+      return reqs
+  reqs + [LlvmProvenAcc(acc_name, delta, iv_name, cursor_array)]
+
+ll_record_array_access(arr_expr: IrExpr, idx_expr: IrExpr, iv_name: String, has_const_bound: Bool, const_bound: Int, bound_name: String, cond_offset: Int, is_le: Bool, has_const_step: Bool, const_step: Int, aliases: List[LlvmAffineAlias], body_modified: LlvmIdxTrie, local_arrays: LlvmIdxTrie, local_i64s: LlvmIdxTrie, acc: LlvmLoopScanAcc) -> LlvmLoopScanAcc
+  arr_name = ll_ir_name(arr_expr)
+  if arr_name == "" or llvm_idx_lookup(arr_name, local_arrays) < 0 or llvm_idx_lookup(arr_name, body_modified) >= 0
+    return acc
+  dec = ll_decompose_for_iv_plan(idx_expr, iv_name, aliases, local_i64s, body_modified)
+  if not dec.0
+    // A zero minimum requests only the stable data pointer. Computed
+    // indices still need normalization and a bounds check on every access.
+    if ll_ir_name(idx_expr) != ""
+      return acc.with(const_arrays = ll_merge_const_arr(acc.const_arrays, arr_name, 0))
+    return acc
+  base_name = dec.1
+  scale = dec.2
+  offset = dec.3
+  if offset < 0 or offset > 1048576
+    return acc
+  if base_name == "" and has_const_bound and has_const_step
+    raw_max_iv = if is_le then const_bound - cond_offset else const_bound - 1 - cond_offset
+    if raw_max_iv < 0
+      return acc
+    need_z = acc.need_init_zero or (const_step > 1 and (offset > 0 or scale > 1))
+    max_iv = if const_step == 1 or not need_z then raw_max_iv else (raw_max_iv / const_step) * const_step
+    if max_iv < 0 or scale < 1 or offset >= LL_I64_MAX - 1 or max_iv > (LL_I64_MAX - 1 - offset) / scale
+      return acc
+    max_idx = scale * max_iv + offset
+    ns = if scale > acc.max_scale then scale else acc.max_scale
+    no = if offset > acc.max_offset then offset else acc.max_offset
+    acc.with(const_arrays = ll_merge_const_arr(acc.const_arrays, arr_name, max_idx + 1), max_scale = ns, max_offset = no, need_init_zero = need_z)
+  elif scale == 1
+    extra = ll_need_extra(offset, cond_offset, is_le)
+    if extra > 1048576
+      return acc
+    no = if offset > acc.max_offset then offset else acc.max_offset
+    acc.with(dyn_arrays = ll_merge_dyn_arr(acc.dyn_arrays, arr_name, base_name, has_const_bound, const_bound, bound_name, extra), max_offset = no)
+  else
+    acc
+
+ll_scan_req_expr(expr: IrExpr, iv_name: String, has_const_bound: Bool, const_bound: Int, bound_name: String, cond_offset: Int, is_le: Bool, has_const_step: Bool, const_step: Int, aliases: List[LlvmAffineAlias], body_modified: LlvmIdxTrie, local_arrays: LlvmIdxTrie, local_i64s: LlvmIdxTrie, acc: LlvmLoopScanAcc) -> LlvmLoopScanAcc
+  match expr
+    IrUnary(_, r, _, _)
+      ll_scan_req_expr(r, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+    IrBinary(op, l, r, _, _)
+      mut cur = ll_scan_req_expr(l, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+      cur = ll_scan_req_expr(r, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+      if op == IR_MUL_NUMBER
+        dec = ll_decompose_for_iv(expr, iv_name, aliases)
+        if dec.0 and dec.1 >= 2 and dec.1 <= 1024 and dec.2 == 0
+          ns = if dec.1 > cur.max_scale then dec.1 else cur.max_scale
+          cur = cur.with(max_scale = ns)
+        else
+          // Check inv * iv or iv * inv (e.g., k * n, i * n)
+          lname = ll_ir_name(l)
+          if lname != "" and lname != iv_name and llvm_idx_lookup(lname, local_i64s) >= 0 and llvm_idx_lookup(lname, body_modified) < 0 and len(ll_lookup_alias(lname, aliases)) == 0
+            rd = ll_decompose_for_iv(r, iv_name, aliases)
+            if rd.0 and rd.1 == 1 and rd.2 == 0
+              cur = cur.with(inv_muls = ll_merge_inv_mul(cur.inv_muls, lname, iv_name))
+          rn = ll_ir_name(r)
+          if rn != "" and rn != iv_name and llvm_idx_lookup(rn, local_i64s) >= 0 and llvm_idx_lookup(rn, body_modified) < 0 and len(ll_lookup_alias(rn, aliases)) == 0
+            ld = ll_decompose_for_iv(l, iv_name, aliases)
+            if ld.0 and ld.1 == 1 and ld.2 == 0
+              cur = cur.with(inv_muls = ll_merge_inv_mul(cur.inv_muls, rn, iv_name))
+      elif op == IR_ADD_NUMBER
+        // Pure iv + const offset (e.g., j + 0..7)
+        pdec = ll_decompose_for_iv(expr, iv_name, aliases)
+        if pdec.0 and pdec.1 == 1 and pdec.2 >= 0 and pdec.2 <= 1048576
+          no = if pdec.2 > cur.max_offset then pdec.2 else cur.max_offset
+          cur = cur.with(max_offset = no)
+        // Check inv + (iv * K) or (iv * K) + inv (e.g., low + i * 2, ci_off + j)
+        lname = ll_ir_name(l)
+        if lname != "" and lname != iv_name and llvm_idx_lookup(lname, local_i64s) >= 0 and llvm_idx_lookup(lname, body_modified) < 0 and len(ll_lookup_alias(lname, aliases)) == 0
+          rd = ll_decompose_for_iv(r, iv_name, aliases)
+          if rd.0 and rd.1 >= 1 and rd.1 <= 1024 and rd.2 == 0
+            ns = if rd.1 > cur.max_scale then rd.1 else cur.max_scale
+            cur = cur.with(inv_affines = ll_merge_inv_affine(cur.inv_affines, lname, iv_name, rd.1), max_scale = ns)
+        rn = ll_ir_name(r)
+        if rn != "" and rn != iv_name and llvm_idx_lookup(rn, local_i64s) >= 0 and llvm_idx_lookup(rn, body_modified) < 0 and len(ll_lookup_alias(rn, aliases)) == 0
+          ld = ll_decompose_for_iv(l, iv_name, aliases)
+          if ld.0 and ld.1 >= 1 and ld.1 <= 1024 and ld.2 == 0
+            ns = if ld.1 > cur.max_scale then ld.1 else cur.max_scale
+            cur = cur.with(inv_affines = ll_merge_inv_affine(cur.inv_affines, rn, iv_name, ld.1), max_scale = ns)
+      cur
+    IrIndex(seq, t, ix, _, _)
+      mut cur = ll_scan_req_expr(t, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+      cur = ll_scan_req_expr(ix, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+      if seq == IR_SEQUENCE_ARRAY
+        cur = ll_record_array_access(t, ix, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+      cur
+    IrSlice(_, t, s, e, _, _)
+      mut cur = ll_scan_req_expr(t, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+      cur = match s
+        SomeIrExpr(se)
+          ll_scan_req_expr(se, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        NoIrExpr()
+          cur
+      match e
+        SomeIrExpr(ee)
+          ll_scan_req_expr(ee, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        NoIrExpr()
+          cur
+    IrCall(callee, args, _, _)
+      mut cur = ll_scan_req_expr(callee, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+      for a in args
+        cur = ll_scan_req_expr(a, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+      if ll_ir_name(callee) == "array_write" and len(args) == 3
+        cur = ll_record_array_access(args[0], args[1], iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+      cur
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_scan_req_expr(t, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+    IrConditional(c, y, n, _, _)
+      mut cur = ll_scan_req_expr(c, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, acc)
+      cur = ll_scan_req_expr(y, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+      ll_scan_req_expr(n, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+    _
+      acc
+
+ll_extract_simple_const_step(stmt: IrStmt, iv_name: String) -> Int
+  match stmt
+    IrAssign(an, rhs, _, _)
+      if an != iv_name
+        return 0
+      match rhs
+        IrBinary(aop, l, r, _, _)
+          if aop == IR_ADD_NUMBER and ll_ir_name(l) == iv_name
+            rn = ll_ir_number(r)
+            if rn.0 and rn.1 >= 1 then rn.1 else 0
+          else
+            0
+        _
+          0
+    _
+      0
+
+// Pre-hoist constant array length requirements from an inner constant-bounded while loop
+// into the enclosing outer loop's single entry guard!
+ll_hoist_inner_const_array_reqs(inner_cond: IrExpr, inner_body: List[IrStmt], outer_modified: LlvmIdxTrie, local_arrays: LlvmIdxTrie, local_i64s: LlvmIdxTrie, acc: LlvmLoopScanAcc) -> LlvmLoopScanAcc
+  in_bn = len(inner_body)
+  if in_bn < 1
+    return acc
+  inner_iv = match inner_cond
+    IrBinary(cop, l, r, _, _)
+      if cop == IR_LESS_NUMBER
+        vn = ll_ir_name(l)
+        rn = ll_ir_number(r)
+        if vn != "" and rn.0 and rn.1 > 0 then (vn, rn.1) else ("", 0)
+      else
+        ("", 0)
+    _
+      ("", 0)
+  if inner_iv.0 == ""
+    return acc
+  inner_step = ll_extract_simple_const_step(inner_body[in_bn - 1], inner_iv.0)
+  if inner_step <= 0
+    return acc
+  in_prefix = inner_body[:in_bn - 1]
+  in_assigned = ll_lo_scan_assigned_stmts(in_prefix, LlvmIdxEmpty())
+  in_bound = ll_lo_scan_bound_stmts(in_prefix, LlvmIdxEmpty())
+  if llvm_idx_lookup(inner_iv.0, in_assigned) >= 0 or llvm_idx_lookup(inner_iv.0, in_bound) >= 0
+    return acc
+  in_all_assigned = ll_lo_scan_assigned_stmts(inner_body, outer_modified)
+  in_all_modified = ll_lo_scan_bound_stmts(inner_body, in_all_assigned)
+  in_res = ll_scan_req_stmts(in_prefix, inner_iv.0, true, inner_iv.1, "", 0, false, true, inner_step, [], in_all_assigned, in_all_modified, local_arrays, local_i64s, false, [], LlvmLoopScanAcc(acc.const_arrays, [], [], [], [], 1, 0, false))
+  acc.with(const_arrays = in_res.const_arrays)
+
+ll_extract_acc_delta(expr: IrExpr, acc_name: String) -> Int
+  match expr
+    IrBinary(aop, l, r, _, _)
+      if aop == IR_ADD_NUMBER and ll_ir_name(l) == acc_name
+        ll_increment_limit(r)
+      else
+        0
+    _
+      0
+
+// A zero-based output cursor advances by at most one per iteration.
+// The enclosing plan already rejects repeated updates, skipped induction
+// steps, shadowed cursors, nested updates and user calls.
+ll_cursor_target(stmt: IrStmt, name: String) -> String
+  match stmt
+    IrExprStmt(IrCall(callee, args, _, _), _, _)
+      if ll_ir_name(callee) == "array_write" and len(args) == 3 and ll_ir_name(args[1]) == name
+        ll_ir_name(args[0])
+      else
+        ""
+    _
+      ""
+
+ll_next_cursor(stmt: IrStmt, facts: LlvmFastLoopFacts) -> String
+  match stmt
+    IrAssign(name, rhs, _, _)
+      for ac in facts.accs
+        if ac.cursor_array != "" and ac.acc_name == name and ll_extract_acc_delta(rhs, name) == 1
+          return name
+      ""
+    _
+      ""
+
+ll_scan_req_stmts(stmts: List[IrStmt], iv_name: String, has_const_bound: Bool, const_bound: Int, bound_name: String, cond_offset: Int, is_le: Bool, has_const_step: Bool, const_step: Int, init_aliases: List[LlvmAffineAlias], body_assigned: LlvmIdxTrie, body_modified: LlvmIdxTrie, local_arrays: LlvmIdxTrie, local_i64s: LlvmIdxTrie, allow_accs: Bool, full_prefix: List[IrStmt], acc: LlvmLoopScanAcc) -> LlvmLoopScanAcc
+  mut cur = acc
+  mut aliases = init_aliases
+  mut pos = -1
+  for st in stmts
+    pos += 1
+    match st
+      IrBind(bname, e, _, _)
+        cur = ll_scan_req_expr(e, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        if bname != "_"
+          aliases = ll_aliases_remove(bname, aliases)
+          if llvm_idx_lookup(bname, body_assigned) < 0
+            dec = ll_decompose_for_iv_plan(e, iv_name, aliases, local_i64s, body_modified)
+            if dec.0
+              aliases = [LlvmAffineAlias(bname, iv_name, dec.1, dec.2, dec.3)] + aliases
+        unit
+      IrAssign(aname, e, _, _)
+        cur = ll_scan_req_expr(e, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        if allow_accs and aname != iv_name and llvm_idx_lookup(aname, local_i64s) >= 0
+          delta = ll_extract_acc_delta(e, aname)
+          // The guard below uses the exclusive upper bound as a bound
+          // on both trip count and addend. Require one syntactic update
+          // outside nested loops. Skipping it on a branch only reduces the sum.
+          index_delta = match e
+            IrBinary(op, l, r, _, _)
+              op == IR_ADD_NUMBER and ll_ir_name(l) == aname and ll_ir_name(r) == iv_name and not is_le and cond_offset == 0 and has_const_step and const_step == 1
+            _
+              false
+          if (delta > 0 or index_delta) and ll_lo_assign_count_stmts(full_prefix, aname) == 1
+            source_iv = if index_delta then iv_name else ""
+            mut dest = ""
+            if delta == 1 and not is_le and pos > 0
+              arr = ll_cursor_target(stmts[pos - 1], aname)
+              if arr != "" and llvm_idx_lookup(arr, local_arrays) >= 0 and llvm_idx_lookup(arr, body_modified) < 0
+                dest = arr
+                if has_const_bound
+                  cur = cur.with(const_arrays = ll_merge_const_arr(cur.const_arrays, arr, const_bound))
+                else
+                  cur = cur.with(dyn_arrays = ll_merge_dyn_arr(cur.dyn_arrays, arr, "", false, 0, bound_name, 0))
+            cur = cur.with(accs = ll_merge_acc(cur.accs, aname, delta, source_iv, dest))
+        unit
+      IrExprStmt(e, _, _)
+        cur = ll_scan_req_expr(e, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        unit
+      IrIf(c, b, a, _, _)
+        cur = ll_scan_req_expr(c, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        cur = ll_scan_req_stmts(b, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_assigned, body_modified, local_arrays, local_i64s, allow_accs, full_prefix, cur)
+        cur = ll_scan_req_stmts(a, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_assigned, body_modified, local_arrays, local_i64s, allow_accs, full_prefix, cur)
+        unit
+      IrMatch(t, arms, _, _)
+        cur = ll_scan_req_expr(t, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        for arm in arms
+          mut arm_aliases = aliases
+          for bname in arm.bindings
+            if bname != "_"
+              arm_aliases = ll_aliases_remove(bname, arm_aliases)
+          cur = ll_scan_req_stmts(arm.body, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, arm_aliases, body_assigned, body_modified, local_arrays, local_i64s, allow_accs, full_prefix, cur)
+        unit
+      IrWhile(ic, ib, _, _)
+        cur = ll_hoist_inner_const_array_reqs(ic, ib, body_modified, local_arrays, local_i64s, cur)
+        unit
+      IrReturn(e, _, _)
+        cur = ll_scan_req_expr(e, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, aliases, body_modified, local_arrays, local_i64s, cur)
+        unit
+      _
+        unit
+  cur
+
+ll_lo_is_inline_builtin_call(name: String) -> Bool
+  name == "array_write" or name == "sqrt" or name == "abs_float" or name == "floor" or name == "ceil" or name == "trunc" or name == "round" or name == "Int" or name == "Float" or name == "F32" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul" or exact_width_kind(name) >= 0 or thea_bit_cast_name(name)
+
+ll_lo_expr_has_user_call(expr: IrExpr) -> Bool
+  match expr
+    IrUnary(_, r, _, _)
+      ll_lo_expr_has_user_call(r)
+    IrBinary(_, l, r, _, _)
+      ll_lo_expr_has_user_call(l) or ll_lo_expr_has_user_call(r)
+    IrCall(callee, args, _, _)
+      is_ok = match callee
+        IrName(cn, _, _)
+          ll_lo_is_inline_builtin_call(cn)
+        _
+          false
+      if not is_ok
+        return true
+      for a in args
+        if ll_lo_expr_has_user_call(a)
+          return true
+      false
+    IrList(elems, _, _)
+      for e in elems
+        if ll_lo_expr_has_user_call(e)
+          return true
+      false
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      match base
+        SomeIrExpr(be)
+          if ll_lo_expr_has_user_call(be)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if ll_lo_expr_has_user_call(nv.value)
+          return true
+      false
+    IrFieldAccess(t, _, _, _, _, _)
+      ll_lo_expr_has_user_call(t)
+    IrIndex(_, t, ix, _, _)
+      ll_lo_expr_has_user_call(t) or ll_lo_expr_has_user_call(ix)
+    IrSlice(_, t, s, e, _, _)
+      sh = match s
+        SomeIrExpr(se)
+          ll_lo_expr_has_user_call(se)
+        NoIrExpr()
+          false
+      eh = match e
+        SomeIrExpr(ee)
+          ll_lo_expr_has_user_call(ee)
+        NoIrExpr()
+          false
+      ll_lo_expr_has_user_call(t) or sh or eh
+    IrConditional(c, y, n, _, _)
+      ll_lo_expr_has_user_call(c) or ll_lo_expr_has_user_call(y) or ll_lo_expr_has_user_call(n)
+    IrBlockExpr(b, _, _)
+      ll_lo_stmts_have_user_call(b)
+    _
+      false
+
+ll_lo_stmts_have_user_call(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    hit = match st
+      IrBind(_, e, _, _)
+        ll_lo_expr_has_user_call(e)
+      IrAssign(_, e, _, _)
+        ll_lo_expr_has_user_call(e)
+      IrExprStmt(e, _, _)
+        ll_lo_expr_has_user_call(e)
+      IrIf(c, b, a, _, _)
+        ll_lo_expr_has_user_call(c) or ll_lo_stmts_have_user_call(b) or ll_lo_stmts_have_user_call(a)
+      IrMatch(t, arms, _, _)
+        if ll_lo_expr_has_user_call(t)
+          true
+        else
+          mut any_c = false
+          for arm in arms
+            if ll_lo_stmts_have_user_call(arm.body)
+              any_c = true
+          any_c
+      IrWhile(c, b, _, _)
+        ll_lo_expr_has_user_call(c) or ll_lo_stmts_have_user_call(b)
+      IrReturn(e, _, _)
+        ll_lo_expr_has_user_call(e)
+      _
+        false
+    if hit
+      return true
+  false
+
+// Recognizes `iv` or `iv + C` or `C + iv` (0 <= C <= 1048576) where `iv` is a mutable i64 local.
+ll_extract_iv_plus_const(expr: IrExpr, local_mut_i64s: LlvmIdxTrie) -> (Bool, String, Int)
+  match expr
+    IrName(ivn, _, _)
+      if llvm_idx_lookup(ivn, local_mut_i64s) >= 0 then (true, ivn, 0) else (false, "", 0)
+    IrBinary(op, l, r, _, _)
+      if op == IR_ADD_NUMBER
+        l_nm = ll_ir_name(l)
+        rn = ll_ir_number(r)
+        if l_nm != "" and rn.0 and rn.1 >= 0 and rn.1 <= 1048576 and llvm_idx_lookup(l_nm, local_mut_i64s) >= 0
+          return (true, l_nm, rn.1)
+        lnum = ll_ir_number(l)
+        rname = ll_ir_name(r)
+        if lnum.0 and rname != "" and lnum.1 >= 0 and lnum.1 <= 1048576 and llvm_idx_lookup(rname, local_mut_i64s) >= 0
+          return (true, rname, lnum.1)
+      (false, "", 0)
+    _
+      (false, "", 0)
+
+// Recognizes leading `iv >= lo` or `iv > lo` inside an optional left-nested `and` chain
+// (represented either as `IR_AND` or lowered `IrConditional(lhs, rhs, IrBool(0))`).
+// Returns (ok, iv_name, has_const_lo, const_lo, lo_name, extra_conds).
+ll_extract_desc_cond(cond: IrExpr, local_mut_i64s: LlvmIdxTrie, local_i64s: LlvmIdxTrie) -> (Bool, String, Bool, Int, String, List[IrExpr])
+  match cond
+    IrConditional(lhs, rhs, alt, _, _)
+      if ll_ir_is_false_bool(alt)
+        sub = ll_extract_desc_cond(lhs, local_mut_i64s, local_i64s)
+        if sub.0
+          (true, sub.1, sub.2, sub.3, sub.4, sub.5 + [rhs])
+        else
+          (false, "", false, 0, "", [])
+      else
+        (false, "", false, 0, "", [])
+    IrBinary(cop, lhs, rhs, _, _)
+      if cop == IR_AND
+        sub = ll_extract_desc_cond(lhs, local_mut_i64s, local_i64s)
+        if sub.0
+          (true, sub.1, sub.2, sub.3, sub.4, sub.5 + [rhs])
+        else
+          (false, "", false, 0, "", [])
+      elif cop == IR_GREATER_EQUAL_NUMBER or cop == IR_GREATER_NUMBER
+        ivn = ll_ir_name(lhs)
+        if ivn != "" and llvm_idx_lookup(ivn, local_mut_i64s) >= 0
+          rnum = ll_ir_number(rhs)
+          if rnum.0 and rnum.1 >= 0
+            return (true, ivn, true, rnum.1, "", [])
+          lo_v = ll_ir_name(rhs)
+          if lo_v != "" and lo_v != ivn and llvm_idx_lookup(lo_v, local_i64s) >= 0
+            return (true, ivn, false, 0, lo_v, [])
+        (false, "", false, 0, "", [])
+      else
+        (false, "", false, 0, "", [])
+    _
+      (false, "", false, 0, "", [])
+
+ll_extract_desc_step(stmt: IrStmt, iv_name: String) -> Int
+  match stmt
+    IrAssign(an, rhs, _, _)
+      if an != iv_name
+        return 0
+      match rhs
+        IrBinary(aop, l, r, _, _)
+          if aop == IR_SUB_NUMBER and ll_ir_name(l) == iv_name
+            rn = ll_ir_number(r)
+            if rn.0 and rn.1 >= 1 and rn.1 <= 1048576 then rn.1 else 0
+          else
+            0
+        _
+          0
+    _
+      0
+
+ll_extract_asc_step_expr(rhs: IrExpr, iv_name: String, local_i64s: LlvmIdxTrie) -> (Bool, Bool, Int, String)
+  match rhs
+    IrBinary(aop, l, r, _, _)
+      if aop != IR_ADD_NUMBER
+        return (false, false, 0, "")
+      l_nm = ll_ir_name(l)
+      rn = ll_ir_name(r)
+      if l_nm == iv_name
+        rnum = ll_ir_number(r)
+        if rnum.0 and rnum.1 >= 1 and rnum.1 <= 1048576
+          return (true, true, rnum.1, "")
+        if rn != "" and rn != iv_name and llvm_idx_lookup(rn, local_i64s) >= 0
+          return (true, false, 0, rn)
+      elif rn == iv_name
+        lnum = ll_ir_number(l)
+        if lnum.0 and lnum.1 >= 1 and lnum.1 <= 1048576
+          return (true, true, lnum.1, "")
+        if l_nm != "" and l_nm != iv_name and llvm_idx_lookup(l_nm, local_i64s) >= 0
+          return (true, false, 0, l_nm)
+      (false, false, 0, "")
+    _
+      (false, false, 0, "")
+
+ll_extract_asc_step(stmt: IrStmt, iv_name: String, local_i64s: LlvmIdxTrie) -> (Bool, Bool, Int, String)
+  match stmt
+    IrAssign(an, rhs, _, _)
+      if an == iv_name then ll_extract_asc_step_expr(rhs, iv_name, local_i64s) else (false, false, 0, "")
+    _
+      (false, false, 0, "")
+
+// Plans a counted descending loop `while iv >= lo [and extra] : ... ; iv = iv - C`.
+ll_plan_desc_loop_versioning(cond: IrExpr, body: List[IrStmt], local_mut_i64s: LlvmIdxTrie, local_i64s: LlvmIdxTrie, local_arrays: LlvmIdxTrie) -> LlvmLoopVersionPlan
+  if ll_lo_expr_has_user_call(cond)
+    return ll_no_loop_plan()
+  dh = ll_extract_desc_cond(cond, local_mut_i64s, local_i64s)
+  if not dh.0
+    return ll_no_loop_plan()
+  iv_name = dh.1
+  has_const_lo = dh.2
+  const_lo = dh.3
+  lo_name = dh.4
+  extra_conds = dh.5
+  bn = len(body)
+  step_v = ll_extract_desc_step(body[bn - 1], iv_name)
+  if step_v <= 0
+    return ll_no_loop_plan()
+  prefix = body[:bn - 1]
+  prefix_assigned = ll_lo_scan_assigned_expr(cond, ll_lo_scan_assigned_stmts(prefix, LlvmIdxEmpty()))
+  prefix_bound = ll_lo_scan_bound_expr(cond, ll_lo_scan_bound_stmts(prefix, LlvmIdxEmpty()))
+  if llvm_idx_lookup(iv_name, prefix_assigned) >= 0 or llvm_idx_lookup(iv_name, prefix_bound) >= 0
+    return ll_no_loop_plan()
+  all_assigned = ll_lo_scan_assigned_expr(cond, ll_lo_scan_assigned_stmts(body, LlvmIdxEmpty()))
+  all_modified = ll_lo_scan_bound_expr(cond, ll_lo_scan_bound_stmts(body, all_assigned))
+  if not has_const_lo and llvm_idx_lookup(lo_name, all_modified) >= 0
+    return ll_no_loop_plan()
+  // Scan extra_conds and prefix for array accesses `arr[(base or 0) + iv + offset]`
+  // Note: for descending loops, use is_le=true & cond_offset=0 & bound_name=iv_name so extra = offset + 1!
+  mut scan = LlvmLoopScanAcc([], [], [], [], [], 1, 0, false)
+  for ec in extra_conds
+    scan = ll_scan_req_expr(ec, iv_name, false, 0, iv_name, 0, true, true, step_v, [], all_modified, local_arrays, local_i64s, scan)
+  scan = ll_scan_req_stmts(prefix, iv_name, false, 0, iv_name, 0, true, true, step_v, [], all_assigned, all_modified, local_arrays, local_i64s, false, prefix, scan)
+  if len(scan.dyn_arrays) == 0
+    return ll_no_loop_plan()
+  if scan.max_offset < 0 or scan.max_offset > 1048576
+    return ll_no_loop_plan()
+  LlvmLoopVersionPlan(true, iv_name, has_const_lo, const_lo, lo_name, 0, false, true, true, step_v, "", 0, false, [], scan.dyn_arrays, [], [], [], 1, scan.max_offset, false)
+
+// Top-level loop versioning planner.
+// A sliding window can feed a direct call without giving up the range
+// guard. The call consumes already evaluated locals and cannot rebind
+// the caller's induction variable or array. It may mutate elements, so
+// keep each element load in its original iteration.
+ll_window_consumer(body: List[IrStmt]) -> Bool
+  n = len(body)
+  if n < 3 or n > 8
+    return false
+  for st in body[:n - 2]
+    match st
+      IrBind(_, value, _, _)
+        if ll_lo_expr_has_user_call(value)
+          return false
+        unit
+      _
+        return false
+  match body[n - 2]
+    IrAssign(_, IrCall(IrName(_, _, _), args, _, _), _, _)
+      for a in args
+        if ll_ir_name(a) == ""
+          return false
+      true
+    _
+      false
+
+ll_plan_loop_versioning(cond: IrExpr, body: List[IrStmt], local_mut_i64s: LlvmIdxTrie, local_i64s: LlvmIdxTrie, local_arrays: LlvmIdxTrie, in_slow_loop: Bool) -> LlvmLoopVersionPlan
+  if in_slow_loop
+    return ll_no_loop_plan()
+  bn = len(body)
+  if bn < 1 or ll_lo_stmts_nodes(body) > 260
+    return ll_no_loop_plan()
+  // 1. Recognize `iv + C < bound` or `iv + C <= bound` (C >= 0)
+  hdr = match cond
+    IrBinary(cop, lhs_expr, bexpr, _, _)
+      if cop == IR_LESS_NUMBER or cop == IR_LESS_EQUAL_NUMBER
+        is_le = cop == IR_LESS_EQUAL_NUMBER
+        ivc = ll_extract_iv_plus_const(lhs_expr, local_mut_i64s)
+        if ivc.0
+          ivn = ivc.1
+          coff = ivc.2
+          bnum = ll_ir_number(bexpr)
+          if bnum.0
+            if (is_le and bnum.1 >= 0) or (not is_le and bnum.1 > 0)
+              (true, ivn, true, bnum.1, "", coff, is_le)
+            else
+              (false, "", false, 0, "", 0, false)
+          else
+            bn_name = ll_ir_name(bexpr)
+            if bn_name != "" and bn_name != ivn and llvm_idx_lookup(bn_name, local_i64s) >= 0
+              (true, ivn, false, 0, bn_name, coff, is_le)
+            else
+              (false, "", false, 0, "", 0, false)
+        else
+          (false, "", false, 0, "", 0, false)
+      else
+        (false, "", false, 0, "", 0, false)
+    _
+      (false, "", false, 0, "", 0, false)
+  if ll_lo_stmts_have_user_call(body)
+    if not hdr.0 or hdr.5 == 0 or hdr.6 or not ll_window_consumer(body)
+      return ll_no_loop_plan()
+  if not hdr.0
+    return ll_plan_desc_loop_versioning(cond, body, local_mut_i64s, local_i64s, local_arrays)
+  iv_name = hdr.1
+  has_const_bound = hdr.2
+  const_bound = hdr.3
+  bound_name = hdr.4
+  cond_offset = hdr.5
+  is_le = hdr.6
+  if has_const_bound
+    if is_le and const_bound >= LL_I64_MAX
+      return ll_no_loop_plan()
+    raw_max_check = if is_le then const_bound - cond_offset else const_bound - 1 - cond_offset
+    if raw_max_check < 0
+      return ll_no_loop_plan()
+  // 2. Recognize tail `iv = iv + step` or `iv = step + iv`
+  step_info = ll_extract_asc_step(body[bn - 1], iv_name, local_i64s)
+  if not step_info.0
+    return ll_no_loop_plan()
+  has_const_step = step_info.1
+  const_step = step_info.2
+  step_name = step_info.3
+  prefix = body[:bn - 1]
+  prefix_assigned = ll_lo_scan_assigned_stmts(prefix, LlvmIdxEmpty())
+  prefix_bound = ll_lo_scan_bound_stmts(prefix, LlvmIdxEmpty())
+  if llvm_idx_lookup(iv_name, prefix_assigned) >= 0 or llvm_idx_lookup(iv_name, prefix_bound) >= 0
+    return ll_no_loop_plan()
+  all_assigned = ll_lo_scan_assigned_stmts(body, LlvmIdxEmpty())
+  all_bound = ll_lo_scan_bound_stmts(body, LlvmIdxEmpty())
+  all_modified = ll_lo_scan_bound_stmts(body, all_assigned)
+  if not has_const_bound and llvm_idx_lookup(bound_name, all_modified) >= 0
+    return ll_no_loop_plan()
+  if not has_const_step and llvm_idx_lookup(step_name, all_modified) >= 0
+    return ll_no_loop_plan()
+  // Check step + next-header overflow safety
+  mut need_step_guard = false
+  if has_const_step
+    step_margin = if is_le then const_step else const_step - 1
+    if step_margin > 0
+      if has_const_bound
+        if const_bound > LL_I64_MAX - step_margin
+          return ll_no_loop_plan()
+      else
+        need_step_guard = true
+  else
+    need_step_guard = true
+  // 3. Scan body for array accesses, monotonic accumulators, and affine/mul expressions
+  allow_accs = not ll_lo_has_unscoped_continue(prefix)
+  scan0 = LlvmLoopScanAcc([], [], [], [], [], 1, cond_offset, false)
+  scan = ll_scan_req_stmts(prefix, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, has_const_step, const_step, [], all_assigned, all_modified, local_arrays, local_i64s, allow_accs, prefix, scan0)
+  // Filter out any acc shadowed by IrBind in body
+  mut safe_accs: List[LlvmProvenAcc] = []
+  for ac in scan.accs
+    if llvm_idx_lookup(ac.acc_name, all_bound) < 0
+      safe_accs = safe_accs + [ac]
+  // Check if any benefit was found
+  mut has_const_access = false
+  for req in scan.const_arrays
+    if req.min_len > 0
+      has_const_access = true
+  has_benefit = has_const_access or len(scan.dyn_arrays) > 0 or len(safe_accs) > 0 or len(scan.inv_affines) > 0 or len(scan.inv_muls) > 0 or (not has_const_step) or (has_const_step and const_step > 1) or scan.max_scale > 1 or scan.max_offset > 0 or cond_offset > 0 or is_le
+  if not has_benefit
+    return ll_no_loop_plan()
+  max_iv = if has_const_bound
+    raw_max = if is_le then const_bound - cond_offset else const_bound - 1 - cond_offset
+    if has_const_step and scan.need_init_zero and const_step > 1
+      (raw_max / const_step) * const_step
+    else
+      raw_max
+  else
+    0
+  if scan.max_scale < 1 or scan.max_offset < 0 or scan.max_offset >= LL_I64_MAX
+    return ll_no_loop_plan()
+  if has_const_bound and (scan.max_scale > 1 or scan.max_offset > 0)
+    if max_iv < 0 or max_iv > (LL_I64_MAX - scan.max_offset) / scan.max_scale
+      return ll_no_loop_plan()
+  LlvmLoopVersionPlan(true, iv_name, has_const_bound, const_bound, bound_name, cond_offset, is_le, false, has_const_step, const_step, step_name, max_iv, scan.need_init_zero, scan.const_arrays, scan.dyn_arrays, safe_accs, scan.inv_affines, scan.inv_muls, scan.max_scale, scan.max_offset, need_step_guard)
+
+ll_plan_is_already_proven(plan: LlvmLoopVersionPlan, facts: LlvmFastLoopFacts, zero_inited: LlvmIdxTrie) -> Bool
+  if plan.is_desc or not plan.has_const_bound or not plan.has_const_step or plan.need_step_guard or plan.cond_offset > 0 or plan.is_le
+    return false
+  if len(plan.dyn_arrays) > 0 or len(plan.accs) > 0 or len(plan.inv_affines) > 0 or len(plan.inv_muls) > 0
+    return false
+  if llvm_idx_lookup(plan.iv_name, zero_inited) != 1
+    return false
+  if plan.max_scale < 1 or plan.max_offset < 0 or plan.max_offset >= LL_I64_MAX
+    return false
+  if (plan.max_scale > 1 or plan.max_offset > 0) and (plan.max_iv < 0 or plan.max_iv > (LL_I64_MAX - plan.max_offset) / plan.max_scale)
+    return false
+  for ca in plan.const_arrays
+    if ca.min_len > 0 and not ll_array_len_satisfies_const(ca.arr_name, ca.min_len, facts.arrays)
+      return false
+  true
+
+ll_facts_extend_with_plan(facts: LlvmFastLoopFacts, plan: LlvmLoopVersionPlan, extra_ptrs: List[LlvmProvenArrayPtr]) -> LlvmFastLoopFacts
+  new_iv = LlvmFastIv(plan.iv_name, plan.has_const_bound, plan.const_bound, plan.bound_name, plan.cond_offset, plan.is_le, plan.is_desc, plan.has_const_step, plan.const_step, plan.step_name, plan.max_iv, plan.need_init_zero)
+  mut arrays = facts.arrays
+  for ca in plan.const_arrays
+    arrays = [LlvmProvenArrayLen(ca.arr_name, true, ca.min_len, "", false, 0, "", 0, false)] + arrays
+  for da in plan.dyn_arrays
+    arrays = [LlvmProvenArrayLen(da.arr_name, false, 0, da.base_name, da.has_const_bound, da.const_bound, da.bound_name, da.extra, plan.is_desc)] + arrays
+  mut arr_ptrs = facts.arr_ptrs
+  for ep in extra_ptrs
+    arr_ptrs = [ep] + arr_ptrs
+  mut accs = facts.accs
+  for a in plan.accs
+    accs = [a] + accs
+  mut invs = facts.inv_affines
+  for ia in plan.inv_affines
+    invs = [ia] + invs
+  mut muls = facts.inv_muls
+  for im in plan.inv_muls
+    muls = [im] + muls
+  arith = LlvmProvenIvArith(plan.iv_name, plan.max_scale, plan.max_offset)
+  facts.with(ivs = [new_iv] + facts.ivs, arrays = arrays, arr_ptrs = arr_ptrs, accs = accs, inv_affines = invs, inv_muls = muls, iv_ariths = [arith] + facts.iv_ariths)

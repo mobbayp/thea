@@ -1,0 +1,183 @@
+// Structured JSON/text diagnostics and Levenshtein fuzzy suggestions.
+from option import Optional, Some, None
+from json import JsonValue, JsonNull, JsonString, JsonArray, JsonObject, JsonField, from_int, stringify
+import io
+import strings
+
+public
+type DiagMode
+  DiagText()
+  DiagAgentJson()
+  DiagStructuredJson()
+
+is_agent_json(mode: DiagMode) -> Bool
+  match mode
+    DiagAgentJson() => true
+    _ => false
+
+is_structured_json(mode: DiagMode) -> Bool
+  match mode
+    DiagStructuredJson() => true
+    _ => false
+
+is_json_mode(mode: DiagMode) -> Bool
+  match mode
+    DiagText() => false
+    _ => true
+
+private
+strings_to_json_array(items: List[String]) -> JsonValue
+  mut vals: List[JsonValue] = []
+  for item in items
+    vals = [JsonString(item)] + vals
+  JsonArray(list_reverse(vals))
+
+opt_str_to_json(val: Optional[String]) -> JsonValue
+  match val
+    Some(s) => JsonString(s)
+    None() => JsonNull()
+
+emit_json_value(v: JsonValue) -> Unit
+  match stringify(v)
+    Ok(text) => print(text)
+    Err(_) => print("[]")
+
+public
+emit_agent_error(code: String, message: String, file: String, did_you_mean: List[String], fix_hint: Optional[String]) -> Unit
+  entry = JsonObject([
+    JsonField("code", JsonString(code)),
+    JsonField("severity", JsonString("error")),
+    JsonField("message", JsonString(message)),
+    JsonField("file", JsonString(file)),
+    JsonField("line", from_int(1)),
+    JsonField("col", from_int(1)),
+    JsonField("end_line", from_int(1)),
+    JsonField("end_col", from_int(1)),
+    JsonField("source_line", JsonString("")),
+    JsonField("caret", JsonString("")),
+    JsonField("did_you_mean", strings_to_json_array(did_you_mean)),
+    JsonField("fix_hint", opt_str_to_json(fix_hint))
+  ])
+  emit_json_value(JsonArray([entry]))
+
+emit_structured_error(code: String, message: String, file: String, field: String, did_you_mean: List[String], fix_hint: Optional[String]) -> Unit
+  mut fields: List[JsonField] = [
+    JsonField("severity", JsonString("error")),
+    JsonField("code", JsonString(code)),
+    JsonField("message", JsonString(message))
+  ]
+  if file != "" or field != "" or len(did_you_mean) > 0
+    fields = fields + [
+      JsonField("file", JsonString(file)),
+      JsonField("field", JsonString(field)),
+      JsonField("did_you_mean", strings_to_json_array(did_you_mean)),
+      JsonField("fix_hint", opt_str_to_json(fix_hint))
+    ]
+  fields = fields + [JsonField("span", JsonNull())]
+  envelope = JsonObject([
+    JsonField("version", from_int(1)),
+    JsonField("diagnostics", JsonArray([JsonObject(fields)]))
+  ])
+  emit_json_value(envelope)
+
+emit_diagnostic_error(code: String, message: String, file: String, field: String, did_you_mean: List[String], fix_hint: Optional[String], mode: DiagMode) -> Int
+  match mode
+    DiagAgentJson()
+      emit_agent_error(code, message, file, did_you_mean, fix_hint)
+    DiagStructuredJson()
+      emit_structured_error(code, message, file, field, did_you_mean, fix_hint)
+    DiagText()
+      io.eprint("thea: " + message)
+  1
+
+emit_run_error(message: String, mode: DiagMode) -> Int
+  emit_diagnostic_error("TH400", message, "", "", [], None(), mode)
+
+// ============================================================================
+// Levenshtein Edit Distance & Fuzzy Suggestions (Used by CLI & Manifest THP*)
+// ============================================================================
+
+private
+lower_ascii(text: String) -> String
+  mut out = ""
+  for i in 0..len(text)
+    b = byte_at(text, i)
+    c = if b >= 65 and b <= 90 then b + 32 else b
+    out = out + byte_text(c)
+  out
+
+min3(a: Int, b: Int, c: Int) -> Int
+  m = if a < b then a else b
+  if m < c then m else c
+
+public
+levenshtein(a_raw: String, b_raw: String) -> Int
+  a = lower_ascii(a_raw)
+  b = lower_ascii(b_raw)
+  la = len(a)
+  lb = len(b)
+  if la == 0
+    return lb
+  if lb == 0
+    return la
+  mut prev = array_filled(lb + 1, 0)
+  mut curr = array_filled(lb + 1, 0)
+  for j in 0..(lb + 1)
+    array_write(prev, j, j)
+  for i in 1..(la + 1)
+    array_write(curr, 0, i)
+    ca = byte_at(a, i - 1)
+    for j in 1..(lb + 1)
+      cost = if ca == byte_at(b, j - 1) then 0 else 1
+      val = min3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+      array_write(curr, j, val)
+    for j in 0..(lb + 1)
+      array_write(prev, j, curr[j])
+  prev[lb]
+
+private
+class ScoredMatch
+  score: Int
+  name: String
+
+insert_scored(xs: List[ScoredMatch], item: ScoredMatch) -> List[ScoredMatch]
+  if len(xs) == 0
+    return [item]
+  h = head(xs)
+  if item.score < h.score or (item.score == h.score and item.name < h.name)
+    [item] + xs
+  else
+    [h] + insert_scored(tail(xs), item)
+
+list_has_string(xs: List[String], target: String) -> Bool
+  for x in xs
+    if x == target
+      return true
+  false
+
+public
+fuzzy_matches(query: String, candidates: List[String], max_results: Int = 3) -> List[String]
+  if query == "" or max_results <= 0
+    return []
+  qlow = lower_ascii(query)
+  qlen = len(qlow)
+  max_dist = if qlen / 2 > 2 then qlen / 2 else 2
+  mut scored: List[ScoredMatch] = []
+  mut seen: List[String] = []
+  for cand in candidates
+    if cand != "" and not list_has_string(seen, cand)
+      seen = [cand] + seen
+      clow = lower_ascii(cand)
+      dist = levenshtein(qlow, clow)
+      is_sub = strings.contains(clow, qlow) or strings.contains(qlow, clow)
+      if dist <= max_dist or is_sub
+        rank = if strings.starts_with(clow, qlow) then dist * 2 else dist * 2 + 1
+        scored = insert_scored(scored, ScoredMatch(rank, cand))
+  mut out: List[String] = []
+  mut remaining = scored
+  mut count = 0
+  while len(remaining) > 0 and count < max_results
+    out = [head(remaining).name] + out
+    remaining = tail(remaining)
+    count += 1
+  list_reverse(out)

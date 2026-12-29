@@ -1,0 +1,519 @@
+// Pure-Thea HuggingFace / PyTorch .safetensors binary reader and writer.
+// Reads and writes tensors without Python or Metal.
+// Binary format: 8-byte LE uint64 header length + UTF-8 JSON metadata + contiguous LE tensor bytes.
+// Write supports F32 and F64; read supports F32, F64, F16, BF16, and I64.
+from bytes import byte_buffer, bytes_from_ints, encode_i64_le
+from io import File, open_write, file_size, read_range, FileRead, ReadError
+from option import Result, Ok, Err
+from thorch.tensor import Tensor, tensor_from_array, shape_numel
+
+public
+// ============================================================================
+// IEEE-754 F64 / F32 / F16 / BF16 / I64 binary codecs (zero Metal dependency)
+// ============================================================================
+
+encode_f64_le_bytes(arr: Array[Float]) -> String
+  n = len(arr)
+  if n == 0
+    return ""
+  nbytes = n * 8
+  ptr = c_call_ptr("calloc", "uu", U64(n), U64(8))
+  if ptr == U64(0)
+    abort("safetensors F64 encode allocation failed")
+  ignored = c_call_ptr("memcpy", "pfu", ptr, arr, U64(nbytes))
+  raw = c_copy_string(ptr, nbytes)
+  c_call_void("free", "p", ptr)
+  raw
+
+decode_f64_le_bytes(raw: String) -> Array[Float]
+  nbytes = len(raw)
+  if (nbytes % 8) != 0
+    abort("safetensors F64 byte length must be a multiple of 8")
+  n = nbytes / 8
+  if n == 0
+    return Array([])
+  ptr = c_call_ptr("calloc", "uu", U64(n), U64(8))
+  if ptr == U64(0)
+    abort("safetensors F64 decode allocation failed")
+  ignored = c_call_ptr("memmove", "pSu", ptr, raw, U64(nbytes))
+  arr = c_copy_floats(ptr, n)
+  c_call_void("free", "p", ptr)
+  arr
+
+encode_f32_le_bytes(arr: Array[Float]) -> String
+  n = len(arr)
+  if n == 0
+    return ""
+  ptr = c_call_ptr("thea_sys_f64_to_f32", "fi", arr, n)
+  if ptr == U64(0)
+    abort("safetensors F32 encode allocation failed")
+  raw = c_copy_string(ptr, n * 4)
+  c_call_void("free", "p", ptr)
+  raw
+
+decode_f32_le_bytes(raw: String) -> Array[Float]
+  nbytes = len(raw)
+  if (nbytes % 4) != 0
+    abort("safetensors F32 byte length must be a multiple of 4")
+  n = nbytes / 4
+  if n == 0
+    return Array([])
+  ptr = c_call_ptr("thea_sys_f32_to_f64", "Si", raw, n)
+  if ptr == U64(0)
+    abort("safetensors F32 decode allocation failed")
+  arr = c_copy_floats(ptr, n)
+  c_call_void("free", "p", ptr)
+  arr
+
+private
+decode_f16_le_bytes(raw: String) -> Array[Float]
+  nbytes = len(raw)
+  if (nbytes % 2) != 0
+    abort("safetensors F16 byte length must be a multiple of 2")
+  n = nbytes / 2
+  if n == 0
+    return Array([])
+  ptr = c_call_ptr("thea_sys_f16_to_f64", "Si", raw, n)
+  if ptr == U64(0)
+    abort("safetensors F16 decode allocation failed")
+  arr = c_copy_floats(ptr, n)
+  c_call_void("free", "p", ptr)
+  arr
+
+decode_bf16_le_bytes(raw: String) -> Array[Float]
+  nbytes = len(raw)
+  if (nbytes % 2) != 0
+    abort("safetensors BF16 byte length must be a multiple of 2")
+  n = nbytes / 2
+  if n == 0
+    return Array([])
+  ptr = c_call_ptr("thea_sys_bf16_to_f64", "Si", raw, n)
+  if ptr == U64(0)
+    abort("safetensors BF16 decode allocation failed")
+  arr = c_copy_floats(ptr, n)
+  c_call_void("free", "p", ptr)
+  arr
+
+decode_i64_le_bytes(raw: String) -> Array[Float]
+  nbytes = len(raw)
+  if (nbytes % 8) != 0
+    abort("safetensors I64 byte length must be a multiple of 8")
+  n = nbytes / 8
+  if n == 0
+    return Array([])
+  ptr = c_call_ptr("thea_sys_i64_to_f64", "Si", raw, n)
+  if ptr == U64(0)
+    abort("safetensors I64 decode allocation failed")
+  arr = c_copy_floats(ptr, n)
+  c_call_void("free", "p", ptr)
+  arr
+
+// ============================================================================
+// Header JSON Helpers (Escaping + Minimal SafeTensors Metadata Parser)
+// ============================================================================
+
+st_json_escape(s: String) -> String
+  mut out = byte_buffer()
+  n = len(s)
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 34
+      out = out.append("\\\"")
+    elif b == 92
+      out = out.append("\\\\")
+    elif b == 10
+      out = out.append("\\n")
+    elif b == 13
+      out = out.append("\\r")
+    elif b == 9
+      out = out.append("\\t")
+    else
+      out = out.append_byte(b)
+    i = i + 1
+  out.finish()
+
+st_skip_ws(s: String, pos: Int) -> Int
+  n = len(s)
+  mut i = pos
+  while i < n
+    b = byte_at(s, i)
+    if b == 32 or b == 9 or b == 10 or b == 13
+      i = i + 1
+    else
+      return i
+  i
+
+class StrScan
+  ok: Bool
+  value: String
+  next: Int
+
+st_read_string(s: String, pos: Int) -> StrScan
+  n = len(s)
+  mut i = st_skip_ws(s, pos)
+  if i >= n or byte_at(s, i) != 34
+    return StrScan(false, "", i)
+  i = i + 1
+  mut out = byte_buffer()
+  while i < n
+    b = byte_at(s, i)
+    if b == 92
+      if i + 1 >= n
+        return StrScan(false, "", i)
+      nb = byte_at(s, i + 1)
+      if nb == 34 or nb == 92 or nb == 47
+        out = out.append_byte(nb)
+      elif nb == 110
+        out = out.append_byte(10)
+      elif nb == 114
+        out = out.append_byte(13)
+      elif nb == 116
+        out = out.append_byte(9)
+      else
+        out = out.append_byte(nb)
+      i = i + 2
+    elif b == 34
+      return StrScan(true, out.finish(), i + 1)
+    else
+      out = out.append_byte(b)
+      i = i + 1
+  StrScan(false, "", i)
+
+class IntScan
+  ok: Bool
+  value: Int
+  next: Int
+
+st_read_int(s: String, pos: Int) -> IntScan
+  n = len(s)
+  mut i = st_skip_ws(s, pos)
+  mut neg = false
+  if i < n and byte_at(s, i) == 45
+    neg = true
+    i = i + 1
+  mut acc = 0
+  mut digits = 0
+  while i < n
+    b = byte_at(s, i)
+    if b >= 48 and b <= 57
+      acc = acc * 10 + (b - 48)
+      digits = digits + 1
+      i = i + 1
+    else
+      return IntScan(digits > 0, if neg then 0 - acc else acc, i)
+  IntScan(digits > 0, if neg then 0 - acc else acc, i)
+
+st_skip_json_value(s: String, pos: Int) -> Int
+  n = len(s)
+  mut i = st_skip_ws(s, pos)
+  if i >= n
+    return i
+  first = byte_at(s, i)
+  if first == 34
+    st_read_string(s, i).next
+  elif first == 123 or first == 91
+    mut depth = 0
+    mut in_str = false
+    while i < n
+      b = byte_at(s, i)
+      if in_str
+        if b == 92
+          i = i + 2
+        elif b == 34
+          in_str = false
+          i = i + 1
+        else
+          i = i + 1
+      else
+        if b == 34
+          in_str = true
+          i = i + 1
+        elif b == 123 or b == 91
+          depth = depth + 1
+          i = i + 1
+        elif b == 125 or b == 93
+          depth = depth - 1
+          i = i + 1
+          if depth == 0
+            return i
+        else
+          i = i + 1
+    i
+  else
+    while i < n
+      b = byte_at(s, i)
+      if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9
+        return i
+      i = i + 1
+    i
+
+st_u64_le(raw: String) -> Int
+  mut v = 0
+  mut i = 7
+  while i >= 0
+    v = (v << 8) | byte_at(raw, i)
+    i = i - 1
+  v
+
+public
+// ============================================================================
+// Public save_safetensors / load_safetensors / get_named_tensor
+// ============================================================================
+
+save_safetensors(path: String, items: List[(String, Tensor)], dtype: String = "F32") -> Result[Unit, String]
+  if dtype != "F32" and dtype != "F64"
+    return Err("save_safetensors supports dtype 'F32' or 'F64', got '" + dtype + "'")
+  elem_bytes = if dtype == "F64" then 8 else 4
+  comp = list_compact(items)
+  nt = len(comp)
+  mut hdr = byte_buffer().append("{")
+  mut cur_off = 0
+  mut payload_chunks: List[String] = buffer()
+  mut i = 0
+  while i < nt
+    entry = comp[i]
+    name = entry.0
+    t = entry.1
+    raw = if dtype == "F64" then encode_f64_le_bytes(t.data) else encode_f32_le_bytes(t.data)
+    nbytes = t.numel * elem_bytes
+    if len(raw) != nbytes
+      return Err("save_safetensors encoded byte size mismatch for '" + name + "'")
+    payload_chunks = buffer_push(payload_chunks, raw)
+    if i > 0
+      hdr = hdr.append(",")
+    hdr = hdr.append("\"").append(st_json_escape(name)).append("\":{\"dtype\":\"").append(dtype).append("\",\"shape\":[")
+    mut di = 0
+    while di < len(t.shape)
+      if di > 0
+        hdr = hdr.append(",")
+      hdr = hdr.append(number_text(t.shape[di]))
+      di = di + 1
+    next_off = cur_off + nbytes
+    hdr = hdr.append("],\"data_offsets\":[").append(number_text(cur_off)).append(",").append(number_text(next_off)).append("]}")
+    cur_off = next_off
+    i = i + 1
+  hdr = hdr.append("}")
+  raw_hdr = hdr.finish()
+  pad = (8 - (len(raw_hdr) % 8)) % 8
+  mut padded = byte_buffer().append(raw_hdr)
+  mut pi = 0
+  while pi < pad
+    padded = padded.append(" ")
+    pi = pi + 1
+  hdr_str = padded.finish()
+  hdr_len_bytes = encode_i64_le(len(hdr_str))
+
+  f = match open_write(path)
+    Ok(handle)
+      handle
+    Err(e)
+      return Err("save_safetensors open failed: " + e)
+  match f.write_str(hdr_len_bytes)
+    Ok(_nw)
+      unit
+    Err(e)
+      ignored = f.close()
+      return Err("save_safetensors header length write failed: " + e)
+  match f.write_str(hdr_str)
+    Ok(_nw)
+      unit
+    Err(e)
+      ignored = f.close()
+      return Err("save_safetensors header write failed: " + e)
+  chunks = list_compact(freeze(payload_chunks))
+  mut wi = 0
+  while wi < nt
+    chunk = chunks[wi]
+    if len(chunk) > 0
+      match f.write_str(chunk)
+        Ok(_nw)
+          unit
+        Err(e)
+          ignored = f.close()
+          return Err("save_safetensors payload write failed: " + e)
+    wi = wi + 1
+  match f.close()
+    Ok(_u)
+      Ok(unit)
+    Err(e)
+      Err("save_safetensors close failed: " + e)
+
+private
+class StMetaEntry
+  name: String
+  dtype: String
+  shape: List[Int]
+  off0: Int
+  off1: Int
+
+public
+load_safetensors(path: String) -> Result[List[(String, Tensor)], String]
+  fsize = match file_size(path)
+    Ok(sz)
+      sz
+    Err(e)
+      return Err("load_safetensors stat failed: " + e)
+  if fsize < 8
+    return Err("load_safetensors file shorter than 8 bytes")
+  hdr_len_raw = match read_range(path, 0, 8)
+    FileRead(raw)
+      raw
+    ReadError(_p, msg)
+      return Err("load_safetensors failed reading header length: " + msg)
+  hlen = st_u64_le(hdr_len_raw)
+  if hlen <= 0 or hlen > 67108864 or 8 + hlen > fsize
+    return Err("load_safetensors invalid header length: " + number_text(hlen))
+  hdr_json = match read_range(path, 8, hlen)
+    FileRead(raw)
+      raw
+    ReadError(_p, msg)
+      return Err("load_safetensors failed reading header JSON: " + msg)
+  data_base = 8 + hlen
+  data_size = fsize - data_base
+
+  mut entries: List[StMetaEntry] = buffer()
+  n = len(hdr_json)
+  mut i = st_skip_ws(hdr_json, 0)
+  if i >= n or byte_at(hdr_json, i) != 123
+    return Err("load_safetensors header JSON must start with '{'")
+  i = i + 1
+  while i < n
+    i = st_skip_ws(hdr_json, i)
+    if i >= n or byte_at(hdr_json, i) == 125
+      i = n
+    else
+      ks = st_read_string(hdr_json, i)
+      if not ks.ok
+        return Err("load_safetensors expected string key in header")
+      tname = ks.value
+      i = st_skip_ws(hdr_json, ks.next)
+      if i >= n or byte_at(hdr_json, i) != 58
+        return Err("load_safetensors expected ':' after key")
+      i = st_skip_ws(hdr_json, i + 1)
+      if tname == "__metadata__"
+        i = st_skip_json_value(hdr_json, i)
+      else
+        if i >= n or byte_at(hdr_json, i) != 123
+          return Err("load_safetensors entry for '" + tname + "' must be an object")
+        i = i + 1
+        mut dtype = ""
+        mut dims_buf: List[Int] = buffer()
+        mut off0 = 0
+        mut off1 = 0
+        mut has_offsets = false
+        mut done_obj = false
+        while i < n and not done_obj
+          i = st_skip_ws(hdr_json, i)
+          if i >= n or byte_at(hdr_json, i) == 125
+            i = i + 1
+            done_obj = true
+          else
+            fk = st_read_string(hdr_json, i)
+            if not fk.ok
+              return Err("load_safetensors malformed field name for '" + tname + "'")
+            i = st_skip_ws(hdr_json, fk.next)
+            if i >= n or byte_at(hdr_json, i) != 58
+              return Err("load_safetensors expected ':' in entry '" + tname + "'")
+            i = st_skip_ws(hdr_json, i + 1)
+            if fk.value == "dtype"
+              dv = st_read_string(hdr_json, i)
+              if not dv.ok
+                return Err("load_safetensors malformed dtype for '" + tname + "'")
+              dtype = dv.value
+              i = dv.next
+            elif fk.value == "shape"
+              if i >= n or byte_at(hdr_json, i) != 91
+                return Err("load_safetensors expected '[' for shape of '" + tname + "'")
+              i = i + 1
+              mut done_arr = false
+              while i < n and not done_arr
+                i = st_skip_ws(hdr_json, i)
+                if i >= n or byte_at(hdr_json, i) == 93
+                  i = i + 1
+                  done_arr = true
+                else
+                  iv = st_read_int(hdr_json, i)
+                  if not iv.ok
+                    return Err("load_safetensors malformed shape int for '" + tname + "'")
+                  dims_buf = buffer_push(dims_buf, iv.value)
+                  i = st_skip_ws(hdr_json, iv.next)
+                  if i < n and byte_at(hdr_json, i) == 44
+                    i = i + 1
+            elif fk.value == "data_offsets"
+              if i >= n or byte_at(hdr_json, i) != 91
+                return Err("load_safetensors expected '[' for data_offsets of '" + tname + "'")
+              i = i + 1
+              iv0 = st_read_int(hdr_json, i)
+              if not iv0.ok
+                return Err("load_safetensors malformed start offset for '" + tname + "'")
+              off0 = iv0.value
+              i = st_skip_ws(hdr_json, iv0.next)
+              if i < n and byte_at(hdr_json, i) == 44
+                i = i + 1
+              iv1 = st_read_int(hdr_json, i)
+              if not iv1.ok
+                return Err("load_safetensors malformed end offset for '" + tname + "'")
+              off1 = iv1.value
+              has_offsets = true
+              i = st_skip_ws(hdr_json, iv1.next)
+              if i < n and byte_at(hdr_json, i) == 93
+                i = i + 1
+            else
+              i = st_skip_json_value(hdr_json, i)
+            i = st_skip_ws(hdr_json, i)
+            if i < n and byte_at(hdr_json, i) == 44
+              i = i + 1
+        if not has_offsets or off0 < 0 or off1 < off0 or off1 > data_size
+          return Err("load_safetensors invalid data_offsets for '" + tname + "'")
+        entries = buffer_push(entries, StMetaEntry(tname, dtype, list_compact(freeze(dims_buf)), off0, off1))
+      i = st_skip_ws(hdr_json, i)
+      if i < n and byte_at(hdr_json, i) == 44
+        i = i + 1
+
+  meta = list_compact(freeze(entries))
+  mut out: List[(String, Tensor)] = buffer()
+  mut ei = 0
+  while ei < len(meta)
+    m = meta[ei]
+    nbytes = m.off1 - m.off0
+    numel = shape_numel(m.shape)
+    mut raw = ""
+    if nbytes > 0
+      match read_range(path, data_base + m.off0, nbytes)
+        FileRead(r)
+          raw = r
+        ReadError(_p, msg)
+          return Err("load_safetensors failed reading tensor '" + m.name + "': " + msg)
+    mut arr = Array([])
+    if m.dtype == "F32"
+      if nbytes != numel * 4
+        return Err("load_safetensors F32 byte length mismatch for '" + m.name + "'")
+      arr = decode_f32_le_bytes(raw)
+    elif m.dtype == "F64"
+      if nbytes != numel * 8
+        return Err("load_safetensors F64 byte length mismatch for '" + m.name + "'")
+      arr = decode_f64_le_bytes(raw)
+    elif m.dtype == "F16"
+      if nbytes != numel * 2
+        return Err("load_safetensors F16 byte length mismatch for '" + m.name + "'")
+      arr = decode_f16_le_bytes(raw)
+    elif m.dtype == "BF16"
+      if nbytes != numel * 2
+        return Err("load_safetensors BF16 byte length mismatch for '" + m.name + "'")
+      arr = decode_bf16_le_bytes(raw)
+    elif m.dtype == "I64"
+      if nbytes != numel * 8
+        return Err("load_safetensors I64 byte length mismatch for '" + m.name + "'")
+      arr = decode_i64_le_bytes(raw)
+    else
+      return Err("load_safetensors unsupported dtype '" + m.dtype + "' for '" + m.name + "'")
+    out = buffer_push(out, (m.name, tensor_from_array(m.shape, arr)))
+    ei = ei + 1
+  Ok(list_compact(freeze(out)))
+
+get_named_tensor(items: List[(String, Tensor)], name: String) -> Result[Tensor, String]
+  for entry in items
+    if entry.0 == name
+      return Ok(entry.1)
+  Err("tensor not found: '" + name + "'")

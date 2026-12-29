@@ -1,0 +1,59 @@
+import json
+import csv
+from json import JsonValue
+from option import Result, Ok, Err
+from io import eprint
+
+examples() -> Int
+  // The number remains decimal text; it never rounds through a Float.
+  match json.parse("{\"count\":9007199254740993,\"note\":\"λ\"}")
+    Err(error)
+      print("JSON error at byte " + number_text(error.offset) + ": " + error.message)
+    Ok(value)
+      match json.stringify(value)
+        Err(error)
+          print("JSON output error: " + error.message)
+        Ok(encoded)
+          print(encoded)
+
+  // Embedded commas, quotes and newlines belong to fields.
+  match csv.parse("name,note\r\nThea,\"rice, beans\"\r\n")
+    Err(error)
+      print("CSV error at byte " + number_text(error.offset) + ": " + error.message)
+    Ok(rows)
+      match csv.stringify(rows)
+        Err(error)
+          print("CSV output error: " + error.message)
+        Ok(encoded)
+          print(encoded)
+  0
+
+csv_row(totals: (Int, Int), row: Int, fields: List[String]) -> Result[(Int, Int), String]
+  Ok((row, totals.1 + len(fields)))
+
+json_line(total: Int, line: Int, value: JsonValue) -> Result[Int, String]
+  Ok(total + 1)
+
+main(args: List[String]) -> Int
+  if len(args) == 0
+    return examples()
+  if len(args) == 2 and args[0] == "--csv"
+    match csv.fold_file(args[1], (0, 0), csv_row)
+      Ok(totals)
+        print(number_text(totals.0) + " CSV rows, " + number_text(totals.1) + " fields")
+        return 0
+      Err(error)
+        eprint(error)
+        return 1
+  if len(args) == 2 and args[0] == "--jsonl"
+    match json.fold_lines(args[1], 0, json_line)
+      Ok(total)
+        print(number_text(total) + " JSON Lines records")
+        return 0
+      Err(error)
+        eprint(error)
+        return 1
+  eprint("usage: data_formats [--csv FILE | --jsonl FILE]")
+  2
+
+exit(main(arguments()))

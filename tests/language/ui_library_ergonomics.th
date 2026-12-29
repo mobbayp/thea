@@ -1,0 +1,182 @@
+// Comprehensive Tier 2 `library/ui` ergonomics & CSS-parity GPU test:
+// - Complete exports from `import ui` (`draw_list_register_xform`, `draw_list_with_xform`,
+//   `draw_list_register_clip_chain`, `ui.transform`, `PRIM_*`, `ClipRegResult`, `XformRegResult`)
+// - Zero-cost hex color constructors (`rgb_hex`, `rgba_hex`, `hex`, `hexa`)
+// - CSS sRGB dark-mode colorimetry calibration (`css_over`, `css_rgba_on`, `css_color_on`)
+// - Outer-only shadow cutout (`PRIM_SHADOW` `cutout_interior = true` default + `draw_push_outer_shadow`)
+// - Auto-origin translation in `draw_push_layer_group` / `LayerGroup`
+// - High-level typography: arbitrary weights (300/500/800), `letter_spacing`, `tabular_nums`,
+//   shared `baseline` alignment, styled `TextSpan` rich text (zero raw `metal.text_shape`!)
+// - Multi-stop gradient ramp (`draw_push_gradient_ramp`), focal radial (`draw_push_radial_gradient`),
+//   and declarative default-valued `BoxStyle` / `TextStyle` + `draw_push_box` / `ui_box` / `el_box`
+// - Coexistence of `metal.trunc_int` and CPU `trunc_int`
+
+import metal
+import ui
+from ui import transform as ui_xform
+
+check(cond: Bool, msg: String) -> Unit
+  if not cond
+    abort("FAIL: " + msg)
+  unit
+
+px_r(rgba: String, w: Int, x: Int, y: Int) -> Int
+  byte_at(rgba, (y * w + x) * 4)
+
+px_g(rgba: String, w: Int, x: Int, y: Int) -> Int
+  byte_at(rgba, (y * w + x) * 4 + 1)
+
+px_b(rgba: String, w: Int, x: Int, y: Int) -> Int
+  byte_at(rgba, (y * w + x) * 4 + 2)
+
+px_a(rgba: String, w: Int, x: Int, y: Int) -> Int
+  byte_at(rgba, (y * w + x) * 4 + 3)
+
+run() -> Int
+  // CPU trunc_int coexists cleanly with `import metal`!
+  check(trunc_int(42.9) == 42 and floor_int(-1.2) == -2 and ceil_int(1.2) == 2 and round_int(2.5) == 3, "CPU float-to-int with import metal")
+
+  // 1. Hex integer color constructors & CSS sRGB dark-mode colorimetry calibration
+  bg = ui.hex(0x09090F)
+  bg2 = ui.rgb_hex(0x09090F)
+  check(abs_float(bg.r - 9.0 / 255.0) < 0.0001 and abs_float(bg.b - 15.0 / 255.0) < 0.0001 and bg.a == 1.0, "ui.hex / ui.rgb_hex")
+  check(bg == bg2, "ui.hex == ui.rgb_hex")
+  tint = ui.hexa(0xFFFFFF, 0.07)
+  tint2 = ui.rgba_hex(0xFFFFFF, 0.07)
+  check(tint == tint2 and abs_float(tint.a - 0.07) < 0.0001, "ui.hexa / ui.rgba_hex")
+
+  // CSS sRGB compositing: rgba(255,255,255,0.07) over #09090F -> R=26.2, G=26.2, B=31.8 (NOT ~77 linear washout!)
+  cal = ui.css_rgba_on(0xFFFFFF, 0.07, bg)
+  cal2 = ui.css_over(tint, bg)
+  check(abs_float(cal.r - cal2.r) < 0.0001 and cal.a == 1.0, "css_rgba_on matches css_over")
+  check(round_int(cal.r * 255.0) == 26 and round_int(cal.g * 255.0) == 26 and round_int(cal.b * 255.0) == 32, "css_rgba_on exact sRGB channels")
+
+  r = ui.ui_renderer_new(48)
+  fonts = ui.ui_renderer_fonts(r)
+  vp = ui.rect(0.0, 0.0, 320.0, 220.0)
+
+  // Verify calibrated dark-mode card renders at exact CSS sRGB (26, 26, 32) on Metal GPU!
+  dl_cal = ui.draw_push_rect(ui.draw_list_new(), ui.rect(20.0, 20.0, 80.0, 60.0), cal, clip = vp)
+  px_cal = ui.ui_render_offscreen(r, 120, 100, 1.0, bg, dl_cal)
+  check(px_r(px_cal, 120, 60, 50) >= 24 and px_r(px_cal, 120, 60, 50) <= 28, "GPU css_rgba_on R ~= 26 (no 3x linear washout)")
+  check(px_b(px_cal, 120, 60, 50) >= 30 and px_b(px_cal, 120, 60, 50) <= 34, "GPU css_rgba_on B ~= 32")
+
+  // 2. Exported transform & clip-chain APIs directly on `ui` (and lazy child `from ui import transform`)
+  mut dl_xf = ui.draw_list_new()
+  xf = ui_xform.xform_translate(40.0, 30.0)
+  xf2 = ui.xform_translate(40.0, 30.0)
+  check(xf == xf2, "ui.xform_translate matches ui.transform.xform_translate")
+  xreg = ui.draw_list_register_xform(dl_xf, xf)
+  dl_xf = ui.draw_list_with_xform(xreg.draws, xreg.xform_idx)
+  dl_xf = ui.draw_push_rect(dl_xf, ui.rect(0.0, 0.0, 40.0, 40.0), ui.hex(0x00FF00), clip = vp)
+  dl_xf = ui.draw_list_with_xform(dl_xf, 0)
+  px_xf = ui.ui_render_offscreen(r, 120, 100, 1.0, ui.hex(0x000000), dl_xf)
+  check(px_g(px_xf, 120, 60, 50) > 240 and px_g(px_xf, 120, 10, 10) < 5, "exported draw_list_register_xform/with_xform works on GPU")
+
+  // 3. Outer-only shadow cutout (`cutout_interior = true` default & `draw_push_outer_shadow`)
+  // Pure white background, heavy black drop shadow behind transparent card at (50, 40, 100, 80):
+  // - Inside card (100, 80): MUST remain pure white (>= 250) — ZERO interior shadow flooding!
+  // - Below card (100, 128): MUST be darkened by outer Gaussian shadow (< 210)!
+  card_r = ui.rect(50.0, 40.0, 100.0, 80.0)
+  heavy_sh = ui.Shadow(offset_x = 0.0, offset_y = 8.0, blur = 20.0, spread = 0.0, color = ui.hexa(0x000000, 0.85))
+  dl_sh = ui.draw_push_outer_shadow(ui.draw_list_new(), card_r, 14.0, heavy_sh, clip = vp)
+  px_sh = ui.ui_render_offscreen(r, 200, 180, 1.0, ui.hex(0xFFFFFF), dl_sh)
+  in_r = px_r(px_sh, 200, 100, 80)
+  out_r = px_r(px_sh, 200, 100, 128)
+  check(in_r >= 250, "outer shadow cutout keeps card interior clean (in_r=" + number_text(in_r) + ")")
+  check(out_r < 210, "outer shadow casts smooth Gaussian drop shadow outside card (out_r=" + number_text(out_r) + ")")
+
+  // Opt-out `cutout_interior = false` fills interior as legacy mode
+  dl_sh_full = ui.draw_push_shadow(ui.draw_list_new(), card_r, 14.0, heavy_sh, clip = vp, cutout_interior = false)
+  px_sh_full = ui.ui_render_offscreen(r, 200, 180, 1.0, ui.hex(0xFFFFFF), dl_sh_full)
+  check(px_r(px_sh_full, 200, 100, 80) < 120, "cutout_interior = false fills interior")
+
+  // 4. Auto-origin translation in `draw_push_layer_group` / `LayerGroup`
+  // Draw child rect in SCREEN SPACE at (120, 60, 80, 50) inside LayerGroup with bounds (120, 60, 80, 50)!
+  grp_bounds = ui.rect(120.0, 60.0, 80.0, 50.0)
+  inner_screen = ui.draw_push_rect(ui.draw_list_new(), grp_bounds, ui.hex(0xFF4020), radius = 10.0, clip = vp)
+  grp = ui.layer_group(inner_screen, grp_bounds, opacity = 1.0)
+  dl_lg = ui.draw_push_layer_group(ui.draw_list_new(), grp, clip = vp)
+  px_lg = ui.ui_render_offscreen(r, 240, 160, 1.0, ui.hex(0x000000), dl_lg)
+  check(px_r(px_lg, 240, 160, 85) > 240 and px_r(px_lg, 240, 40, 20) < 5, "LayerGroup auto-origin renders screen-space child at exact (160, 85)")
+
+  // 5. High-level typography in `library/ui`: arbitrary weights, letter_spacing, tabular_nums, baseline, rich spans
+  ts_normal = ui.TextStyle(size = 18.0, weight = 500, letter_spacing = 0.0, color = ui.hex(0xFFFFFF))
+  ts_tracked = ts_normal.with(letter_spacing = 3.0)
+  m_normal = ui.measure_text_styled(fonts, ts_normal, "ISLAND")
+  m_tracked = ui.measure_text_styled(fonts, ts_tracked, "ISLAND")
+  check(m_tracked.width > m_normal.width + 12.0, "letter_spacing increases measured text width")
+
+  // Tabular numerals: "1111" and "8888" MUST have identical width when tabular_nums = true!
+  ts_tnum = ui.TextStyle(size = 20.0, weight = 600, tabular_nums = true, color = ui.hex(0xFFFFFF))
+  m_1111 = ui.measure_text_styled(fonts, ts_tnum, "1111")
+  m_8888 = ui.measure_text_styled(fonts, ts_tnum, "8888")
+  check(abs_float(m_1111.width - m_8888.width) < 0.05, "tabular_nums gives identical advance for 1111 vs 8888")
+
+  // Arbitrary numeric weights (300 vs 800) + shared baseline alignment + rich spans
+  ts_light = ui.TextStyle(size = 24.0, weight = 300, color = ui.hex(0xFFFFFF))
+  ts_heavy = ui.TextStyle(size = 24.0, weight = 800, color = ui.hex(0xFFFFFF))
+  dl_tl = ui.draw_push_text_baseline(ui.draw_list_new(), fonts, ts_light, "HH", 10.0, 40.0, clip = vp)
+  dl_th = ui.draw_push_text_baseline(ui.draw_list_new(), fonts, ts_heavy, "HH", 10.0, 40.0, clip = vp)
+  px_tl = ui.ui_render_offscreen(r, 80, 60, 1.0, ui.hex(0x000000), dl_tl)
+  px_th = ui.ui_render_offscreen(r, 80, 60, 1.0, ui.hex(0x000000), dl_th)
+  mut ink_l = 0
+  mut ink_h = 0
+  for py in 0..60
+    for px_i in 0..80
+      ink_l = ink_l + px_r(px_tl, 80, px_i, py)
+      ink_h = ink_h + px_r(px_th, 80, px_i, py)
+  check(ink_h > ink_l + 5000, "arbitrary font weight 800 renders strictly heavier ink than weight 300")
+
+  // Rich styled spans with mixed weights, tracking, tabular_nums, shared baseline
+  spans = [
+    ui.text_span_styled("98", ui.TextStyle(size = 24.0, weight = 700, tabular_nums = true, color = ui.hex(0xFFFFFF))),
+    ui.text_span_styled(" %", ui.TextStyle(size = 13.0, weight = 500, letter_spacing = 0.8, color = ui.hex(0x94A3B8)))
+  ]
+  dl_rich = ui.draw_push_rich_text_baseline(ui.draw_list_new(), fonts, spans, 16.0, 44.0, clip = vp)
+  check(ui.draw_list_count(dl_rich) > 0, "draw_push_rich_text_baseline emitted glyphs")
+
+  // 6. Multi-stop gradient ramp + focal radial gradient + declarative BoxStyle / el_box
+  stops = [
+    ui.GradientStop(0.0, ui.hex(0xFF0000)),
+    ui.GradientStop(0.5, ui.hex(0x00FF00)),
+    ui.GradientStop(1.0, ui.hex(0x0000FF))
+  ]
+  dl_ramp = ui.draw_push_gradient_ramp(ui.draw_list_new(), ui.rect(10.0, 10.0, 180.0, 60.0), stops, horizontal = true, radius = 16.0, clip = vp)
+  px_ramp = ui.ui_render_offscreen(r, 200, 80, 1.0, ui.hex(0x000000), dl_ramp)
+  check(px_r(px_ramp, 200, 12, 40) > 240 and px_g(px_ramp, 200, 12, 40) < 70, "gradient ramp left stop is red")
+  check(px_g(px_ramp, 200, 100, 40) > 240 and px_r(px_ramp, 200, 100, 40) < 60, "gradient ramp mid stop is green")
+  check(px_b(px_ramp, 200, 188, 40) > 240 and px_g(px_ramp, 200, 188, 40) < 70, "gradient ramp right stop is blue")
+  check(px_r(px_ramp, 200, 11, 11) < 15, "gradient ramp rounded corner clipped cleanly")
+
+  rad_stops = [
+    ui.GradientStop(0.0, ui.hexa(0x38BDF8, 0.9)),
+    ui.GradientStop(0.55, ui.hexa(0x6366F1, 0.45)),
+    ui.GradientStop(1.0, ui.hexa(0x09090F, 0.0))
+  ]
+  dl_rad = ui.draw_push_radial_gradient(ui.draw_list_new(), ui.rect(10.0, 10.0, 120.0, 120.0), 70.0, 70.0, 55.0, 55.0, rad_stops, clip = vp, radius = 20.0)
+  px_rad = ui.ui_render_offscreen(r, 140, 140, 1.0, ui.hex(0x09090F), dl_rad)
+  check(px_b(px_rad, 140, 70, 70) > 150, "focal radial gradient center lit")
+
+  // Declarative BoxStyle + el_box in 4 concise lines!
+  card_style = ui.BoxStyle(
+    fill = ui.css_rgba_on(0xFFFFFF, 0.08, bg),
+    radius = 16.0,
+    border_color = ui.css_rgba_on(0xFFFFFF, 0.14, bg),
+    border_width = 1.0,
+    shadow = ui.shadow_md(),
+    padding = ui.edges_xy(12.0, 8.0)
+  )
+  mut u = ui.ui_begin(ui.theme_carbon(), fonts, ui.ui_state_new(), vp)
+  u = ui.el_box(u, ui.rect(20.0, 20.0, 200.0, 60.0), card_style, label = "Dynamic Island", text_style = ui.TextStyle(size = 15.0, weight = 600, align = ui.TEXT_CENTER))
+  u = ui.ui_text_baseline(u, "12:34", 20.0, 120.0, style = ui.TextStyle(size = 20.0, weight = 700, tabular_nums = true))
+  frame = ui.ui_end(u)
+  px_box = ui.ui_render_offscreen(r, 320, 220, 1.0, bg, frame.draws)
+  check(len(px_box) == 320 * 220 * 4, "declarative el_box + ui_text_baseline rendered cleanly")
+
+  _ = ui.ui_renderer_close(r)
+  print("UI_LIBRARY_ERGONOMICS_OK")
+  print(metal.stats())
+  0
+
+_ = run()

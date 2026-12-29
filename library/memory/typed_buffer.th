@@ -1,0 +1,188 @@
+// Traced typed mutable storage. Only these scoped capabilities can mutate it.
+// Slots occupy one native word; managed elements use their precise descriptors.
+
+public
+opaque class Buffer[T]
+  storage: List[T]
+  state: List[Int]
+
+  length(self) -> Int
+    checked = owner_access(self.state, false)
+    len(self.storage)
+  at(self, index: Int) -> T
+    checked = owner_access(self.state, false)
+    self.storage[checked_index(index, len(self.storage))]
+  set(self, index: Int, value: T) -> Unit
+    checked = owner_access(self.state, true)
+    typed_storage_write(self.storage, checked_index(index, len(self.storage)), value)
+  fill(self, value: T) -> Unit
+    checked = owner_access(self.state, true)
+    fill_storage(self.storage, 0, len(self.storage), value)
+  snapshot(self) -> List[T]
+    checked = owner_access(self.state, false)
+    typed_storage_copy(self.storage)
+
+class Slice[T]
+  storage: List[T]
+  state: List[Int]
+  lifetime: List[Int]
+  start: Int
+  count: Int
+
+  length(self) -> Int
+    checked = slice_access(self.state, self.lifetime)
+    self.count
+  at(self, index: Int) -> T
+    checked = slice_access(self.state, self.lifetime)
+    self.storage[self.start + checked_index(index, self.count)]
+  snapshot(self) -> List[T]
+    checked = slice_access(self.state, self.lifetime)
+    typed_storage_copy(self.storage[self.start:self.start + self.count])
+
+class MutableSlice[T]
+  storage: List[T]
+  state: List[Int]
+  lifetime: List[Int]
+  start: Int
+  count: Int
+
+  length(self) -> Int
+    checked = slice_access(self.state, self.lifetime)
+    self.count
+  at(self, index: Int) -> T
+    checked = slice_access(self.state, self.lifetime)
+    self.storage[self.start + checked_index(index, self.count)]
+  set(self, index: Int, value: T) -> Unit
+    checked = slice_access(self.state, self.lifetime)
+    typed_storage_write(self.storage, self.start + checked_index(index, self.count), value)
+  fill(self, value: T) -> Unit
+    checked = slice_access(self.state, self.lifetime)
+    fill_storage(self.storage, self.start, self.count, value)
+  snapshot(self) -> List[T]
+    checked = slice_access(self.state, self.lifetime)
+    typed_storage_copy(self.storage[self.start:self.start + self.count])
+
+private
+checked_index(index: Int, count: Int) -> Int
+  if index < 0 or index >= count
+    abort("typed buffer index is out of bounds")
+  index
+
+owner_access(state: List[Int], write: Bool) -> Unit
+  if state[0] == 0
+    abort("typed buffer capability is outside its lifetime")
+  if state[2] != 0 or (write and state[1] != 0)
+    abort("typed buffer access conflicts with an active borrow")
+  ()
+
+// A slice lifetime is closed (0), active (1), or suspended by a handoff (2).
+// Aliases share the same lifetime cell; a suspended slice is not readable
+// or writable until every child from that handoff has closed.
+slice_access(state: List[Int], lifetime: List[Int]) -> Unit
+  if state[0] == 0 or lifetime[0] == 0
+    abort("typed slice capability is outside its lifetime")
+  if lifetime[0] != 1
+    abort("typed slice access conflicts with an active reborrow")
+  ()
+
+checked_range(start: Int, count: Int, length: Int) -> Unit
+  if start < 0 or count < 0 or start > length or count > length - start
+    abort("typed buffer slice range is out of bounds")
+  ()
+
+fill_storage[T](storage: List[T], start: Int, count: Int, value: T) -> Unit
+  mut index = 0
+  while index < count
+    typed_storage_write(storage, start + index, value)
+    index = index + 1
+  ()
+
+public
+with_buffer[T, R](count: Int, initial: T, body: (Buffer[T]) -> R) -> R
+  if count < 0
+    abort("typed buffer length cannot be negative")
+  storage = typed_storage_new(count, initial)
+  state = typed_storage_new(3, 0)
+  activated = typed_storage_write(state, 0, 1)
+  result = body(Buffer(storage, state))
+  closed = typed_storage_write(state, 0, 0)
+  cleared = typed_storage_clear(storage)
+  result
+
+with_values[T, R](values: List[T], body: (Buffer[T]) -> R) -> R
+  storage = typed_storage_copy(values)
+  state = typed_storage_new(3, 0)
+  activated = typed_storage_write(state, 0, 1)
+  result = body(Buffer(storage, state))
+  closed = typed_storage_write(state, 0, 0)
+  cleared = typed_storage_clear(storage)
+  result
+
+with_slice[T, R](owner: Buffer[T], start: Int, count: Int, body: (Slice[T]) -> R) -> R
+  checked = owner_access(owner.state, false)
+  range = checked_range(start, count, len(owner.storage))
+  lifetime = typed_storage_new(1, 1)
+  opened = typed_storage_write(owner.state, 1, owner.state[1] + 1)
+  result = body(Slice(owner.storage, owner.state, lifetime, start, count))
+  ended = typed_storage_write(lifetime, 0, 0)
+  released = typed_storage_write(owner.state, 1, owner.state[1] - 1)
+  result
+
+with_mut_slice[T, R](owner: Buffer[T], start: Int, count: Int, body: (MutableSlice[T]) -> R) -> R
+  checked = owner_access(owner.state, true)
+  range = checked_range(start, count, len(owner.storage))
+  lifetime = typed_storage_new(1, 1)
+  opened = typed_storage_write(owner.state, 2, 1)
+  result = body(MutableSlice(owner.storage, owner.state, lifetime, start, count))
+  ended = typed_storage_write(lifetime, 0, 0)
+  released = typed_storage_write(owner.state, 2, 0)
+  result
+
+// A read-only descendant cannot invalidate another read-only view. Its own
+// lifetime still closes even if the original parent remains active.
+with_subslice[T, R](parent: Slice[T], start: Int, count: Int, body: (Slice[T]) -> R) -> R
+  checked = slice_access(parent.state, parent.lifetime)
+  range = checked_range(start, count, parent.count)
+  lifetime = typed_storage_new(1, 1)
+  result = body(Slice(parent.storage, parent.state, lifetime, parent.start + start, count))
+  ended = typed_storage_write(lifetime, 0, 0)
+  result
+
+private
+start_handoff(state: List[Int], lifetime: List[Int], start: Int, count: Int, length: Int) -> Unit
+  checked = slice_access(state, lifetime)
+  range = checked_range(start, count, length)
+  typed_storage_write(lifetime, 0, 2)
+
+public
+with_mut_subslice[T, R](parent: MutableSlice[T], start: Int, count: Int, body: (MutableSlice[T]) -> R) -> R
+  suspended = start_handoff(parent.state, parent.lifetime, start, count, parent.count)
+  lifetime = typed_storage_new(1, 1)
+  result = body(MutableSlice(parent.storage, parent.state, lifetime, parent.start + start, count))
+  ended = typed_storage_write(lifetime, 0, 0)
+  resumed = typed_storage_write(parent.lifetime, 0, 1)
+  result
+
+// Freeze a scoped range without copying storage. The original exclusive
+// capability remains suspended; it cannot write through a captured alias.
+with_read_slice[T, R](parent: MutableSlice[T], start: Int, count: Int, body: (Slice[T]) -> R) -> R
+  suspended = start_handoff(parent.state, parent.lifetime, start, count, parent.count)
+  lifetime = typed_storage_new(1, 1)
+  result = body(Slice(parent.storage, parent.state, lifetime, parent.start + start, count))
+  ended = typed_storage_write(lifetime, 0, 0)
+  resumed = typed_storage_write(parent.lifetime, 0, 1)
+  result
+
+// Split one exclusive view into two disjoint views. Their lifetime cells
+// are independent, so reborrowing one half cannot suspend its sibling.
+with_split_mut[T, R](parent: MutableSlice[T], middle: Int, body: (MutableSlice[T], MutableSlice[T]) -> R) -> R
+  suspended = start_handoff(parent.state, parent.lifetime, 0, middle, parent.count)
+  left_lifetime = typed_storage_new(1, 1)
+  right_lifetime = typed_storage_new(1, 1)
+  left = MutableSlice(parent.storage, parent.state, left_lifetime, parent.start, middle)
+  right = MutableSlice(parent.storage, parent.state, right_lifetime, parent.start + middle, parent.count - middle)
+  result = body(left, right)
+  ended_left = typed_storage_write(left_lifetime, 0, 0)
+  ended_right = typed_storage_write(right_lifetime, 0, 0)
+  resumed = typed_storage_write(parent.lifetime, 0, 1)
+  result

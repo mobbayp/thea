@@ -1,0 +1,27 @@
+from compile import Instruction, CompiledFunction, CompiledMica
+from syntax import MicaInt
+from verify import verify_mica_bytecode
+
+expect_error(label: String, code: List[Instruction], local_count: Int, expected: String) -> Unit
+  program = CompiledMica([CompiledFunction("main", 0, local_count, MicaInt(), code)], [])
+  errors = verify_mica_bytecode(program)
+  if len(errors) != 1
+    abort(label + ": expected one verifier error")
+  if head(errors) != expected
+    abort(label + ": " + head(errors))
+  print(label)
+  ()
+
+valid = CompiledMica([CompiledFunction("main", 0, 0, MicaInt(), [Instruction("int", "", 7, 1), Instruction("return", "", 0, 1)])], [])
+if len(verify_mica_bytecode(valid)) != 0
+  abort("valid bytecode was rejected")
+print("valid")
+
+expect_error("underflow", [Instruction("pop", "", 0, 3)], 0, "line 3: bytecode main: stack underflow at pop")
+expect_error("jump", [Instruction("jump", "", 9, 4)], 0, "line 4: bytecode main: jump target is outside the function")
+expect_error("local", [Instruction("load", "", 1, 5)], 1, "line 5: bytecode main: local index 1 is outside 1 locals")
+expect_error("call", [Instruction("call", "absent", 0, 6)], 0, "line 6: bytecode main: call target absent does not exist")
+expect_error("unknown", [Instruction("wat", "", 0, 7)], 0, "line 7: bytecode main: unknown instruction wat")
+expect_error("fallthrough", [Instruction("int", "", 1, 8)], 0, "line 8: bytecode main: control flow leaves the function at pc 1")
+expect_error("merge", [Instruction("bool", "", 1, 9), Instruction("jump-false", "", 4, 9), Instruction("int", "", 1, 9), Instruction("jump", "", 5, 9), Instruction("label", "", 0, 9), Instruction("label", "", 0, 9), Instruction("return", "", 0, 9)], 0, "line 9: bytecode main: inconsistent stack height at pc 5: 0 and 1")
+expect_error("unreachable-unknown", [Instruction("int", "", 1, 10), Instruction("return", "", 0, 10), Instruction("wat", "", 0, 10)], 0, "line 10: bytecode main: unknown instruction wat")

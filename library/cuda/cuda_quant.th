@@ -1,0 +1,482 @@
+// Pure-Thea NVIDIA CUDA Quantized GEMV (Q4_0 + 2-Bit Ternary) & Fused Transformer Ops (`import cuda_quant`).
+// Built explicitly on top of `import cuda` (explicit vendor GPU boundary).
+// Mirrors `library/metal/metal_quant.th` with an identical Language v2 ergonomic API (`mut self`, `defer`, `Result`).
+import cuda
+from option import Result, Ok, Err
+
+private
+
+MAX_QUANT_ELEMS = 1073741824
+
+checked_mul_elems(a: Int, b: Int, ctx: String) -> Result[Int, String]
+  if a <= 0 or b <= 0
+    return Err(ctx + ": dimensions must be positive")
+  if a > MAX_QUANT_ELEMS / b
+    return Err(ctx + ": shape product overflows safe element limit")
+  Ok(a * b)
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else (a + b - 1) / b
+
+is_finite_f(x: Float) -> Bool
+  x == x and (x - x) == 0.0
+
+CUDA_BATCH_DEPTHS = array_filled(16, 0)
+
+free_u32_if(cond: Bool, b: cuda.GpuU32) -> Unit
+  if cond
+    b.free()
+  unit
+
+free_f32_if(cond: Bool, b: cuda.GpuF32) -> Unit
+  if cond
+    b.free()
+  unit
+
+// --- Fused CUDA C Kernels (zero external headers, warp-shuffle reduced, 128-bit coalesced loads!) ---
+
+// Group-wise symmetric INT4 (Q4_0, group=32, FP16 scale -> 18 bytes/32 weights = 4.5 bpw = 7.11x vs FP32!)
+CU_QUANTIZE_Q4_0 = "static __device__ __forceinline__ unsigned short f32_to_f16_bits(float v) {\n  unsigned short h;\n  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n  return h;\n}\nstatic __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nextern \"C\" __global__ void thea_cu_q4_quantize(const float *w, unsigned int *qwords, unsigned short *scales_h, long long rows, long long cols) {\n  long long groups_per_row = cols >> 5;\n  long long total_groups = rows * groups_per_row;\n  long long g_idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g_idx >= total_groups) return;\n  long long base = g_idx << 5;\n  const float *wg = w + base;\n  float amax = 0.0f;\n  for (int i = 0; i < 32; ++i) {\n    float v = wg[i];\n    if (!isfinite(v)) v = 0.0f;\n    float a = fabsf(v);\n    if (a > amax) amax = a;\n  }\n  float sc_raw = (amax > 1e-12f) ? (amax / 7.0f) : 0.0f;\n  if (sc_raw > 65504.0f) sc_raw = 65504.0f;\n  unsigned short sc_h = f32_to_f16_bits(sc_raw);\n  scales_h[g_idx] = sc_h;\n  float sc = f16_bits_to_f32(sc_h);\n  float inv_s = (sc > 0.0f) ? (1.0f / sc) : 0.0f;\n  unsigned int *dst = qwords + (g_idx << 2);\n  for (int word_i = 0; word_i < 4; ++word_i) {\n    unsigned int packed = 0u;\n    for (int k = 0; k < 8; ++k) {\n      float v = wg[word_i * 8 + k];\n      if (!isfinite(v)) v = 0.0f;\n      float val = v * inv_s;\n      int qi = (int)floorf(val + 0.5f);\n      if (qi < -8) qi = -8;\n      if (qi > 7) qi = 7;\n      packed |= ((unsigned int)(qi + 8) & 0xFu) << (k * 4);\n    }\n    dst[word_i] = packed;\n  }\n}\n"
+
+// Deterministic non-zero GPU initializer for large Q4_0 DRAM bandwidth benchmarks (< 200 MiB VRAM!)
+CU_INIT_Q4_DET = "static __device__ __forceinline__ unsigned short f32_to_f16_bits(float v) {\n  unsigned short h;\n  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n  return h;\n}\nextern \"C\" __global__ void thea_cu_q4_init_det(unsigned int *qwords, unsigned short *scales_h, long long total_groups, long long seed) {\n  long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g >= total_groups) return;\n  unsigned int h = ((unsigned int)g * 2654435761u) ^ ((unsigned int)seed * 2246822519u);\n  h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  float sc = 0.01f + (float)(h & 255u) * 0.0002f;\n  scales_h[g] = f32_to_f16_bits(sc);\n  unsigned int *dst = qwords + (g << 2);\n  dst[0] = h ^ 0x13579BDFu;\n  dst[1] = (h * 1664525u + 1013904223u) ^ 0x2468ACE0u;\n  dst[2] = (h * 22695477u + 1u) ^ 0x9E3779B9u;\n  dst[3] = (h * 69069u + 5u) ^ 0x5A5A5A5Au;\n}\n"
+
+// High-bandwidth 4-rows/warp (16 rows/block) warp-shuffle-reduced Q4_0 GEMV (reuses x4 regs across 4 rows, 128-bit coalesced loads!)
+CU_GEMV_Q4_F32 = "static __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nstatic __device__ __forceinline__ float unpack_dot8(unsigned int w, float4 x0, float4 x1) {\n  float s = fmaf((float)((int)((w >> 0u) & 0xFu) - 8), x0.x, 0.0f);\n  s = fmaf((float)((int)((w >> 4u) & 0xFu) - 8), x0.y, s);\n  s = fmaf((float)((int)((w >> 8u) & 0xFu) - 8), x0.z, s);\n  s = fmaf((float)((int)((w >> 12u) & 0xFu) - 8), x0.w, s);\n  s = fmaf((float)((int)((w >> 16u) & 0xFu) - 8), x1.x, s);\n  s = fmaf((float)((int)((w >> 20u) & 0xFu) - 8), x1.y, s);\n  s = fmaf((float)((int)((w >> 24u) & 0xFu) - 8), x1.z, s);\n  s = fmaf((float)((int)((w >> 28u) & 0xFu) - 8), x1.w, s);\n  return s;\n}\nstatic __device__ __forceinline__ float q4_group_dot(uint4 qw, float4 x0, float4 x1, float4 x2, float4 x3, float4 x4v, float4 x5, float4 x6, float4 x7) {\n  float gdot = unpack_dot8(qw.x, x0, x1);\n  gdot += unpack_dot8(qw.y, x2, x3);\n  gdot += unpack_dot8(qw.z, x4v, x5);\n  gdot += unpack_dot8(qw.w, x6, x7);\n  return gdot;\n}\nextern \"C\" __global__ void thea_cu_gemv_q4_f32(const uint4 * __restrict__ q4_groups, const unsigned short * __restrict__ scales_h, const float4 * __restrict__ x4, float * __restrict__ y, const float *unused_b4, long long rows, long long cols, long long unused_i2, long long unused_i3) {\n  unsigned int tid = threadIdx.x;\n  unsigned int warp = tid >> 5;\n  unsigned int lane = tid & 31u;\n  long long row0 = ((long long)blockIdx.x * 4L + (long long)warp) * 4L;\n  if (row0 >= rows) return;\n  long long gpr = cols >> 5;\n  if (row0 + 3L < rows) {\n    const uint4 *q0 = q4_groups + (row0 + 0L) * gpr;\n    const uint4 *q1 = q4_groups + (row0 + 1L) * gpr;\n    const uint4 *q2 = q4_groups + (row0 + 2L) * gpr;\n    const uint4 *q3 = q4_groups + (row0 + 3L) * gpr;\n    const unsigned short *s0 = scales_h + (row0 + 0L) * gpr;\n    const unsigned short *s1 = scales_h + (row0 + 1L) * gpr;\n    const unsigned short *s2 = scales_h + (row0 + 2L) * gpr;\n    const unsigned short *s3 = scales_h + (row0 + 3L) * gpr;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    for (long long g = (long long)lane; g < gpr; g += 32L) {\n      long long xb = g << 3;\n      float4 x0 = x4[xb + 0], x1 = x4[xb + 1], x2 = x4[xb + 2], x3 = x4[xb + 3];\n      float4 x4v = x4[xb + 4], x5 = x4[xb + 5], x6 = x4[xb + 6], x7 = x4[xb + 7];\n      a0 = fmaf(f16_bits_to_f32(s0[g]), q4_group_dot(q0[g], x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n      a1 = fmaf(f16_bits_to_f32(s1[g]), q4_group_dot(q1[g], x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n      a2 = fmaf(f16_bits_to_f32(s2[g]), q4_group_dot(q2[g], x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n      a3 = fmaf(f16_bits_to_f32(s3[g]), q4_group_dot(q3[g], x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n    }\n    for (int off = 16; off > 0; off >>= 1) {\n      a0 += __shfl_down_sync(0xffffffffu, a0, off);\n      a1 += __shfl_down_sync(0xffffffffu, a1, off);\n      a2 += __shfl_down_sync(0xffffffffu, a2, off);\n      a3 += __shfl_down_sync(0xffffffffu, a3, off);\n    }\n    if (lane == 0u) { y[row0 + 0L] = a0; y[row0 + 1L] = a1; y[row0 + 2L] = a2; y[row0 + 3L] = a3; }\n  } else {\n    for (long long r = row0; r < rows; ++r) {\n      const uint4 *rq = q4_groups + r * gpr;\n      const unsigned short *rs = scales_h + r * gpr;\n      float acc = 0.0f;\n      for (long long g = (long long)lane; g < gpr; g += 32L) {\n        long long xb = g << 3;\n        acc = fmaf(f16_bits_to_f32(rs[g]), q4_group_dot(rq[g], x4[xb + 0], x4[xb + 1], x4[xb + 2], x4[xb + 3], x4[xb + 4], x4[xb + 5], x4[xb + 6], x4[xb + 7]), acc);\n      }\n      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n      if (lane == 0u) y[r] = acc;\n    }\n  }\n}\n"
+
+// 2-Bit Packed Ternary {-1, 0, +1} (4 weights/byte = 16x compression!) BitNet 1.58b row-wise pack kernel
+// Codes: 00 = 0, 01 = +1, 10 = -1 (16 weights per uint32 word!)
+CU_PACK_T2 = "extern \"C\" __global__ void thea_cu_t2_pack(const float *w, unsigned int *packed, float *row_scales, long long rows, long long cols, double thresh_d) {\n  long long row = (long long)blockIdx.x;\n  if (row >= rows) return;\n  unsigned int tid = threadIdx.x;\n  __shared__ float smem[256];\n  __shared__ int cnt_smem[256];\n  const float *wr = w + row * cols;\n  float abs_sum = 0.0f;\n  for (long long c = tid; c < cols; c += 256L) {\n    float v = wr[c];\n    if (isfinite(v)) abs_sum += fabsf(v);\n  }\n  smem[tid] = abs_sum;\n  __syncthreads();\n  for (unsigned int s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) smem[tid] += smem[tid + s];\n    __syncthreads();\n  }\n  float tau = (thresh_d > 0.0) ? (float)thresh_d : (0.5f * smem[0] / (float)cols);\n  __syncthreads();\n  float act_sum = 0.0f;\n  int act_cnt = 0;\n  long long words = cols >> 4;\n  unsigned int *dst = packed + row * words;\n  for (long long wi = tid; wi < words; wi += 256L) {\n    unsigned int word = 0u;\n    long long base = wi << 4;\n    for (int k = 0; k < 16; ++k) {\n      float v = wr[base + k];\n      if (!isfinite(v)) v = 0.0f;\n      unsigned int code = 0u;\n      if (v > tau) { code = 1u; act_sum += v; act_cnt += 1; }\n      else if (v < -tau) { code = 2u; act_sum -= v; act_cnt += 1; }\n      word |= code << (k * 2);\n    }\n    dst[wi] = word;\n  }\n  smem[tid] = act_sum;\n  cnt_smem[tid] = act_cnt;\n  __syncthreads();\n  for (unsigned int s = 128u; s > 0u; s >>= 1) {\n    if (tid < s) { smem[tid] += smem[tid + s]; cnt_smem[tid] += cnt_smem[tid + s]; }\n    __syncthreads();\n  }\n  if (tid == 0u) row_scales[row] = (cnt_smem[0] > 0) ? (smem[0] / (float)cnt_smem[0]) : 0.0f;\n}\n"
+
+// Deterministic non-zero GPU initializer for large 2-Bit Ternary DRAM bandwidth benchmarks
+CU_INIT_T2_DET = "extern \"C\" __global__ void thea_cu_t2_init_det(unsigned int *packed, float *row_scales, long long rows, long long words_per_row, long long seed) {\n  long long total = rows * words_per_row;\n  long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (idx >= total) return;\n  unsigned int h = ((unsigned int)idx * 2654435761u) ^ ((unsigned int)seed * 2246822519u);\n  h ^= h >> 16; h *= 2246822519u; h ^= h >> 13;\n  // Map every 2-bit pair cleanly to valid ternary codes {0, 1, 2} (replace 3 -> 0)\n  unsigned int mask3 = h & (h >> 1) & 0x55555555u;\n  packed[idx] = h & ~(mask3 | (mask3 << 1));\n  if ((idx % words_per_row) == 0L) {\n    long long r = idx / words_per_row;\n    row_scales[r] = 0.02f + (float)(r & 63L) * 0.0005f;\n  }\n}\n"
+
+// Branchless Bitwise IEEE-754 Zero-Multiply 2-Bit Ternary GEMV (128-bit uint4 coalesced loads, 4 rows/warp reusing x4 regs!)
+CU_GEMV_T2_F32 = "static __device__ __forceinline__ float t2_bit_term(unsigned int xb, unsigned int c) {\n  unsigned int active = (c ^ (c >> 1u)) & 1u;\n  unsigned int sign = (c & 2u) << 30u;\n  return __uint_as_float((xb ^ sign) & (0u - active));\n}\nstatic __device__ __forceinline__ float t2_add4_bits(float acc, uint4 xb, unsigned int byte8) {\n  acc += t2_bit_term(xb.x, (byte8 >> 0u) & 3u);\n  acc += t2_bit_term(xb.y, (byte8 >> 2u) & 3u);\n  acc += t2_bit_term(xb.z, (byte8 >> 4u) & 3u);\n  acc += t2_bit_term(xb.w, (byte8 >> 6u) & 3u);\n  return acc;\n}\nstatic __device__ __forceinline__ float t2_word_acc(float acc, unsigned int word, uint4 x0, uint4 x1, uint4 x2, uint4 x3) {\n  acc = t2_add4_bits(acc, x0, word & 0xFFu);\n  acc = t2_add4_bits(acc, x1, (word >> 8u) & 0xFFu);\n  acc = t2_add4_bits(acc, x2, (word >> 16u) & 0xFFu);\n  acc = t2_add4_bits(acc, x3, (word >> 24u) & 0xFFu);\n  return acc;\n}\nextern \"C\" __global__ void thea_cu_gemv_t2_f32(const unsigned int * __restrict__ packed, const float * __restrict__ row_scales, const uint4 * __restrict__ x4_bits, float * __restrict__ y, const float *unused_b4, long long rows, long long cols, long long unused_i2, long long unused_i3) {\n  unsigned int tid = threadIdx.x;\n  unsigned int warp = tid >> 5;\n  unsigned int lane = tid & 31u;\n  long long row0 = ((long long)blockIdx.x * 4L + (long long)warp) * 4L;\n  if (row0 >= rows) return;\n  long long words = cols >> 4;\n  if (row0 + 3L < rows) {\n    const unsigned int *p0 = packed + (row0 + 0L) * words;\n    const unsigned int *p1 = packed + (row0 + 1L) * words;\n    const unsigned int *p2 = packed + (row0 + 2L) * words;\n    const unsigned int *p3 = packed + (row0 + 3L) * words;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    if ((words & 3L) == 0L) {\n      long long w4 = words >> 2;\n      const uint4 *q0 = (const uint4 *)p0;\n      const uint4 *q1 = (const uint4 *)p1;\n      const uint4 *q2 = (const uint4 *)p2;\n      const uint4 *q3 = (const uint4 *)p3;\n      for (long long wi4 = (long long)lane; wi4 < w4; wi4 += 32L) {\n        uint4 v0 = q0[wi4], v1 = q1[wi4], v2 = q2[wi4], v3 = q3[wi4];\n        long long xb = wi4 << 4;\n        uint4 x0 = x4_bits[xb + 0], x1 = x4_bits[xb + 1], x2 = x4_bits[xb + 2], x3 = x4_bits[xb + 3];\n        a0 = t2_word_acc(a0, v0.x, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.x, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.x, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.x, x0, x1, x2, x3);\n        x0 = x4_bits[xb + 4]; x1 = x4_bits[xb + 5]; x2 = x4_bits[xb + 6]; x3 = x4_bits[xb + 7];\n        a0 = t2_word_acc(a0, v0.y, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.y, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.y, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.y, x0, x1, x2, x3);\n        x0 = x4_bits[xb + 8]; x1 = x4_bits[xb + 9]; x2 = x4_bits[xb + 10]; x3 = x4_bits[xb + 11];\n        a0 = t2_word_acc(a0, v0.z, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.z, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.z, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.z, x0, x1, x2, x3);\n        x0 = x4_bits[xb + 12]; x1 = x4_bits[xb + 13]; x2 = x4_bits[xb + 14]; x3 = x4_bits[xb + 15];\n        a0 = t2_word_acc(a0, v0.w, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.w, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.w, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.w, x0, x1, x2, x3);\n      }\n    } else {\n      for (long long wi = (long long)lane; wi < words; wi += 32L) {\n        long long xb = wi << 2;\n        uint4 x0 = x4_bits[xb + 0], x1 = x4_bits[xb + 1], x2 = x4_bits[xb + 2], x3 = x4_bits[xb + 3];\n        a0 = t2_word_acc(a0, p0[wi], x0, x1, x2, x3);\n        a1 = t2_word_acc(a1, p1[wi], x0, x1, x2, x3);\n        a2 = t2_word_acc(a2, p2[wi], x0, x1, x2, x3);\n        a3 = t2_word_acc(a3, p3[wi], x0, x1, x2, x3);\n      }\n    }\n    for (int off = 16; off > 0; off >>= 1) {\n      a0 += __shfl_down_sync(0xffffffffu, a0, off);\n      a1 += __shfl_down_sync(0xffffffffu, a1, off);\n      a2 += __shfl_down_sync(0xffffffffu, a2, off);\n      a3 += __shfl_down_sync(0xffffffffu, a3, off);\n    }\n    if (lane == 0u) {\n      y[row0 + 0L] = a0 * row_scales[row0 + 0L];\n      y[row0 + 1L] = a1 * row_scales[row0 + 1L];\n      y[row0 + 2L] = a2 * row_scales[row0 + 2L];\n      y[row0 + 3L] = a3 * row_scales[row0 + 3L];\n    }\n  } else {\n    for (long long r = row0; r < rows; ++r) {\n      const unsigned int *rp = packed + r * words;\n      float acc = 0.0f;\n      for (long long wi = (long long)lane; wi < words; wi += 32L) {\n        long long xb = wi << 2;\n        acc = t2_word_acc(acc, rp[wi], x4_bits[xb + 0], x4_bits[xb + 1], x4_bits[xb + 2], x4_bits[xb + 3]);\n      }\n      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n      if (lane == 0u) y[r] = acc * row_scales[r];\n    }\n  }\n}\n"
+
+// Single-Pass Fused RMSNorm + Residual Add (128-bit float4 coalesced, warp-shuffle reduced, UB-free alias-safe!)
+CU_FUSED_RMSNORM_RES = "extern \"C\" __global__ void thea_cu_fused_rmsnorm_res(const float *x, const float *residual, const float * __restrict__ gamma, float *res_out, float * __restrict__ norm_out, long long rows, long long cols, long long unused_i2, long long unused_i3, double eps_d, double unused_f1) {\n  long long row = (long long)blockIdx.x;\n  if (row >= rows) return;\n  unsigned int tid = threadIdx.x;\n  unsigned int warp = tid >> 5;\n  unsigned int lane = tid & 31u;\n  __shared__ float wsum[32];\n  long long base = row * cols;\n  const float *xr = x + base;\n  const float *rr = residual + base;\n  float *ro = res_out + base;\n  float *no = norm_out + base;\n  float ss = 0.0f;\n  if ((cols & 3L) == 0L) {\n    long long cols4 = cols >> 2;\n    const float4 *xr4 = (const float4 *)xr;\n    const float4 *rr4 = (const float4 *)rr;\n    float4 *ro4 = (float4 *)ro;\n    for (long long c4 = tid; c4 < cols4; c4 += (long long)blockDim.x) {\n      float4 vx = xr4[c4];\n      float4 vr = rr4[c4];\n      float4 v = make_float4(vx.x + vr.x, vx.y + vr.y, vx.z + vr.z, vx.w + vr.w);\n      ro4[c4] = v;\n      ss = fmaf(v.x, v.x, ss); ss = fmaf(v.y, v.y, ss); ss = fmaf(v.z, v.z, ss); ss = fmaf(v.w, v.w, ss);\n    }\n  } else {\n    for (long long c = tid; c < cols; c += (long long)blockDim.x) {\n      float v = xr[c] + rr[c];\n      ro[c] = v;\n      ss = fmaf(v, v, ss);\n    }\n  }\n  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);\n  if (lane == 0u) wsum[warp] = ss;\n  __syncthreads();\n  unsigned int n_warps = (blockDim.x + 31u) / 32u;\n  if (warp == 0u) {\n    float tot = (lane < n_warps) ? wsum[lane] : 0.0f;\n    for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);\n    if (lane == 0u) wsum[0] = 1.0f / sqrtf(tot / (float)cols + (float)eps_d);\n  }\n  __syncthreads();\n  float inv_rms = wsum[0];\n  if ((cols & 3L) == 0L) {\n    long long cols4 = cols >> 2;\n    const float4 *ro4 = (const float4 *)ro;\n    const float4 *g4 = (const float4 *)gamma;\n    float4 *no4 = (float4 *)no;\n    for (long long c4 = tid; c4 < cols4; c4 += (long long)blockDim.x) {\n      float4 v = ro4[c4];\n      float4 gv = g4[c4];\n      no4[c4] = make_float4(v.x * inv_rms * gv.x, v.y * inv_rms * gv.y, v.z * inv_rms * gv.z, v.w * inv_rms * gv.w);\n    }\n  } else {\n    for (long long c = tid; c < cols; c += (long long)blockDim.x) no[c] = ro[c] * inv_rms * gamma[c];\n  }\n}\n"
+
+// Single-Pass Fused SwiGLU: out[i] = silu(gate[i]) * up[i] (128-bit float4 coalesced, single-exp branchless stable sigmoid!)
+CU_FUSED_SWIGLU = "static __device__ __forceinline__ float silu_stable(float g) {\n  float e = expf(-fabsf(g));\n  float s = ((g >= 0.0f) ? 1.0f : e) / (1.0f + e);\n  return g * s;\n}\nextern \"C\" __global__ void thea_cu_fused_swiglu(const float *gate, const float *up, float *out, long long n) {\n  long long idx4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  long long base = idx4 << 2;\n  if (base + 3L < n) {\n    float4 g = ((const float4 *)gate)[idx4];\n    float4 u = ((const float4 *)up)[idx4];\n    ((float4 *)out)[idx4] = make_float4(silu_stable(g.x) * u.x, silu_stable(g.y) * u.y, silu_stable(g.z) * u.z, silu_stable(g.w) * u.w);\n  } else {\n    for (long long i = base; i < n; ++i) out[i] = silu_stable(gate[i]) * up[i];\n  }\n}\n"
+
+// --- 5. Zero-LUT Algebraic 2-Bit Lloyd-Max (Q2LM, group=32, FP16 scale -> 10 B/32 weights = 2.5 bpw = 12.8x!) ---
+// Levels: c in {0, 1, 2, 3} -> pure ALU float((int)c * 2 - 3) * scale = {-3, -1, +1, +3} * scale (ZERO LUT!)
+CU_Q2LM_PACK = "static __device__ __forceinline__ unsigned short f32_to_f16_bits(float v) {\n  unsigned short h;\n  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n  return h;\n}\nstatic __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nextern \"C\" __global__ void thea_cu_q2lm_pack(const float *w, unsigned int *qwords, unsigned short *scales_h, long long rows, long long cols) {\n  long long gpr = cols >> 5;\n  long long total_groups = rows * gpr;\n  long long g_idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g_idx >= total_groups) return;\n  const float *wg = w + (g_idx << 5);\n  float buf[32];\n  float amax = 0.0f;\n  float sum_abs = 0.0f;\n  for (int i = 0; i < 32; ++i) {\n    float v = wg[i];\n    if (!isfinite(v)) v = 0.0f;\n    buf[i] = v;\n    float av = fabsf(v);\n    if (av > amax) amax = av;\n    sum_abs += av;\n  }\n  float s = 0.0f;\n  if (amax > 1e-12f) {\n    s = 0.624f * (sum_abs * 0.03125f);\n    if (s <= 1e-12f) s = amax / 3.0f;\n    for (int it = 0; it < 3; ++it) {\n      float t2 = 2.0f * s;\n      float num = 0.0f;\n      float den = 0.0f;\n      for (int i = 0; i < 32; ++i) {\n        float v = buf[i];\n        int c = (v >= 0.0f) ? ((v >= t2) ? 3 : 2) : ((v <= -t2) ? 0 : 1);\n        float q = (float)(c * 2 - 3);\n        num = fmaf(v, q, num);\n        den = fmaf(q, q, den);\n      }\n      s = (den > 0.0f) ? (num / den) : 0.0f;\n      if (s < 0.0f) s = 0.0f;\n      if (s > 65504.0f) s = 65504.0f;\n    }\n  }\n  unsigned short sc_h = f32_to_f16_bits(s);\n  scales_h[g_idx] = sc_h;\n  float sc = f16_bits_to_f32(sc_h);\n  float t2 = 2.0f * sc;\n  unsigned int *dst = qwords + (g_idx << 1);\n  if (sc > 0.0f) {\n    unsigned int w0 = 0u, w1 = 0u;\n    for (int k = 0; k < 16; ++k) {\n      float v0 = buf[k];\n      unsigned int c0 = (v0 >= 0.0f) ? ((v0 >= t2) ? 3u : 2u) : ((v0 <= -t2) ? 0u : 1u);\n      w0 |= c0 << (k * 2);\n      float v1 = buf[16 + k];\n      unsigned int c1 = (v1 >= 0.0f) ? ((v1 >= t2) ? 3u : 2u) : ((v1 <= -t2) ? 0u : 1u);\n      w1 |= c1 << (k * 2);\n    }\n    dst[0] = w0;\n    dst[1] = w1;\n  } else {\n    dst[0] = 0u;\n    dst[1] = 0u;\n  }\n}\n"
+
+CU_Q2LM_INIT_DET = "static __device__ __forceinline__ unsigned short f32_to_f16_bits(float v) {\n  unsigned short h;\n  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n  return h;\n}\nextern \"C\" __global__ void thea_cu_q2lm_init_det(unsigned int *qwords, unsigned short *scales_h, long long total_groups, long long seed) {\n  long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g >= total_groups) return;\n  unsigned int h = ((unsigned int)g * 2654435761u) ^ ((unsigned int)seed * 2246822519u);\n  h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  float sc = 0.01f + (float)(h & 255u) * 0.0002f;\n  scales_h[g] = f32_to_f16_bits(sc);\n  unsigned int *dst = qwords + (g << 1);\n  dst[0] = h ^ 0x13579BDFu;\n  dst[1] = (h * 1664525u + 1013904223u) ^ 0x2468ACE0u;\n}\n"
+
+CU_Q2LM_UNPACK = "static __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nextern \"C\" __global__ void thea_cu_q2lm_unpack(const uint2 *q2_groups, const unsigned short *scales_h, float *out_f32, const unsigned int *unused_b3, const unsigned short *unused_b4, long long rows, long long cols, long long total_groups, long long unused_i3) {\n  long long g_idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g_idx >= total_groups) return;\n  uint2 qw = q2_groups[g_idx];\n  float sc = f16_bits_to_f32(scales_h[g_idx]);\n  float *dst = out_f32 + (g_idx << 5);\n  for (int k = 0; k < 16; ++k) {\n    dst[k] = (float)((int)((qw.x >> (unsigned int)(k * 2)) & 3u) * 2 - 3) * sc;\n    dst[16 + k] = (float)((int)((qw.y >> (unsigned int)(k * 2)) & 3u) * 2 - 3) * sc;\n  }\n}\n"
+
+CU_Q2LM_GEMV = "static __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nstatic __device__ __forceinline__ float q2lm_dot4(unsigned int b8, float4 xv) {\n  float s = fmaf((float)((int)((b8 >> 0u) & 3u) * 2 - 3), xv.x, 0.0f);\n  s = fmaf((float)((int)((b8 >> 2u) & 3u) * 2 - 3), xv.y, s);\n  s = fmaf((float)((int)((b8 >> 4u) & 3u) * 2 - 3), xv.z, s);\n  s = fmaf((float)((int)((b8 >> 6u) & 3u) * 2 - 3), xv.w, s);\n  return s;\n}\nstatic __device__ __forceinline__ float q2lm_group_dot(uint2 qw, float4 x0, float4 x1, float4 x2, float4 x3, float4 x4v, float4 x5, float4 x6, float4 x7) {\n  float s = q2lm_dot4(qw.x & 0xFFu, x0);\n  s += q2lm_dot4((qw.x >> 8u) & 0xFFu, x1);\n  s += q2lm_dot4((qw.x >> 16u) & 0xFFu, x2);\n  s += q2lm_dot4((qw.x >> 24u) & 0xFFu, x3);\n  s += q2lm_dot4(qw.y & 0xFFu, x4v);\n  s += q2lm_dot4((qw.y >> 8u) & 0xFFu, x5);\n  s += q2lm_dot4((qw.y >> 16u) & 0xFFu, x6);\n  s += q2lm_dot4((qw.y >> 24u) & 0xFFu, x7);\n  return s;\n}\nextern \"C\" __global__ void thea_cu_gemv_q2lm_f32(const uint2 * __restrict__ q2_groups, const unsigned short * __restrict__ scales_h, const float4 *x4, float * __restrict__ y, const float *unused_b4, long long rows, long long cols, long long unused_i2, long long unused_i3) {\n  unsigned int tid = threadIdx.x;\n  unsigned int warp = tid >> 5;\n  unsigned int lane = tid & 31u;\n  long long row0 = ((long long)blockIdx.x * 4L + (long long)warp) * 4L;\n  if (row0 >= rows) return;\n  long long gpr = cols >> 5;\n  if (row0 + 3L < rows) {\n    const uint2 *q0 = q2_groups + (row0 + 0L) * gpr;\n    const uint2 *q1 = q2_groups + (row0 + 1L) * gpr;\n    const uint2 *q2 = q2_groups + (row0 + 2L) * gpr;\n    const uint2 *q3 = q2_groups + (row0 + 3L) * gpr;\n    const unsigned short *s0 = scales_h + (row0 + 0L) * gpr;\n    const unsigned short *s1 = scales_h + (row0 + 1L) * gpr;\n    const unsigned short *s2 = scales_h + (row0 + 2L) * gpr;\n    const unsigned short *s3 = scales_h + (row0 + 3L) * gpr;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    if ((gpr & 1L) == 0L) {\n      long long gpr2 = gpr >> 1;\n      const uint4 *p0 = (const uint4 *)q0;\n      const uint4 *p1 = (const uint4 *)q1;\n      const uint4 *p2 = (const uint4 *)q2;\n      const uint4 *p3 = (const uint4 *)q3;\n      for (long long g2 = (long long)lane; g2 < gpr2; g2 += 32L) {\n        long long g = g2 << 1;\n        long long xb = g << 3;\n        uint4 v0 = p0[g2], v1 = p1[g2], v2 = p2[g2], v3 = p3[g2];\n        float4 x0 = x4[xb + 0], x1 = x4[xb + 1], x2 = x4[xb + 2], x3 = x4[xb + 3];\n        float4 x4v = x4[xb + 4], x5 = x4[xb + 5], x6 = x4[xb + 6], x7 = x4[xb + 7];\n        a0 = fmaf(f16_bits_to_f32(s0[g]), q2lm_group_dot(make_uint2(v0.x, v0.y), x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n        a1 = fmaf(f16_bits_to_f32(s1[g]), q2lm_group_dot(make_uint2(v1.x, v1.y), x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n        a2 = fmaf(f16_bits_to_f32(s2[g]), q2lm_group_dot(make_uint2(v2.x, v2.y), x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n        a3 = fmaf(f16_bits_to_f32(s3[g]), q2lm_group_dot(make_uint2(v3.x, v3.y), x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n        x0 = x4[xb + 8]; x1 = x4[xb + 9]; x2 = x4[xb + 10]; x3 = x4[xb + 11];\n        x4v = x4[xb + 12]; x5 = x4[xb + 13]; x6 = x4[xb + 14]; x7 = x4[xb + 15];\n        a0 = fmaf(f16_bits_to_f32(s0[g + 1L]), q2lm_group_dot(make_uint2(v0.z, v0.w), x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n        a1 = fmaf(f16_bits_to_f32(s1[g + 1L]), q2lm_group_dot(make_uint2(v1.z, v1.w), x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n        a2 = fmaf(f16_bits_to_f32(s2[g + 1L]), q2lm_group_dot(make_uint2(v2.z, v2.w), x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n        a3 = fmaf(f16_bits_to_f32(s3[g + 1L]), q2lm_group_dot(make_uint2(v3.z, v3.w), x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n      }\n    } else {\n      for (long long g = (long long)lane; g < gpr; g += 32L) {\n        long long xb = g << 3;\n        float4 x0 = x4[xb + 0], x1 = x4[xb + 1], x2 = x4[xb + 2], x3 = x4[xb + 3];\n        float4 x4v = x4[xb + 4], x5 = x4[xb + 5], x6 = x4[xb + 6], x7 = x4[xb + 7];\n        a0 = fmaf(f16_bits_to_f32(s0[g]), q2lm_group_dot(q0[g], x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n        a1 = fmaf(f16_bits_to_f32(s1[g]), q2lm_group_dot(q1[g], x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n        a2 = fmaf(f16_bits_to_f32(s2[g]), q2lm_group_dot(q2[g], x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n        a3 = fmaf(f16_bits_to_f32(s3[g]), q2lm_group_dot(q3[g], x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n      }\n    }\n    for (int off = 16; off > 0; off >>= 1) {\n      a0 += __shfl_down_sync(0xffffffffu, a0, off);\n      a1 += __shfl_down_sync(0xffffffffu, a1, off);\n      a2 += __shfl_down_sync(0xffffffffu, a2, off);\n      a3 += __shfl_down_sync(0xffffffffu, a3, off);\n    }\n    if (lane == 0u) { y[row0 + 0L] = a0; y[row0 + 1L] = a1; y[row0 + 2L] = a2; y[row0 + 3L] = a3; }\n  } else {\n    for (long long r = row0; r < rows; ++r) {\n      const uint2 *rq = q2_groups + r * gpr;\n      const unsigned short *rs = scales_h + r * gpr;\n      float acc = 0.0f;\n      for (long long g = (long long)lane; g < gpr; g += 32L) {\n        long long xb = g << 3;\n        acc = fmaf(f16_bits_to_f32(rs[g]), q2lm_group_dot(rq[g], x4[xb + 0], x4[xb + 1], x4[xb + 2], x4[xb + 3], x4[xb + 4], x4[xb + 5], x4[xb + 6], x4[xb + 7]), acc);\n      }\n      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n      if (lane == 0u) y[r] = acc;\n    }\n  }\n}\n"
+
+// --- 6. FWHT-4 + Conway-Sloane D4 Lattice 4D Vector Quantization (18 B/32 weights = 4.5 bpw = 7.11x, matched with Q4_0!) ---
+CU_D4_FWHT_PACK = "static __device__ __forceinline__ unsigned short f32_to_f16_bits(float v) {\n  unsigned short h;\n  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n  return h;\n}\nstatic __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nstatic __device__ __forceinline__ float4 fwht4_f4(float4 v) {\n  float s0 = v.x + v.y;\n  float d0 = v.x - v.y;\n  float s1 = v.z + v.w;\n  float d1 = v.z - v.w;\n  return make_float4(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));\n}\nstatic __device__ __forceinline__ float clamp_d4(float v) {\n  if (v < -8.0f) return -8.0f;\n  if (v > 7.0f) return 7.0f;\n  return v;\n}\nstatic __device__ __forceinline__ void cs_d4_nearest(float4 u, float inv_s, int &z0, int &z1, int &z2, int &z3) {\n  float fx[4];\n  int zi[4];\n  fx[0] = clamp_d4(u.x * inv_s);\n  fx[1] = clamp_d4(u.y * inv_s);\n  fx[2] = clamp_d4(u.z * inv_s);\n  fx[3] = clamp_d4(u.w * inv_s);\n  for (int i = 0; i < 4; ++i) {\n    int q = (int)floorf(fx[i] + 0.5f);\n    if (q < -8) q = -8;\n    if (q > 7) q = 7;\n    zi[i] = q;\n  }\n  if (((zi[0] + zi[1] + zi[2] + zi[3]) & 1) != 0) {\n    int best_i = 0;\n    int best_alt = zi[0];\n    float best_cost = 1e30f;\n    for (int i = 0; i < 4; ++i) {\n      int alt = (fx[i] >= (float)zi[i]) ? (zi[i] + 1) : (zi[i] - 1);\n      if (alt > 7) alt = zi[i] - 1;\n      if (alt < -8) alt = zi[i] + 1;\n      float da = fx[i] - (float)alt;\n      float dc = fx[i] - (float)zi[i];\n      float cost = fmaf(da, da, -(dc * dc));\n      if (cost < best_cost) { best_cost = cost; best_i = i; best_alt = alt; }\n    }\n    zi[best_i] = best_alt;\n  }\n  z0 = zi[0]; z1 = zi[1]; z2 = zi[2]; z3 = zi[3];\n}\nstatic __device__ __forceinline__ unsigned int d4_encode_16(float4 u, float sc) {\n  if (sc <= 0.0f) return 0x8888u;\n  float inv0 = 1.0f / sc;\n  float sc1 = 0.5f * sc;\n  float inv1 = 1.0f / sc1;\n  int a0, a1, a2, a3;\n  cs_d4_nearest(u, inv0, a0, a1, a2, a3);\n  float d0 = u.x - (float)a0 * sc, d1 = u.y - (float)a1 * sc, d2 = u.z - (float)a2 * sc, d3 = u.w - (float)a3 * sc;\n  float e0 = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, d3 * d3)));\n  int b0, b1, b2, b3;\n  cs_d4_nearest(u, inv1, b0, b1, b2, b3);\n  float r0 = u.x - (float)b0 * sc1, r1 = u.y - (float)b1 * sc1, r2 = u.z - (float)b2 * sc1, r3 = u.w - (float)b3 * sc1;\n  float e1 = fmaf(r0, r0, fmaf(r1, r1, fmaf(r2, r2, r3 * r3)));\n  unsigned int h = (e1 < e0) ? 1u : 0u;\n  int z0 = (h != 0u) ? b0 : a0;\n  int z1 = (h != 0u) ? b1 : a1;\n  int z2 = (h != 0u) ? b2 : a2;\n  int z3 = (h != 0u) ? b3 : a3;\n  unsigned int n0 = (unsigned int)(z0 + 8) & 0xFu;\n  unsigned int n1 = (unsigned int)(z1 + 8) & 0xFu;\n  unsigned int n2 = (unsigned int)(z2 + 8) & 0xFu;\n  unsigned int n3_hi = (unsigned int)(z3 + 8) & 0xEu;\n  return n0 | (n1 << 4u) | (n2 << 8u) | ((n3_hi | h) << 12u);\n}\nextern \"C\" __global__ void thea_cu_d4_fwht_pack(const float *w, unsigned int *qwords, unsigned short *scales_h, long long rows, long long cols) {\n  long long gpr = cols >> 5;\n  long long total_groups = rows * gpr;\n  long long g_idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g_idx >= total_groups) return;\n  const float *wg = w + (g_idx << 5);\n  float4 U[8];\n  float umax = 0.0f;\n  for (int k = 0; k < 8; ++k) {\n    float v0 = wg[k * 4 + 0]; if (!isfinite(v0)) v0 = 0.0f;\n    float v1 = wg[k * 4 + 1]; if (!isfinite(v1)) v1 = 0.0f;\n    float v2 = wg[k * 4 + 2]; if (!isfinite(v2)) v2 = 0.0f;\n    float v3 = wg[k * 4 + 3]; if (!isfinite(v3)) v3 = 0.0f;\n    float4 u = fwht4_f4(make_float4(v0, v1, v2, v3));\n    U[k] = u;\n    float m0 = fmaxf(fabsf(u.x), fabsf(u.y));\n    float m1 = fmaxf(fabsf(u.z), fabsf(u.w));\n    float mk = fmaxf(m0, m1);\n    if (mk > umax) umax = mk;\n  }\n  float sc_raw = (umax > 1e-12f) ? (umax / 7.0f) : 0.0f;\n  if (sc_raw > 65504.0f) sc_raw = 65504.0f;\n  unsigned short sc_h = f32_to_f16_bits(sc_raw);\n  scales_h[g_idx] = sc_h;\n  float sc = f16_bits_to_f32(sc_h);\n  unsigned int *dst = qwords + (g_idx << 2);\n  for (int wi = 0; wi < 4; ++wi) {\n    unsigned int lo = d4_encode_16(U[wi * 2 + 0], sc);\n    unsigned int hi = d4_encode_16(U[wi * 2 + 1], sc);\n    dst[wi] = lo | (hi << 16u);\n  }\n}\n"
+
+CU_D4_FWHT_INIT_DET = "static __device__ __forceinline__ unsigned short f32_to_f16_bits(float v) {\n  unsigned short h;\n  asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(v));\n  return h;\n}\nextern \"C\" __global__ void thea_cu_d4_fwht_init_det(unsigned int *qwords, unsigned short *scales_h, long long total_groups, long long seed) {\n  long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g >= total_groups) return;\n  unsigned int h = ((unsigned int)g * 2654435761u) ^ ((unsigned int)seed * 2246822519u);\n  h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  float sc = 0.01f + (float)(h & 255u) * 0.0002f;\n  scales_h[g] = f32_to_f16_bits(sc);\n  unsigned int *dst = qwords + (g << 2);\n  dst[0] = h ^ 0x13579BDFu;\n  dst[1] = (h * 1664525u + 1013904223u) ^ 0x2468ACE0u;\n  dst[2] = (h * 22695477u + 1u) ^ 0x9E3779B9u;\n  dst[3] = (h * 69069u + 5u) ^ 0x5A5A5A5Au;\n}\n"
+
+CU_D4_FWHT_UNPACK = "static __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nstatic __device__ __forceinline__ float4 fwht4_f4(float4 v) {\n  float s0 = v.x + v.y;\n  float d0 = v.x - v.y;\n  float s1 = v.z + v.w;\n  float d1 = v.z - v.w;\n  return make_float4(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));\n}\nstatic __device__ __forceinline__ float4 d4_decode_fwht(unsigned int u16, float sc) {\n  unsigned int n0 = (u16 >> 0u) & 0xFu;\n  unsigned int n1 = (u16 >> 4u) & 0xFu;\n  unsigned int n2 = (u16 >> 8u) & 0xFu;\n  unsigned int n3_raw = (u16 >> 12u) & 0xFu;\n  unsigned int n3 = (n3_raw & 0xEu) | ((n0 ^ n1 ^ n2) & 1u);\n  float sub_s = ((n3_raw & 1u) != 0u) ? (0.5f * sc) : sc;\n  float4 u = make_float4((float)((int)n0 - 8) * sub_s, (float)((int)n1 - 8) * sub_s, (float)((int)n2 - 8) * sub_s, (float)((int)n3 - 8) * sub_s);\n  return fwht4_f4(u);\n}\nextern \"C\" __global__ void thea_cu_d4_fwht_unpack(const uint4 *q4_groups, const unsigned short *scales_h, float4 *out4, const unsigned int *unused_b3, const unsigned short *unused_b4, long long rows, long long cols, long long total_groups, long long unused_i3) {\n  long long g_idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (g_idx >= total_groups) return;\n  uint4 qw = q4_groups[g_idx];\n  float sc = f16_bits_to_f32(scales_h[g_idx]);\n  long long ob = g_idx << 3;\n  out4[ob + 0] = d4_decode_fwht(qw.x & 0xFFFFu, sc);\n  out4[ob + 1] = d4_decode_fwht(qw.x >> 16u, sc);\n  out4[ob + 2] = d4_decode_fwht(qw.y & 0xFFFFu, sc);\n  out4[ob + 3] = d4_decode_fwht(qw.y >> 16u, sc);\n  out4[ob + 4] = d4_decode_fwht(qw.z & 0xFFFFu, sc);\n  out4[ob + 5] = d4_decode_fwht(qw.z >> 16u, sc);\n  out4[ob + 6] = d4_decode_fwht(qw.w & 0xFFFFu, sc);\n  out4[ob + 7] = d4_decode_fwht(qw.w >> 16u, sc);\n}\n"
+
+CU_D4_FWHT_GEMV = "static __device__ __forceinline__ float f16_bits_to_f32(unsigned short h) {\n  float f;\n  asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h));\n  return f;\n}\nstatic __device__ __forceinline__ float4 fwht4_f4(float4 v) {\n  float s0 = v.x + v.y;\n  float d0 = v.x - v.y;\n  float s1 = v.z + v.w;\n  float d1 = v.z - v.w;\n  return make_float4(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));\n}\nstatic __device__ __forceinline__ float d4_dot4(unsigned int u16, float4 hx) {\n  unsigned int n0 = (u16 >> 0u) & 0xFu;\n  unsigned int n1 = (u16 >> 4u) & 0xFu;\n  unsigned int n2 = (u16 >> 8u) & 0xFu;\n  unsigned int n3_raw = (u16 >> 12u) & 0xFu;\n  unsigned int n3 = (n3_raw & 0xEu) | ((n0 ^ n1 ^ n2) & 1u);\n  float s = fmaf((float)((int)n0 - 8), hx.x, 0.0f);\n  s = fmaf((float)((int)n1 - 8), hx.y, s);\n  s = fmaf((float)((int)n2 - 8), hx.z, s);\n  s = fmaf((float)((int)n3 - 8), hx.w, s);\n  return ((n3_raw & 1u) != 0u) ? (0.5f * s) : s;\n}\nstatic __device__ __forceinline__ float d4_group_dot(uint4 qw, float4 h0, float4 h1, float4 h2, float4 h3, float4 h4v, float4 h5, float4 h6, float4 h7) {\n  float s = d4_dot4(qw.x & 0xFFFFu, h0) + d4_dot4(qw.x >> 16u, h1);\n  s += d4_dot4(qw.y & 0xFFFFu, h2) + d4_dot4(qw.y >> 16u, h3);\n  s += d4_dot4(qw.z & 0xFFFFu, h4v) + d4_dot4(qw.z >> 16u, h5);\n  s += d4_dot4(qw.w & 0xFFFFu, h6) + d4_dot4(qw.w >> 16u, h7);\n  return s;\n}\nextern \"C\" __global__ void thea_cu_gemv_d4_fwht_f32(const uint4 * __restrict__ q4_groups, const unsigned short * __restrict__ scales_h, const float4 *x4, float * __restrict__ y, const float *unused_b4, long long rows, long long cols, long long unused_i2, long long unused_i3) {\n  unsigned int tid = threadIdx.x;\n  unsigned int warp = tid >> 5;\n  unsigned int lane = tid & 31u;\n  long long row0 = ((long long)blockIdx.x * 4L + (long long)warp) * 4L;\n  if (row0 >= rows) return;\n  long long gpr = cols >> 5;\n  if (row0 + 3L < rows) {\n    const uint4 *q0 = q4_groups + (row0 + 0L) * gpr;\n    const uint4 *q1 = q4_groups + (row0 + 1L) * gpr;\n    const uint4 *q2 = q4_groups + (row0 + 2L) * gpr;\n    const uint4 *q3 = q4_groups + (row0 + 3L) * gpr;\n    const unsigned short *s0 = scales_h + (row0 + 0L) * gpr;\n    const unsigned short *s1 = scales_h + (row0 + 1L) * gpr;\n    const unsigned short *s2 = scales_h + (row0 + 2L) * gpr;\n    const unsigned short *s3 = scales_h + (row0 + 3L) * gpr;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    for (long long g = (long long)lane; g < gpr; g += 32L) {\n      long long xb = g << 3;\n      float4 h0 = fwht4_f4(x4[xb + 0]), h1 = fwht4_f4(x4[xb + 1]), h2 = fwht4_f4(x4[xb + 2]), h3 = fwht4_f4(x4[xb + 3]);\n      float4 h4v = fwht4_f4(x4[xb + 4]), h5 = fwht4_f4(x4[xb + 5]), h6 = fwht4_f4(x4[xb + 6]), h7 = fwht4_f4(x4[xb + 7]);\n      a0 = fmaf(f16_bits_to_f32(s0[g]), d4_group_dot(q0[g], h0, h1, h2, h3, h4v, h5, h6, h7), a0);\n      a1 = fmaf(f16_bits_to_f32(s1[g]), d4_group_dot(q1[g], h0, h1, h2, h3, h4v, h5, h6, h7), a1);\n      a2 = fmaf(f16_bits_to_f32(s2[g]), d4_group_dot(q2[g], h0, h1, h2, h3, h4v, h5, h6, h7), a2);\n      a3 = fmaf(f16_bits_to_f32(s3[g]), d4_group_dot(q3[g], h0, h1, h2, h3, h4v, h5, h6, h7), a3);\n    }\n    for (int off = 16; off > 0; off >>= 1) {\n      a0 += __shfl_down_sync(0xffffffffu, a0, off);\n      a1 += __shfl_down_sync(0xffffffffu, a1, off);\n      a2 += __shfl_down_sync(0xffffffffu, a2, off);\n      a3 += __shfl_down_sync(0xffffffffu, a3, off);\n    }\n    if (lane == 0u) { y[row0 + 0L] = a0; y[row0 + 1L] = a1; y[row0 + 2L] = a2; y[row0 + 3L] = a3; }\n  } else {\n    for (long long r = row0; r < rows; ++r) {\n      const uint4 *rq = q4_groups + r * gpr;\n      const unsigned short *rs = scales_h + r * gpr;\n      float acc = 0.0f;\n      for (long long g = (long long)lane; g < gpr; g += 32L) {\n        long long xb = g << 3;\n        float4 h0 = fwht4_f4(x4[xb + 0]), h1 = fwht4_f4(x4[xb + 1]), h2 = fwht4_f4(x4[xb + 2]), h3 = fwht4_f4(x4[xb + 3]);\n        float4 h4v = fwht4_f4(x4[xb + 4]), h5 = fwht4_f4(x4[xb + 5]), h6 = fwht4_f4(x4[xb + 6]), h7 = fwht4_f4(x4[xb + 7]);\n        acc = fmaf(f16_bits_to_f32(rs[g]), d4_group_dot(rq[g], h0, h1, h2, h3, h4v, h5, h6, h7), acc);\n      }\n      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);\n      if (lane == 0u) y[r] = acc;\n    }\n  }\n}\n"
+
+public
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+// Cross-platform live CUDA VRAM query delegated to cuda.vram_info(dev).
+vram_info(dev: cuda.Device) -> Result[VramInfo, String]
+  info = cuda.vram_info(dev)?
+  Ok(VramInfo(info.free_bytes, info.total_bytes, info.used_bytes))
+
+batch_begin(dev: cuda.Device) -> Result[Int, String]
+  slot = dev.id()
+  if slot < 0 or slot >= 16
+    return Err("cuda_quant.batch_begin: device id out of supported 0..15 range")
+  d = CUDA_BATCH_DEPTHS[slot] + 1
+  array_write(CUDA_BATCH_DEPTHS, slot, d)
+  Ok(d)
+
+batch_end(dev: cuda.Device) -> Result[Int, String]
+  slot = dev.id()
+  if slot < 0 or slot >= 16
+    return Err("cuda_quant.batch_end: device id out of supported 0..15 range")
+  cur = CUDA_BATCH_DEPTHS[slot]
+  if cur <= 0
+    return Err("cuda_quant.batch_end called with no active batch")
+  d = cur - 1
+  array_write(CUDA_BATCH_DEPTHS, slot, d)
+  if d == 0
+    cuda.sync(dev)?
+  Ok(d)
+
+batch_depth(dev: cuda.Device) -> Int
+  slot = dev.id()
+  if slot < 0 or slot >= 16 then 0 else CUDA_BATCH_DEPTHS[slot]
+
+// --- 1. Group-Wise Symmetric INT4 (Q4_0, group=32, FP16 scale -> 18 B / 32 weights = 7.11x compression!) ---
+
+class Q4Matrix
+  dev: cuda.Device
+  rows: Int
+  cols: Int
+  qwords: cuda.GpuU32
+  scales_h: cuda.GpuU32
+  k_gemv: cuda.Kernel
+
+  num_groups(self) -> Int = self.rows * (self.cols / 32)
+  storage_bytes(self) -> Int = self.rows * (self.cols / 2) + self.num_groups() * 2
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.qwords.free()
+    self.scales_h.free()
+
+quantize_q4_0(dev: cuda.Device, weights: cuda.GpuF32, rows: Int, cols: Int) -> Result[Q4Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("cuda_quant.quantize_q4_0 requires positive rows and cols divisible by 32")
+  n = checked_mul_elems(rows, cols, "cuda_quant.quantize_q4_0")?
+  if weights.length() != n
+    return Err("cuda_quant.quantize_q4_0 weights length mismatch")
+  kq = cuda.compile_cuda_c(dev, "thea_cu_q4_quantize", CU_QUANTIZE_Q4_0)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_q4_f32", CU_GEMV_Q4_F32)?
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  mut keep = false
+  qw = cuda.u32_zeros(dev, n_qwords)?
+  defer free_u32_if(not keep, qw)
+  sh = match cuda.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match cuda.launch_1d(dev, kq, n_groups, [weights.raw(), qw.raw(), sh.raw()], [rows, cols])
+    Ok(_)
+      keep = true
+      Ok(Q4Matrix(dev, rows, cols, qw, sh, kg))
+    Err(e)
+      return Err(e)
+
+q4_init_deterministic(dev: cuda.Device, rows: Int, cols: Int, seed: Int = 42) -> Result[Q4Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("cuda_quant.q4_init_deterministic requires positive rows and cols divisible by 32")
+  _ = checked_mul_elems(rows, cols, "cuda_quant.q4_init_deterministic")?
+  ki = cuda.compile_cuda_c(dev, "thea_cu_q4_init_det", CU_INIT_Q4_DET)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_q4_f32", CU_GEMV_Q4_F32)?
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  mut keep = false
+  qw = cuda.u32_zeros(dev, n_qwords)?
+  defer free_u32_if(not keep, qw)
+  sh = match cuda.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match cuda.launch_1d(dev, ki, n_groups, [qw.raw(), sh.raw()], [n_groups, seed])
+    Ok(_)
+      keep = true
+      Ok(Q4Matrix(dev, rows, cols, qw, sh, kg))
+    Err(e)
+      return Err(e)
+
+gemv_q4_f32(dev: cuda.Device, w: Q4Matrix, x: cuda.GpuF32, y_out: cuda.GpuF32) -> Result[Unit, String]
+  if x.length() != w.cols or y_out.length() != w.rows
+    return Err("cuda_quant.gemv_q4_f32 shape mismatch")
+  blocks = ceil_div(w.rows, 16)
+  cuda.launch_groups_5buf_4i(dev, w.k_gemv, blocks, 1, 1, 128, 1, 1, w.qwords.raw(), w.scales_h.raw(), x.raw(), y_out.raw(), x.raw(), w.rows, w.cols, 0, 0, 0)
+
+// --- 2. 2-Bit Packed Ternary {-1, 0, +1} (4 weights/byte = 16x compression!) Zero-Multiply GEMV ---
+
+class Ternary2Matrix
+  dev: cuda.Device
+  rows: Int
+  cols: Int
+  packed: cuda.GpuU32
+  row_scales: cuda.GpuF32
+  k_gemv: cuda.Kernel
+
+  storage_bytes(self) -> Int = self.rows * (self.cols / 4) + self.rows * 4
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.packed.free()
+    self.row_scales.free()
+
+pack_ternary_2bit(dev: cuda.Device, weights: cuda.GpuF32, rows: Int, cols: Int, threshold: Float = 0.0) -> Result[Ternary2Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 16) != 0
+    return Err("cuda_quant.pack_ternary_2bit requires positive rows and cols divisible by 16")
+  n = checked_mul_elems(rows, cols, "cuda_quant.pack_ternary_2bit")?
+  if weights.length() != n or not is_finite_f(threshold) or threshold < 0.0
+    return Err("cuda_quant.pack_ternary_2bit weights length mismatch or invalid threshold")
+  kp = cuda.compile_cuda_c(dev, "thea_cu_t2_pack", CU_PACK_T2)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_t2_f32", CU_GEMV_T2_F32)?
+  n_words = rows * (cols / 16)
+  mut keep = false
+  pk = cuda.u32_zeros(dev, n_words)?
+  defer free_u32_if(not keep, pk)
+  sc = match cuda.f32_zeros(dev, rows)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, sc)
+  match cuda.launch_on_stream(cuda.default_stream(dev), kp, cuda.Dim3(rows, 1, 1), cuda.Dim3(256, 1, 1), [weights.raw(), pk.raw(), sc.raw()], [rows, cols], [threshold], 0)
+    Ok(_)
+      keep = true
+      Ok(Ternary2Matrix(dev, rows, cols, pk, sc, kg))
+    Err(e)
+      return Err(e)
+
+t2_init_deterministic(dev: cuda.Device, rows: Int, cols: Int, seed: Int = 77) -> Result[Ternary2Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 16) != 0
+    return Err("cuda_quant.t2_init_deterministic requires positive rows and cols divisible by 16")
+  _ = checked_mul_elems(rows, cols, "cuda_quant.t2_init_deterministic")?
+  ki = cuda.compile_cuda_c(dev, "thea_cu_t2_init_det", CU_INIT_T2_DET)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_t2_f32", CU_GEMV_T2_F32)?
+  words_per_row = cols / 16
+  total_words = rows * words_per_row
+  mut keep = false
+  pk = cuda.u32_zeros(dev, total_words)?
+  defer free_u32_if(not keep, pk)
+  sc = match cuda.f32_zeros(dev, rows)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, sc)
+  match cuda.launch_1d(dev, ki, total_words, [pk.raw(), sc.raw()], [rows, words_per_row, seed])
+    Ok(_)
+      keep = true
+      Ok(Ternary2Matrix(dev, rows, cols, pk, sc, kg))
+    Err(e)
+      return Err(e)
+
+gemv_t2_f32(dev: cuda.Device, w: Ternary2Matrix, x: cuda.GpuF32, y_out: cuda.GpuF32) -> Result[Unit, String]
+  if x.length() != w.cols or y_out.length() != w.rows
+    return Err("cuda_quant.gemv_t2_f32 shape mismatch")
+  blocks = ceil_div(w.rows, 16)
+  cuda.launch_groups_5buf_4i(dev, w.k_gemv, blocks, 1, 1, 128, 1, 1, w.packed.raw(), w.row_scales.raw(), x.raw(), y_out.raw(), x.raw(), w.rows, w.cols, 0, 0, 0)
+
+// --- 3. Fused RMSNorm + Residual Add & Fused SwiGLU ---
+
+fused_rmsnorm_residual(dev: cuda.Device, x: cuda.GpuF32, residual: cuda.GpuF32, weight: cuda.GpuF32, res_out: cuda.GpuF32, norm_out: cuda.GpuF32, rows: Int, cols: Int, eps: Float = 0.000001) -> Result[Unit, String]
+  if rows <= 0 or cols <= 0 or not is_finite_f(eps) or eps <= 0.0
+    return Err("cuda_quant.fused_rmsnorm_residual requires positive rows, cols, and finite eps > 0")
+  n = checked_mul_elems(rows, cols, "cuda_quant.fused_rmsnorm_residual")?
+  if x.length() != n or residual.length() != n or res_out.length() != n or norm_out.length() != n or weight.length() != cols
+    return Err("cuda_quant.fused_rmsnorm_residual buffer length mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_cu_fused_rmsnorm_res", CU_FUSED_RMSNORM_RES)?
+  cuda.launch_groups_5buf_4i_2f(dev, k, rows, 1, 1, 256, 1, 1, x.raw(), residual.raw(), weight.raw(), res_out.raw(), norm_out.raw(), rows, cols, 0, 0, eps, 0.0, 0)
+
+fused_swiglu(dev: cuda.Device, gate: cuda.GpuF32, up: cuda.GpuF32, out: cuda.GpuF32) -> Result[Unit, String]
+  n = gate.length()
+  if n <= 0 or up.length() != n or out.length() != n
+    return Err("cuda_quant.fused_swiglu buffer length mismatch")
+  k = cuda.compile_cuda_c(dev, "thea_cu_fused_swiglu", CU_FUSED_SWIGLU)?
+  cuda.launch_1d(dev, k, ceil_div(n, 4), [gate.raw(), up.raw(), out.raw()], [n])
+
+// --- 4. Complete 1-Line Q4_0 SwiGLU Transformer Decode FFN Block (5 Fused/Quantized Kernels!) ---
+
+q4_swiglu_block_into(dev: cuda.Device, x: cuda.GpuF32, residual: cuda.GpuF32, weight: cuda.GpuF32, w_gate: Q4Matrix, w_up: Q4Matrix, w_down: Q4Matrix, res_out: cuda.GpuF32, norm_buf: cuda.GpuF32, gate_buf: cuda.GpuF32, up_buf: cuda.GpuF32, act_buf: cuda.GpuF32, out_buf: cuda.GpuF32, eps: Float = 0.000001) -> Result[Unit, String]
+  d_model = w_gate.cols
+  d_ff = w_gate.rows
+  if w_up.rows != d_ff or w_up.cols != d_model or w_down.rows != d_model or w_down.cols != d_ff
+    return Err("cuda_quant.q4_swiglu_block_into weight shape mismatch")
+  if x.length() != d_model or residual.length() != d_model or weight.length() != d_model or res_out.length() != d_model or norm_buf.length() != d_model or gate_buf.length() != d_ff or up_buf.length() != d_ff or act_buf.length() != d_ff or out_buf.length() != d_model
+    return Err("cuda_quant.q4_swiglu_block_into activation buffer mismatch")
+  if not is_finite_f(eps) or eps <= 0.0
+    return Err("cuda_quant.q4_swiglu_block_into requires finite eps > 0")
+  fused_rmsnorm_residual(dev, x, residual, weight, res_out, norm_buf, 1, d_model, eps)?
+  gemv_q4_f32(dev, w_gate, norm_buf, gate_buf)?
+  gemv_q4_f32(dev, w_up, norm_buf, up_buf)?
+  fused_swiglu(dev, gate_buf, up_buf, act_buf)?
+  gemv_q4_f32(dev, w_down, act_buf, out_buf)
+
+// --- 5. Zero-LUT Algebraic 2-Bit Lloyd-Max (Q2LM, group=32, 10 B/32 weights = 2.50 bpw = 12.8x compression!) ---
+
+class Q2LMMatrix
+  dev: cuda.Device
+  rows: Int
+  cols: Int
+  qwords: cuda.GpuU32
+  scales_h: cuda.GpuU32
+  k_gemv: cuda.Kernel
+  k_unpack: cuda.Kernel
+
+  num_groups(self) -> Int = self.rows * (self.cols / 32)
+  storage_bytes(self) -> Int = self.rows * (self.cols / 4) + self.num_groups() * 2
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.qwords.free()
+    self.scales_h.free()
+
+q2lm_free(qw: Q2LMMatrix) -> Unit
+  qw.free()
+
+q2lm_pack_weights(dev: cuda.Device, w_f32: cuda.GpuF32, rows: Int, cols: Int) -> Result[Q2LMMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("cuda_quant.q2lm_pack_weights requires positive rows and cols divisible by 32")
+  n = checked_mul_elems(rows, cols, "cuda_quant.q2lm_pack_weights")?
+  if w_f32.length() != n
+    return Err("cuda_quant.q2lm_pack_weights weights length mismatch")
+  kp = cuda.compile_cuda_c(dev, "thea_cu_q2lm_pack", CU_Q2LM_PACK)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_q2lm_f32", CU_Q2LM_GEMV)?
+  ku = cuda.compile_cuda_c(dev, "thea_cu_q2lm_unpack", CU_Q2LM_UNPACK)?
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 16)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  mut keep = false
+  qw = cuda.u32_zeros(dev, n_qwords)?
+  defer free_u32_if(not keep, qw)
+  sh = match cuda.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match cuda.launch_1d(dev, kp, n_groups, [w_f32.raw(), qw.raw(), sh.raw()], [rows, cols])
+    Ok(_)
+      keep = true
+      Ok(Q2LMMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+q2lm_init_deterministic(dev: cuda.Device, rows: Int, cols: Int, seed: Int = 42) -> Result[Q2LMMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("cuda_quant.q2lm_init_deterministic requires positive rows and cols divisible by 32")
+  _ = checked_mul_elems(rows, cols, "cuda_quant.q2lm_init_deterministic")?
+  ki = cuda.compile_cuda_c(dev, "thea_cu_q2lm_init_det", CU_Q2LM_INIT_DET)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_q2lm_f32", CU_Q2LM_GEMV)?
+  ku = cuda.compile_cuda_c(dev, "thea_cu_q2lm_unpack", CU_Q2LM_UNPACK)?
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 16)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  mut keep = false
+  qw = cuda.u32_zeros(dev, n_qwords)?
+  defer free_u32_if(not keep, qw)
+  sh = match cuda.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match cuda.launch_1d(dev, ki, n_groups, [qw.raw(), sh.raw()], [n_groups, seed])
+    Ok(_)
+      keep = true
+      Ok(Q2LMMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+q2lm_unpack_weights(dev: cuda.Device, qw: Q2LMMatrix, out_f32: cuda.GpuF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != qw.rows or cols != qw.cols or out_f32.length() != rows * cols
+    return Err("cuda_quant.q2lm_unpack_weights shape mismatch")
+  n_groups = rows * (cols / 32)
+  blocks = ceil_div(n_groups, 256)
+  cuda.launch_groups_5buf_4i(dev, qw.k_unpack, blocks, 1, 1, 256, 1, 1, qw.qwords.raw(), qw.scales_h.raw(), out_f32.raw(), qw.qwords.raw(), qw.scales_h.raw(), rows, cols, n_groups, 0, 0)
+
+q2lm_gemv(dev: cuda.Device, qw: Q2LMMatrix, x: cuda.GpuF32, y: cuda.GpuF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != qw.rows or cols != qw.cols or x.length() != cols or y.length() != rows
+    return Err("cuda_quant.q2lm_gemv shape mismatch")
+  blocks = ceil_div(rows, 16)
+  cuda.launch_groups_5buf_4i(dev, qw.k_gemv, blocks, 1, 1, 128, 1, 1, qw.qwords.raw(), qw.scales_h.raw(), x.raw(), y.raw(), x.raw(), rows, cols, 0, 0, 0)
+
+// --- 6. FWHT-4 + Conway-Sloane D4 Lattice 4D Vector Quantization (18 B/32 weights = 4.50 bpw = 7.11x!) ---
+
+class D4FwhtMatrix
+  dev: cuda.Device
+  rows: Int
+  cols: Int
+  qwords: cuda.GpuU32
+  scales_h: cuda.GpuU32
+  k_gemv: cuda.Kernel
+  k_unpack: cuda.Kernel
+
+  num_groups(self) -> Int = self.rows * (self.cols / 32)
+  storage_bytes(self) -> Int = self.rows * (self.cols / 2) + self.num_groups() * 2
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.qwords.free()
+    self.scales_h.free()
+
+d4_fwht_free(dw: D4FwhtMatrix) -> Unit
+  dw.free()
+
+d4_fwht_pack_weights(dev: cuda.Device, w_f32: cuda.GpuF32, rows: Int, cols: Int) -> Result[D4FwhtMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("cuda_quant.d4_fwht_pack_weights requires positive rows and cols divisible by 32")
+  n = checked_mul_elems(rows, cols, "cuda_quant.d4_fwht_pack_weights")?
+  if w_f32.length() != n
+    return Err("cuda_quant.d4_fwht_pack_weights weights length mismatch")
+  kp = cuda.compile_cuda_c(dev, "thea_cu_d4_fwht_pack", CU_D4_FWHT_PACK)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_d4_fwht_f32", CU_D4_FWHT_GEMV)?
+  ku = cuda.compile_cuda_c(dev, "thea_cu_d4_fwht_unpack", CU_D4_FWHT_UNPACK)?
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  mut keep = false
+  qw = cuda.u32_zeros(dev, n_qwords)?
+  defer free_u32_if(not keep, qw)
+  sh = match cuda.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match cuda.launch_1d(dev, kp, n_groups, [w_f32.raw(), qw.raw(), sh.raw()], [rows, cols])
+    Ok(_)
+      keep = true
+      Ok(D4FwhtMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+d4_fwht_init_deterministic(dev: cuda.Device, rows: Int, cols: Int, seed: Int = 42) -> Result[D4FwhtMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("cuda_quant.d4_fwht_init_deterministic requires positive rows and cols divisible by 32")
+  _ = checked_mul_elems(rows, cols, "cuda_quant.d4_fwht_init_deterministic")?
+  ki = cuda.compile_cuda_c(dev, "thea_cu_d4_fwht_init_det", CU_D4_FWHT_INIT_DET)?
+  kg = cuda.compile_cuda_c(dev, "thea_cu_gemv_d4_fwht_f32", CU_D4_FWHT_GEMV)?
+  ku = cuda.compile_cuda_c(dev, "thea_cu_d4_fwht_unpack", CU_D4_FWHT_UNPACK)?
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  mut keep = false
+  qw = cuda.u32_zeros(dev, n_qwords)?
+  defer free_u32_if(not keep, qw)
+  sh = match cuda.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match cuda.launch_1d(dev, ki, n_groups, [qw.raw(), sh.raw()], [n_groups, seed])
+    Ok(_)
+      keep = true
+      Ok(D4FwhtMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+d4_fwht_unpack_weights(dev: cuda.Device, dw: D4FwhtMatrix, out_f32: cuda.GpuF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != dw.rows or cols != dw.cols or out_f32.length() != rows * cols
+    return Err("cuda_quant.d4_fwht_unpack_weights shape mismatch")
+  n_groups = rows * (cols / 32)
+  blocks = ceil_div(n_groups, 256)
+  cuda.launch_groups_5buf_4i(dev, dw.k_unpack, blocks, 1, 1, 256, 1, 1, dw.qwords.raw(), dw.scales_h.raw(), out_f32.raw(), dw.qwords.raw(), dw.scales_h.raw(), rows, cols, n_groups, 0, 0)
+
+d4_fwht_gemv(dev: cuda.Device, dw: D4FwhtMatrix, x: cuda.GpuF32, y: cuda.GpuF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != dw.rows or cols != dw.cols or x.length() != cols or y.length() != rows
+    return Err("cuda_quant.d4_fwht_gemv shape mismatch")
+  blocks = ceil_div(rows, 16)
+  cuda.launch_groups_5buf_4i(dev, dw.k_gemv, blocks, 1, 1, 128, 1, 1, dw.qwords.raw(), dw.scales_h.raw(), x.raw(), y.raw(), x.raw(), rows, cols, 0, 0, 0)

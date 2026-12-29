@@ -1,0 +1,151 @@
+// Pure-Thea native `thea` / `thea.exe` CLI entry point.
+import io
+import platform
+import compile
+import smoke_test
+import project_hooks
+
+private
+THEA_VERSION = "thea 0.1.0 (LLVM 23)"
+
+HELP_TEXT = "Thea - Native Systems & GPU Language\n\nUsage:\n  thea run <file.th> [--release] [-- args...]   Compile and run a program\n  thea build <file.th> [-o <out>] [--release]   Build a native executable\n  thea check <file.th> [--json]                 Type-check without building\n  thea test                                     Run native smoke tests\n  thea fmt <path> [--check]                     Format Thea source files\n  thea doctor [--json]                          Check toolchain health\n  thea lsp                                      Start Language Server\n  thea repl                                     Start interactive REPL\n\nRun 'thea <command> --help' for command options."
+
+command_help_text(cmd: String, host_os: String) -> String
+  if cmd == "run"
+    "Usage: thea run [file.th|target] [--release] [--profile <name>] [--locked] [-- args...]\n\nCompile and run a Thea program, project target, or workspace member.\n\nOptions:\n  --release             Compile with -O3 optimizations before running\n  --profile <name>      Use a named [profile.<name>] preset\n  --bin <name>          Run a specific binary target\n  --locked              Refuse to update thea.lock (CI mode)\n  -- args...            Pass arguments to the program"
+  elif cmd == "build" or cmd == "compile"
+    ext = if host_os == "windows" then ".exe" else ""
+    "Usage: thea build [file.th|target] [-o <out>] [--release] [--profile <name>] [--all] [--plan] [--json]\n\nBuild a native executable, library, thea.toml project, or workspace.\nWithout a source file in a thea.toml project, builds into target/<profile>/<name>" + ext + ".\n\nOptions:\n  -o, --output <path>   Output path\n  --release             Build with -O3 optimizations\n  --profile <name>      Use a named [profile.<name>] preset\n  --all                 Build all targets or workspace members\n  --plan                Emit resolved build plan JSON without compiling\n  --json                Emit structured JSON build report / diagnostics\n  --locked              Refuse to update thea.lock (CI mode)\n  --shared              Build a shared library and C header"
+  elif cmd == "check"
+    "Usage: thea check [file.th|target] [--json] [--all] [--locked]\n\nType-check a Thea source file, project, or workspace without building.\n\nOptions:\n  --json          Emit structured JSON diagnostics\n  --all           Check all targets or workspace members\n  --locked        Refuse to update thea.lock (CI mode)"
+  elif cmd == "test"
+    "Usage: thea test [filter] [--release] [--profile <name>] [--json] [--locked]\n\nRun project/workspace tests inside a thea.toml project, or the native smoke suite.\n\nOptions:\n  --release           Compile project tests with -O3 optimizations\n  --profile <name>    Use a named [profile.<name>] preset\n  --json              Emit structured JSON test report\n  --locked            Refuse to update thea.lock (CI mode)"
+  elif cmd == "init"
+    "Usage: thea init [name] [--lib]\n\nInitialize a new Thea package with thea.toml, src/, and tests/.\n\nOptions:\n  --lib           Scaffold a library package instead of a binary\n  --name <pkg>    Override the package name"
+  elif cmd == "fmt"
+    "Usage: thea fmt <path...> [--check] [--write]\n\nFormat Thea source files.\n\nOptions:\n  --check         Check formatting without modifying files\n  --write         Format files in place"
+  elif cmd == "doctor"
+    "Usage: thea doctor [--json]\n\nCheck compiler, tooling, standard library, and cache health.\n\nOptions:\n  --json          Emit health report as JSON"
+  elif cmd == "lsp"
+    "Usage: thea lsp\n\nStart the native JSON-RPC 2.0 Language Server over stdio."
+  elif cmd == "repl"
+    "Usage: thea repl\n\nStart the interactive Thea REPL."
+  elif cmd == "bind-c"
+    "Usage: thea bind-c <header.h> <out_dir> [--module <name>] [--target <triple>] [--function <fn>] [--emit-only] [options...]\n\nGenerate Thea FFI v2 bindings and optional C ABI adapters from a C header (requires Python 3 and Clang).\n\nOptions:\n  --module <name>         Generated Thea module name (default: bindings)\n  --target <triple>       Target triple or alias\n  --function <name>       Bind an explicit C function (repeatable)\n  --emit-only             Emit sources without compiling the C adapter object\n  --clang <path>          Explicit Clang executable path\n  --clang-arg=<arg>       Extra Clang argument (e.g. --clang-arg=-I/path)"
+  elif cmd == "outline" or cmd == "lint" or cmd == "doc" or cmd == "fast-run"
+    "Usage: thea " + cmd + " [args...]"
+  else
+    ""
+
+show_command_help(cmd: String, host_os: String) -> Int
+  text = command_help_text(cmd, host_os)
+  if text == ""
+    io.eprint("thea: unknown command '" + cmd + "'")
+    return 1
+  print(text)
+  0
+
+has_help_flag(args: List[String]) -> Bool
+  for arg in args
+    if arg == "--"
+      return false
+    if arg == "-h" or arg == "--help"
+      return true
+  false
+
+is_tooling_subcommand(sub: String) -> Bool
+  sub == "fmt" or sub == "lint" or sub == "doc" or sub == "repl" or sub == "lsp" or sub == "doctor"
+
+cli_main(argv: List[String]) -> Int
+  if len(argv) == 0 or argv[0] == "-h" or argv[0] == "--help"
+    print(HELP_TEXT)
+    return 0
+  if argv[0] == "-V" or argv[0] == "--version"
+    print(THEA_VERSION)
+    return 0
+
+  tc = match platform.detect_toolchain()
+    Ok(t) => t
+    Err(e)
+      io.eprint("thea: " + e)
+      return 1
+
+  sub = argv[0]
+  rest = argv[1:]
+
+  if sub == "help"
+    if len(rest) == 0
+      print(HELP_TEXT)
+      return 0
+    return show_command_help(rest[0], tc.host_os)
+
+  if sub == "run"
+    if len(rest) > 0 and (rest[0] == "-h" or rest[0] == "--help")
+      return show_command_help("run", tc.host_os)
+    // Also honor `--help` before source file or `--`
+    if has_help_flag(rest)
+      mut idx = 0
+      while idx < len(rest) and (rest[idx] == "-h" or rest[idx] == "--help" or (len(rest[idx]) > 0 and byte_at(rest[idx], 0) == 45 and rest[idx] != "--"))
+        if rest[idx] == "-h" or rest[idx] == "--help"
+          return show_command_help("run", tc.host_os)
+        idx += 1
+    match project_hooks.try_project_run(tc, rest)
+      project_hooks.HookHandled(code)
+        return code
+      project_hooks.HookUnhandled() => unit
+    return compile.cmd_run(tc, rest)
+
+  if sub == "build" or sub == "compile"
+    if has_help_flag(rest)
+      return show_command_help("build", tc.host_os)
+    match project_hooks.try_project_build(tc, rest)
+      project_hooks.HookHandled(code)
+        return code
+      project_hooks.HookUnhandled() => unit
+    return compile.cmd_build(tc, rest, "", false)
+
+  if sub == "check"
+    if has_help_flag(rest)
+      return show_command_help("check", tc.host_os)
+    match project_hooks.try_project_check(tc, rest)
+      project_hooks.HookHandled(code)
+        return code
+      project_hooks.HookUnhandled() => unit
+    return compile.cmd_check(tc, rest, "")
+
+  if sub == "outline"
+    if has_help_flag(rest)
+      return show_command_help("outline", tc.host_os)
+    return compile.cmd_outline(tc, rest, "")
+
+  if sub == "test"
+    if has_help_flag(rest)
+      return show_command_help("test", tc.host_os)
+    match project_hooks.try_project_test(tc, rest)
+      project_hooks.HookHandled(code)
+        return code
+      project_hooks.HookUnhandled() => unit
+    return smoke_test.cmd_smoke_test(tc, rest)
+
+  if sub == "fast-run"
+    return compile.cmd_fast_run(tc, rest)
+
+  if sub == "bind-c"
+    if has_help_flag(rest)
+      return show_command_help("bind-c", tc.host_os)
+    return compile.cmd_bind_c(tc, rest)
+
+  if sub == "init"
+    if has_help_flag(rest)
+      return show_command_help("init", tc.host_os)
+    return project_hooks.cmd_init(tc, rest)
+
+  if is_tooling_subcommand(sub)
+    if has_help_flag(rest)
+      return show_command_help(sub, tc.host_os)
+    return compile.cmd_tooling(tc, sub, rest)
+
+  io.eprint("thea: unknown command '" + sub + "'")
+  1
+
+exit(cli_main(arguments()))

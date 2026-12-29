@@ -1,0 +1,174 @@
+// Statistical summaries, correlation/covariance, histograms, and data transforms
+// over NumThea NDArrays.
+
+from memory.scalar_buffer import Buffer, with_ints, with_floats
+from numthea.ndarray import NDArray, ndarray, zeros_like, full, linspace
+from numthea.ndarray import contiguous_copy, flatten, sort_1d
+from numthea.ndarray import add, sub, div, scale, add_scalar, matmul
+from numthea.ndarray import nd_exp, log, mean, var, std, min, max, sum_axis, mean_axis, max_axis
+
+public
+class HistResult
+  counts: Array[Int]
+  edges: NDArray
+
+quantile(a: NDArray, q: Float) -> Float
+  if q < 0.0 or q > 1.0
+    abort("quantile requires 0.0 <= q <= 1.0")
+  sorted = sort_1d(a)
+  n = sorted.size()
+  if n == 0
+    abort("quantile requires a non-empty NDArray")
+  if n == 1
+    return sorted.data[0]
+  pos = q * Float(n - 1)
+  lo = floor_to_int(pos)
+  hi = ceil_to_int(pos)
+  if lo == hi
+    sorted.data[lo]
+  else
+    frac = pos - Float(lo)
+    v_lo = sorted.data[lo]
+    v_hi = sorted.data[hi]
+    v_lo + frac * (v_hi - v_lo)
+
+median(a: NDArray) -> Float = quantile(a, 0.5)
+
+percentile(a: NDArray, p: Float) -> Float
+  if p < 0.0 or p > 100.0
+    abort("percentile requires 0.0 <= p <= 100.0")
+  quantile(a, p / 100.0)
+
+cov(x: NDArray, ddof: Int = 1, rowvar: Bool = true) -> NDArray
+  r = len(x.shape)
+  if r == 1
+    v = var(x, ddof)
+    return ndarray([1, 1], Array([v]))
+  if r != 2
+    abort("cov requires a 1D or 2D NDArray")
+  mat = if rowvar then contiguous_copy(x) else contiguous_copy(x.t())
+  n_obs = mat.shape[1]
+  if n_obs <= ddof
+    abort("cov requires more observations than ddof")
+  means = mean_axis(mat, 1, true)
+  centered = sub(mat, means)
+  prod_m = matmul(centered, contiguous_copy(centered.t()))
+  scale(prod_m, 1.0 / Float(n_obs - ddof))
+
+corrcoef(x: NDArray, rowvar: Bool = true) -> NDArray
+  c = cov(x, 1, rowvar)
+  p = c.shape[0]
+  dc = c.data
+  run(buf: Buffer[Float]) -> NDArray
+    mut i = 0
+    while i < p
+      di = dc[i * p + i]
+      si = if di > 0.0 then sqrt(di) else 0.0
+      mut j = 0
+      while j < p
+        dj = dc[j * p + j]
+        sj = if dj > 0.0 then sqrt(dj) else 0.0
+        denom = si * sj
+        val = if denom == 0.0 then 0.0 else dc[i * p + j] / denom
+        clamped = if val > 1.0 then 1.0 elif val < -1.0 then -1.0 else val
+        buf.set(i * p + j, clamped)
+        j += 1
+      i += 1
+    ndarray([p, p], Array(buf.snapshot()))
+  with_floats(p * p, 0.0, run)
+
+histogram(a: NDArray, bins: Int = 10) -> HistResult
+  if bins < 1
+    abort("histogram requires bins >= 1")
+  flat = flatten(a)
+  n = flat.size()
+  if n == 0
+    return HistResult(array_filled(bins, 0), linspace(0.0, 1.0, bins + 1))
+  lo = min(flat)
+  hi = max(flat)
+  e_lo = if lo == hi then lo - 0.5 else lo
+  e_hi = if lo == hi then hi + 0.5 else hi
+  edges = linspace(e_lo, e_hi, bins + 1)
+  ed = edges.data
+  d = flat.data
+  inv_span = Float(bins) / (e_hi - e_lo)
+  run(cnt: Buffer[Int]) -> Array[Int]
+    mut i = 0
+    while i < n
+      v = d[i]
+      raw = floor_to_int((v - e_lo) * inv_span)
+      mut b = if raw < 0 then 0 elif raw >= bins then bins - 1 else raw
+      // Guard against floating-point edge boundary rounding
+      if b + 1 < bins and v >= ed[b + 1]
+        b += 1
+      elif b > 0 and v < ed[b]
+        b -= 1
+      cnt.set(b, cnt.at(b) + 1)
+      i += 1
+    Array(cnt.snapshot())
+  counts = with_ints(bins, 0, run)
+  HistResult(counts, edges)
+
+zscore(a: NDArray, ddof: Int = 0) -> NDArray
+  m = mean(a)
+  s = std(a, ddof)
+  if s == 0.0
+    zeros_like(a)
+  else
+    scale(add_scalar(a, 0.0 - m), 1.0 / s)
+
+minmax_scale(a: NDArray, low: Float = 0.0, high: Float = 1.0) -> NDArray
+  if low > high
+    abort("minmax_scale requires low <= high")
+  lo = min(a)
+  hi = max(a)
+  if hi == lo
+    full(a.shape, low)
+  else
+    ratio = (high - low) / (hi - lo)
+    add_scalar(scale(add_scalar(a, 0.0 - lo), ratio), low)
+
+softmax(a: NDArray, axis: Int = -1) -> NDArray
+  r = len(a.shape)
+  if r == 0
+    abort("softmax requires rank >= 1")
+  ax = if axis < 0 then axis + r else axis
+  m = max_axis(a, ax, true)
+  ex = nd_exp(sub(a, m))
+  s = sum_axis(ex, ax, true)
+  div(ex, s)
+
+logsumexp(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    abort("logsumexp requires a non-empty NDArray")
+  mut m = d[0]
+  mut i = 0
+  while i < n
+    v = d[i]
+    if v != v
+      return v
+    if v > m
+      m = v
+    i += 1
+  if m > 1.7976931348623157e308 or m < -1.7976931348623157e308
+    return m
+  mut total = 0.0
+  mut j = 0
+  while j < n
+    total = total + exp(d[j] - m)
+    j += 1
+  m + ln(total)
+
+logsumexp_axis(a: NDArray, axis: Int = -1, keepdims: Bool = false) -> NDArray
+  r = len(a.shape)
+  if r == 0
+    abort("logsumexp_axis requires rank >= 1")
+  ax = if axis < 0 then axis + r else axis
+  m_keep = max_axis(a, ax, true)
+  shifted = nd_exp(sub(a, m_keep))
+  s = sum_axis(shifted, ax, keepdims)
+  m_out = if keepdims then m_keep else max_axis(a, ax, false)
+  add(m_out, log(s))

@@ -1,0 +1,60 @@
+from sets import StringSet, string_set
+from model import Stop, reverse_stops
+from text import split, trim, read_integer, NumberOk, NumberBad
+
+export Manifest, load_manifest
+
+class Manifest
+  stops: List[Stop]
+  errors: List[String]
+
+type RowRead
+  RowOk(stop: Stop)
+  RowBad(message: String)
+
+read_row(fields: List[String], capacity: Int) -> RowRead
+  if len(fields) != 5
+    RowBad("expected id|x|y|units|priority; got " + number_text(len(fields)) + " fields")
+  else
+    id = trim(fields[0])
+    if len(id) == 0
+      RowBad("delivery id is empty")
+    else
+      match read_integer(fields[1], -10000, 10000)
+        NumberBad(message)
+          RowBad("x: " + message)
+        NumberOk(x)
+          match read_integer(fields[2], -10000, 10000)
+            NumberBad(message)
+              RowBad("y: " + message)
+            NumberOk(y)
+              match read_integer(fields[3], 1, capacity)
+                NumberBad(message)
+                  RowBad("units: " + message)
+                NumberOk(units)
+                  match read_integer(fields[4], 0, 9)
+                    NumberBad(message)
+                      RowBad("priority: " + message)
+                    NumberOk(priority)
+                      RowOk(Stop(id, x, y, units, priority))
+
+read_lines(lines: List[String], line: Int, capacity: Int, stops: List[Stop], errors: List[String], ids: StringSet) -> Manifest
+  if len(lines) == 0
+    Manifest(reverse_stops(stops), errors)
+  else
+    text = trim(head(lines))
+    if len(text) == 0 or text[0] == "#"
+      read_lines(tail(lines), line + 1, capacity, stops, errors, ids)
+    else
+      prefix = "line " + number_text(line) + ": "
+      match read_row(split(text, "|"), capacity)
+        RowBad(message)
+          read_lines(tail(lines), line + 1, capacity, stops, errors + [prefix + message], ids)
+        RowOk(stop)
+          if ids.contains(stop.id)
+            read_lines(tail(lines), line + 1, capacity, stops, errors + [prefix + "duplicate delivery id '" + stop.id + "'"], ids)
+          else
+            read_lines(tail(lines), line + 1, capacity, [stop] + stops, errors, ids.add(stop.id))
+
+load_manifest(text: String, capacity: Int) -> Manifest
+  read_lines(split(text, "\n"), 1, capacity, [], [], string_set())

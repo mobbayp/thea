@@ -1,0 +1,2909 @@
+from thea.compiler.parsing.parser import *
+from bytes import byte_buffer, encode_u32_le
+from thea.compiler.parsing.ast_cache import ast_hash_128_hex, encode_program_ast, decode_program_ast, ast_cache_file_path, ast_cache_write_atomic, ast_read_u32
+from thea.compiler.parsing.expression_parser import expr_span
+from thea.compiler.parsing.parse_results import *
+from thea.compiler.parsing.source_inputs import SourceInput
+from thea.language.program.builtins import thea_reserved_name
+from thea.language.program.library_layout import shipped_module_stem, shipped_module_names
+from thea.language.program.module_visibility import *
+from thea.language.program.syntax import *
+from thea.language.source_location import Diagnostic, Span, diagnostic
+
+// Resolves the source-module graph, gives every imported module a private
+// symbol namespace, and rewrites imports before static analysis.
+
+class ModuleExport
+  public_name: String
+  symbol: String
+  opaque_owner: String
+  extern_c: String
+
+class ModuleReceipt
+  path: String
+  authority: String
+  exports: List[ModuleExport]
+  private_members: List[PrivateMember]
+  contents: String
+  explicit_exports: Bool
+  probes: List[SourceInput]
+  syntax: CachedSyntax
+
+type ModuleReceiptLookup
+  NoModuleReceipt()
+  FoundModuleReceipt(exports: List[ModuleExport])
+
+class ImportedName
+  name: String
+  symbol: String
+  opaque_owner: String
+
+type ModuleNameMap
+  EmptyModuleNameMap()
+  ModuleNameMapNode(entries: List[ImportedName], zero: ModuleNameMap, one: ModuleNameMap)
+  ModuleNameMapNode8(entries: List[ImportedName], c0: ModuleNameMap, c1: ModuleNameMap, c2: ModuleNameMap, c3: ModuleNameMap, c4: ModuleNameMap, c5: ModuleNameMap, c6: ModuleNameMap, c7: ModuleNameMap)
+
+module_name_hash(name: String) -> Int
+  n = len(name)
+  mut h = n * 2654435761
+  if n <= 12
+    mut i = 0
+    while i < n
+      h = wrapping_add(wrapping_mul(h, 131), byte_at(name, i) + 1)
+      i = i + 1
+  else
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 0))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 1))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 2))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n >> 1))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 4))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 3))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 2))
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 1))
+  (h ^ (h >> 15)) & 32767
+
+module_name_map_put_at(id: Int, item: ImportedName, m: ModuleNameMap) -> ModuleNameMap
+  match m
+    EmptyModuleNameMap()
+      e = EmptyModuleNameMap()
+      if id == 0
+        ModuleNameMapNode8([item], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        next = id >> 3
+        child = module_name_map_put_at(next, item, e)
+        if d == 0
+          ModuleNameMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          ModuleNameMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          ModuleNameMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          ModuleNameMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          ModuleNameMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          ModuleNameMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          ModuleNameMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          ModuleNameMapNode8([], e, e, e, e, e, e, e, child)
+    ModuleNameMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        ModuleNameMapNode8([item] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next = id >> 3
+        if d == 0
+          ModuleNameMapNode8(entries, module_name_map_put_at(next, item, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          ModuleNameMapNode8(entries, c0, module_name_map_put_at(next, item, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          ModuleNameMapNode8(entries, c0, c1, module_name_map_put_at(next, item, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          ModuleNameMapNode8(entries, c0, c1, c2, module_name_map_put_at(next, item, c3), c4, c5, c6, c7)
+        elif d == 4
+          ModuleNameMapNode8(entries, c0, c1, c2, c3, module_name_map_put_at(next, item, c4), c5, c6, c7)
+        elif d == 5
+          ModuleNameMapNode8(entries, c0, c1, c2, c3, c4, module_name_map_put_at(next, item, c5), c6, c7)
+        elif d == 6
+          ModuleNameMapNode8(entries, c0, c1, c2, c3, c4, c5, module_name_map_put_at(next, item, c6), c7)
+        else
+          ModuleNameMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, module_name_map_put_at(next, item, c7))
+    ModuleNameMapNode(entries, zero, one)
+      if id == 0
+        ModuleNameMapNode([item] + entries, zero, one)
+      else
+        half = id >> 1
+        if (id & 1) == 0
+          ModuleNameMapNode(entries, module_name_map_put_at(half, item, zero), one)
+        else
+          ModuleNameMapNode(entries, zero, module_name_map_put_at(half, item, one))
+
+module_name_map_put(item: ImportedName, m: ModuleNameMap) -> ModuleNameMap
+  module_name_map_put_at(module_name_hash(item.name), item, m)
+
+module_name_map_bucket_at(id: Int, m: ModuleNameMap) -> List[ImportedName]
+  mut cur_id = id
+  mut cur = m
+  while true
+    match cur
+      EmptyModuleNameMap()
+        return []
+      ModuleNameMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return entries
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        if d < 4
+          if d < 2
+            cur = if d == 0 then c0 else c1
+          else
+            cur = if d == 2 then c2 else c3
+        else
+          if d < 6
+            cur = if d == 4 then c4 else c5
+          else
+            cur = if d == 6 then c6 else c7
+        unit
+      ModuleNameMapNode(entries, zero, one)
+        if cur_id == 0
+          return entries
+        bit = cur_id & 1
+        cur_id = cur_id >> 1
+        cur = if bit == 0 then zero else one
+        unit
+  []
+
+class ImportedNamespace
+  name: String
+  path: String
+  exports: List[ModuleExport]
+  export_map: ModuleNameMap
+
+make_imported_namespace(name: String, path: String, exports: List[ModuleExport]) -> ImportedNamespace
+  ImportedNamespace(name, path, exports, imported_names_from_exports(exports, EmptyModuleNameMap()))
+
+class ModuleRoots
+  entry: String
+  primary: String
+  shipped: String
+  src_root: String
+  project: String
+  extras: List[String]
+  has_shipped: Bool
+  recover_source_io: Bool
+
+module_file_exists(path: String) -> Bool
+  len(host_read_file_range(path, 0, 1)) == 1
+
+// The entry file selects one project for the entire graph. Never search past
+// its manifest or treat a directory named "src" on its own as a package.
+module_project_directory(entry: String) -> String
+  mut dir = directory_name(normalize_path(entry))
+  while true
+    if module_file_exists(normalize_path(dir + "/thea.toml")) or module_file_exists(normalize_path(dir + "/project.theaproj"))
+      return dir
+    if dir == "." or dir == "/" or path_base_name(dir) == ".." or is_windows_drive_root(dir)
+      return ""
+    dir = directory_name(dir)
+  ""
+
+// A cached explicit-source run must notice a nearer manifest or the
+// removal of the one that selected the project's search directories.
+project_manifest_inputs(entry: String, project: String) -> List[SourceInput]
+  mut inputs: List[SourceInput] = []
+  if project == ""
+    return inputs
+  mut dir = directory_name(entry)
+  while dir != project
+    inputs = [SourceInput(normalize_path(dir + "/thea.toml"), "", true), SourceInput(normalize_path(dir + "/project.theaproj"), "", true)] + inputs
+    dir = directory_name(dir)
+  toml = normalize_path(project + "/thea.toml")
+  manifest = if module_file_exists(toml) then toml else normalize_path(project + "/project.theaproj")
+  [SourceInput(manifest, read_file(manifest), false)] + inputs
+
+project_import_roots(project: String) -> List[String]
+  if project == "" then [] else [normalize_path(project + "/src"), project]
+
+module_working_directory() -> String
+  buf = c_call_ptr("thea_sys_fs_cwd", "")
+  ok = Int(c_call_i32("thea_sys_buf_status", "p", buf)) == 0
+  cwd = if ok then c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf)) else ""
+  c_call_void("thea_sys_buf_free", "p", buf)
+  cwd
+
+// A shipped entry and its siblings need the same path spelling. Keep relative
+// paths when the SDK is under the working directory, otherwise use absolute paths.
+shipped_paths_for_entry(shipped: String, entry: String) -> (String, String)
+  parent_relative = len(entry) >= 3 and entry[:3] == "../"
+  if entry == "" or (is_absolute_path(entry) == is_absolute_path(shipped) and not parent_relative)
+    return (shipped, entry)
+  raw = module_working_directory()
+  if raw == ""
+    return (shipped, entry)
+  cwd = normalize_path(raw)
+  if path_has_root(shipped, cwd)
+    relative = normalize_path(relative_to_root(shipped, cwd))
+    if path_has_root(entry, relative)
+      return (relative, entry)
+  else
+    abs_entry = if is_absolute_path(entry) then entry else normalize_path(cwd + "/" + entry)
+    abs_shipped = if is_absolute_path(shipped) then shipped else normalize_path(cwd + "/" + shipped)
+    if path_has_root(abs_entry, abs_shipped)
+      return (abs_shipped, abs_entry)
+  (shipped, entry)
+
+make_module_roots(library_root: String, entry: String) -> ModuleRoots
+  primary = primary_library_root(library_root)
+  normalized = if entry == "" then "" else normalize_path(entry)
+  shipped, path = shipped_paths_for_entry(shipped_library_root(primary), normalized)
+  src_root = source_package_root(primary)
+  extras = extra_library_roots(library_root)
+  project = if path == "" then "" else module_project_directory(path)
+  ModuleRoots(path, primary, shipped, src_root, project, extras, is_shipped_library_dir(shipped), false)
+
+class ModuleScope
+  identity: String
+  authority: String
+  names: ModuleNameMap
+  namespaces: NamespaceIndex
+
+class ImportState
+  statements: List[Stmt]
+  names: ModuleNameMap
+  namespaces: NamespaceIndex
+  loaded: List[ModuleReceipt]
+  forwarded: List[ExportNode]
+  probes: List[SourceInput]
+
+type ModuleLoadResult
+  ModuleLoaded(statements: List[Stmt], exports: List[ModuleExport], loaded: List[ModuleReceipt])
+  ModuleLoadError(error: Diagnostic)
+
+type ImportLoadResult
+  ImportsLoaded(state: ImportState)
+  ImportsLoadError(error: Diagnostic)
+
+type ImportedNamesResult
+  ImportedNamesOk(values: ModuleNameMap)
+  ImportedNamesError(error: Diagnostic)
+
+type ModuleExportsResult
+  ModuleExportsOk(values: List[ModuleExport])
+  ModuleExportsError(error: Diagnostic)
+
+type NamespaceLookup
+  NoNamespace()
+  FoundNamespace(path: String, exports: List[ModuleExport])
+
+type ImportPathResult
+  ImportPathOk(path: String)
+  ImportPathError(error: Diagnostic)
+
+class MountedChildLookup
+  count: Int
+  path: String
+
+MODULE_CHILD_PREFIX = "@module-child:"
+
+class RewrittenStatement
+  value: Stmt
+  locals: List[String]
+
+class RewrittenStatements
+  values: List[Stmt]
+  locals: List[String]
+
+apply_path_part(part, reversed, absolute)
+  if part == ""
+    reversed
+  else
+    if part == "."
+      reversed
+    else
+      if part == ".."
+        if len(reversed) == 0
+          if absolute
+            reversed
+          else
+            [".."] + reversed
+        else
+          if head(reversed) == ".."
+            [".."] + reversed
+          else
+            tail(reversed)
+      else
+        [part] + reversed
+
+is_path_separator(char)
+  char == "/" or (char == "\\" and host_windows_paths())
+
+is_drive_letter(char)
+  if len(char) == 0
+    false
+  else
+    b = byte_at(char, 0)
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+has_windows_drive_prefix(path)
+  host_windows_paths() and len(path) >= 3 and is_drive_letter(path[0]) and path[1] == ":" and is_path_separator(path[2])
+
+is_windows_drive_root(path)
+  len(path) == 3 and has_windows_drive_prefix(path)
+
+// Slice whole components. Building each intermediate prefix one byte at a
+// time retained every partial string for the duration of a compilation.
+path_parts(path: String, absolute: Bool) -> List[String]
+  mut reversed: List[String] = []
+  windows = host_windows_paths()
+  mut start = 0
+  mut i = 0
+  while i < len(path)
+    b = byte_at(path, i)
+    if b == 47 or (windows and b == 92)
+      reversed = apply_path_part(path[start:i], reversed, absolute)
+      start = i + 1
+    i += 1
+  list_reverse(apply_path_part(path[start:], reversed, absolute))
+
+join_path_parts(parts, output)
+  if len(parts) == 0
+    output
+  else
+    if output == ""
+      join_path_parts(tail(parts), head(parts))
+    else
+      join_path_parts(tail(parts), output + "/" + head(parts))
+
+normalize_path(path)
+  if has_windows_drive_prefix(path)
+    letter = byte_at(path, 0)
+    drive = if letter >= 97 then byte_text(letter - 32) + ":" else path[:2]
+    joined = join_path_parts(path_parts(path[2:], true), "")
+    drive + "/" + joined
+  else
+    absolute = is_absolute_path(path)
+    joined = join_path_parts(path_parts(path, absolute), "")
+    if absolute
+      if joined == ""
+        "/"
+      else
+        "/" + joined
+    else
+      if joined == ""
+        "."
+      else
+        joined
+
+path_has_root(path, root)
+  if root == "."
+    len(path) > 0 and not is_absolute_path(path) and path != ".." and not (len(path) >= 3 and path[:3] == "../")
+  else
+    if root == "/"
+      len(path) > 0 and path[0] == "/"
+    elif is_windows_drive_root(root)
+      len(path) >= 3 and path[:3] == root
+    else
+      if path == root
+        true
+      else
+        len(path) > len(root) and path[:len(root)] == root and path[len(root)] == "/"
+
+relative_to_root(path, root)
+  if root == "."
+    path
+  else
+    if root == "/"
+      path[1:]
+    elif is_windows_drive_root(root)
+      path[3:]
+    else
+      if path == root
+        ""
+      else
+        path[len(root) + 1:]
+
+module_identity_text_at(path, index, end, output)
+  if index >= end
+    output
+  else
+    char = path[index]
+    if char == "/"
+      module_identity_text_at(path, index + 1, end, output + ".")
+    else
+      if char == "%"
+        module_identity_text_at(path, index + 1, end, output + "%25")
+      else
+        if char == "."
+          module_identity_text_at(path, index + 1, end, output + "%2e")
+        else
+          module_identity_text_at(path, index + 1, end, output + char)
+
+module_identity_text(path)
+  stem = strip_thea_suffix(path)
+  module_identity_text_at(stem, 0, len(stem), "")
+
+module_authority_text(path)
+  module_identity_text_at(path, 0, len(path), "")
+
+library_module_identity(path)
+  identity = module_identity_text(path)
+  if identity == "local"
+    "%L:" + identity
+  else
+    if len(identity) > 6 and identity[:6] == "local."
+      "%L:" + identity
+    else
+      identity
+
+split_library_roots(spec: String) -> List[String]
+  mut out: List[String] = []
+  mut start = 0
+  mut i = 0
+  while i < len(spec)
+    if spec[i] == ":"
+      is_win_drive = host_windows_paths() and i == start + 1 and is_drive_letter(spec[start]) and (i + 1 >= len(spec) or is_path_separator(spec[i + 1]))
+      if not is_win_drive
+        if i > start
+          out = [normalize_path(spec[start:i])] + out
+        start = i + 1
+    i = i + 1
+  if len(spec) > start
+    out = [normalize_path(spec[start:])] + out
+  list_reverse(out)
+
+primary_library_root(spec: String) -> String
+  roots = split_library_roots(spec)
+  if len(roots) == 0 then normalize_path(spec) else head(roots)
+
+extra_library_roots(spec: String) -> List[String]
+  roots = split_library_roots(spec)
+  if len(roots) <= 1 then [] else tail(roots)
+
+normalize_library_roots(spec: String) -> String
+  roots = split_library_roots(spec)
+  mut out = ""
+  for r in roots
+    if out == ""
+      out = r
+    else
+      out = out + ":" + r
+  out
+
+// An unsuccessful resolution still carries the preferred path for diagnostics.
+// Keep the result local to this lookup. Every new request resolves its own
+// import graph, so a newly added override is visible even on a cache hit.
+class ModuleProbe
+  path: String
+  found: Bool
+
+probe_module_source(stem: String) -> ModuleProbe
+  primary = stem + ".thea"
+  if module_file_exists(primary)
+    return ModuleProbe(primary, true)
+  short = stem + ".th"
+  if module_file_exists(short) then ModuleProbe(short, true) else ModuleProbe(primary, false)
+
+// Root detection must accept the same source names as import resolution.
+has_module_source(stem: String) -> Bool
+  module_file_exists(stem + ".thea") or module_file_exists(stem + ".th")
+
+is_shipped_library_dir(dir: String) -> Bool
+  has_module_source(normalize_path(dir + "/core/option")) or has_module_source(normalize_path(dir + "/metal/metal")) or has_module_source(normalize_path(dir + "/option"))
+
+is_source_package_dir(dir: String) -> Bool
+  has_module_source(normalize_path(dir + "/compiler/main")) or has_module_source(normalize_path(dir + "/language/program/builtins"))
+
+shipped_library_root(primary: String) -> String
+  norm = normalize_path(primary)
+  if is_shipped_library_dir(norm)
+    norm
+  elif is_source_package_dir(norm)
+    sibling = normalize_path(norm + "/../library")
+    if is_shipped_library_dir(sibling) then sibling else norm
+  else
+    norm
+
+source_package_root(primary: String) -> String
+  norm = normalize_path(primary)
+  if is_source_package_dir(norm)
+    norm
+  elif is_shipped_library_dir(norm)
+    sibling = normalize_path(norm + "/../src")
+    if is_source_package_dir(sibling) then sibling else norm
+  else
+    norm
+
+path_base_name(path: String) -> String
+  slash = last_slash(path)
+  if slash < 0 then path else path[slash + 1:]
+
+package_directory_for_module(path: String) -> String
+  stripped = strip_thea_suffix(path)
+  parent = directory_name(path)
+  if path_base_name(stripped) == path_base_name(parent)
+    parent
+  else
+    stripped
+
+canonical_library_rel_identity(rel: String) -> String
+  stripped = strip_thea_suffix(rel)
+  slash = last_slash(stripped)
+  if slash > 0
+    parent = stripped[:slash]
+    stem = stripped[slash + 1:]
+    if path_base_name(parent) == stem
+      library_module_identity(parent)
+    // Keep the symbols consumed by the prelude, intrinsic lowering and ABI.
+    // Collections already used qualified symbols before the layout change.
+    elif stripped == "memory/byte_arena"
+      "arena"
+    elif parent != "collections" and shipped_module_stem(stem) == stripped
+      stem
+    else
+      library_module_identity(rel)
+  else
+    library_module_identity(rel)
+
+probe_shipped_module(shipped: String, dotted: String) -> ModuleProbe
+  rel = module_stem_at(dotted, 0, "")
+  file = probe_module_source(normalize_path(shipped + "/" + rel))
+  if file.found
+    return file
+  entry = probe_module_source(normalize_path(shipped + "/" + rel + "/" + path_base_name(rel)))
+  if entry.found
+    return entry
+  // Older SDKs also allowed the full facade path (e.g. http.http).
+  legacy = ["http.http", "threads.threads", "formats.formats", "sqlite.sqlite", "blas.blas", "accelerate.accelerate"]
+  name = if module_string_member(dotted, legacy) then module_alias(dotted) else dotted
+  stem = shipped_module_stem(name)
+  if stem == ""
+    return file
+  moved = probe_module_source(normalize_path(shipped + "/" + stem))
+  if moved.found then moved else file
+
+resolve_shipped_module_file(shipped: String, dotted: String) -> String
+  probe_shipped_module(shipped, dotted).path
+
+virtual_stdlib_export(shipped: String, name: String) -> ModuleExport
+  ModuleExport(name, module_child_symbol(resolve_shipped_module_file(shipped, name)), "", "")
+
+virtual_stdlib_exports_for(shipped: String, names: List[String], acc: List[ModuleExport]) -> List[ModuleExport]
+  if len(names) == 0
+    list_reverse(acc)
+  else
+    virtual_stdlib_exports_for(shipped, tail(names), [virtual_stdlib_export(shipped, head(names))] + acc)
+
+virtual_stdlib_exports(shipped: String) -> List[ModuleExport]
+  virtual_stdlib_exports_for(shipped, shipped_module_names(), [])
+
+is_stdlib_root(name: String) -> Bool
+  name == "stdlib" or name == "thea.stdlib"
+
+module_identity_roots(path, source_root, roots: ModuleRoots)
+  if path_has_root(path, roots.shipped)
+    canonical_library_rel_identity(relative_to_root(path, roots.shipped))
+  elif path_has_root(path, roots.src_root)
+    canonical_library_rel_identity(relative_to_root(path, roots.src_root))
+  elif path_has_root(path, source_root)
+    "local." + module_identity_text(relative_to_root(path, source_root))
+  else
+    "local." + module_identity_text(path)
+
+module_identity(path, source_root, library_root)
+  roots = make_module_roots(library_root, path)
+  module_identity_roots(roots.entry, source_root, roots)
+
+module_authority_roots(path, source_root, roots: ModuleRoots)
+  if path_has_root(path, roots.shipped)
+    "L:" + module_authority_text(relative_to_root(path, roots.shipped))
+  elif path_has_root(path, roots.src_root)
+    "L:" + module_authority_text(relative_to_root(path, roots.src_root))
+  elif path_has_root(path, source_root)
+    "R:" + module_authority_text(relative_to_root(path, source_root))
+  else
+    "X:" + module_authority_text(path)
+
+module_authority(path, source_root, library_root)
+  roots = make_module_roots(library_root, path)
+  module_authority_roots(roots.entry, source_root, roots)
+
+is_absolute_path(path)
+  if len(path) == 0
+    false
+  else
+    is_path_separator(path[0]) or has_windows_drive_prefix(path)
+
+last_slash(path: String) -> Int
+  windows = host_windows_paths()
+  mut i = len(path) - 1
+  while i >= 0
+    b = byte_at(path, i)
+    if b == 47 or (windows and b == 92)
+      return i
+    i -= 1
+  -1
+
+directory_name(path)
+  slash = last_slash(path)
+  if slash < 0
+    "."
+  else
+    if slash == 0
+      "/"
+    elif slash == 2 and has_windows_drive_prefix(path)
+      path[:3]
+    else
+      path[:slash]
+
+module_stem_at(module, index, output)
+  if index >= len(module)
+    output
+  else
+    char = module[index]
+    if char == "."
+      module_stem_at(module, index + 1, output + "/")
+    else
+      module_stem_at(module, index + 1, output + char)
+
+// If a project fallback won, creating a closer file must invalidate both
+// compiler and run caches even though the previously selected file is intact.
+project_import_probes(importer: String, module: String, selected: String, roots: ModuleRoots, previous: List[SourceInput]) -> List[SourceInput]
+  if roots.project == "" or not path_has_root(selected, roots.project)
+    return previous
+  rel = module_stem_at(module, 0, "")
+  mut probes = previous
+  for root in [directory_name(importer)] + project_import_roots(roots.project)
+    candidate = normalize_path(root + "/" + rel)
+    if candidate + ".thea" == selected or candidate + ".th" == selected
+      return probes
+    probes = [SourceInput(candidate + ".thea", "", true), SourceInput(candidate + ".th", "", true)] + probes
+  previous
+
+probe_module_path(importer: String, module: String, roots: ModuleRoots) -> ModuleProbe
+  if len(module) > 12 and module[:12] == "thea.stdlib."
+    return probe_shipped_module(roots.shipped, module[12:])
+  if len(module) > 5 and module[:5] == "thea."
+    rest = module[5:]
+    shipped = probe_shipped_module(roots.shipped, rest)
+    if shipped.found
+      return shipped
+    return probe_module_source(normalize_path(roots.src_root + "/" + module_stem_at(rest, 0, "")))
+  if module == "stdlib"
+    return probe_module_source(normalize_path(roots.shipped + "/stdlib"))
+  if len(module) > 7 and module[:7] == "stdlib."
+    return probe_shipped_module(roots.shipped, module[7:])
+  rel = module_stem_at(module, 0, "")
+  parent = directory_name(importer)
+  sibling = probe_module_source(normalize_path(parent + "/" + rel))
+  if sibling.found
+    return sibling
+  // Limit fallback to project code. Paths from a sibling import and
+  // a project import normalize to the same module receipt.
+  project_file = roots.project != "" and path_has_root(importer, roots.project) and not path_has_root(importer, roots.shipped) and not path_has_root(importer, roots.src_root)
+  search = if project_file then project_import_roots(roots.project) + roots.extras else roots.extras
+  for dir in search
+    if dir != parent
+      candidate = probe_module_source(normalize_path(dir + "/" + rel))
+      if candidate.found
+        return candidate
+  sibling
+
+resolve_module_path(importer, module, library_root)
+  roots = make_module_roots(library_root, importer)
+  probe_module_path(roots.entry, module, roots).path
+
+is_module_child_symbol(symbol)
+  len(symbol) > len(MODULE_CHILD_PREFIX) and symbol[:len(MODULE_CHILD_PREFIX)] == MODULE_CHILD_PREFIX
+
+module_child_symbol(path)
+  MODULE_CHILD_PREFIX + path
+
+module_child_path(symbol)
+  symbol[len(MODULE_CHILD_PREFIX):]
+
+module_path_member(path, paths)
+  if len(paths) == 0
+    false
+  else
+    if head(paths) == path
+      true
+    else
+      module_path_member(path, tail(paths))
+
+find_module_receipt(path, loaded)
+  if len(loaded) == 0
+    NoModuleReceipt()
+  else
+    match head(loaded)
+      ModuleReceipt(loaded_path, authority, exports, privates, contents, explicit_exports, _, _)
+        if loaded_path == path
+          FoundModuleReceipt(exports)
+        else
+          find_module_receipt(path, tail(loaded))
+
+last_module_dot(module, index, found)
+  if index >= len(module)
+    found
+  else
+    if module[index] == "."
+      last_module_dot(module, index + 1, index)
+    else
+      last_module_dot(module, index + 1, found)
+
+module_alias(module)
+  dot = last_module_dot(module, 0, -1)
+  if dot < 0
+    module
+  else
+    module[dot + 1:]
+
+requested_namespace_alias(module, requested)
+  if requested == ""
+    module_alias(module)
+  else
+    requested
+
+module_symbol(path, name)
+  "@module:" + path + ":" + name
+
+module_export_symbol(name, exports)
+  if len(exports) == 0
+    ""
+  else
+    match head(exports)
+      ModuleExport(public_name, symbol, opaque_owner, extern_c)
+        if public_name == name
+          symbol
+        else
+          module_export_symbol(name, tail(exports))
+
+module_export_opaque_owner(name, exports)
+  if len(exports) == 0
+    ""
+  else
+    match head(exports)
+      ModuleExport(public_name, symbol, opaque_owner, extern_c)
+        if public_name == name
+          opaque_owner
+        else
+          module_export_opaque_owner(name, tail(exports))
+
+imported_symbol_in_list(name: String, names: List[ImportedName]) -> String
+  if len(names) == 0
+    ""
+  else
+    match head(names)
+      ImportedName(imported_name, symbol, opaque_owner)
+        if imported_name == name
+          symbol
+        else
+          imported_symbol_in_list(name, tail(names))
+
+imported_symbol(name: String, names: ModuleNameMap) -> String
+  imported_symbol_in_list(name, module_name_map_bucket_at(module_name_hash(name), names))
+
+imported_opaque_owner_in_list(name: String, names: List[ImportedName]) -> String
+  if len(names) == 0
+    ""
+  else
+    match head(names)
+      ImportedName(imported_name, symbol, opaque_owner)
+        if imported_name == name
+          opaque_owner
+        else
+          imported_opaque_owner_in_list(name, tail(names))
+
+imported_opaque_owner(name: String, names: ModuleNameMap) -> String
+  imported_opaque_owner_in_list(name, module_name_map_bucket_at(module_name_hash(name), names))
+
+// Namespace aliases are unique within a scope. Cache the narrow set of
+// package roots separately so a bare import need not visit every leaf.
+// Hashes only route the lookup. Always compare the full alias in the bucket.
+type NamespaceTree
+  NoNamespaces()
+  NamespaceNode(entries: List[ImportedNamespace], zero: NamespaceTree, one: NamespaceTree)
+
+class NamespaceIndex
+  aliases: NamespaceTree
+  packages: List[ImportedNamespace]
+
+namespace_insert(tree: NamespaceTree, key: Int, ns: ImportedNamespace) -> NamespaceTree
+  match tree
+    NoNamespaces()
+      namespace_insert(NamespaceNode([], NoNamespaces(), NoNamespaces()), key, ns)
+    NamespaceNode(entries, zero, one)
+      if key == 0
+        NamespaceNode([ns] + entries, zero, one)
+      elif (key & 1) == 0
+        NamespaceNode(entries, namespace_insert(zero, key >> 1, ns), one)
+      else
+        NamespaceNode(entries, zero, namespace_insert(one, key >> 1, ns))
+
+namespace_add(index: NamespaceIndex, ns: ImportedNamespace) -> NamespaceIndex
+  aliases = namespace_insert(index.aliases, module_name_hash(ns.name), ns)
+  // The virtual root is already searched by the shipped resolver.
+  if ns.path != "<virtual:stdlib>"
+    for item in ns.exports
+      if is_module_child_symbol(item.symbol)
+        return NamespaceIndex(aliases, [ns] + index.packages)
+  NamespaceIndex(aliases, index.packages)
+
+namespace_bucket(name: String, index: NamespaceIndex) -> List[ImportedNamespace]
+  mut tree = index.aliases
+  mut key = module_name_hash(name)
+  while true
+    match tree
+      NoNamespaces()
+        return []
+      NamespaceNode(entries, zero, one)
+        if key == 0
+          return entries
+        tree = if (key & 1) == 0 then zero else one
+        key = key >> 1
+  []
+
+namespace_export_symbol(ns_name: String, member_name: String, namespaces: NamespaceIndex) -> String
+  for ns in namespace_bucket(ns_name, namespaces)
+    if ns.name == ns_name
+      return imported_symbol(member_name, ns.export_map)
+  ""
+
+namespace_has_exports(name: String, namespaces: NamespaceIndex) -> Bool
+  for ns in namespace_bucket(name, namespaces)
+    if ns.name == name
+      return len(ns.exports) > 0
+  false
+
+namespace_path(name: String, namespaces: NamespaceIndex) -> String
+  for ns in namespace_bucket(name, namespaces)
+    if ns.name == name
+      return ns.path
+  ""
+
+find_namespace(name: String, namespaces: NamespaceIndex)
+  for ns in namespace_bucket(name, namespaces)
+    if ns.name == name
+      return FoundNamespace(ns.path, ns.exports)
+  NoNamespace()
+
+namespace_member(name: String, namespaces: NamespaceIndex) -> Bool
+  namespace_path(name, namespaces) != ""
+
+mounted_child_lookup(name: String, namespaces: NamespaceIndex)
+  mut path = ""
+  for ns in namespaces.packages
+    symbol = imported_symbol(name, ns.export_map)
+    if is_module_child_symbol(symbol)
+      child = module_child_path(symbol)
+      if path != "" and child != path
+        return MountedChildLookup(2, "")
+      path = child
+  MountedChildLookup(if path == "" then 0 else 1, path)
+
+first_module_dot(module: String, index: Int) -> Int
+  if index >= len(module)
+    -1
+  elif module[index] == "."
+    index
+  else
+    first_module_dot(module, index + 1)
+
+strip_thea_suffix(path: String) -> String
+  if len(path) > 5 and path[len(path) - 5:] == ".thea"
+    path[:len(path) - 5]
+  elif len(path) > 3 and path[len(path) - 3:] == ".th"
+    path[:len(path) - 3]
+  else
+    path
+
+is_explicit_vendor_module(name: String) -> Bool
+  name == "metal" or name == "cuda" or name == "hip"
+
+resolve_import_path_in_scope_roots(importer, imported, namespaces, roots: ModuleRoots, import_span)
+  dot = first_module_dot(imported, 0)
+  if is_stdlib_root(imported) and roots.has_shipped
+    ImportPathOk("<virtual:stdlib>")
+  elif imported == "stdlib" or (len(imported) > 5 and imported[:5] == "thea.") or (len(imported) > 7 and imported[:7] == "stdlib.")
+    ImportPathOk(probe_module_path(importer, imported, roots).path)
+  elif dot >= 0
+    prefix = imported[:dot]
+    suffix = imported[dot + 1:]
+    match mounted_child_lookup(prefix, namespaces)
+      MountedChildLookup(count, path)
+        if count == 1
+          base = package_directory_for_module(path)
+          child = probe_module_source(normalize_path(base + "/" + module_stem_at(suffix, 0, "")))
+          // A mounted leaf (e.g. thorch.data) need not be a package. It
+          // must not hide a shipped path such as data.json.
+          if child.found
+            ImportPathOk(child.path)
+          else
+            shipped = probe_shipped_module(roots.shipped, imported)
+            ImportPathOk(if shipped.found then shipped.path else child.path)
+        elif count > 1
+          ImportPathError(Diagnostic("module '" + prefix + "' is exposed by multiple imported package roots; import it from one root with an alias", import_span))
+        else
+          local = probe_module_path(importer, imported, roots)
+          if local.found
+            ImportPathOk(local.path)
+          else
+            shipped = probe_shipped_module(roots.shipped, imported)
+            ImportPathOk(if shipped.found then shipped.path else local.path)
+  else
+    match mounted_child_lookup(imported, namespaces)
+      MountedChildLookup(count, path)
+        // memory exports the linear arena. Only explicit selection from
+        // memory should pick it up in place of the bare byte arena.
+        linear_arena = count == 1 and imported == "arena" and strip_thea_suffix(path) == normalize_path(roots.shipped + "/memory/arena")
+        if count == 0 or linear_arena
+          // Bare SDK imports take precedence over local files except when
+          // the SDK entry is itself the importer. Only vendor names require
+          // probing for an ambiguous local candidate even on an SDK hit.
+          shipped = probe_shipped_module(roots.shipped, imported)
+          vendor = is_explicit_vendor_module(imported)
+          if shipped.found and not vendor and shipped.path != normalize_path(importer)
+            ImportPathOk(shipped.path)
+          else
+            local = probe_module_path(importer, imported, roots)
+            if vendor and shipped.found and local.path != shipped.path
+              if local.found
+                ImportPathError(Diagnostic("module '" + imported + "' exists locally and in the installed library; use an explicit qualified import", import_span))
+              else
+                ImportPathOk(shipped.path)
+            else
+              ImportPathOk(local.path)
+        else
+          if count == 1
+            ImportPathOk(path)
+          else
+            ImportPathError(Diagnostic("module '" + imported + "' is exposed by multiple imported package roots; import it from one root with an alias", import_span))
+
+module_error_at_import(error: Diagnostic, import_span: Span) -> Diagnostic
+  if error.span.start_line <= 0 then Diagnostic(error.message, import_span) else error
+
+resolve_import_path_in_scope(importer, imported, namespaces, library_root, import_span)
+  roots = make_module_roots(library_root, importer)
+  resolve_import_path_in_scope_roots(roots.entry, imported, namespaces, roots, import_span)
+
+module_binding_taken(name, names, namespaces)
+  if thea_reserved_name(name)
+    true
+  else
+    if imported_symbol(name, names) != ""
+      true
+    else
+      namespace_member(name, namespaces)
+
+module_string_member(value, values)
+  if len(values) == 0
+    false
+  else
+    if head(values) == value
+      true
+    else
+      module_string_member(value, tail(values))
+
+variant_public_names(variants, output)
+  if len(variants) == 0
+    output
+  else
+    match head(variants)
+      VariantNode(name, fields, variant_span)
+        variant_public_names(tail(variants), output + [name])
+
+non_wildcard_names(names: List[String], output: List[String]) -> List[String]
+  if len(names) == 0
+    output
+  elif head(names) == "_"
+    non_wildcard_names(tail(names), output)
+  else
+    non_wildcard_names(tail(names), output + [head(names)])
+
+statement_public_names(statement)
+  match statement
+    BindStmt(name, value, statement_span)
+      [name]
+    FunctionStmt(name, params, result, body, statement_span)
+      [name]
+    ExprStmt(value, statement_span)
+      []
+    IfStmt(condition, body, alternative, elif_branch, statement_span)
+      []
+    TypeStmt(name, variants, layout, statement_span)
+      variant_public_names(variants, [name])
+    ClassStmt(name, fields, methods, layout, statement_span)
+      [name]
+    MethodStmt(owner, name, params, result, body, is_private, statement_span)
+      []
+    MatchStmt(target, arms, statement_span)
+      []
+    MutBindStmt(name, value, statement_span)
+      [name]
+    AssignStmt(name, value, statement_span)
+      []
+    ForStmt(name, sequence, body, statement_span)
+      []
+    WhileStmt(condition, body, statement_span)
+      []
+    TypeAliasStmt(name, type_params, type_ref, statement_span)
+      [name]
+    GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+      variant_public_names(variants, [name])
+    GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span)
+      [name]
+    GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+      [name]
+    TupleBindStmt(names, value, statement_span)
+      non_wildcard_names(names, [])
+    ReturnStmt(value, statement_span)
+      []
+    BreakStmt(statement_span)
+      []
+    ContinueStmt(statement_span)
+      []
+    TraitStmt(name, methods, statement_span)
+      [name]
+    ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+      []
+
+program_public_names(statements, output)
+  if len(statements) == 0
+    output
+  else
+    program_public_names(tail(statements), output + statement_public_names(head(statements)))
+
+variant_constructor_owner(name, type_name, variants)
+  if len(variants) == 0
+    ""
+  else
+    match head(variants)
+      VariantNode(variant_name, fields, variant_span)
+        if variant_name == name
+          type_name
+        else
+          variant_constructor_owner(name, type_name, tail(variants))
+
+local_nominal_member(name, statements)
+  if len(statements) == 0
+    false
+  else
+    match head(statements)
+      BindStmt(local_name, value, statement_span)
+        local_nominal_member(name, tail(statements))
+      FunctionStmt(local_name, params, result, body, statement_span)
+        local_nominal_member(name, tail(statements))
+      ExprStmt(value, statement_span)
+        local_nominal_member(name, tail(statements))
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        local_nominal_member(name, tail(statements))
+      TypeStmt(type_name, variants, layout, statement_span)
+        if type_name == name
+          true
+        else
+          local_nominal_member(name, tail(statements))
+      ClassStmt(type_name, fields, methods, layout, statement_span)
+        if type_name == name
+          true
+        else
+          local_nominal_member(name, tail(statements))
+      MethodStmt(owner, method_name, params, result, body, is_private, statement_span)
+        local_nominal_member(name, tail(statements))
+      MatchStmt(target, arms, statement_span)
+        local_nominal_member(name, tail(statements))
+      MutBindStmt(local_name, value, statement_span)
+        local_nominal_member(name, tail(statements))
+      AssignStmt(local_name, value, statement_span)
+        local_nominal_member(name, tail(statements))
+      ForStmt(local_name, sequence, body, statement_span)
+        local_nominal_member(name, tail(statements))
+      WhileStmt(condition, body, statement_span)
+        local_nominal_member(name, tail(statements))
+      TypeAliasStmt(type_name, type_params, type_ref, statement_span)
+        if type_name == name
+          true
+        else
+          local_nominal_member(name, tail(statements))
+      GenericTypeStmt(type_name, type_params, bounds, variants, layout, statement_span)
+        if type_name == name
+          true
+        else
+          local_nominal_member(name, tail(statements))
+      GenericFunctionStmt(local_name, type_params, bounds, params, result, body, statement_span)
+        local_nominal_member(name, tail(statements))
+      GenericClassStmt(type_name, type_params, bounds, fields, methods, layout, statement_span)
+        if type_name == name
+          true
+        else
+          local_nominal_member(name, tail(statements))
+      TupleBindStmt(local_names, value, statement_span)
+        local_nominal_member(name, tail(statements))
+      ReturnStmt(value, statement_span)
+        local_nominal_member(name, tail(statements))
+      BreakStmt(statement_span)
+        local_nominal_member(name, tail(statements))
+      ContinueStmt(statement_span)
+        local_nominal_member(name, tail(statements))
+      TraitStmt(trait_name, methods, statement_span)
+        local_nominal_member(name, tail(statements))
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        local_nominal_member(name, tail(statements))
+
+local_constructor_owner(name, statements)
+  if len(statements) == 0
+    ""
+  else
+    match head(statements)
+      BindStmt(local_name, value, statement_span)
+        local_constructor_owner(name, tail(statements))
+      FunctionStmt(local_name, params, result, body, statement_span)
+        local_constructor_owner(name, tail(statements))
+      ExprStmt(value, statement_span)
+        local_constructor_owner(name, tail(statements))
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        local_constructor_owner(name, tail(statements))
+      TypeStmt(type_name, variants, layout, statement_span)
+        owner = variant_constructor_owner(name, type_name, variants)
+        if owner == ""
+          local_constructor_owner(name, tail(statements))
+        else
+          owner
+      ClassStmt(type_name, fields, methods, layout, statement_span)
+        if type_name == name
+          type_name
+        else
+          local_constructor_owner(name, tail(statements))
+      MethodStmt(owner, method_name, params, result, body, is_private, statement_span)
+        local_constructor_owner(name, tail(statements))
+      MatchStmt(target, arms, statement_span)
+        local_constructor_owner(name, tail(statements))
+      MutBindStmt(local_name, value, statement_span)
+        local_constructor_owner(name, tail(statements))
+      AssignStmt(local_name, value, statement_span)
+        local_constructor_owner(name, tail(statements))
+      ForStmt(local_name, sequence, body, statement_span)
+        local_constructor_owner(name, tail(statements))
+      WhileStmt(condition, body, statement_span)
+        local_constructor_owner(name, tail(statements))
+      TypeAliasStmt(type_name, type_params, type_ref, statement_span)
+        local_constructor_owner(name, tail(statements))
+      GenericTypeStmt(type_name, type_params, bounds, variants, layout, statement_span)
+        owner = variant_constructor_owner(name, type_name, variants)
+        if owner == ""
+          local_constructor_owner(name, tail(statements))
+        else
+          owner
+      GenericFunctionStmt(local_name, type_params, bounds, params, result, body, statement_span)
+        local_constructor_owner(name, tail(statements))
+      GenericClassStmt(type_name, type_params, bounds, fields, methods, layout, statement_span)
+        if type_name == name
+          type_name
+        else
+          local_constructor_owner(name, tail(statements))
+      TupleBindStmt(local_names, value, statement_span)
+        local_constructor_owner(name, tail(statements))
+      ReturnStmt(value, statement_span)
+        local_constructor_owner(name, tail(statements))
+      BreakStmt(statement_span)
+        local_constructor_owner(name, tail(statements))
+      ContinueStmt(statement_span)
+        local_constructor_owner(name, tail(statements))
+      TraitStmt(trait_name, methods, statement_span)
+        local_constructor_owner(name, tail(statements))
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        local_constructor_owner(name, tail(statements))
+
+declared_local_opaque_types(declared, local_nominals: ModuleNameMap, output)
+  if len(declared) == 0
+    output
+  else
+    match head(declared)
+      ExportNode(name, opaque, extern_c, export_span)
+        if opaque and imported_symbol(name, local_nominals) != ""
+          declared_local_opaque_types(tail(declared), local_nominals, [name] + output)
+        else
+          declared_local_opaque_types(tail(declared), local_nominals, output)
+
+class LocalExportIndex
+  nominals: ModuleNameMap
+  constructors: ModuleNameMap
+
+index_variant_constructors(type_name: String, variants: List[VariantNode], constructors: ModuleNameMap) -> ModuleNameMap
+  mut out = constructors
+  mut cur = variants
+  while len(cur) > 0
+    match head(cur)
+      VariantNode(vname, fields, vspan)
+        if imported_symbol(vname, out) == ""
+          out = module_name_map_put(ImportedName(vname, type_name, ""), out)
+    cur = tail(cur)
+  out
+
+build_local_export_index(statements: List[Stmt]) -> LocalExportIndex
+  mut nominals: ModuleNameMap = EmptyModuleNameMap()
+  mut constructors: ModuleNameMap = EmptyModuleNameMap()
+  mut cur = statements
+  while len(cur) > 0
+    match head(cur)
+      TypeStmt(type_name, variants, layout, statement_span)
+        nominals = module_name_map_put(ImportedName(type_name, type_name, ""), nominals)
+        constructors = index_variant_constructors(type_name, variants, constructors)
+      ClassStmt(type_name, fields, methods, layout, statement_span)
+        nominals = module_name_map_put(ImportedName(type_name, type_name, ""), nominals)
+        if imported_symbol(type_name, constructors) == ""
+          constructors = module_name_map_put(ImportedName(type_name, type_name, ""), constructors)
+      GenericTypeStmt(type_name, type_params, bounds, variants, layout, statement_span)
+        nominals = module_name_map_put(ImportedName(type_name, type_name, ""), nominals)
+        constructors = index_variant_constructors(type_name, variants, constructors)
+      GenericClassStmt(type_name, type_params, bounds, fields, methods, layout, statement_span)
+        nominals = module_name_map_put(ImportedName(type_name, type_name, ""), nominals)
+        if imported_symbol(type_name, constructors) == ""
+          constructors = module_name_map_put(ImportedName(type_name, type_name, ""), constructors)
+      _
+        unit
+    cur = tail(cur)
+  LocalExportIndex(nominals, constructors)
+
+make_module_exports_rev(names, path, is_root, qualify_reserved, reversed)
+  if len(names) == 0
+    list_reverse(reversed)
+  else
+    name = head(names)
+    if is_root and not (qualify_reserved and thea_reserved_name(name))
+      make_module_exports_rev(tail(names), path, is_root, qualify_reserved, [ModuleExport(name, name, "", "")] + reversed)
+    else
+      symbol = module_symbol(path, name)
+      make_module_exports_rev(tail(names), path, is_root, qualify_reserved, [ModuleExport(name, symbol, "", "")] + reversed)
+
+make_module_exports(names, path, is_root, output)
+  make_module_exports_rev(names, path, is_root, false, list_reverse(output))
+
+imported_names_from_exports(exports, output: ModuleNameMap) -> ModuleNameMap
+  if len(exports) == 0
+    output
+  else
+    match head(exports)
+      ModuleExport(name, symbol, opaque_owner, extern_c)
+        imported_names_from_exports(tail(exports), module_name_map_put(ImportedName(name, symbol, opaque_owner), output))
+
+select_all_imported_names(exports, import_span, names: ModuleNameMap, namespaces)
+  if len(exports) == 0
+    ImportedNamesOk(names)
+  else
+    match head(exports)
+      ModuleExport(public_name, symbol, opaque_owner, extern_c)
+        if is_module_child_symbol(symbol)
+          select_all_imported_names(tail(exports), import_span, names, namespaces)
+        else
+          existing = imported_symbol(public_name, names)
+          if existing == symbol
+            select_all_imported_names(tail(exports), import_span, names, namespaces)
+          else
+            if existing != "" or namespace_member(public_name, namespaces) or thea_reserved_name(public_name)
+              ImportedNamesError(Diagnostic("imported name '" + public_name + "' conflicts with " + module_binding_conflict(public_name), import_span))
+            else
+              next_names = module_name_map_put(ImportedName(public_name, symbol, opaque_owner), names)
+              select_all_imported_names(tail(exports), import_span, next_names, namespaces)
+
+scope_global_opaque_owner(name, scope)
+  match scope
+    ModuleScope(identity, authority, names, namespaces)
+      imported_opaque_owner(name, names)
+
+resolved_export_opaque_owner(name, opaque, export_span, scope, local_nominals: ModuleNameMap)
+  inherited = scope_global_opaque_owner(name, scope)
+  if opaque == false
+    inherited
+  else
+    if imported_symbol(name, local_nominals) != ""
+      match scope
+        ModuleScope(identity, authority, names, namespaces)
+          authority
+    else
+      if inherited != ""
+        inherited
+      else
+        "@invalid"
+
+resolve_declared_exports_indexed(declared, scope, local_index: LocalExportIndex, opaque_locals, seen: ModuleNameMap, reversed)
+  if len(declared) == 0
+    ModuleExportsOk(list_reverse(reversed))
+  else
+    match head(declared)
+      ExportNode(name, opaque, extern_c, export_span)
+        if imported_symbol(name, seen) != ""
+          ModuleExportsError(Diagnostic("duplicate export '" + name + "'", export_span))
+        else
+          symbol = scope_global_symbol(name, scope)
+          if symbol != ""
+            constructor_owner = imported_symbol(name, local_index.constructors)
+            if constructor_owner != "" and constructor_owner != name and module_string_member(constructor_owner, opaque_locals)
+              ModuleExportsError(Diagnostic("cannot export constructor '" + name + "' of opaque type '" + constructor_owner + "'", export_span))
+            else
+              opaque_owner = resolved_export_opaque_owner(name, opaque, export_span, scope, local_index.nominals)
+              if opaque_owner == "@invalid"
+                ModuleExportsError(Diagnostic("opaque export '" + name + "' must name a local nominal type or an already-opaque import", export_span))
+              else
+                next_seen = module_name_map_put(ImportedName(name, symbol, ""), seen)
+                resolve_declared_exports_indexed(tail(declared), scope, local_index, opaque_locals, next_seen, [ModuleExport(name, symbol, opaque_owner, extern_c)] + reversed)
+          else
+            match scope
+              ModuleScope(identity, authority, names, namespaces)
+                if namespace_member(name, namespaces)
+                  if opaque
+                    ModuleExportsError(Diagnostic("opaque export '" + name + "' must name a local nominal type or an already-opaque import", export_span))
+                  else
+                    path = namespace_path(name, namespaces)
+                    child_sym = module_child_symbol(path)
+                    next_seen = module_name_map_put(ImportedName(name, child_sym, ""), seen)
+                    resolve_declared_exports_indexed(tail(declared), scope, local_index, opaque_locals, next_seen, [ModuleExport(name, child_sym, "", "")] + reversed)
+                else
+                  ModuleExportsError(Diagnostic("cannot export unknown name '" + name + "'", export_span))
+
+// Section indices count declarations and top-level expressions alike.
+// Multiple markers at the same position are legal. Only the last applies
+// to that statement. Private tagged constructors must stay private too.
+private_section_names(sections: List[VisibilitySection], statements: List[Stmt]) -> ModuleNameMap
+  mut pending = sections
+  mut visible = false
+  mut hidden = EmptyModuleNameMap()
+  mut i = 0
+  for stmt in statements
+    while len(pending) > 0 and head(pending).first_statement == i
+      visible = head(pending).is_public
+      pending = tail(pending)
+    if not visible
+      for name in statement_public_names(stmt)
+        hidden = module_name_map_put(ImportedName(name, name, ""), hidden)
+    i += 1
+  hidden
+
+resolve_module_exports(declared: List[ExportNode], defaults: List[ModuleExport], scope: ModuleScope, local_statements: List[Stmt], sections: List[VisibilitySection]) -> ModuleExportsResult
+  if len(declared) == 0
+    if len(sections) == 0 then ModuleExportsOk(defaults) else ModuleExportsOk([])
+  else
+    if len(sections) > 0
+      hidden = private_section_names(sections, local_statements)
+      for ex in declared
+        if imported_symbol(ex.name, hidden) != ""
+          return ModuleExportsError(Diagnostic("cannot export private declaration '" + ex.name + "'", ex.span))
+    local_index = build_local_export_index(local_statements)
+    opaque_locals = declared_local_opaque_types(declared, local_index.nominals, [])
+    resolve_declared_exports_indexed(declared, scope, local_index, opaque_locals, EmptyModuleNameMap(), [])
+
+loader_opaque_owner(type_name, opaques)
+  if len(opaques) == 0
+    ""
+  else
+    match head(opaques)
+      OpaqueNominal(entry_name, display_name, owner_authority)
+        if entry_name == type_name
+          owner_authority
+        else
+          loader_opaque_owner(type_name, tail(opaques))
+
+replace_opaque_display(type_name, display_name, opaques)
+  if len(opaques) == 0
+    opaques
+  else
+    match head(opaques)
+      OpaqueNominal(entry_name, entry_display, owner_authority)
+        if entry_name == type_name
+          [OpaqueNominal(entry_name, display_name, owner_authority)] + tail(opaques)
+        else
+          [head(opaques)] + replace_opaque_display(type_name, display_name, tail(opaques))
+
+add_export_opaques(exports, receipt_authority, opaques)
+  if len(exports) == 0
+    opaques
+  else
+    match head(exports)
+      ModuleExport(public_name, symbol, opaque_owner, extern_c)
+        if opaque_owner == ""
+          add_export_opaques(tail(exports), receipt_authority, opaques)
+        else
+          existing = loader_opaque_owner(symbol, opaques)
+          if existing == ""
+            entry = OpaqueNominal(symbol, public_name, opaque_owner)
+            add_export_opaques(tail(exports), receipt_authority, [entry] + opaques)
+          else
+            if existing == opaque_owner
+              if receipt_authority == opaque_owner
+                canonical = replace_opaque_display(symbol, public_name, opaques)
+                add_export_opaques(tail(exports), receipt_authority, canonical)
+              else
+                add_export_opaques(tail(exports), receipt_authority, opaques)
+            else
+              abort("internal: one nominal type has conflicting opaque owners")
+
+module_visibility_from_receipts(receipts, origins, opaques, privates)
+  if len(receipts) == 0
+    ModuleVisibility(origins, opaques, privates)
+  else
+    match head(receipts)
+      ModuleReceipt(path, authority, exports, receipt_privates, contents, explicit_exports, _, _)
+        next_origins = [ModuleOrigin(path, authority)] + origins
+        next_opaques = add_export_opaques(exports, authority, opaques)
+        module_visibility_from_receipts(tail(receipts), next_origins, next_opaques, receipt_privates + privates)
+
+module_visibility(receipts)
+  module_visibility_from_receipts(receipts, [], [], [])
+
+collect_class_private_fields(owner: String, authority: String, fields: List[FieldNode], has_any: Bool, output: List[PrivateMember]) -> List[PrivateMember]
+  if len(fields) == 0
+    if has_any
+      [PrivateMember(owner, "@construct", authority)] + output
+    else
+      output
+  else
+    field = head(fields)
+    if field.is_private
+      collect_class_private_fields(owner, authority, tail(fields), true, [PrivateMember(owner, field.name, authority)] + output)
+    else
+      collect_class_private_fields(owner, authority, tail(fields), has_any, output)
+
+collect_class_private_methods(owner: String, authority: String, methods: List[ClassMethodNode], output: List[PrivateMember]) -> List[PrivateMember]
+  if len(methods) == 0
+    output
+  else
+    method = head(methods)
+    if method.is_private
+      collect_class_private_methods(owner, authority, tail(methods), [PrivateMember(owner, method.name, authority)] + output)
+    else
+      collect_class_private_methods(owner, authority, tail(methods), output)
+
+collect_module_private_members(statements: List[Stmt], scope: ModuleScope, authority: String, output: List[PrivateMember]) -> List[PrivateMember]
+  if len(statements) == 0
+    output
+  else
+    match head(statements)
+      ClassStmt(name, fields, methods, layout, statement_span)
+        owner = rewrite_global_name(name, scope)
+        with_fields = collect_class_private_fields(owner, authority, fields, false, output)
+        with_methods = collect_class_private_methods(owner, authority, methods, with_fields)
+        collect_module_private_members(tail(statements), scope, authority, with_methods)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+        owner = rewrite_global_name(name, scope)
+        with_fields = collect_class_private_fields(owner, authority, fields, false, output)
+        with_methods = collect_class_private_methods(owner, authority, methods, with_fields)
+        collect_module_private_members(tail(statements), scope, authority, with_methods)
+      BindStmt(n, v, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      FunctionStmt(n, p, r, b, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      ExprStmt(v, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      IfStmt(c, b, a, e, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      TypeStmt(n, v, l, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      MethodStmt(o, n, p, r, b, ip, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      MatchStmt(t, a, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      MutBindStmt(n, v, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      AssignStmt(n, v, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      ForStmt(n, sq, b, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      WhileStmt(c, b, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      TypeAliasStmt(n, tp, tr, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      TupleBindStmt(ns, v, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      ReturnStmt(v, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      BreakStmt(s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      ContinueStmt(s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      TraitStmt(n, m, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+      ImplStmt(tp, bd, tn, tg, m, s)
+        collect_module_private_members(tail(statements), scope, authority, output)
+
+module_source_inputs(receipts: List[ModuleReceipt], reversed: List[SourceInput]) -> List[SourceInput]
+  if len(receipts) == 0
+    list_reverse(reversed)
+  else
+    receipt = head(receipts)
+    module_source_inputs(tail(receipts), [SourceInput(receipt.path, receipt.contents, false)] + receipt.probes + reversed)
+
+scope_global_symbol(name, scope)
+  match scope
+    ModuleScope(identity, authority, names, namespaces)
+      imported_symbol(name, names)
+
+rewrite_global_name(name, scope)
+  symbol = scope_global_symbol(name, scope)
+  if symbol == ""
+    name
+  else
+    symbol
+
+rewrite_type_ref_list(values, scope, output)
+  if len(values) == 0
+    output
+  else
+    rewrite_type_ref_list(tail(values), scope, output + [rewrite_type_ref(head(values), scope)])
+
+rewrite_type_name(name, scope)
+  if name == "__Task"
+    "@module:tasks:Task"
+  elif is_tuple_type_name(name) or name == "Self"
+    name
+  else
+    dot = last_module_dot(name, 0, -1)
+    if dot < 0
+      rewrite_global_name(name, scope)
+    else
+      namespace_name = name[:dot]
+      public_name = name[dot + 1:]
+      match scope
+        ModuleScope(identity, authority, names, namespaces)
+          symbol = namespace_export_symbol(namespace_name, public_name, namespaces)
+          if symbol == ""
+            name
+          else
+            symbol
+
+rewrite_bound_trait_names(values: List[String], scope: ModuleScope, output: List[String]) -> List[String]
+  if len(values) == 0
+    output
+  else
+    rewrite_bound_trait_names(tail(values), scope, output + [rewrite_type_name(head(values), scope)])
+
+rewrite_bounds(values: List[TypeBoundNode], type_scope: ModuleScope, outer_scope: ModuleScope, output: List[TypeBoundNode]) -> List[TypeBoundNode]
+  if len(values) == 0
+    output
+  else
+    bound = head(values)
+    rewritten = TypeBoundNode(rewrite_type_name(bound.param, type_scope), rewrite_bound_trait_names(bound.traits, outer_scope, []), bound.span)
+    rewrite_bounds(tail(values), type_scope, outer_scope, output + [rewritten])
+
+type_param_symbol(owner, name) = "@type-param:" + owner + ":" + name
+
+rewrite_type_params(params, owner, output)
+  if len(params) == 0
+    output
+  else
+    rewrite_type_params(tail(params), owner, output + [type_param_symbol(owner, head(params))])
+
+scope_with_type_params(scope, params, owner)
+  if len(params) == 0
+    scope
+  else
+    match scope
+      ModuleScope(identity, authority, names, namespaces)
+        symbol = type_param_symbol(owner, head(params))
+        bound = ModuleScope(identity, authority, module_name_map_put(ImportedName(head(params), symbol, ""), names), namespaces)
+        scope_with_type_params(bound, tail(params), owner)
+
+rewrite_type_ref(value, scope)
+  match value
+    NamedTypeRefNode(name, args, const_args, value_span)
+      NamedTypeRefNode(rewrite_type_name(name, scope), rewrite_type_ref_list(args, scope, []), const_args, value_span)
+    FunctionTypeRefNode(params, result, value_span)
+      FunctionTypeRefNode(rewrite_type_ref_list(params, scope, []), rewrite_type_ref(result, scope), value_span)
+
+rewrite_optional_type_ref(value, scope)
+  match value
+    NoTypeRef()
+      NoTypeRef()
+    SomeTypeRef(type_ref)
+      SomeTypeRef(rewrite_type_ref(type_ref, scope))
+
+rewrite_parameters_in(values, type_scope, value_scope, locals, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        rewritten = ParameterNode(name, rewrite_optional_type_ref(type_ref, type_scope), rewrite_optional_expr(default_value, value_scope, locals), parameter_span)
+        rewrite_parameters_in(tail(values), type_scope, value_scope, locals, output + [rewritten])
+
+rewrite_parameters(values, scope, output)
+  rewrite_parameters_in(values, scope, scope, [], output)
+
+rewrite_parameters_types_only(values, scope, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        rewritten = ParameterNode(name, rewrite_optional_type_ref(type_ref, scope), default_value, parameter_span)
+        rewrite_parameters_types_only(tail(values), scope, output + [rewritten])
+
+module_parameter_names(values, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        module_parameter_names(tail(values), output + [name])
+
+rewrite_fields_in(values, type_scope, value_scope, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        rewritten = FieldNode(name, rewrite_type_ref(type_ref, type_scope), is_private, rewrite_optional_expr(default_value, value_scope, []), field_span)
+        rewrite_fields_in(tail(values), type_scope, value_scope, output + [rewritten])
+
+rewrite_fields(values, scope, output)
+  rewrite_fields_in(values, scope, scope, output)
+
+rewrite_variants(values, scope, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      VariantNode(name, fields, variant_span)
+        rewritten = VariantNode(rewrite_global_name(name, scope), rewrite_fields(fields, scope, []), variant_span)
+        rewrite_variants(tail(values), scope, output + [rewritten])
+
+rewrite_optional_expr(value, scope, locals)
+  match value
+    NoExpr()
+      NoExpr()
+    SomeExpr(expression)
+      SomeExpr(rewrite_expr(expression, scope, locals))
+
+rewrite_call_args_rev(values, scope, locals, reversed)
+  if len(values) == 0
+    list_reverse(reversed)
+  else
+    match head(values)
+      PositionalArg(value, arg_span)
+        rewritten = PositionalArg(rewrite_expr(value, scope, locals), arg_span)
+        rewrite_call_args_rev(tail(values), scope, locals, [rewritten] + reversed)
+      NamedArg(name, value, arg_span)
+        rewritten = NamedArg(name, rewrite_expr(value, scope, locals), arg_span)
+        rewrite_call_args_rev(tail(values), scope, locals, [rewritten] + reversed)
+
+rewrite_call_args(values, scope, locals, output)
+  rewrite_call_args_rev(values, scope, locals, list_reverse(output))
+
+rewrite_expr_list_rev(values, scope, locals, reversed)
+  if len(values) == 0
+    list_reverse(reversed)
+  else
+    rewrite_expr_list_rev(tail(values), scope, locals, [rewrite_expr(head(values), scope, locals)] + reversed)
+
+rewrite_expr_list(values, scope, locals, output)
+  rewrite_expr_list_rev(values, scope, locals, list_reverse(output))
+
+rewrite_name_expr(name, value_span, scope, locals)
+  if is_tuple_type_name(name) or module_string_member(name, locals)
+    NameExpr(name, value_span)
+  else
+    NameExpr(rewrite_global_name(name, scope), value_span)
+
+rewrite_member_expr(target, name, value_span, scope, locals)
+  match target
+    NameExpr(target_name, target_span)
+      if module_string_member(target_name, locals)
+        MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+      else
+        match scope
+          ModuleScope(identity, authority, imported_names, namespaces)
+            if not namespace_has_exports(target_name, namespaces)
+              MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+            else
+              symbol = namespace_export_symbol(target_name, name, namespaces)
+              if symbol == ""
+                NameExpr(target_name + "." + name, value_span)
+              else
+                NameExpr(symbol, value_span)
+    NumberExpr(number, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    FloatExpr(text, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    BoolExpr(flag, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    StringExpr(text, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    ListExpr(elements, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    UnaryExpr(op, right, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    BinaryExpr(op, left, right, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    CallExpr(callee, args, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    MemberExpr(inner, inner_name, target_span)
+      match inner
+        NameExpr(root_name, _)
+          if not module_string_member(root_name, locals)
+            qualified = root_name + "." + inner_name
+            symbol = namespace_export_symbol(qualified, name, scope.namespaces)
+            if symbol != ""
+              return NameExpr(symbol, value_span)
+        _
+          unit
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    IndexExpr(inner, index, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    SliceExpr(inner, start, end, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    ConditionalExpr(condition, consequent, alternative, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    TypeAssertExpr(inner, type_ref, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    FStringExpr(parts, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    LambdaExpr(params, result, body, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    TryExpr(inner, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    MapLiteralExpr(entries, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+    SetLiteralExpr(elements, target_span)
+      MemberExpr(rewrite_expr(target, scope, locals), name, value_span)
+
+desugar_map_entries(entries: List[MapEntryNode], acc: Expr, scope: ModuleScope, locals: List[String]) -> Expr
+  if len(entries) == 0
+    acc
+  else
+    entry = head(entries)
+    rk = rewrite_expr(entry.key, scope, locals)
+    rv = rewrite_expr(entry.value, scope, locals)
+    next = CallExpr(MemberExpr(acc, "set", entry.span), [PositionalArg(rk, expr_span(rk)), PositionalArg(rv, expr_span(rv))], entry.span)
+    desugar_map_entries(tail(entries), next, scope, locals)
+
+desugar_set_elements(elements: List[Expr], acc: Expr, scope: ModuleScope, locals: List[String]) -> Expr
+  if len(elements) == 0
+    acc
+  else
+    re = rewrite_expr(head(elements), scope, locals)
+    espan = expr_span(re)
+    next = CallExpr(MemberExpr(acc, "add", espan), [PositionalArg(re, espan)], espan)
+    desugar_set_elements(tail(elements), next, scope, locals)
+
+rewrite_expr(value, scope, locals)
+  match value
+    NumberExpr(number, value_span)
+      value
+    FloatExpr(text, value_span)
+      value
+    BoolExpr(flag, value_span)
+      value
+    StringExpr(text, value_span)
+      value
+    ListExpr(elements, value_span)
+      ListExpr(rewrite_expr_list(elements, scope, locals, []), value_span)
+    NameExpr(name, value_span)
+      rewrite_name_expr(name, value_span, scope, locals)
+    UnaryExpr(op, right, value_span)
+      UnaryExpr(op, rewrite_expr(right, scope, locals), value_span)
+    BinaryExpr(op, left, right, value_span)
+      BinaryExpr(op, rewrite_expr(left, scope, locals), rewrite_expr(right, scope, locals), value_span)
+    CallExpr(callee, args, value_span)
+      CallExpr(rewrite_expr(callee, scope, locals), rewrite_call_args(args, scope, locals, []), value_span)
+    MemberExpr(target, name, value_span)
+      rewrite_member_expr(target, name, value_span, scope, locals)
+    IndexExpr(target, index, value_span)
+      IndexExpr(rewrite_expr(target, scope, locals), rewrite_expr(index, scope, locals), value_span)
+    SliceExpr(target, start, end, value_span)
+      SliceExpr(rewrite_expr(target, scope, locals), rewrite_optional_expr(start, scope, locals), rewrite_optional_expr(end, scope, locals), value_span)
+    ConditionalExpr(condition, consequent, alternative, value_span)
+      ConditionalExpr(rewrite_expr(condition, scope, locals), rewrite_expr(consequent, scope, locals), rewrite_expr(alternative, scope, locals), value_span)
+    TypeAssertExpr(inner, type_ref, value_span)
+      TypeAssertExpr(rewrite_expr(inner, scope, locals), rewrite_type_ref(type_ref, scope), value_span)
+    FStringExpr(parts, value_span)
+      FStringExpr(rewrite_expr_list(parts, scope, locals, []), value_span)
+    LambdaExpr(params, result, body, value_span)
+      rewritten_params = rewrite_parameters_in(params, scope, scope, locals, [])
+      lambda_locals = module_parameter_names(params, []) + locals
+      match rewrite_statement_list(body, scope, lambda_locals, false, [])
+        RewrittenStatements(rewritten_body, final_locals)
+          LambdaExpr(rewritten_params, rewrite_optional_type_ref(result, scope), rewritten_body, value_span)
+    TryExpr(inner, value_span)
+      TryExpr(rewrite_expr(inner, scope, locals), value_span)
+    MapLiteralExpr(entries, value_span)
+      map_ctor = if scope.identity == "collections.maps" and scope_global_symbol("hash_map", scope) == "hash_map" then "hash_map" else "@module:collections.maps:hash_map"
+      base = CallExpr(NameExpr(map_ctor, value_span), [], value_span)
+      desugar_map_entries(entries, base, scope, locals)
+    SetLiteralExpr(elements, value_span)
+      set_ctor = if scope.identity == "collections.sets" and scope_global_symbol("hash_set", scope) == "hash_set" then "hash_set" else "@module:collections.sets:hash_set"
+      base = CallExpr(NameExpr(set_ctor, value_span), [], value_span)
+      desugar_set_elements(elements, base, scope, locals)
+
+rewrite_trait_methods(values: List[TraitMethodNode], scope: ModuleScope, output: List[TraitMethodNode]) -> List[TraitMethodNode]
+  if len(values) == 0
+    output
+  else
+    m = head(values)
+    rewritten_params = rewrite_parameters_in(m.params, scope, scope, [], [])
+    rewritten_result = rewrite_optional_type_ref(m.result, scope)
+    if m.has_default
+      method_locals = module_parameter_names(m.params, [])
+      match rewrite_statement_list(m.body, scope, method_locals, false, [])
+        RewrittenStatements(rewritten_body, final_locals)
+          updated = TraitMethodNode(m.name, rewritten_params, rewritten_result, rewritten_body, true, m.span)
+          rewrite_trait_methods(tail(values), scope, output + [updated])
+    else
+      updated = TraitMethodNode(m.name, rewritten_params, rewritten_result, m.body, false, m.span)
+      rewrite_trait_methods(tail(values), scope, output + [updated])
+
+rewrite_class_methods(values, type_scope, value_scope, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      ClassMethodNode(name, params, result, body, is_private, method_span)
+        rewritten_params = rewrite_parameters_in(params, type_scope, value_scope, [], [])
+        method_locals = module_parameter_names(params, [])
+        typed_body = rewrite_lexical_type_statements(body, type_scope, [])
+        match rewrite_statement_list(typed_body, value_scope, method_locals, false, [])
+          RewrittenStatements(rewritten_body, final_locals)
+            method = ClassMethodNode(name, rewritten_params, rewrite_optional_type_ref(result, type_scope), rewritten_body, is_private, method_span)
+            rewrite_class_methods(tail(values), type_scope, value_scope, output + [method])
+
+rewrite_pattern_list(values: List[PatternNode], scope: ModuleScope, locals: List[String], output: List[PatternNode]) -> List[PatternNode]
+  if len(values) == 0
+    output
+  else
+    rewrite_pattern_list(tail(values), scope, locals, output + [rewrite_pattern(head(values), scope, locals)])
+
+rewrite_pattern(value: PatternNode, scope: ModuleScope, locals: List[String]) -> PatternNode
+  match value
+    WildcardPattern(pattern_span)
+      value
+    BindPattern(name, pattern_span)
+      value
+    LiteralPattern(expr, pattern_span)
+      LiteralPattern(rewrite_expr(expr, scope, locals), pattern_span)
+    TuplePattern(elements, pattern_span)
+      TuplePattern(rewrite_pattern_list(elements, scope, locals, []), pattern_span)
+    VariantPattern(name, args, pattern_span)
+      VariantPattern(rewrite_type_name(name, scope), rewrite_pattern_list(args, scope, locals, []), pattern_span)
+    OrPattern(alternatives, pattern_span)
+      OrPattern(rewrite_pattern_list(alternatives, scope, locals, []), pattern_span)
+    RangePattern(low, high, inclusive, pattern_span)
+      RangePattern(rewrite_expr(low, scope, locals), rewrite_expr(high, scope, locals), inclusive, pattern_span)
+
+rewrite_match_arms(values, scope, locals, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      MatchArmNode(pattern, guard, body, arm_span)
+        rewritten_pattern = rewrite_pattern(pattern, scope, locals)
+        arm_locals = pattern_bound_names(pattern, locals)
+        rewritten_guard = rewrite_optional_expr(guard, scope, arm_locals)
+        match rewrite_statement_list(body, scope, arm_locals, false, [])
+          RewrittenStatements(rewritten_body, final_locals)
+            arm = MatchArmNode(rewritten_pattern, rewritten_guard, rewritten_body, arm_span)
+            rewrite_match_arms(tail(values), scope, locals, output + [arm])
+
+// Generic parameters are type names, not value bindings. Rewrite nested
+// function annotations in that lexical type scope before the ordinary value
+// pass, which must still resolve an unrelated module value named T normally.
+rewrite_lexical_type_exprs(values: List[Expr], scope: ModuleScope, output: List[Expr]) -> List[Expr]
+  if len(values) == 0
+    output
+  else
+    rewrite_lexical_type_exprs(tail(values), scope, output + [rewrite_lexical_type_expr(head(values), scope)])
+
+rewrite_lexical_type_optional(value: OptionalExpr, scope: ModuleScope) -> OptionalExpr
+  match value
+    NoExpr()
+      NoExpr()
+    SomeExpr(expr)
+      SomeExpr(rewrite_lexical_type_expr(expr, scope))
+
+rewrite_lexical_type_args(values: List[CallArg], scope: ModuleScope, output: List[CallArg]) -> List[CallArg]
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      PositionalArg(expr, arg_span)
+        rewrite_lexical_type_args(tail(values), scope, output + [PositionalArg(rewrite_lexical_type_expr(expr, scope), arg_span)])
+      NamedArg(name, expr, arg_span)
+        rewrite_lexical_type_args(tail(values), scope, output + [NamedArg(name, rewrite_lexical_type_expr(expr, scope), arg_span)])
+
+rewrite_lexical_type_map_entries(values: List[MapEntryNode], scope: ModuleScope, output: List[MapEntryNode]) -> List[MapEntryNode]
+  if len(values) == 0
+    output
+  else
+    entry = head(values)
+    updated = MapEntryNode(rewrite_lexical_type_expr(entry.key, scope), rewrite_lexical_type_expr(entry.value, scope), entry.span)
+    rewrite_lexical_type_map_entries(tail(values), scope, output + [updated])
+
+rewrite_lexical_type_expr(value: Expr, scope: ModuleScope) -> Expr
+  match value
+    NumberExpr(n, s)
+      value
+    FloatExpr(t, s)
+      value
+    BoolExpr(f, s)
+      value
+    StringExpr(t, s)
+      value
+    NameExpr(n, s)
+      value
+    ListExpr(elements, s)
+      ListExpr(rewrite_lexical_type_exprs(elements, scope, []), s)
+    UnaryExpr(op, right, s)
+      UnaryExpr(op, rewrite_lexical_type_expr(right, scope), s)
+    BinaryExpr(op, left, right, s)
+      BinaryExpr(op, rewrite_lexical_type_expr(left, scope), rewrite_lexical_type_expr(right, scope), s)
+    CallExpr(callee, args, s)
+      CallExpr(rewrite_lexical_type_expr(callee, scope), rewrite_lexical_type_args(args, scope, []), s)
+    MemberExpr(target, name, s)
+      MemberExpr(rewrite_lexical_type_expr(target, scope), name, s)
+    IndexExpr(target, index, s)
+      IndexExpr(rewrite_lexical_type_expr(target, scope), rewrite_lexical_type_expr(index, scope), s)
+    SliceExpr(target, start, end, s)
+      SliceExpr(rewrite_lexical_type_expr(target, scope), rewrite_lexical_type_optional(start, scope), rewrite_lexical_type_optional(end, scope), s)
+    ConditionalExpr(cond, yes, no, s)
+      ConditionalExpr(rewrite_lexical_type_expr(cond, scope), rewrite_lexical_type_expr(yes, scope), rewrite_lexical_type_expr(no, scope), s)
+    TypeAssertExpr(inner, type_ref, s)
+      TypeAssertExpr(rewrite_lexical_type_expr(inner, scope), rewrite_type_ref(type_ref, scope), s)
+    FStringExpr(parts, s)
+      FStringExpr(rewrite_lexical_type_exprs(parts, scope, []), s)
+    LambdaExpr(params, result, body, s)
+      LambdaExpr(rewrite_parameters_types_only(params, scope, []), rewrite_optional_type_ref(result, scope), rewrite_lexical_type_statements(body, scope, []), s)
+    TryExpr(inner, s)
+      TryExpr(rewrite_lexical_type_expr(inner, scope), s)
+    MapLiteralExpr(entries, s)
+      MapLiteralExpr(rewrite_lexical_type_map_entries(entries, scope, []), s)
+    SetLiteralExpr(elements, s)
+      SetLiteralExpr(rewrite_lexical_type_exprs(elements, scope, []), s)
+
+rewrite_lexical_type_statements(values: List[Stmt], scope: ModuleScope, output: List[Stmt]) -> List[Stmt]
+  if len(values) == 0
+    output
+  else
+    next = rewrite_lexical_type_statement(head(values), scope)
+    rewrite_lexical_type_statements(tail(values), scope, output + [next])
+
+rewrite_lexical_type_arms(values: List[MatchArmNode], scope: ModuleScope, output: List[MatchArmNode]) -> List[MatchArmNode]
+  if len(values) == 0
+    output
+  else
+    arm = head(values)
+    rewritten = arm.with(guard = rewrite_lexical_type_optional(arm.guard, scope), body = rewrite_lexical_type_statements(arm.body, scope, []))
+    rewrite_lexical_type_arms(tail(values), scope, output + [rewritten])
+
+rewrite_lexical_type_statement(value: Stmt, scope: ModuleScope) -> Stmt
+  match value
+    FunctionStmt(name, params, result, body, value_span)
+      FunctionStmt(name, rewrite_parameters_types_only(params, scope, []), rewrite_optional_type_ref(result, scope), rewrite_lexical_type_statements(body, scope, []), value_span)
+    IfStmt(condition, body, alternative, elif_branch, value_span)
+      IfStmt(rewrite_lexical_type_expr(condition, scope), rewrite_lexical_type_statements(body, scope, []), rewrite_lexical_type_statements(alternative, scope, []), elif_branch, value_span)
+    ForStmt(name, sequence, body, value_span)
+      ForStmt(name, rewrite_lexical_type_expr(sequence, scope), rewrite_lexical_type_statements(body, scope, []), value_span)
+    WhileStmt(condition, body, value_span)
+      WhileStmt(rewrite_lexical_type_expr(condition, scope), rewrite_lexical_type_statements(body, scope, []), value_span)
+    MatchStmt(target, arms, value_span)
+      MatchStmt(rewrite_lexical_type_expr(target, scope), rewrite_lexical_type_arms(arms, scope, []), value_span)
+    BindStmt(name, expression, value_span)
+      BindStmt(name, rewrite_lexical_type_expr(expression, scope), value_span)
+    MutBindStmt(name, expression, value_span)
+      MutBindStmt(name, rewrite_lexical_type_expr(expression, scope), value_span)
+    AssignStmt(name, expression, value_span)
+      AssignStmt(name, rewrite_lexical_type_expr(expression, scope), value_span)
+    ExprStmt(expression, value_span)
+      ExprStmt(rewrite_lexical_type_expr(expression, scope), value_span)
+    TupleBindStmt(names, expression, value_span)
+      TupleBindStmt(names, rewrite_lexical_type_expr(expression, scope), value_span)
+    ReturnStmt(expression, value_span)
+      ReturnStmt(rewrite_lexical_type_optional(expression, scope), value_span)
+    BreakStmt(value_span)
+      value
+    ContinueStmt(value_span)
+      value
+    TypeStmt(name, variants, layout, value_span)
+      value
+    ClassStmt(name, fields, methods, layout, value_span)
+      value
+    MethodStmt(owner, name, params, result, body, is_private, value_span)
+      value
+    TypeAliasStmt(name, params, type_ref, value_span)
+      value
+    GenericTypeStmt(name, params, bounds, variants, layout, value_span)
+      value
+    GenericFunctionStmt(name, params, bounds, args, result, body, value_span)
+      value
+    GenericClassStmt(name, params, bounds, fields, methods, layout, value_span)
+      value
+    TraitStmt(name, methods, value_span)
+      value
+    ImplStmt(params, bounds, trait_name, target, methods, value_span)
+      value
+
+rewrite_tuple_bind_names(names: List[String], scope: ModuleScope, output: List[String]) -> List[String]
+  if len(names) == 0
+    output
+  else
+    name = head(names)
+    rewritten = if name == "_" then "_" else rewrite_global_name(name, scope)
+    rewrite_tuple_bind_names(tail(names), scope, output + [rewritten])
+
+rewrite_statement(statement, scope, locals, top_level)
+  match statement
+    BindStmt(name, value, statement_span)
+      rewritten_value = rewrite_expr(value, scope, locals)
+      if top_level
+        RewrittenStatement(BindStmt(rewrite_global_name(name, scope), rewritten_value, statement_span), locals)
+      else
+        RewrittenStatement(BindStmt(name, rewritten_value, statement_span), [name] + locals)
+    FunctionStmt(name, params, result, body, statement_span)
+      rewritten_params = rewrite_parameters_in(params, scope, scope, locals, [])
+      function_locals = module_parameter_names(params, []) + (if top_level then [] else [name] + locals)
+      match rewrite_statement_list(body, scope, function_locals, false, [])
+        RewrittenStatements(rewritten_body, final_locals)
+          rewritten = FunctionStmt((if top_level then rewrite_global_name(name, scope) else name), rewritten_params, rewrite_optional_type_ref(result, scope), rewritten_body, statement_span)
+          RewrittenStatement(rewritten, (if top_level then locals else [name] + locals))
+    ExprStmt(value, statement_span)
+      RewrittenStatement(ExprStmt(rewrite_expr(value, scope, locals), statement_span), locals)
+    IfStmt(condition, body, alternative, elif_branch, statement_span)
+      match rewrite_statement_list(body, scope, locals, false, [])
+        RewrittenStatements(rewritten_body, body_locals)
+          match rewrite_statement_list(alternative, scope, locals, false, [])
+            RewrittenStatements(rewritten_alternative, alternative_locals)
+              rewritten = IfStmt(rewrite_expr(condition, scope, locals), rewritten_body, rewritten_alternative, elif_branch, statement_span)
+              RewrittenStatement(rewritten, locals)
+    TypeStmt(name, variants, layout, statement_span)
+      rewritten = TypeStmt(rewrite_global_name(name, scope), rewrite_variants(variants, scope, []), layout, statement_span)
+      RewrittenStatement(rewritten, locals)
+    ClassStmt(name, fields, methods, layout, statement_span)
+      rewritten = ClassStmt(rewrite_global_name(name, scope), rewrite_fields(fields, scope, []), rewrite_class_methods(methods, scope, scope, []), layout, statement_span)
+      RewrittenStatement(rewritten, locals)
+    MethodStmt(owner, name, params, result, body, is_private, statement_span)
+      rewritten_params = rewrite_parameters(params, scope, [])
+      method_locals = module_parameter_names(params, [])
+      match rewrite_statement_list(body, scope, method_locals, false, [])
+        RewrittenStatements(rewritten_body, final_locals)
+          rewritten = MethodStmt(rewrite_global_name(owner, scope), name, rewritten_params, rewrite_optional_type_ref(result, scope), rewritten_body, is_private, statement_span)
+          RewrittenStatement(rewritten, locals)
+    MatchStmt(target, arms, statement_span)
+      rewritten = MatchStmt(rewrite_expr(target, scope, locals), rewrite_match_arms(arms, scope, locals, []), statement_span)
+      RewrittenStatement(rewritten, locals)
+    MutBindStmt(name, value, statement_span)
+      rewritten_value = rewrite_expr(value, scope, locals)
+      if top_level
+        RewrittenStatement(MutBindStmt(rewrite_global_name(name, scope), rewritten_value, statement_span), locals)
+      else
+        RewrittenStatement(MutBindStmt(name, rewritten_value, statement_span), [name] + locals)
+    AssignStmt(name, value, statement_span)
+      target_name = if module_string_member(name, locals) then name else rewrite_global_name(name, scope)
+      RewrittenStatement(AssignStmt(target_name, rewrite_expr(value, scope, locals), statement_span), locals)
+    ForStmt(name, sequence, body, statement_span)
+      match rewrite_statement_list(body, scope, [name] + locals, false, [])
+        RewrittenStatements(rewritten_body, body_locals)
+          RewrittenStatement(ForStmt(name, rewrite_expr(sequence, scope, locals), rewritten_body, statement_span), locals)
+    WhileStmt(condition, body, statement_span)
+      match rewrite_statement_list(body, scope, locals, false, [])
+        RewrittenStatements(rewritten_body, body_locals)
+          RewrittenStatement(WhileStmt(rewrite_expr(condition, scope, locals), rewritten_body, statement_span), locals)
+    TypeAliasStmt(name, type_params, type_ref, statement_span)
+      owner = rewrite_global_name(name, scope)
+      bound_scope = scope_with_type_params(scope, type_params, owner)
+      rewritten_type_params = rewrite_type_params(type_params, owner, [])
+      RewrittenStatement(TypeAliasStmt(owner, rewritten_type_params, rewrite_type_ref(type_ref, bound_scope), statement_span), locals)
+    GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+      owner = rewrite_global_name(name, scope)
+      bound_scope = scope_with_type_params(scope, type_params, owner)
+      rewritten_type_params = rewrite_type_params(type_params, owner, [])
+      rewritten_bounds = rewrite_bounds(bounds, bound_scope, scope, [])
+      RewrittenStatement(GenericTypeStmt(owner, rewritten_type_params, rewritten_bounds, rewrite_generic_variants(variants, scope, bound_scope, []), layout, statement_span), locals)
+    GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span)
+      owner = rewrite_global_name(name, scope)
+      bound_scope = scope_with_type_params(scope, type_params, owner)
+      rewritten_type_params = rewrite_type_params(type_params, owner, [])
+      rewritten_bounds = rewrite_bounds(bounds, bound_scope, scope, [])
+      rewritten_params = rewrite_parameters_in(params, bound_scope, scope, [], [])
+      function_locals = module_parameter_names(params, [])
+      typed_body = rewrite_lexical_type_statements(body, bound_scope, [])
+      match rewrite_statement_list(typed_body, scope, function_locals, false, [])
+        RewrittenStatements(rewritten_body, final_locals)
+          RewrittenStatement(GenericFunctionStmt(owner, rewritten_type_params, rewritten_bounds, rewritten_params, rewrite_optional_type_ref(result, bound_scope), rewritten_body, statement_span), locals)
+    GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+      owner = rewrite_global_name(name, scope)
+      bound_scope = scope_with_type_params(scope, type_params, owner)
+      rewritten_type_params = rewrite_type_params(type_params, owner, [])
+      rewritten_bounds = rewrite_bounds(bounds, bound_scope, scope, [])
+      RewrittenStatement(GenericClassStmt(owner, rewritten_type_params, rewritten_bounds, rewrite_fields_in(fields, bound_scope, scope, []), rewrite_class_methods(methods, bound_scope, scope, []), layout, statement_span), locals)
+    TupleBindStmt(names, value, statement_span)
+      rewritten_value = rewrite_expr(value, scope, locals)
+      if top_level
+        RewrittenStatement(TupleBindStmt(rewrite_tuple_bind_names(names, scope, []), rewritten_value, statement_span), locals)
+      else
+        RewrittenStatement(TupleBindStmt(names, rewritten_value, statement_span), non_wildcard_names(names, []) + locals)
+    ReturnStmt(value, statement_span)
+      RewrittenStatement(ReturnStmt(rewrite_optional_expr(value, scope, locals), statement_span), locals)
+    BreakStmt(statement_span)
+      RewrittenStatement(statement, locals)
+    ContinueStmt(statement_span)
+      RewrittenStatement(statement, locals)
+    TraitStmt(name, methods, statement_span)
+      owner = rewrite_global_name(name, scope)
+      RewrittenStatement(TraitStmt(owner, rewrite_trait_methods(methods, scope, []), statement_span), locals)
+    ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+      impl_owner = "@impl-tp:" + scope.identity + ":" + number_text(statement_span.start_line) + ":" + number_text(statement_span.start_col)
+      bound_scope = scope_with_type_params(scope, type_params, impl_owner)
+      rewritten_type_params = rewrite_type_params(type_params, impl_owner, [])
+      rewritten_bounds = rewrite_bounds(bounds, bound_scope, scope, [])
+      rewritten_trait = rewrite_type_name(trait_name, scope)
+      rewritten_target = rewrite_type_ref(target, bound_scope)
+      rewritten_methods = rewrite_class_methods(methods, bound_scope, scope, [])
+      RewrittenStatement(ImplStmt(rewritten_type_params, rewritten_bounds, rewritten_trait, rewritten_target, rewritten_methods, statement_span), locals)
+
+rewrite_statement_list_rev(statements, scope, locals, top_level, reversed)
+  if len(statements) == 0
+    RewrittenStatements(list_reverse(reversed), locals)
+  else
+    match rewrite_statement(head(statements), scope, locals, top_level)
+      RewrittenStatement(value, next_locals)
+        rewrite_statement_list_rev(tail(statements), scope, next_locals, top_level, [value] + reversed)
+
+rewrite_statement_list(statements, scope, locals, top_level, output)
+  rewrite_statement_list_rev(statements, scope, locals, top_level, list_reverse(output))
+
+declared_export_member(name, exports)
+  if len(exports) == 0
+    false
+  else
+    match head(exports)
+      ExportNode(exported, opaque, extern_c, export_span)
+        if exported == name
+          true
+        else
+          declared_export_member(name, tail(exports))
+
+select_imported_bindings(requested, exports, export_map: ModuleNameMap, roots: ModuleRoots, source_root, loading, state, cache)
+  if len(requested) == 0
+    ImportsLoaded(state)
+  else
+    match state
+      ImportState(statements, names, namespaces, loaded, forwarded, probes)
+        match head(requested)
+          ImportName(source, local, import_span)
+            if source == "*"
+              match select_all_imported_names(exports, import_span, names, namespaces)
+                ImportedNamesOk(next_names)
+                  ImportsLoaded(state.with(names = next_names))
+                ImportedNamesError(error)
+                  ImportsLoadError(error)
+            else
+              symbol = imported_symbol(source, export_map)
+              opaque_owner = imported_opaque_owner(source, export_map)
+              if symbol == ""
+                ImportsLoadError(Diagnostic("module does not export '" + source + "'", import_span))
+              else
+                if is_module_child_symbol(symbol)
+                  path = module_child_path(symbol)
+                  if namespace_path(local, namespaces) == path
+                    select_imported_bindings(tail(requested), exports, export_map, roots, source_root, loading, state, cache)
+                  elif module_binding_taken(local, names, namespaces)
+                    ImportsLoadError(Diagnostic("imported namespace '" + local + "' conflicts with " + module_binding_conflict(local), import_span))
+                  else
+                    if module_path_member(path, loading)
+                      ImportsLoadError(Diagnostic("import cycle reaches " + path, import_span))
+                    else
+                      match load_module_roots(path, false, roots, source_root, loading, loaded, cache)
+                        ModuleLoaded(imported_statements, child_exports, next_loaded)
+                          namespace = make_imported_namespace(local, path, child_exports)
+                          next_state = state.with(statements = statements + imported_statements, namespaces = namespace_add(namespaces, namespace), loaded = next_loaded)
+                          select_imported_bindings(tail(requested), exports, export_map, roots, source_root, loading, next_state, cache)
+                        ModuleLoadError(error)
+                          ImportsLoadError(module_error_at_import(error, import_span))
+                else
+                  existing = imported_symbol(local, names)
+                  if existing == symbol
+                    select_imported_bindings(tail(requested), exports, export_map, roots, source_root, loading, state, cache)
+                  else
+                    if existing != "" or namespace_member(local, namespaces) or thea_reserved_name(local)
+                      ImportsLoadError(Diagnostic("imported name '" + local + "' conflicts with " + module_binding_conflict(local), import_span))
+                    else
+                      next_names = module_name_map_put(ImportedName(local, symbol, opaque_owner), names)
+                      next_state = state.with(names = next_names)
+                      select_imported_bindings(tail(requested), exports, export_map, roots, source_root, loading, next_state, cache)
+
+// Legacy modules expose locals to ordinary imports for compatibility.
+// That implicit interface must never turn a wildcard into a public API.
+// The receipt retains this distinction when a diamond reuses a loaded file.
+has_explicit_exports(path: String, loaded: List[ModuleReceipt]) -> Bool
+  // The shipped virtual root is itself an explicit list of lazy children.
+  if path == "<virtual:stdlib>"
+    return true
+  normalized = normalize_path(path)
+  for item in loaded
+    if item.path == normalized
+      return item.explicit_exports
+  false
+
+// Selection already checked the symbol and its original opaque owner. Two
+// forwarding paths to the very same binding publish it once. Explicitly
+// repeated manifest entries still receive the usual duplicate diagnostic.
+with_forwarded_exports(declared: List[ExportNode], forwarded: List[ExportNode]) -> List[ExportNode]
+  mut out = declared
+  mut seen = EmptyModuleNameMap()
+  for ex in forwarded
+    if imported_symbol(ex.name, seen) == ""
+      seen = module_name_map_put(ImportedName(ex.name, ex.name, ""), seen)
+      out = [ex] + out
+  out
+
+select_module_bindings(requested: List[ImportName], reexport: Bool, path: String, exports: List[ModuleExport], roots: ModuleRoots, source_root: String, loading: List[String], state: ImportState, cache: SyntaxCache) -> ImportLoadResult
+  index = imported_names_from_exports(exports, EmptyModuleNameMap())
+  if not reexport
+    return select_imported_bindings(requested, exports, index, roots, source_root, loading, state, cache)
+  mut selected = requested
+  first = head(requested)
+  if first.source == "*"
+    if not has_explicit_exports(path, state.loaded)
+      return ImportsLoadError(Diagnostic("wildcard re-export requires a module with explicit exports or visibility sections", first.span))
+    if len(exports) == 0
+      return ImportsLoadError(Diagnostic("wildcard re-export has no public names", first.span))
+    mut rev: List[ImportName] = []
+    for ex in exports
+      rev = [ImportName(ex.public_name, ex.public_name, first.span)] + rev
+    selected = list_reverse(rev)
+  // Route every binding through normal import checks, including aliases,
+  // reserved names, namespace children and nominal representation privacy.
+  mut forwarded = state.forwarded
+  mut pending: List[ImportName] = []
+  mut namespaces = state.namespaces
+  for item in selected
+    forwarded = [ExportNode(item.local, false, "", item.span)] + forwarded
+    symbol = imported_symbol(item.source, index)
+    if is_module_child_symbol(symbol)
+      child = module_child_path(symbol)
+      if namespace_path(item.local, namespaces) == child
+        continue
+      if first.source == "*"
+        // Mirror an explicitly exported package child. Mounting its facade
+        // must not evaluate all the child modules in the package.
+        if module_binding_taken(item.local, state.names, namespaces)
+          return ImportsLoadError(Diagnostic("imported namespace '" + item.local + "' conflicts with " + module_binding_conflict(item.local), item.span))
+        namespaces = namespace_add(namespaces, make_imported_namespace(item.local, child, []))
+        continue
+    pending = [item] + pending
+  next = state.with(forwarded = forwarded, namespaces = namespaces)
+  select_imported_bindings(list_reverse(pending), exports, index, roots, source_root, loading, next, cache)
+
+is_shipped_module_spelling(module: String, name: String) -> Bool
+  module == name or module == "stdlib." + name or module == "thea.stdlib." + name or module == "thea." + name
+
+imports_bare_arena(imports: List[ImportNode]) -> Bool
+  for item in imports
+    match item.mode
+      ImportNamespace(alias)
+        if (alias == "" or alias == "arena") and is_shipped_module_spelling(item.module, "arena")
+          return true
+        if alias == "arena" and is_shipped_module_spelling(item.module, "memory.byte_arena")
+          return true
+      ImportNames(names)
+        if is_stdlib_root(item.module)
+          for name in names
+            if name.source == "arena" and (name.local == "" or name.local == "arena")
+              return true
+  false
+
+// The default leaf of memory.arena collides with the unrelated byte
+// arena. In a mixed import keep the off-heap module under its full name,
+// regardless of import order. An explicit alias always wins.
+uses_bare_arena(namespaces: NamespaceIndex, remaining: List[ImportNode], shipped: String) -> Bool
+  strip_thea_suffix(namespace_path("arena", namespaces)) == normalize_path(shipped + "/memory/byte_arena") or imports_bare_arena(remaining)
+
+load_imports(imports, declared_exports, importer, roots: ModuleRoots, source_root, loading, state, cache)
+  if len(imports) == 0
+    ImportsLoaded(state)
+  else
+    match head(imports)
+      ImportNode(imported, mode, import_span, reexport)
+        match state
+          ImportState(statements, names, namespaces, loaded, forwarded, probes)
+            match mode
+              ImportNamespace(requested_alias)
+                match resolve_import_path_in_scope_roots(importer, imported, namespaces, roots, import_span)
+                  ImportPathOk(path)
+                    default_alias = requested_namespace_alias(imported, requested_alias)
+                    linear = default_alias == "arena" and requested_alias == "" and not reexport and strip_thea_suffix(path) == normalize_path(roots.shipped + "/memory/arena")
+                    alias = if linear and uses_bare_arena(namespaces, tail(imports), roots.shipped) then "memory.arena" else default_alias
+                    checks = project_import_probes(importer, imported, path, roots, probes)
+                    if namespace_path(alias, namespaces) == path
+                      load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, state.with(probes = checks), cache)
+                    elif module_binding_taken(alias, names, namespaces)
+                      ImportsLoadError(Diagnostic("namespace '" + alias + "' conflicts with " + module_binding_conflict(alias), import_span))
+                    elif path == "<virtual:stdlib>"
+                      namespace = make_imported_namespace(alias, path, virtual_stdlib_exports(roots.shipped))
+                      next_state = state.with(namespaces = namespace_add(namespaces, namespace))
+                      load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, next_state, cache)
+                    elif declared_export_member(alias, declared_exports)
+                      namespace = make_imported_namespace(alias, path, [])
+                      next_state = state.with(namespaces = namespace_add(namespaces, namespace), probes = checks)
+                      load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, next_state, cache)
+                    else
+                      if module_path_member(path, loading)
+                        ImportsLoadError(Diagnostic("import cycle reaches " + path, import_span))
+                      else
+                        match load_module_roots(path, false, roots, source_root, loading, loaded, cache)
+                          ModuleLoaded(imported_statements, exports, next_loaded)
+                            namespace = make_imported_namespace(alias, path, exports)
+                            next_state = state.with(statements = statements + imported_statements, namespaces = namespace_add(namespaces, namespace), loaded = next_loaded, probes = checks)
+                            load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, next_state, cache)
+                          ModuleLoadError(error)
+                            ImportsLoadError(module_error_at_import(error, import_span))
+                  ImportPathError(error)
+                    ImportsLoadError(error)
+              ImportNames(requested)
+                match find_namespace(imported, namespaces)
+                  FoundNamespace(namespace_path_value, exports)
+                    match select_module_bindings(requested, reexport, namespace_path_value, exports, roots, source_root, loading, state, cache)
+                      ImportsLoaded(next_state)
+                        load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, next_state, cache)
+                      ImportsLoadError(error)
+                        ImportsLoadError(error)
+                  NoNamespace()
+                    if is_stdlib_root(imported) and roots.has_shipped
+                      v_exports = virtual_stdlib_exports(roots.shipped)
+                      match select_module_bindings(requested, reexport, "<virtual:stdlib>", v_exports, roots, source_root, loading, state, cache)
+                        ImportsLoaded(next_state)
+                          load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, next_state, cache)
+                        ImportsLoadError(error)
+                          ImportsLoadError(error)
+                    else
+                      match resolve_import_path_in_scope_roots(importer, imported, namespaces, roots, import_span)
+                        ImportPathOk(path)
+                          checks = project_import_probes(importer, imported, path, roots, probes)
+                          if module_path_member(path, loading)
+                            ImportsLoadError(Diagnostic("import cycle reaches " + path, import_span))
+                          else
+                            match load_module_roots(path, false, roots, source_root, loading, loaded, cache)
+                              ModuleLoaded(imported_statements, exports, next_loaded)
+                                imported_state = state.with(statements = statements + imported_statements, loaded = next_loaded, probes = checks)
+                                match select_module_bindings(requested, reexport, path, exports, roots, source_root, loading, imported_state, cache)
+                                  ImportsLoaded(next_state)
+                                    load_imports(tail(imports), declared_exports, importer, roots, source_root, loading, next_state, cache)
+                                  ImportsLoadError(error)
+                                    ImportsLoadError(error)
+                              ModuleLoadError(error)
+                                ImportsLoadError(module_error_at_import(error, import_span))
+                        ImportPathError(error)
+                          ImportsLoadError(error)
+
+class LiteralDeps
+  needs_map: Bool
+  needs_set: Bool
+  needs_option: Bool
+  needs_format: Bool
+  needs_tasks: Bool
+
+literal_deps_done(acc: LiteralDeps) -> Bool = acc.needs_map and acc.needs_set and acc.needs_option and acc.needs_format and acc.needs_tasks
+
+is_prelude_option_name(name: String) -> Bool
+  name == "Optional" or name == "Some" or name == "None" or name == "Result" or name == "Ok" or name == "Err"
+
+literal_deps_with_option(acc: LiteralDeps) -> LiteralDeps
+  LiteralDeps(acc.needs_map, acc.needs_set, true, acc.needs_format, acc.needs_tasks)
+
+literal_deps_with_format(acc: LiteralDeps) -> LiteralDeps
+  LiteralDeps(acc.needs_map, acc.needs_set, acc.needs_option, true, acc.needs_tasks)
+
+literal_deps_with_tasks(acc: LiteralDeps) -> LiteralDeps
+  LiteralDeps(acc.needs_map, acc.needs_set, acc.needs_option, acc.needs_format, true)
+
+type_ref_literal_deps(tr: TypeRefNode, acc: LiteralDeps) -> LiteralDeps
+  if literal_deps_done(acc)
+    acc
+  else
+    match tr
+      NamedTypeRefNode(name, args, const_args, s)
+        acc0 = if name == "__Task" then literal_deps_with_tasks(acc) else acc
+        acc1 = if is_prelude_option_name(name) then literal_deps_with_option(acc0) else acc0
+        type_refs_literal_deps(args, acc1)
+      FunctionTypeRefNode(params, result, s)
+        type_ref_literal_deps(result, type_refs_literal_deps(params, acc))
+
+type_refs_literal_deps(values: List[TypeRefNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    type_refs_literal_deps(tail(values), type_ref_literal_deps(head(values), acc))
+
+optional_type_ref_literal_deps(tr: OptionalTypeRef, acc: LiteralDeps) -> LiteralDeps
+  match tr
+    NoTypeRef()
+      acc
+    SomeTypeRef(value)
+      type_ref_literal_deps(value, acc)
+
+pattern_literal_deps(pat: PatternNode, acc: LiteralDeps) -> LiteralDeps
+  if literal_deps_done(acc)
+    acc
+  else
+    match pat
+      WildcardPattern(s)
+        acc
+      BindPattern(n, s)
+        acc
+      LiteralPattern(e, s)
+        expr_literal_deps(e, acc)
+      TuplePattern(elems, s)
+        patterns_literal_deps(elems, acc)
+      VariantPattern(name, args, s)
+        acc1 = if is_prelude_option_name(name) then literal_deps_with_option(acc) else acc
+        patterns_literal_deps(args, acc1)
+      OrPattern(alts, s)
+        patterns_literal_deps(alts, acc)
+      RangePattern(lo, hi, inc, s)
+        expr_literal_deps(hi, expr_literal_deps(lo, acc))
+
+patterns_literal_deps(values: List[PatternNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    patterns_literal_deps(tail(values), pattern_literal_deps(head(values), acc))
+
+fields_literal_deps(values: List[FieldNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    f = head(values)
+    acc1 = type_ref_literal_deps(f.type_ref, acc)
+    fields_literal_deps(tail(values), optional_expr_literal_deps(f.default_value, acc1))
+
+variants_literal_deps(values: List[VariantNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    variants_literal_deps(tail(values), fields_literal_deps(head(values).fields, acc))
+
+exprs_literal_deps(values: List[Expr], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    exprs_literal_deps(tail(values), expr_literal_deps(head(values), acc))
+
+optional_expr_literal_deps(value: OptionalExpr, acc: LiteralDeps) -> LiteralDeps
+  match value
+    NoExpr()
+      acc
+    SomeExpr(expr)
+      expr_literal_deps(expr, acc)
+
+call_args_literal_deps(values: List[CallArg], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    match head(values)
+      PositionalArg(expr, arg_span)
+        call_args_literal_deps(tail(values), expr_literal_deps(expr, acc))
+      NamedArg(name, expr, arg_span)
+        call_args_literal_deps(tail(values), expr_literal_deps(expr, acc))
+
+params_literal_deps(values: List[ParameterNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    p = head(values)
+    acc1 = optional_type_ref_literal_deps(p.type_ref, acc)
+    params_literal_deps(tail(values), optional_expr_literal_deps(p.default_value, acc1))
+
+map_entries_literal_deps(values: List[MapEntryNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    entry = head(values)
+    next = expr_literal_deps(entry.value, expr_literal_deps(entry.key, acc))
+    map_entries_literal_deps(tail(values), next)
+
+expr_literal_deps(value: Expr, acc: LiteralDeps) -> LiteralDeps
+  if literal_deps_done(acc)
+    acc
+  else
+    match value
+      NumberExpr(n, s)
+        acc
+      FloatExpr(t, s)
+        acc
+      BoolExpr(f, s)
+        acc
+      StringExpr(t, s)
+        acc
+      NameExpr(n, s)
+        if n == "__format_spec"
+          literal_deps_with_format(acc)
+        elif n == "__async_body" or n == "__await"
+          literal_deps_with_tasks(acc)
+        elif is_prelude_option_name(n)
+          literal_deps_with_option(acc)
+        else
+          acc
+      ListExpr(elements, s)
+        exprs_literal_deps(elements, acc)
+      UnaryExpr(op, right, s)
+        expr_literal_deps(right, acc)
+      BinaryExpr(op, left, right, s)
+        expr_literal_deps(right, expr_literal_deps(left, acc))
+      CallExpr(callee, args, s)
+        call_args_literal_deps(args, expr_literal_deps(callee, acc))
+      MemberExpr(target, name, s)
+        expr_literal_deps(target, acc)
+      IndexExpr(target, index, s)
+        expr_literal_deps(index, expr_literal_deps(target, acc))
+      SliceExpr(target, start, end, s)
+        optional_expr_literal_deps(end, optional_expr_literal_deps(start, expr_literal_deps(target, acc)))
+      ConditionalExpr(cond, yes, no, s)
+        expr_literal_deps(no, expr_literal_deps(yes, expr_literal_deps(cond, acc)))
+      TypeAssertExpr(inner, tr, s)
+        type_ref_literal_deps(tr, expr_literal_deps(inner, acc))
+      FStringExpr(parts, s)
+        exprs_literal_deps(parts, acc)
+      LambdaExpr(params, result, body, s)
+        stmts_literal_deps(body, optional_type_ref_literal_deps(result, params_literal_deps(params, acc)))
+      TryExpr(inner, s)
+        expr_literal_deps(inner, literal_deps_with_option(acc))
+      MapLiteralExpr(entries, s)
+        map_entries_literal_deps(entries, LiteralDeps(true, acc.needs_set, acc.needs_option, acc.needs_format, acc.needs_tasks))
+      SetLiteralExpr(elements, s)
+        exprs_literal_deps(elements, LiteralDeps(acc.needs_map, true, acc.needs_option, acc.needs_format, acc.needs_tasks))
+
+arms_literal_deps(values: List[MatchArmNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    arm = head(values)
+    next = stmts_literal_deps(arm.body, optional_expr_literal_deps(arm.guard, pattern_literal_deps(arm.pattern, acc)))
+    arms_literal_deps(tail(values), next)
+
+class_methods_literal_deps(values: List[ClassMethodNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    m = head(values)
+    next = stmts_literal_deps(m.body, optional_type_ref_literal_deps(m.result, params_literal_deps(m.params, acc)))
+    class_methods_literal_deps(tail(values), next)
+
+trait_methods_literal_deps(values: List[TraitMethodNode], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    m = head(values)
+    base = optional_type_ref_literal_deps(m.result, params_literal_deps(m.params, acc))
+    next = if m.has_default then stmts_literal_deps(m.body, base) else base
+    trait_methods_literal_deps(tail(values), next)
+
+stmt_literal_deps(statement: Stmt, acc: LiteralDeps) -> LiteralDeps
+  if literal_deps_done(acc)
+    acc
+  else
+    match statement
+      BindStmt(n, v, s)
+        expr_literal_deps(v, acc)
+      MutBindStmt(n, v, s)
+        expr_literal_deps(v, acc)
+      AssignStmt(n, v, s)
+        expr_literal_deps(v, acc)
+      ExprStmt(v, s)
+        expr_literal_deps(v, acc)
+      TupleBindStmt(ns, v, s)
+        expr_literal_deps(v, acc)
+      ReturnStmt(v, s)
+        optional_expr_literal_deps(v, acc)
+      BreakStmt(s)
+        acc
+      ContinueStmt(s)
+        acc
+      FunctionStmt(n, p, r, b, s)
+        stmts_literal_deps(b, optional_type_ref_literal_deps(r, params_literal_deps(p, acc)))
+      MethodStmt(o, n, p, r, b, ip, s)
+        stmts_literal_deps(b, optional_type_ref_literal_deps(r, params_literal_deps(p, acc)))
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        stmts_literal_deps(b, optional_type_ref_literal_deps(r, params_literal_deps(p, acc)))
+      IfStmt(c, b, a, e, s)
+        stmts_literal_deps(a, stmts_literal_deps(b, expr_literal_deps(c, acc)))
+      ForStmt(n, sq, b, s)
+        stmts_literal_deps(b, expr_literal_deps(sq, acc))
+      WhileStmt(c, b, s)
+        stmts_literal_deps(b, expr_literal_deps(c, acc))
+      MatchStmt(t, a, s)
+        arms_literal_deps(a, expr_literal_deps(t, acc))
+      ClassStmt(n, f, m, l, s)
+        class_methods_literal_deps(m, fields_literal_deps(f, acc))
+      GenericClassStmt(n, tp, bd, f, m, l, s)
+        class_methods_literal_deps(m, fields_literal_deps(f, acc))
+      TraitStmt(n, m, s)
+        trait_methods_literal_deps(m, acc)
+      ImplStmt(tp, bd, tn, tg, m, s)
+        class_methods_literal_deps(m, type_ref_literal_deps(tg, acc))
+      TypeStmt(n, v, l, s)
+        variants_literal_deps(v, acc)
+      TypeAliasStmt(n, tp, tr, s)
+        type_ref_literal_deps(tr, acc)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        variants_literal_deps(v, acc)
+
+stmts_literal_deps(values: List[Stmt], acc: LiteralDeps) -> LiteralDeps
+  if len(values) == 0 or literal_deps_done(acc)
+    acc
+  else
+    stmts_literal_deps(tail(values), stmt_literal_deps(head(values), acc))
+
+prelude_bind_missing(prelude_names: List[String], exports: List[ModuleExport], names: ModuleNameMap, namespaces: NamespaceIndex) -> ModuleNameMap
+  if len(prelude_names) == 0
+    names
+  else
+    pname = head(prelude_names)
+    sym = module_export_symbol(pname, exports)
+    if sym != "" and imported_symbol(pname, names) == "" and namespace_member(pname, namespaces) == false
+      owner = module_export_opaque_owner(pname, exports)
+      prelude_bind_missing(tail(prelude_names), exports, module_name_map_put(ImportedName(pname, sym, owner), names), namespaces)
+    else
+      prelude_bind_missing(tail(prelude_names), exports, names, namespaces)
+
+autoload_prelude_option(needed: Bool, own_identity: String, path: String, roots: ModuleRoots, source_root: String, loading: List[String], state: ImportState, cache: SyntaxCache) -> ImportLoadResult
+  if needed == false or own_identity == "option"
+    ImportsLoaded(state)
+  else
+    option_file = probe_shipped_module(roots.shipped, "option")
+    mod_path = option_file.path
+    if not option_file.found or module_path_member(mod_path, loading)
+      ImportsLoaded(state)
+    else
+      match state
+        ImportState(statements, names, namespaces, loaded, forwarded, probes)
+          match load_module_roots(mod_path, false, roots, source_root, loading, loaded, cache)
+            ModuleLoaded(mod_statements, mod_exports, next_loaded)
+              bound_names = prelude_bind_missing(["Optional", "Some", "None", "Result", "Ok", "Err"], mod_exports, names, namespaces)
+              ImportsLoaded(ImportState(statements + mod_statements, bound_names, namespaces, next_loaded, forwarded, probes))
+            ModuleLoadError(error)
+              ImportsLoadError(error)
+
+autoload_collection_module(needed: Bool, module_name: String, own_identity: String, path: String, roots: ModuleRoots, source_root: String, loading: List[String], state: ImportState, cache: SyntaxCache) -> ImportLoadResult
+  if needed == false or own_identity == module_name
+    ImportsLoaded(state)
+  else
+    mod_path = resolve_shipped_module_file(roots.shipped, module_name)
+    if module_path_member(mod_path, loading)
+      ImportsLoaded(state)
+    else
+      match state
+        ImportState(statements, names, namespaces, loaded, forwarded, probes)
+          match load_module_roots(mod_path, false, roots, source_root, loading, loaded, cache)
+            ModuleLoaded(mod_statements, mod_exports, next_loaded)
+              ImportsLoaded(ImportState(statements + mod_statements, names, namespaces, next_loaded, forwarded, probes))
+            ModuleLoadError(error)
+              ImportsLoadError(error)
+
+// One stream per entry point avoids an open, write and rename for every
+// small import. Entries still validate their own paths, payloads and source
+// digests. An interrupted write or a different load order can only miss.
+class CachedModule
+  path: String
+  record: String
+
+type SyntaxIndex
+  EmptySyntax()
+  SyntaxNode(entries: List[CachedModule], zero: SyntaxIndex, one: SyntaxIndex)
+
+// Path prefixes are often identical across a project. Mix every byte so
+// similarly named siblings do not degenerate into one collision bucket.
+syntax_key(path: String) -> Int
+  mut h = 0
+  for i in 0..len(path)
+    h = (h * 131 + byte_at(path, i)) & 32767
+  h
+
+syntax_insert(tree: SyntaxIndex, key: Int, item: CachedModule) -> SyntaxIndex
+  match tree
+    EmptySyntax()
+      syntax_insert(SyntaxNode([], EmptySyntax(), EmptySyntax()), key, item)
+    SyntaxNode(entries, zero, one)
+      if key == 0
+        SyntaxNode([item] + entries, zero, one)
+      elif (key & 1) == 0
+        SyntaxNode(entries, syntax_insert(zero, key >> 1, item), one)
+      else
+        SyntaxNode(entries, zero, syntax_insert(one, key >> 1, item))
+
+syntax_get(tree: SyntaxIndex, key: Int, path: String) -> String
+  match tree
+    EmptySyntax()
+      ""
+    SyntaxNode(entries, zero, one)
+      if key == 0
+        for item in entries
+          if item.path == path
+            return item.record
+        ""
+      else
+        syntax_get(if (key & 1) == 0 then zero else one, key >> 1, path)
+
+class SyntaxCache
+  filename: String
+  records: SyntaxIndex
+  count: Int
+
+class CachedSyntax
+  data: String
+  dirty: Bool
+
+class ModuleParse
+  result: ParseResult
+  syntax: CachedSyntax
+
+open_syntax_cache(dir: String, entry: String) -> SyntaxCache
+  if dir == ""
+    return SyntaxCache("", EmptySyntax(), 0)
+  path = ast_cache_file_path(dir, ast_hash_128_hex("bundle-v1:" + entry))
+  empty = SyntaxCache(path, EmptySyntax(), 0)
+  got = host_read_file(path)
+  if len(got) != 1
+    return empty
+  data = head(got)
+  mut records = EmptySyntax()
+  mut pos = 0
+  mut count = 0
+  while pos < len(data)
+    if pos + 8 > len(data)
+      return empty
+    plen = ast_read_u32(data, pos)
+    size = ast_read_u32(data, pos + 4)
+    pos += 8
+    if plen <= 0 or size <= 0 or pos + plen + size > len(data)
+      return empty
+    key = data[pos:pos + plen]
+    pos += plen
+    records = syntax_insert(records, syntax_key(key), CachedModule(key, data[pos:pos + size]))
+    pos += size
+    count += 1
+  SyntaxCache(path, records, count)
+
+store_syntax_cache(cache: SyntaxCache, modules: List[ModuleReceipt]) -> Unit
+  if cache.filename == ""
+    return unit
+  mut dirty = len(modules) != cache.count
+  for item in modules
+    if item.syntax.dirty
+      dirty = true
+      break
+  if not dirty
+    return unit
+  mut buf = byte_buffer()
+  for item in modules
+    record = item.syntax.data
+    buf = buf.append(encode_u32_le(len(item.path))).append(encode_u32_le(len(record))).append(item.path).append(record)
+  ast_cache_write_atomic(cache.filename, buf.finish())
+
+parse_source_cached(source: String, path: String, cache: SyntaxCache) -> ModuleParse
+  if cache.filename == ""
+    return ModuleParse(parse_source(source, path), CachedSyntax("", false))
+  src_hash = ast_hash_128_hex(source)
+  data = syntax_get(cache.records, syntax_key(path), path)
+  if data != ""
+    decoded = decode_program_ast(data, path, src_hash)
+    if len(decoded) == 1
+      return ModuleParse(ParseOk(head(decoded)), CachedSyntax(data, false))
+  parsed = parse_source(source, path)
+  match parsed
+    ParseOk(program)
+      ModuleParse(parsed, CachedSyntax(encode_program_ast(program, path, src_hash), true))
+    ParseError(_)
+      ModuleParse(parsed, CachedSyntax("", false))
+
+load_module_roots(requested, is_root, roots: ModuleRoots, source_root, loading, loaded, cache)
+  path = normalize_path(requested)
+  match find_module_receipt(path, loaded)
+    FoundModuleReceipt(exports)
+      ModuleLoaded([], exports, loaded)
+    NoModuleReceipt()
+      source = if roots.recover_source_io
+        got = host_read_file(path)
+        if len(got) != 1
+          return ModuleLoadError(Diagnostic("cannot read module " + path + ": " + head(got), Span(path, 0, 0, 0, 0)))
+        head(got)
+      else
+        read_file(path)
+      entry = parse_source_cached(source, path, cache)
+      match entry.result
+        ParseOk(program)
+          match program
+            ProgramNode(imports, declared_exports, local_statements, sections)
+              public_names = program_public_names(local_statements, [])
+              identity = module_identity_roots(path, source_root, roots)
+              authority = module_authority_roots(path, source_root, roots)
+              // Shipped library modules may define namespace-qualified helpers whose
+              // short names match CPU builtins (e.g. metal.trunc_int). Qualify those
+              // top-level declarations when checking a shipped library standalone,
+              // matching the exact symbol used when the module is imported.
+              qualify_reserved = is_root and path_has_root(path, roots.shipped) and (len(declared_exports) > 0 or len(sections) > 0)
+              own_exports = make_module_exports_rev(public_names, identity, is_root, qualify_reserved, [])
+              own_names = imported_names_from_exports(own_exports, EmptyModuleNameMap())
+              // A new sibling .thea overrides an imported .th. Explicit entry
+              // paths always name the exact file the caller requested.
+              boundaries = if is_root
+                project_manifest_inputs(path, roots.project)
+              elif len(path) > 3 and path[len(path) - 3:] == ".th"
+                [SourceInput(strip_thea_suffix(path) + ".thea", "", true)]
+              else
+                []
+              initial = ImportState([], own_names, NamespaceIndex(NoNamespaces(), []), loaded, [], boundaries)
+              next_loading = [path] + loading
+              match load_imports(imports, declared_exports, path, roots, source_root, next_loading, initial, cache)
+                ImportsLoaded(import_state)
+                  lit_deps = stmts_literal_deps(local_statements, LiteralDeps(false, false, false, false, false))
+                  match autoload_collection_module(lit_deps.needs_map, "collections.maps", identity, path, roots, source_root, next_loading, import_state, cache)
+                    ImportsLoadError(error)
+                      ModuleLoadError(error)
+                    ImportsLoaded(after_maps)
+                      match autoload_collection_module(lit_deps.needs_set, "collections.sets", identity, path, roots, source_root, next_loading, after_maps, cache)
+                        ImportsLoadError(error)
+                          ModuleLoadError(error)
+                        ImportsLoaded(after_sets)
+                          match autoload_collection_module(lit_deps.needs_format, "format", identity, path, roots, source_root, next_loading, after_sets, cache)
+                            ImportsLoadError(error)
+                              ModuleLoadError(error)
+                            ImportsLoaded(after_fmt)
+                              match autoload_collection_module(lit_deps.needs_tasks, "tasks", identity, path, roots, source_root, next_loading, after_fmt, cache)
+                                ImportsLoadError(error)
+                                  ModuleLoadError(error)
+                                ImportsLoaded(after_tasks)
+                                  match autoload_prelude_option(lit_deps.needs_option, identity, path, roots, source_root, next_loading, after_tasks, cache)
+                                    ImportsLoadError(error)
+                                      ModuleLoadError(error)
+                                    ImportsLoaded(final_import_state)
+                                      match final_import_state
+                                        ImportState(imported_statements, all_names, namespaces, imported_loaded, forwarded, probes)
+                                          scope = ModuleScope(identity, authority, all_names, namespaces)
+                                          public_exports = with_forwarded_exports(declared_exports, forwarded)
+                                          match resolve_module_exports(public_exports, own_exports, scope, local_statements, sections)
+                                            ModuleExportsOk(exports)
+                                              privates = collect_module_private_members(local_statements, scope, authority, [])
+                                              match rewrite_statement_list(local_statements, scope, [], true, [])
+                                                RewrittenStatements(rewritten, final_locals)
+                                                  receipt = ModuleReceipt(path, authority, exports, privates, source, len(public_exports) > 0 or len(sections) > 0, probes, entry.syntax)
+                                                  ModuleLoaded(imported_statements + rewritten, exports, [receipt] + imported_loaded)
+                                            ModuleExportsError(error)
+                                              ModuleLoadError(error)
+                ImportsLoadError(error)
+                  ModuleLoadError(error)
+        ParseError(error)
+          ModuleLoadError(error)
+
+load_module(requested, is_root, library_root, source_root, loading, loaded, cache_dir)
+  roots = make_module_roots(library_root, requested)
+  load_module_roots(roots.entry, is_root, roots, source_root, loading, loaded, open_syntax_cache(cache_dir, roots.entry))
+
+load_program_cached(path, library_root, cache_dir, recover_source_io: Bool = false)
+  normalized_library_root = normalize_library_roots(library_root)
+  roots = make_module_roots(normalized_library_root, path).with(recover_source_io = recover_source_io)
+  source_root = if roots.project == "" then directory_name(roots.entry) else roots.project
+  cache = open_syntax_cache(cache_dir, roots.entry)
+  match load_module_roots(roots.entry, true, roots, source_root, [], [], cache)
+    ModuleLoaded(statements, exports, loaded)
+      store_syntax_cache(cache, loaded)
+      ModuleLoaded(statements, exports, loaded)
+    ModuleLoadError(error)
+      ModuleLoadError(error)
+
+load_program(path, library_root)
+  load_program_cached(path, library_root, "")
+
+module_binding_conflict(name)
+  if thea_reserved_name(name)
+    "a built-in; choose a different import alias"
+  else
+    "an existing module binding"
+
+rewrite_generic_variants(values, scope, type_scope, output)
+  if len(values) == 0
+    output
+  else
+    match head(values)
+      VariantNode(name, fields, value_span)
+        rewritten = VariantNode(rewrite_global_name(name, scope), rewrite_fields_in(fields, type_scope, scope, []), value_span)
+        rewrite_generic_variants(tail(values), scope, type_scope, output + [rewritten])

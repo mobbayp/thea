@@ -1,0 +1,239 @@
+// Tidal Halo. A standalone CUDA compute shader with no window system or assets.
+// Run the executable with an output .ppm path to save the image, or use --ptx.
+import cuda
+from bytes import byte_buffer
+from option import Result, Ok, Err
+
+tidal_halo(t: cuda.Thread) -> Unit
+  width = cuda.int_arg(0)
+  height = cuda.int_arg(1)
+  if t.x < width and t.y < height
+    mut red = 0.0
+    mut green = 0.0
+    mut blue = 0.0
+    mut sample = 0
+    while sample < 4
+      // Center a 2x2 sample pattern on the pixel. World distances use image height.
+      sx = Float(t.x) + 0.25 + Float(sample % 2) * 0.5
+      sy = Float(t.y) + 0.25 + Float(sample / 2) * 0.5
+      mut x = (sx - 0.5 * Float(width)) / Float(height)
+      mut y = 0.70 - sy / Float(height)
+      depth = if y < 0.0 then 0.0 - y else 0.0
+      // Reflect the sky in the lake, offsetting each ray by surface ripples.
+      mut wave = 0.0
+      if depth > 0.0
+        phase = 240.0 * depth / (depth + 0.36)
+        swell = cuda.fast_sin(phase + 9.0 * x) + cuda.fast_sin(1.71 * phase - 21.0 * x)
+        wave = cuda.fast_sin(5.0 * phase + 2.1 * swell + x * 13.0) + 0.5 * swell
+        y = depth * (1.0 + 0.24 * wave)
+        x = x + 0.04 * depth * swell
+
+      // Sunset gradient and a low sun in the pass.
+      dx = x + 0.37
+      dy = y - 0.109
+      sun2 = dx * dx + dy * dy
+      glow = 1.0 / (1.0 + 28.0 * sun2)
+      day = 1.0 / (1.0 + y * y * 37.0)
+      dusk = 1.0 / (1.0 + (y - 0.21) * (y - 0.21) * 35.0)
+      mut r = 8.0 + 193.0 * day + 40.0 * dusk + 161.0 * glow
+      mut g = 12.0 + 84.0 * day + 28.0 * dusk + 94.0 * glow
+      mut b = 37.0 + 64.0 * day + 95.0 * dusk + 19.0 * glow
+      if sun2 < 0.002304
+        r = 255.0
+        g = 252.0
+        b = 214.0
+
+      // One deterministic star per irregular screen-space cell.
+      ix = trunc_to_int(17.0 * (x + 1.0))
+      iy = trunc_to_int(17.0 * y)
+      seed = ((ix * 11939 + iy * 22727) ^ (ix * iy * 433)) & 65535
+      star = ((seed ^ (seed / 131)) * 40503) & 65535
+      px = 17.0 * (x + 1.0) - Float(ix) - 0.1 - 0.8 * Float(star % 256) / 255.0
+      py = 17.0 * y - Float(iy) - 0.1 - 0.8 * Float(star / 256) / 255.0
+      bright = if star % 29 == 0 then 2.8 else 0.72
+      spark = bright * y * 365.0 / (1.0 + 3600.0 * (px * px + py * py))
+      r = r + spark
+      g = g + spark
+      b = b + 1.1 * spark
+
+      // Orthographic ray/sphere intersection. The ring plane doubles as
+      // the planet's equatorial plane. Its near half crosses the lit disk.
+      u = x - 0.153
+      v = y - 0.371
+      along = 0.95394 * u + 0.30 * v
+      across = 0.95394 * v - 0.30 * u
+      radius = 0.226
+      rr = u * u + v * v
+      disk = rr < radius * radius
+      if disk
+        nx = u / radius
+        ny = v / radius
+        nz = sqrt(1.0 - rr / (radius * radius))
+        dot = 0.0 - 0.80 * nx - 0.53 * ny + 0.17 * nz
+        light = if dot > 0.0 then sqrt(dot) else 0.0
+        lat = (0.976 * across / radius) + 0.218 * nz
+        warp = 0.8 * cuda.fast_sin(14.0 * nx + 7.0 * lat) * cuda.fast_sin(11.0 * lat)
+        belt = 0.5 + 0.30 * cuda.fast_sin(24.0 * lat + warp) + 0.14 * cuda.fast_sin(75.0 * lat + warp) + 0.06 * cuda.fast_sin(201.0 * lat)
+        rim = (1.0 - nz) * (1.0 - nz)
+        r = 17.0 + 20.0 * day + light * (150.0 + 88.0 * belt) + 75.0 * rim
+        g = 16.0 + 18.0 * day + light * (43.0 + 123.0 * belt) + 48.0 * rim
+        b = 45.0 + 40.0 * day + light * (32.0 + 66.0 * belt) + 88.0 * rim
+      else
+        halo = 1.0 / (1.0 + (sqrt(rr) - radius) * 80.0)
+        r = r + 55.0 * halo
+        g = g + 34.0 * halo
+        b = b + 81.0 * halo
+      radial = sqrt(along * along + across * across / 0.047524)
+      if (not disk or across < 0.0) and radial > 0.301 and radial < 0.674
+        band = 0.09 + 0.05 * cuda.fast_sin(250.0 * radial) + 0.04 * cuda.fast_sin(730.0 * radial)
+        mut alpha = band
+        if radial < 0.45
+          alpha = 0.40 + 2.4 * band
+        elif radial > 0.468 and radial < 0.542
+          alpha = 0.26 + 1.9 * band
+        elif abs_float(radial - 0.573) < 0.004 or abs_float(radial - 0.645) < 0.002
+          alpha = 0.63
+        // Occlude dust behind the planet, smoothing the shadow's edge.
+        projection = 0.922 * along + 1.640 * across
+        shadow = (radial * radial - projection * projection - radius * radius) / 0.018
+        shade = if projection <= 0.0 or shadow >= 1.0 then 1.0 elif shadow < 0.0 then 0.36 else 0.36 + 0.64 * shadow
+        r = r + alpha * (255.0 * shade - r)
+        g = g + alpha * ((159.0 + 109.0 * radial) * shade - g)
+        b = b + alpha * ((116.0 + 118.0 * radial) * shade - b)
+
+      // Three receding ridges. Each octave interpolates between hashed peaks.
+      mut layer = 0
+      while layer < 3
+        mut ridge = 0.0
+        mut amplitude = 0.09
+        mut pos = 6.0 * (x + 1.0) + Float(layer) * 27.0
+        mut octave = 0
+        while octave < 7
+          cell = trunc_to_int(pos)
+          f = pos - Float(cell)
+          left = (cell * 1597 + 517) & 65535
+          right = (left + 1597) & 65535
+          a = ((left ^ (left / 137)) * 40503) & 65535
+          d = ((right ^ (right / 137)) * 40503) & 65535
+          ridge = ridge + amplitude * (Float(a) + f * Float(d - a)) / 65535.0
+          amplitude = amplitude * 0.55
+          pos = pos * 2.03 + 17.0
+          octave = octave + 1
+        haze = 1.0 - 0.46 * Float(layer)
+        slope = if dx < 0.0 then 1.7 else 0.9
+        valley = abs_float(dx) * slope
+        edge = (0.015 + (ridge + 0.045) * (0.24 + valley)) * (0.38 + 0.62 * haze)
+        if y < edge
+          r = 9.0 + haze * (57.0 + 102.0 * glow)
+          g = 10.0 + haze * (36.0 + 32.0 * glow)
+          b = 26.0 + haze * (87.0 + 24.0 * glow)
+        layer = layer + 1
+      if depth > 0.0
+        glint = if wave > 0.68 then (wave - 0.68) / (1.0 + dx * dx * 95.0) else 0.0
+        fade = 0.77 - 0.98 * depth
+        r = fade * r + 168.0 * glint + 8.0
+        g = fade * g + 116.0 * glint + 13.0
+        b = fade * b + 76.0 * glint + 36.0
+      red = red + r
+      green = green + g
+      blue = blue + b
+      sample = sample + 1
+    ri = if red >= 1020.0 then 255 else trunc_to_int(0.25 * red + 0.5)
+    gi = if green >= 1020.0 then 255 else trunc_to_int(0.25 * green + 0.5)
+    bi = if blue >= 1020.0 then 255 else trunc_to_int(0.25 * blue + 0.5)
+    cuda.store_u32(0, t.y * width + t.x, ri + gi * 256 + bi * 65536 + 4278190080)
+  unit
+
+require_gpu[T](result: Result[T, String]) -> T
+  match result
+    Ok(value)
+      value
+    Err(message)
+      abort(message)
+
+render(width: Int, height: Int) -> String
+  dev = require_gpu(cuda.open(0))
+  shader = require_gpu(cuda.load_kernel(dev, cuda.kernel(tidal_halo)))
+  target = require_gpu(cuda.alloc(dev, width * height, "u32"))
+  grid = cuda.dim3((width + 15) / 16, (height + 15) / 16, 1)
+  stream = require_gpu(cuda.open_stream(dev))
+  start = require_gpu(cuda.record_event(stream))
+  done = require_gpu(cuda.submit(stream, shader, grid, cuda.dim3(16, 16, 1), [target], [width, height]))
+  require_gpu(cuda.wait(done))
+  ms = require_gpu(cuda.elapsed_ms(start, done))
+  print("Tidal Halo GPU render ms=" + float_text(ms))
+  rgba = require_gpu(cuda.download_bytes(dev, target))
+  require_gpu(cuda.close_event(done))
+  require_gpu(cuda.close_event(start))
+  require_gpu(cuda.close_stream(stream))
+  cuda.close_kernel(dev, shader)
+  cuda.close_buffer(dev, target)
+  cuda.close(dev)
+  rgba
+
+// Reference samples from a scalar Thea evaluation using binary64 sin.
+// Allow a few channel levels for the GPU's approximate single-precision sine.
+check_pixel(image: String, width: Int, x: Int, y: Int, r: Int, g: Int, b: Int) -> Unit
+  offset = (y * width + x) * 4
+  expected = [r, g, b]
+  for channel in 0..3
+    actual = byte_at(image, offset + channel)
+    delta = actual - expected[channel]
+    if delta < -3 or delta > 3
+      abort("shader mismatch at (" + number_text(x) + ", " + number_text(y) + ") channel " + number_text(channel) + " got " + number_text(actual))
+  unit
+
+verify(image: String, width: Int, height: Int) -> Unit
+  if len(image) != width * height * 4
+    abort("shader framebuffer size mismatch")
+  check_pixel(image, width, 0, 0, 32, 25, 53)
+  check_pixel(image, width, 186, 213, 255, 253, 217)
+  check_pixel(image, width, 400, 90, 20, 19, 51)
+  check_pixel(image, width, 330, 96, 166, 111, 109)
+  check_pixel(image, width, 250, 143, 196, 142, 150)
+  check_pixel(image, width, 613, 234, 14, 13, 33)
+  check_pixel(image, width, 96, 309, 103, 67, 124)
+  check_pixel(image, width, 640, 360, 41, 35, 90)
+  mut red = 0
+  mut green = 0
+  mut blue = 0
+  pixels = width * height
+  for i in 0..pixels
+    if byte_at(image, i * 4 + 3) != 255
+      abort("invalid alpha at pixel " + number_text(i))
+    red = red + byte_at(image, i * 4)
+    green = green + byte_at(image, i * 4 + 1)
+    blue = blue + byte_at(image, i * 4 + 2)
+  if red / pixels < 92 or red / pixels > 94 or green / pixels < 62 or green / pixels > 64 or blue / pixels < 101 or blue / pixels > 103
+    abort("shader mean color mismatch")
+  unit
+
+save_ppm(path: String, image: String, width: Int, height: Int) -> Unit
+  mut output = byte_buffer().append("P6\n" + number_text(width) + " " + number_text(height) + "\n255\n")
+  for y in 0..height
+    mut row = byte_buffer()
+    for x in 0..width
+      start = 4 * (y * width + x)
+      row = row.append(image[start:start + 3])
+    output = output.append(row.finish())
+  write_file(path, output.finish())
+  unit
+
+main() -> Unit
+  args = arguments()
+  if len(args) > 1
+    abort("usage: shader [OUTPUT.ppm | --ptx]")
+  if len(args) == 1 and args[0] == "--ptx"
+    print(cuda.ptx(tidal_halo))
+  else
+    // Deliberately leave partial thread blocks on both axes.
+    width = 641
+    height = 361
+    result = render(width, height)
+    verify(result, width, height)
+    if len(args) == 1
+      save_ppm(args[0], result, width, height)
+    print("PASS Tidal Halo CUDA shader 641x361, 4 samples per pixel, 8 CPU probes and frame checks")
+  unit
+
+main()

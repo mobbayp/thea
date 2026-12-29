@@ -1,0 +1,184 @@
+import cuda
+import thorch.backend_cuda as tc
+from thorch.tensor import Tensor, tensor, tensor_from_array, ones, shape_numel
+from thorch.tensor import t_sum_axis, t_mean_axis, t_var_axis, t_transpose_dims
+from thorch.safetensors import decode_f32_le_bytes, encode_f32_le_bytes
+from bytes import encode_u32_le
+from option import Result, Ok, Err
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(x)
+      x
+    Err(e)
+      abort(e)
+
+reject[T](r: Result[T, String]) -> Unit
+  match r
+    Ok(_)
+      abort("invalid reduction accepted")
+    Err(_)
+      unit
+
+// Move the reduced axis to the end with adjacent swaps. This reference
+// walks contiguous CPU slices even when the device sees a strided axis.
+extrema(x: Tensor, axis: Int, maximum: Bool) -> Tensor
+  rank = len(x.shape)
+  ax = if axis < 0 then axis + rank else axis
+  mut rows = x
+  for i in ax..(rank - 1)
+    rows = t_transpose_dims(rows, i, i + 1)
+  width = rows.shape[rank - 1]
+  mut values: List[Float] = buffer()
+  for i in 0..(x.numel / width)
+    mut best = rows.data[i * width]
+    for j in 1..width
+      v = rows.data[i * width + j]
+      if (maximum and v > best) or (not maximum and v < best) or v != v
+        best = v
+    values = buffer_push(values, best)
+  tensor_from_array(if rank == 1 then [1] else rows.shape[:rank - 1], Array(freeze(values)))
+
+check_host() -> Unit
+  if must(tc.cuda_reduction_shape([3, 5, 7], -2)) != [3, 7] or must(tc.cuda_reduction_shape([3, 5, 7], 1, true)) != [3, 1, 7]
+    abort("axis shape mismatch")
+  if must(tc.cuda_reduction_shape([7], 0)) != [1]
+    abort("rank-one reduction should yield a scalar tensor")
+  reject(tc.cuda_reduction_shape([], 0))
+  reject(tc.cuda_reduction_shape([2, 3], -3))
+  reject(tc.cuda_reduction_shape([2, 3], 2))
+  reject(tc.cuda_reduction_shape([2, 0, 1], 1))
+  reject(tc.cuda_reduction_shape([-1, 3], 1))
+  reject(tc.cuda_reduction_shape([1073741824, 2147483648], 0))
+  x = tensor([2, 3], [-4.0, 5.0, -2.0, -1.0, 2.0, -3.0])
+  if extrema(x, 0, false).to_list() != [-4.0, 2.0, -3.0] or extrema(x, -1, true).to_list() != [5.0, 2.0]
+    abort("bad extrema reference")
+  print("PASS CUDA reduction shapes, limits and CPU reference")
+
+compare(got: Tensor, expected: Tensor, shape: List[Int]) -> Unit
+  if got.shape != shape or got.numel != expected.numel
+    abort("wrong CUDA reduction shape")
+  for i in 0..got.numel
+    y = expected.data[i]
+    z = got.data[i]
+    if y != y
+      if z == z
+        abort("NaN lost in reduction")
+    elif not (abs_float(z - y) <= 0.000001 + 0.00000012 * abs_float(y))
+      abort("CUDA reduction mismatch at " + number_text(i) + " got " + float_text(z) + " expected " + float_text(y))
+  unit
+
+check(ctx: tc.CudaContext, plan: tc.CudaReductions, x: Tensor, axis: Int, keep: Bool) -> Unit
+  g = must(tc.cuda_upload(ctx, x))
+  shape = must(tc.cuda_reduction_shape(x.shape, axis, keep))
+  results = [
+    must(tc.cuda_sum_axis(plan, g, axis, keep)),
+    must(tc.cuda_mean_axis(plan, g, axis, keep)),
+    must(tc.cuda_min_axis(plan, g, axis, keep)),
+    must(tc.cuda_max_axis(plan, g, axis, keep)),
+    must(tc.cuda_var_axis(plan, g, axis, keep))
+  ]
+  expected = [t_sum_axis(x, axis), t_mean_axis(x, axis), extrema(x, axis, false), extrema(x, axis, true), t_var_axis(x, axis)]
+  for i in 0..len(results)
+    compare(must(tc.cuda_download(ctx, results[i])), expected[i], shape)
+    tc.cuda_free(ctx, results[i])
+  tc.cuda_free(ctx, g)
+
+data(shape: List[Int], bias: Float, with_nan: Bool = false) -> Tensor
+  mut values: List[Float] = buffer()
+  n = shape_numel(shape)
+  nan = decode_f32_le_bytes(encode_u32_le(2143289344))[0]
+  for i in 0..n
+    v = bias + Float((i * 37 + i / 7) % 107 - 53) / 8.0
+    values = buffer_push(values, if with_nan and i == n - 2 then nan else v)
+  tensor_from_array(shape, Array(freeze(values)))
+
+two_axes(plan: tc.CudaReductions, stream: cuda.Stream, x: tc.CudaTensor, rows: tc.CudaTensor, out: tc.CudaTensor) -> Result[Unit, String]
+  tc.cuda_sum_axis_into(plan, stream, x, -2, rows)?
+  tc.cuda_mean_axis_into(plan, stream, rows, 0, out, true)
+
+// Switch inputs between replays without changing any captured address.
+// The first reduction uses the block kernel and the second uses lanes.
+check_graph() -> Unit
+  ctx = must(tc.cuda_open(0, false, false))
+  plan = must(tc.cuda_reductions_open(ctx))
+  s = must(cuda.open_stream(ctx.dev))
+  x = must(tc.cuda_upload(ctx, ones([4, 65, 3])))
+  rows = must(tc.cuda_upload(ctx, ones([4, 3])))
+  out = must(tc.cuda_upload(ctx, ones([1, 3])))
+  must(cuda.stream_sync(cuda.default_stream(ctx.dev)))
+  // Identical element counts are insufficient. Even a size-one axis
+  // with keepdim cannot use the input as its own destination.
+  reject(tc.cuda_sum_axis_into(plan, s, x, -2, rows.with(shape = [3, 4])))
+  reject(tc.cuda_min_axis_into(plan, s, x, -2, rows.with(numel = 11)))
+  reject(tc.cuda_max_axis_into(plan, s, x, -2, out.with(shape = [4, 3], numel = 12)))
+  reject(tc.cuda_var_axis_into(plan, s, out, 0, out, true))
+  reject(tc.cuda_mean_axis_into(plan, s, rows, 0, out))
+  graph = must(cuda.capture(s, |stream| two_axes(plan, stream, x, rows, out)))
+  for bias in [-10.0, 25.0]
+    host = data(x.shape, bias)
+    must(cuda.upload_bytes(ctx.dev, x.buf, encode_f32_le_bytes(host.data)))
+    must(cuda.stream_sync(cuda.default_stream(ctx.dev)))
+    must(cuda.launch_graph(s, graph))
+    must(cuda.stream_sync(s))
+    expected = t_mean_axis(t_sum_axis(host, 1), 0)
+    compare(must(tc.cuda_download(ctx, out)), expected, [1, 3])
+  must(cuda.close_graph(graph))
+  // Reuse the former intermediate for the remaining stream operations.
+  last = data(x.shape, 25.0)
+  must(tc.cuda_min_axis_into(plan, s, x, 1, rows))
+  must(cuda.stream_sync(s))
+  compare(must(tc.cuda_download(ctx, rows)), extrema(last, 1, false), [4, 3])
+  must(tc.cuda_max_axis_into(plan, s, x, 1, rows))
+  must(cuda.stream_sync(s))
+  compare(must(tc.cuda_download(ctx, rows)), extrema(last, 1, true), [4, 3])
+  must(tc.cuda_var_axis_into(plan, s, x, 1, rows))
+  must(cuda.stream_sync(s))
+  compare(must(tc.cuda_download(ctx, rows)), t_var_axis(last, 1), [4, 3])
+  must(cuda.close_stream(s))
+  tc.cuda_free(ctx, out)
+  tc.cuda_free(ctx, rows)
+  tc.cuda_free(ctx, x)
+  tc.cuda_reductions_close(plan)
+  tc.cuda_close(ctx)
+  print("PASS CUDA reduction graph replay and output guards")
+
+main() -> Unit
+  if arguments() == ["--ptx"]
+    for module in tc.cuda_reductions_ptx()
+      print(module)
+    return unit
+  check_host()
+  if arguments() == ["--cpu"]
+    return unit
+  ctx = must(tc.cuda_open(0))
+  plan = must(tc.cuda_reductions_open(ctx))
+  x = data([2, 3, 5, 7], -10.0)
+  for axis in [-4, 1, -2, 3]
+    check(ctx, plan, x, axis, axis < 0)
+  check(ctx, plan, data([1], -3.0), 0, false)
+  check(ctx, plan, data([1025], 10.0), -1, false)
+  check(ctx, plan, data([3, 533, 4], 1048576.0), -2, true)
+  check(ctx, plan, data([2, 67, 129], 1048576.0), 1, false)
+  check(ctx, plan, data([35, 3], -10.0), 0, false)
+  check(ctx, plan, data([4, 7], 0.0, true), 1, true)
+  check(ctx, plan, data([3, 257], 0.0, true), -1, false)
+  // More slices than the launch cap. Exercise repeated block ownership
+  // and compose two reductions without a host round trip.
+  input = must(tc.cuda_upload(ctx, ones([65537, 32])))
+  reject(tc.cuda_sum_axis(plan, input, 2))
+  reject(tc.cuda_min_axis(plan, input.with(shape = [2]), 0))
+  reject(tc.cuda_max_axis(plan, input.with(shape = [2], numel = 2), 0))
+  rows = must(tc.cuda_sum_axis(plan, input, -1))
+  total = must(tc.cuda_sum_axis(plan, rows, 0))
+  if must(tc.cuda_download(ctx, total)).item() != 2097184.0
+    abort("chained grid-stride sums")
+  tc.cuda_free(ctx, total)
+  tc.cuda_free(ctx, rows)
+  tc.cuda_free(ctx, input)
+  tc.cuda_reductions_close(plan)
+  tc.cuda_close(ctx)
+  check_graph()
+  print("PASS CUDA axis sum, mean, min, max and population variance")
+
+main()

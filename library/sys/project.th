@@ -1,0 +1,1046 @@
+// Declarative project.theaproj / thea.toml data. Parsing never evaluates Thea source.
+from bytes import byte_buffer
+from option import Optional, Some, None, Result, Ok, Err
+import toml
+
+public
+opaque class Dependency
+  name: String
+  path: String
+  version: String
+  git: String
+  rev: String
+  tag: String
+  branch: String
+
+  dep_name(self) -> String = self.name
+  dep_path(self) -> String = self.path
+  dep_version(self) -> String = self.version
+  dep_git(self) -> String = self.git
+  dep_rev(self) -> String = self.rev
+  dep_tag(self) -> String = self.tag
+  dep_branch(self) -> String = self.branch
+
+private
+class NativeOptions
+  libraries: List[String]
+  sources: List[String]
+  includes: List[String]
+  objects: List[String]
+  present: Int
+
+public
+opaque class Target
+  name: String
+  kind: String
+  entry: String
+  output: String
+  native: NativeOptions
+
+  target_name(self) -> String = self.name
+  target_kind(self) -> String = self.kind
+  source_path(self) -> String = self.entry
+  output_path(self) -> String = self.output
+  library_names(self) -> List[String] = self.native.libraries
+  native_sources(self) -> List[String] = self.native.sources
+  include_paths(self) -> List[String] = self.native.includes
+  object_paths(self) -> List[String] = self.native.objects
+
+opaque class Profile
+  name: String
+  optimize: String
+  symbols: Bool
+
+  profile_name(self) -> String = self.name
+  optimization_mode(self) -> String = self.optimize
+  symbols_enabled(self) -> Bool = self.symbols
+
+opaque class Project
+  name: String
+  version: String
+  default: String
+  targets: List[Target]
+  profiles: List[Profile]
+  deps: List[Dependency]
+
+  project_name(self) -> String = self.name
+  project_version(self) -> String = self.version
+  default_target_name(self) -> String = self.default
+  target_definitions(self) -> List[Target] = self.targets
+  profile_definitions(self) -> List[Profile] = self.profiles
+  dependency_definitions(self) -> List[Dependency] = self.deps
+  target_named(self, name: String) -> Target = find_target(self.targets, name)
+  profile_named(self, name: String) -> Profile = find_profile(self.profiles, name)
+
+private
+find_target(targets: List[Target], name: String) -> Target
+  mut index = 0
+  mut selected = -1
+  while index < len(targets)
+    if targets[index].name == name
+      selected = index
+    index = index + 1
+  if selected < 0
+    abort(if name == "" then "project has no default executable target" else "unknown project target '" + name + "'")
+  else
+    targets[selected]
+
+find_profile(profiles: List[Profile], name: String) -> Profile
+  mut index = 0
+  mut selected = -1
+  while index < len(profiles)
+    if profiles[index].name == name
+      selected = index
+    index = index + 1
+  if selected < 0
+    abort("unknown project profile '" + name + "'")
+  else
+    profiles[selected]
+
+fail(source: String, offset: Int, message: String) -> Never
+  mut index = 0
+  mut line = 1
+  mut column = 1
+  while index < offset and index < len(source)
+    if byte_at(source, index) == 10
+      line = line + 1
+      column = 1
+    else
+      column = column + 1
+    index = index + 1
+  abort("project.theaproj:" + number_text(line) + ":" + number_text(column) + ": " + message)
+
+continuation(byte: Int) -> Bool = byte >= 128 and byte <= 191
+
+utf8_width(source: String, index: Int) -> Int
+  first = byte_at(source, index)
+  if first < 128
+    1
+  elif first >= 194 and first <= 223
+    if index + 1 >= len(source) or not continuation(byte_at(source, index + 1))
+      fail(source, index, "invalid UTF-8")
+    2
+  elif first >= 224 and first <= 239
+    if index + 2 >= len(source)
+      fail(source, index, "truncated UTF-8")
+    second = byte_at(source, index + 1)
+    if not continuation(second) or not continuation(byte_at(source, index + 2)) or (first == 224 and second < 160) or (first == 237 and second > 159)
+      fail(source, index, "invalid UTF-8")
+    3
+  elif first >= 240 and first <= 244
+    if index + 3 >= len(source)
+      fail(source, index, "truncated UTF-8")
+    second = byte_at(source, index + 1)
+    if not continuation(second) or not continuation(byte_at(source, index + 2)) or not continuation(byte_at(source, index + 3)) or (first == 240 and second < 144) or (first == 244 and second > 143)
+      fail(source, index, "invalid UTF-8")
+    4
+  else
+    fail(source, index, "invalid UTF-8")
+
+validate_source(source: String) -> Int
+  if len(source) > 1048576
+    fail(source, 0, "project definition exceeds 1 MiB")
+  mut index = 0
+  while index < len(source)
+    if byte_at(source, index) == 0
+      fail(source, index, "NUL bytes are not allowed")
+    index = index + utf8_width(source, index)
+  0
+
+hex_digit(byte: Int) -> Int
+  if byte >= 48 and byte <= 57
+    byte - 48
+  elif byte >= 65 and byte <= 70
+    byte - 55
+  elif byte >= 97 and byte <= 102
+    byte - 87
+  else
+    -1
+
+hex_quad(source: String, index: Int) -> Int
+  if len(source) - index < 4
+    fail(source, index, "truncated Unicode escape")
+  mut value = 0
+  mut at = index
+  while at < index + 4
+    digit = hex_digit(byte_at(source, at))
+    if digit < 0
+      fail(source, at, "Unicode escape needs four hexadecimal digits")
+    value = value * 16 + digit
+    at = at + 1
+  value
+
+scalar_text(value: Int) -> String
+  if value < 128
+    byte_text(value)
+  elif value < 2048
+    byte_text(192 + value / 64) + byte_text(128 + value % 64)
+  elif value < 65536
+    byte_text(224 + value / 4096) + byte_text(128 + (value / 64) % 64) + byte_text(128 + value % 64)
+  else
+    byte_text(240 + value / 262144) + byte_text(128 + (value / 4096) % 64) + byte_text(128 + (value / 64) % 64) + byte_text(128 + value % 64)
+
+class Token
+  kind: String
+  text: String
+  start: Int
+  next: Int
+
+quoted(source: String, opening: Int) -> Token
+  mut output = byte_buffer()
+  mut index = opening + 1
+  mut start = index
+  mut finished = false
+  while index < len(source) and not finished
+    byte = byte_at(source, index)
+    if byte == 34
+      output = output.append(source[start:index])
+      index = index + 1
+      finished = true
+      ()
+    elif byte == 92
+      output = output.append(source[start:index])
+      index = index + 1
+      if index == len(source)
+        fail(source, index, "truncated string escape")
+      escape = byte_at(source, index)
+      if escape == 117
+        value = hex_quad(source, index + 1)
+        index = index + 5
+        mut scalar = value
+        if value >= 55296 and value <= 56319
+          if len(source) - index < 6 or byte_at(source, index) != 92 or byte_at(source, index + 1) != 117
+            fail(source, index, "high surrogate needs a low surrogate Unicode escape")
+          low = hex_quad(source, index + 2)
+          if low < 56320 or low > 57343
+            fail(source, index, "high surrogate needs a low surrogate Unicode escape")
+          scalar = 65536 + (value - 55296) * 1024 + low - 56320
+          index = index + 6
+        elif value >= 56320 and value <= 57343
+          fail(source, index - 5, "unpaired low surrogate Unicode escape")
+        output = output.append(scalar_text(scalar))
+        ()
+      else
+        decoded = if escape == 34 then 34 else if escape == 92 then 92 else if escape == 47 then 47 else if escape == 98 then 8 else if escape == 102 then 12 else if escape == 110 then 10 else if escape == 114 then 13 else if escape == 116 then 9 else -1
+        if decoded < 0
+          fail(source, index, "unsupported string escape")
+        output = output.append(byte_text(decoded))
+        index = index + 1
+        ()
+      start = index
+      ()
+    elif byte < 32
+      fail(source, index, "raw control byte in string")
+    else
+      index = index + 1
+      ()
+  if not finished
+    fail(source, opening, "unterminated string")
+  Token("string", output.finish(), opening, index)
+
+identifier_first(byte: Int) -> Bool
+  byte == 95 or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+
+identifier_rest(byte: Int) -> Bool
+  identifier_first(byte) or (byte >= 48 and byte <= 57) or byte == 45
+
+next_token(source: String, offset: Int) -> Token
+  mut index = offset
+  mut ready = false
+  while index < len(source) and not ready
+    byte = byte_at(source, index)
+    if byte == 32 or byte == 9 or byte == 10 or byte == 13
+      index = index + 1
+      ()
+    elif byte == 47 and index + 1 < len(source) and byte_at(source, index + 1) == 47
+      index = index + 2
+      while index < len(source) and byte_at(source, index) != 10
+        index = index + 1
+      ()
+    else
+      ready = true
+      ()
+  if index == len(source)
+    Token("eof", "", index, index)
+  else
+    byte = byte_at(source, index)
+    if byte == 34
+      quoted(source, index)
+    elif identifier_first(byte)
+      mut end = index + 1
+      while end < len(source) and identifier_rest(byte_at(source, end))
+        end = end + 1
+      Token("identifier", source[index:end], index, end)
+    elif byte == 123 or byte == 125 or byte == 61 or byte == 91 or byte == 93 or byte == 59 or byte == 44
+      text = byte_text(byte)
+      Token(text, text, index, index + 1)
+    else
+      fail(source, index, "unexpected character; project definitions contain data only")
+
+expect(source: String, offset: Int, kind: String) -> Token
+  token = next_token(source, offset)
+  if token.kind != kind
+    fail(source, token.start, "expected " + kind + ", got " + token.kind)
+  token
+
+optional_semicolon(source: String, offset: Int) -> Int
+  token = next_token(source, offset)
+  if token.kind == ";" then token.next else offset
+
+has_text(values: List[String], target: String) -> Bool
+  mut found = false
+  for value in values
+    if value == target
+      found = true
+  found
+
+require_text(source: String, token: Token, label: String) -> String
+  if len(token.text) == 0
+    fail(source, token.start, label + " must be nonempty")
+  for byte in token.text
+    if byte == 0
+      fail(source, token.start, label + " cannot contain NUL bytes")
+  token.text
+
+require_name(source: String, token: Token) -> String
+  value = require_text(source, token, "project name")
+  mut slash = false
+  for byte in value
+    if byte == 47
+      slash = true
+  if slash or value == "." or value == ".."
+    fail(source, token.start, "project name cannot contain '/' or name a directory")
+  value
+
+ascii_lower(byte: Int) -> Int = if byte >= 65 and byte <= 90 then byte + 32 else byte
+
+ends_with_folded(text: String, suffix: String) -> Bool
+  mut matches = len(text) >= len(suffix)
+  mut index = 0
+  while matches and index < len(suffix)
+    if ascii_lower(byte_at(text, len(text) - len(suffix) + index)) != byte_at(suffix, index)
+      matches = false
+    index = index + 1
+  matches
+
+require_output(source: String, token: Token) -> String
+  value = require_text(source, token, "target output")
+  if value == "." or value == ".." or ends_with_folded(value, "/") or ends_with_folded(value, "/.") or ends_with_folded(value, "/..")
+    fail(source, token.start, "target output must name a native executable, not a directory")
+  for suffix in [".theaproj", ".thea", ".th", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".s", ".o", ".tbc", ".a", ".so", ".dylib", ".dll"]
+    if ends_with_folded(value, suffix)
+      fail(source, token.start, "target output must name a native executable, not source, a project definition, bytecode, or a library")
+  value
+
+require_library(source: String, token: Token) -> String
+  value = require_text(source, token, "library name")
+  mut valid = value != "." and value != ".."
+  for byte in value
+    if not (identifier_first(byte) or (byte >= 48 and byte <= 57) or byte == 45 or byte == 43 or byte == 46)
+      valid = false
+  if not valid
+    fail(source, token.start, "library must be a linker library name, not flags or a path")
+  value
+
+class StringList
+  values: List[String]
+  next: Int
+
+string_list(source: String, offset: Int, label: String, libraries: Bool) -> StringList
+  opening = expect(source, offset, "[")
+  mut index = opening.next
+  mut values = []
+  mut done = false
+  token = next_token(source, index)
+  if token.kind == "]"
+    StringList([], token.next)
+  else
+    while not done
+      item = expect(source, index, "string")
+      if len(values) == 1024
+        fail(source, item.start, label + " has more than 1024 entries")
+      value = if libraries then require_library(source, item) else require_text(source, item, label + " item")
+      values = [value] + values
+      separator = next_token(source, item.next)
+      if separator.kind == "]"
+        index = separator.next
+        done = true
+        ()
+      elif separator.kind == ","
+        index = separator.next
+        if next_token(source, index).kind == "]"
+          fail(source, index, "trailing comma in list")
+        ()
+      else
+        fail(source, separator.start, "expected ',' or ']' after list item")
+    StringList(list_compact(list_reverse(values)), index)
+
+empty_native() -> NativeOptions = NativeOptions([], [], [], [], 0)
+
+class ParsedNative
+  value: NativeOptions
+  next: Int
+
+native_block(source: String, offset: Int) -> ParsedNative
+  opening = expect(source, offset, "{")
+  mut index = opening.next
+  mut result = empty_native()
+  mut done = false
+  while not done
+    field = next_token(source, index)
+    if field.kind == "}"
+      index = optional_semicolon(source, field.next)
+      done = true
+      ()
+    else
+      if field.kind != "identifier"
+        fail(source, field.start, "expected native field or '}'")
+      bit = if field.text == "libraries" then 1 else if field.text == "sources" then 2 else if field.text == "includes" then 4 else if field.text == "objects" then 8 else 0
+      if bit == 0
+        fail(source, field.start, "unknown native field '" + field.text + "'")
+      if (result.present & bit) != 0
+        fail(source, field.start, "duplicate native field '" + field.text + "'")
+      equals = expect(source, field.next, "=")
+      values = string_list(source, equals.next, "native " + field.text, field.text == "libraries")
+      end = expect(source, values.next, ";")
+      if bit == 1
+        result = result.with(libraries = values.values, present = result.present | bit)
+      elif bit == 2
+        result = result.with(sources = values.values, present = result.present | bit)
+      elif bit == 4
+        result = result.with(includes = values.values, present = result.present | bit)
+      else
+        result = result.with(objects = values.values, present = result.present | bit)
+      index = end.next
+      ()
+  ParsedNative(result, index)
+
+class ParsedTarget
+  value: Target
+  next: Int
+
+target_block(source: String, kind: String, name: Token) -> ParsedTarget
+  opening = expect(source, name.next, "{")
+  mut index = opening.next
+  mut entry = ""
+  mut output = ""
+  mut native = empty_native()
+  mut seen = 0
+  mut done = false
+  while not done
+    field = next_token(source, index)
+    if field.kind == "}"
+      if (seen & 1) == 0
+        fail(source, field.start, kind + " target '" + name.text + "' requires entry")
+      index = optional_semicolon(source, field.next)
+      done = true
+      ()
+    else
+      if field.kind != "identifier"
+        fail(source, field.start, "expected target field or '}'")
+      bit = if field.text == "entry" then 1 else if field.text == "output" then 2 else if field.text == "native" then 4 else 0
+      if bit == 0
+        fail(source, field.start, "unknown target field '" + field.text + "'")
+      if (seen & bit) != 0
+        fail(source, field.start, "duplicate target field '" + field.text + "'")
+      if bit == 4
+        parsed = native_block(source, field.next)
+        native = parsed.value
+        index = parsed.next
+      else
+        equals = expect(source, field.next, "=")
+        value = expect(source, equals.next, "string")
+        checked = if bit == 1 then require_text(source, value, "target entry") else require_output(source, value)
+        if bit == 1
+          entry = checked
+        else
+          output = checked
+        index = expect(source, value.next, ";").next
+      seen = seen | bit
+      ()
+  prefix = if kind == "test" then "build/tests/" else if kind == "benchmark" then "build/benchmarks/" else "build/"
+  ParsedTarget(Target(name.text, kind, entry, if output == "" then prefix + name.text else output, native), index)
+
+class ParsedProfile
+  value: Profile
+  next: Int
+
+profile_block(source: String, name: Token) -> ParsedProfile
+  opening = expect(source, name.next, "{")
+  mut index = opening.next
+  mut optimize = if name.text == "release" then "speed" else "none"
+  mut symbols = false
+  mut seen = 0
+  mut done = false
+  while not done
+    field = next_token(source, index)
+    if field.kind == "}"
+      index = optional_semicolon(source, field.next)
+      done = true
+      ()
+    else
+      if field.kind != "identifier"
+        fail(source, field.start, "expected profile field or '}'")
+      bit = if field.text == "optimize" then 1 else if field.text == "symbols" then 2 else 0
+      if bit == 0
+        fail(source, field.start, "unknown profile field '" + field.text + "'")
+      if (seen & bit) != 0
+        fail(source, field.start, "duplicate profile field '" + field.text + "'")
+      equals = expect(source, field.next, "=")
+      value = expect(source, equals.next, "identifier")
+      if bit == 1
+        if value.text != "none" and value.text != "speed"
+          fail(source, value.start, "optimize must be none or speed")
+        optimize = value.text
+        ()
+      else
+        if value.text != "true" and value.text != "false"
+          fail(source, value.start, "symbols must be true or false")
+        symbols = value.text == "true"
+        ()
+      seen = seen | bit
+      index = expect(source, value.next, ";").next
+      ()
+  ParsedProfile(Profile(name.text, optimize, symbols), index)
+
+inherit_native(target: NativeOptions, shared: NativeOptions) -> NativeOptions
+  NativeOptions(if (target.present & 1) != 0 then target.libraries else shared.libraries, if (target.present & 2) != 0 then target.sources else shared.sources, if (target.present & 4) != 0 then target.includes else shared.includes, if (target.present & 8) != 0 then target.objects else shared.objects, 15)
+
+resolve_targets(targets: List[Target], shared: NativeOptions) -> List[Target]
+  mut reversed = []
+  for target in targets
+    reversed = [target.with(native = inherit_native(target.native, shared))] + reversed
+  list_compact(list_reverse(reversed))
+
+class ParsedDep
+  value: Dependency
+  next: Int
+
+class ParsedDeps
+  values: List[Dependency]
+  next: Int
+
+dependency_entry(source: String, dep_name: Token) -> ParsedDep
+  opening = expect(source, dep_name.next, "{")
+  mut index = opening.next
+  mut path = ""
+  mut version = ""
+  mut git = ""
+  mut rev = ""
+  mut tag = ""
+  mut branch = ""
+  mut seen = 0
+  mut done = false
+  while not done
+    field = next_token(source, index)
+    if field.kind == "}"
+      index = optional_semicolon(source, field.next)
+      done = true
+      ()
+    else
+      if field.kind != "identifier"
+        fail(source, field.start, "expected dependency field or '}'")
+      bit = if field.text == "path" then 1 else if field.text == "version" then 2 else if field.text == "git" then 4 else if field.text == "rev" then 8 else if field.text == "tag" then 16 else if field.text == "branch" then 32 else 0
+      if bit == 0
+        fail(source, field.start, "unknown dependency field '" + field.text + "'")
+      if (seen & bit) != 0
+        fail(source, field.start, "duplicate dependency field '" + field.text + "'")
+      equals = expect(source, field.next, "=")
+      value = expect(source, equals.next, "string")
+      text = require_text(source, value, "dependency " + field.text)
+      if bit == 1
+        path = text
+        ()
+      elif bit == 2
+        version = text
+        ()
+      elif bit == 4
+        git = text
+        ()
+      elif bit == 8
+        rev = text
+        ()
+      elif bit == 16
+        tag = text
+        ()
+      else
+        branch = text
+        ()
+      seen = seen | bit
+      index = expect(source, value.next, ";").next
+      ()
+  if path == "" and git == ""
+    fail(source, opening.start, "dependency '" + dep_name.text + "' requires path or git")
+  ParsedDep(Dependency(dep_name.text, path, version, git, rev, tag, branch), index)
+
+dependencies_block(source: String, offset: Int) -> ParsedDeps
+  opening = expect(source, offset, "{")
+  mut index = opening.next
+  mut deps: List[Dependency] = []
+  mut names: List[String] = []
+  mut done = false
+  while not done
+    entry = next_token(source, index)
+    if entry.kind == "}"
+      index = optional_semicolon(source, entry.next)
+      done = true
+      ()
+    else
+      if entry.kind != "identifier"
+        fail(source, entry.start, "expected dependency name or '}'")
+      if has_text(names, entry.text)
+        fail(source, entry.start, "duplicate dependency '" + entry.text + "'")
+      parsed = dependency_entry(source, entry)
+      deps = [parsed.value] + deps
+      names = [entry.text] + names
+      index = parsed.next
+      ()
+  ParsedDeps(list_reverse(deps), index)
+
+public
+parse_definition(source: String) -> Project
+  validated = validate_source(source)
+  keyword = expect(source, 0, "identifier")
+  if keyword.text != "project"
+    fail(source, keyword.start, "expected project declaration")
+  project_name = expect(source, keyword.next, "string")
+  name = require_name(source, project_name)
+  opening = expect(source, project_name.next, "{")
+  mut index = opening.next
+  mut version = ""
+  mut default = ""
+  mut default_offset = opening.start
+  mut native = empty_native()
+  mut targets = []
+  mut target_names = []
+  mut profiles = []
+  mut profile_names = []
+  mut deps: List[Dependency] = []
+  mut seen = 0
+  mut done = false
+  while not done
+    field = next_token(source, index)
+    if field.kind == "}"
+      index = optional_semicolon(source, field.next)
+      done = true
+      ()
+    else
+      if field.kind != "identifier"
+        fail(source, field.start, "expected project field, named block, or '}'")
+      if field.text == "version" or field.text == "default"
+        bit = if field.text == "version" then 1 else 2
+        if (seen & bit) != 0
+          fail(source, field.start, "duplicate project field '" + field.text + "'")
+        equals = expect(source, field.next, "=")
+        value = expect(source, equals.next, if bit == 1 then "string" else "identifier")
+        if bit == 1
+          version = require_text(source, value, "project version")
+          ()
+        else
+          default = value.text
+          default_offset = value.start
+          ()
+        seen = seen | bit
+        index = expect(source, value.next, ";").next
+        ()
+      elif field.text == "native"
+        if (seen & 4) != 0
+          fail(source, field.start, "duplicate project native block")
+        parsed = native_block(source, field.next)
+        native = parsed.value
+        seen = seen | 4
+        index = parsed.next
+        ()
+      elif field.text == "dependencies"
+        if (seen & 8) != 0
+          fail(source, field.start, "duplicate project dependencies block")
+        parsed = dependencies_block(source, field.next)
+        deps = parsed.values
+        seen = seen | 8
+        index = parsed.next
+        ()
+      elif field.text == "executable" or field.text == "test" or field.text == "benchmark"
+        target_name = expect(source, field.next, "identifier")
+        if has_text(target_names, target_name.text)
+          fail(source, target_name.start, "duplicate target '" + target_name.text + "'")
+        if len(targets) == 1024
+          fail(source, target_name.start, "project has more than 1024 targets")
+        parsed = target_block(source, field.text, target_name)
+        targets = [parsed.value] + targets
+        target_names = [target_name.text] + target_names
+        index = parsed.next
+        ()
+      elif field.text == "profile"
+        profile_name = expect(source, field.next, "identifier")
+        if has_text(profile_names, profile_name.text)
+          fail(source, profile_name.start, "duplicate profile '" + profile_name.text + "'")
+        if len(profiles) == 1024
+          fail(source, profile_name.start, "project has more than 1024 profiles")
+        parsed = profile_block(source, profile_name)
+        profiles = [parsed.value] + profiles
+        profile_names = [profile_name.text] + profile_names
+        index = parsed.next
+        ()
+      else
+        fail(source, field.start, "unknown project field or block '" + field.text + "'")
+      ()
+  trailing = next_token(source, index)
+  if trailing.kind != "eof"
+    fail(source, trailing.start, "trailing project data")
+  if len(targets) == 0
+    fail(source, opening.start, "project must declare at least one target")
+  resolved = resolve_targets(list_reverse(targets), native)
+  mut selected = ""
+  mut default_exists = false
+  for target in resolved
+    if target.kind == "executable"
+      if selected == ""
+        selected = target.name
+      if target.name == default
+        default_exists = true
+  if (seen & 2) != 0 and not default_exists
+    fail(source, default_offset, "default must name an executable target")
+  if not has_text(profile_names, "debug")
+    profiles = [Profile("debug", "none", false)] + profiles
+  if not has_text(profile_names, "release")
+    profiles = [Profile("release", "speed", false)] + profiles
+  // Append TOML manifest support after parse_definition
+  Project(name, version, if (seen & 2) != 0 then default else selected, resolved, list_compact(list_reverse(profiles)), deps)
+
+private
+toml_fail(message: String) -> Never
+  abort("thea.toml: " + message)
+
+validate_toml_source(source: String) -> Int
+  if len(source) > 1048576
+    toml_fail("project definition exceeds 1 MiB")
+  mut index = 0
+  while index < len(source)
+    if byte_at(source, index) == 0
+      toml_fail("NUL bytes are not allowed")
+    index = index + utf8_width(source, index)
+  0
+
+toml_check_text(value: String, label: String) -> String
+  if len(value) == 0
+    toml_fail(label + " must be nonempty")
+  for byte in value
+    if byte == 0
+      toml_fail(label + " cannot contain NUL bytes")
+  value
+
+toml_check_name(value: String) -> String
+  checked = toml_check_text(value, "project name")
+  mut slash = false
+  for byte in checked
+    if byte == 47
+      slash = true
+  if slash or checked == "." or checked == ".."
+    toml_fail("project name cannot contain '/' or name a directory")
+  checked
+
+toml_check_output(value: String) -> String
+  checked = toml_check_text(value, "target output")
+  if checked == "." or checked == ".." or ends_with_folded(checked, "/") or ends_with_folded(checked, "/.") or ends_with_folded(checked, "/..")
+    toml_fail("target output must name a native executable, not a directory")
+  for suffix in [".theaproj", ".toml", ".thea", ".th", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".s", ".o", ".tbc", ".a", ".so", ".dylib", ".dll"]
+    if ends_with_folded(checked, suffix)
+      toml_fail("target output must name a native executable, not source, a project definition, bytecode, or a library")
+  checked
+
+toml_check_library(value: String) -> String
+  checked = toml_check_text(value, "library name")
+  mut valid = checked != "." and checked != ".."
+  for byte in checked
+    if not (identifier_first(byte) or (byte >= 48 and byte <= 57) or byte == 45 or byte == 43 or byte == 46)
+      valid = false
+  if not valid
+    toml_fail("library must be a linker library name, not flags or a path")
+  checked
+
+toml_string_list(table: toml.TomlValue, key: String, label: String, libraries: Bool) -> (List[String], Bool)
+  match toml.toml_get(table, key)
+    None()
+      ([], false)
+    Some(val)
+      match val
+        toml.TomlArray(items)
+          if len(items) > 1024
+            toml_fail(label + " has more than 1024 entries")
+          mut reversed: List[String] = []
+          for item in items
+            match item
+              toml.TomlString(s)
+                checked = if libraries then toml_check_library(s) else toml_check_text(s, label + " item")
+                reversed = [checked] + reversed
+              _
+                toml_fail(label + " items must be strings")
+          (list_compact(list_reverse(reversed)), true)
+        _
+          toml_fail(label + " must be an array of strings")
+
+toml_parse_native(table: toml.TomlValue) -> NativeOptions
+  match toml.toml_get(table, "native")
+    None()
+      empty_native()
+    Some(nv)
+      match nv
+        toml.TomlTable(_)
+          libs = toml_string_list(nv, "libraries", "native libraries", true)
+          srcs = toml_string_list(nv, "sources", "native sources", false)
+          incs = toml_string_list(nv, "includes", "native includes", false)
+          objs = toml_string_list(nv, "objects", "native objects", false)
+          present = (if libs.1 then 1 else 0) | (if srcs.1 then 2 else 0) | (if incs.1 then 4 else 0) | (if objs.1 then 8 else 0)
+          NativeOptions(libs.0, srcs.0, incs.0, objs.0, present)
+        _
+          toml_fail("native must be a table")
+
+toml_opt_str(table: toml.TomlValue, key: String, label: String) -> String
+  match toml.toml_get(table, key)
+    None()
+      ""
+    Some(val)
+      match val
+        toml.TomlString(s)
+          toml_check_text(s, label)
+        _
+          toml_fail(label + " must be a string")
+
+toml_normalize_kind(raw: String) -> String
+  if raw == "" or raw == "executable" or raw == "bin"
+    "executable"
+  elif raw == "test"
+    "test"
+  elif raw == "benchmark" or raw == "bench"
+    "benchmark"
+  elif raw == "lib" or raw == "library"
+    "lib"
+  else
+    toml_fail("unknown target kind '" + raw + "'")
+
+toml_default_output(kind: String, name: String) -> String
+  prefix = if kind == "test" then "build/tests/" elif kind == "benchmark" then "build/benchmarks/" else "build/"
+  prefix + name
+
+toml_build_target(tbl: toml.TomlValue, fallback_name: String, default_kind: String) -> Target
+  raw_name = toml_opt_str(tbl, "name", "target name")
+  tname = if raw_name != "" then raw_name elif fallback_name != "" then fallback_name else toml_fail("target requires a name")
+  raw_kind = toml_opt_str(tbl, "kind", "target kind")
+  kind = if raw_kind != "" then toml_normalize_kind(raw_kind) else default_kind
+  entry_val = toml_opt_str(tbl, "entry", "target entry")
+  path_val = toml_opt_str(tbl, "path", "target path")
+  entry = if entry_val != "" then entry_val elif path_val != "" then path_val else toml_fail(kind + " target '" + tname + "' requires path or entry")
+  raw_out = toml_opt_str(tbl, "output", "target output")
+  output = if raw_out != "" then toml_check_output(raw_out) else toml_default_output(kind, tname)
+  native = toml_parse_native(tbl)
+  Target(tname, kind, entry, output, native)
+
+toml_parse_target_array(root: toml.TomlValue, key: String, kind: String, pkg_name: String) -> List[Target]
+  match toml.toml_get(root, key)
+    None()
+      []
+    Some(val)
+      match val
+        toml.TomlArray(items)
+          mut out: List[Target] = []
+          mut idx = 0
+          for item in items
+            match item
+              toml.TomlTable(_)
+                fallback = if idx == 0 and kind == "executable" then pkg_name else ""
+                out = [toml_build_target(item, fallback, kind)] + out
+              _
+                toml_fail("[[" + key + "]] entries must be tables")
+            idx = idx + 1
+          list_reverse(out)
+        _
+          toml_fail(key + " must be an array of tables")
+
+toml_parse_targets_section(root: toml.TomlValue, pkg_name: String) -> List[Target]
+  match toml.toml_get(root, "targets")
+    None()
+      []
+    Some(val)
+      match val
+        toml.TomlTable(entries)
+          mut out: List[Target] = []
+          for entry in entries
+            k = entry.key
+            match entry.value
+              toml.TomlTable(_)
+                out = [toml_build_target(entry.value, k, "executable")] + out
+              toml.TomlString(path_text)
+                checked_entry = toml_check_text(path_text, "target path")
+                kind = if k == "test" then "test" elif k == "bench" or k == "benchmark" then "benchmark" elif k == "lib" or k == "library" then "lib" else "executable"
+                tname = if k == "bin" or k == "lib" or k == "library" then pkg_name else k
+                out = [Target(tname, kind, checked_entry, toml_default_output(kind, tname), empty_native())] + out
+              toml.TomlArray(items)
+                kind = toml_normalize_kind(k)
+                mut idx = 0
+                for item in items
+                  match item
+                    toml.TomlTable(_)
+                      fallback = if idx == 0 and kind == "executable" then pkg_name else ""
+                      out = [toml_build_target(item, fallback, kind)] + out
+                    _
+                      toml_fail("targets." + k + " entries must be tables")
+                  idx = idx + 1
+              _
+                toml_fail("invalid targets." + k + " entry")
+          list_reverse(out)
+        _
+          toml_fail("[targets] must be a table")
+
+toml_parse_deps(root: toml.TomlValue) -> List[Dependency]
+  match toml.toml_get(root, "dependencies")
+    None()
+      []
+    Some(val)
+      match val
+        toml.TomlTable(entries)
+          mut out: List[Dependency] = []
+          mut names: List[String] = []
+          for entry in entries
+            dname = toml_check_text(entry.key, "dependency name")
+            if has_text(names, dname)
+              toml_fail("duplicate dependency '" + dname + "'")
+            dep = match entry.value
+              toml.TomlTable(_)
+                dpath = toml_opt_str(entry.value, "path", "dependency path")
+                dver = toml_opt_str(entry.value, "version", "dependency version")
+                dgit = toml_opt_str(entry.value, "git", "dependency git")
+                drev = toml_opt_str(entry.value, "rev", "dependency rev")
+                dtag = toml_opt_str(entry.value, "tag", "dependency tag")
+                dbranch = toml_opt_str(entry.value, "branch", "dependency branch")
+                if dpath == "" and dgit == ""
+                  toml_fail("dependency '" + dname + "' requires path or git")
+                Dependency(dname, dpath, dver, dgit, drev, dtag, dbranch)
+              toml.TomlString(path_text)
+                checked = toml_check_text(path_text, "dependency path")
+                Dependency(dname, checked, "", "", "", "", "")
+              _
+                toml_fail("dependency '" + dname + "' must be a table or path string")
+            out = [dep] + out
+            names = [dname] + names
+          list_reverse(out)
+        _
+          toml_fail("[dependencies] must be a table")
+
+toml_parse_profiles_key(root: toml.TomlValue, key: String, existing: List[Profile], existing_names: List[String]) -> (List[Profile], List[String])
+  match toml.toml_get(root, key)
+    None()
+      (existing, existing_names)
+    Some(val)
+      match val
+        toml.TomlTable(entries)
+          mut profiles = existing
+          mut names = existing_names
+          for entry in entries
+            pname = toml_check_text(entry.key, "profile name")
+            if has_text(names, pname)
+              toml_fail("duplicate profile '" + pname + "'")
+            match entry.value
+              toml.TomlTable(_)
+                opt_raw = toml_opt_str(entry.value, "optimize", "profile optimize")
+                optimize = if opt_raw == "" then (if pname == "release" then "speed" else "none") else opt_raw
+                if optimize != "none" and optimize != "speed"
+                  toml_fail("optimize must be none or speed")
+                symbols = match toml.toml_get(entry.value, "symbols")
+                  None()
+                    false
+                  Some(sv)
+                    match sv
+                      toml.TomlBool(b)
+                        b
+                      _
+                        toml_fail("symbols must be a boolean")
+                profiles = [Profile(pname, optimize, symbols)] + profiles
+                names = [pname] + names
+              _
+                toml_fail("profile '" + pname + "' must be a table")
+          (profiles, names)
+        _
+          toml_fail("[" + key + "] must be a table")
+
+public
+parse_toml_definition(source: String) -> Project
+  validated = validate_toml_source(source)
+  root = match toml.parse(source)
+    Ok(v)
+      v
+    Err(e)
+      toml_fail(e)
+  pkg = match toml.toml_get_table(root, "package")
+    Some(t)
+      t
+    None()
+      toml_fail("missing [package] section")
+  raw_name = toml_opt_str(pkg, "name", "project name")
+  if raw_name == ""
+    toml_fail("[package] requires name")
+  name = toml_check_name(raw_name)
+  version = toml_opt_str(pkg, "version", "project version")
+  default_opt = toml_opt_str(pkg, "default", "project default")
+  shared_native = toml_parse_native(root)
+
+  mut targets: List[Target] = []
+  mut target_names: List[String] = []
+  mut candidates: List[Target] = []
+  candidates = candidates + toml_parse_target_array(root, "bin", "executable", name)
+  match toml.toml_get_table(root, "lib")
+    Some(lt)
+      candidates = candidates + [toml_build_target(lt, name, "lib")]
+    None()
+      ()
+  candidates = candidates + toml_parse_target_array(root, "test", "test", name)
+  candidates = candidates + toml_parse_target_array(root, "benchmark", "benchmark", name)
+  candidates = candidates + toml_parse_target_array(root, "bench", "benchmark", name)
+  candidates = candidates + toml_parse_targets_section(root, name)
+
+  for t in candidates
+    if has_text(target_names, t.name)
+      toml_fail("duplicate target '" + t.name + "'")
+    if len(targets) >= 1024
+      toml_fail("project has more than 1024 targets")
+    targets = [t] + targets
+    target_names = [t.name] + target_names
+
+  if len(targets) == 0
+    toml_fail("project must declare at least one target (e.g. [[bin]], [lib], or [targets])")
+
+  resolved = resolve_targets(list_reverse(targets), shared_native)
+  mut selected = ""
+  mut fallback_lib = ""
+  mut default_exists = false
+  for target in resolved
+    if target.kind == "executable"
+      if selected == ""
+        selected = target.name
+      if target.name == default_opt
+        default_exists = true
+    elif target.kind == "lib"
+      if fallback_lib == ""
+        fallback_lib = target.name
+      if target.name == default_opt
+        default_exists = true
+  if default_opt != "" and not default_exists
+    toml_fail("default must name an executable or library target")
+
+  deps = toml_parse_deps(root)
+  p1 = toml_parse_profiles_key(root, "profile", [], [])
+  p2 = toml_parse_profiles_key(root, "profiles", p1.0, p1.1)
+  mut profiles = p2.0
+  mut profile_names = p2.1
+  if not has_text(profile_names, "debug")
+    profiles = [Profile("debug", "none", false)] + profiles
+  if not has_text(profile_names, "release")
+    profiles = [Profile("release", "speed", false)] + profiles
+
+  final_default = if default_opt != "" then default_opt elif selected != "" then selected else fallback_lib
+  Project(name, version, final_default, resolved, list_compact(list_reverse(profiles)), deps)
+
+parse_manifest(path: String, source: String) -> Project
+  if ends_with_folded(path, ".toml")
+    parse_toml_definition(source)
+  else
+    parse_definition(source)

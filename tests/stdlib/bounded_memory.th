@@ -1,0 +1,208 @@
+from memory.bounded import bounded_ok, read_u8_or, read_u16_be_or, read_u16_le_or, read_u32_be_or, read_u32_le_or, read_u64_be_or, read_u64_le_or
+from memory.bounded import write_u8, write_u16_be, write_u16_le, write_u32_be, write_u32_le, write_u64_be, write_u64_le
+
+// An odd lead makes every buffer address unaligned. Guard bytes surround it.
+LEAD = 13
+CAP = 27
+TOTAL = 64
+GUARD = 0xa5
+HIGH_INT = 9223372036854775807
+LOW_INT = -9223372036854775807 - 1
+// 0x8192a3b4c5d6e7f8 and its byte reversal 0xf8e7d6c5b4a39281.
+HIGH = ~U64(0x7e6d5c4b3a291807)
+HIGH_SWAPPED = ~U64(0x0718293a4b5c6d7e)
+
+must_hold(ok: Bool, what: String) -> Unit
+  if not ok
+    abort("bounded memory: " + what)
+  unit
+
+bytes_are(p: U64, expected: List[Int], what: String) -> Unit
+  for i in 0..len(expected)
+    if volatile_read_u8(p + U64(i)) != U8(expected[i])
+      abort("bounded memory: wrong bytes after " + what)
+  unit
+
+guards_hold(raw: U64) -> Unit
+  for i in 0..TOTAL
+    if (i < LEAD or i >= LEAD + CAP) and volatile_read_u8(raw + U64(i)) != U8(GUARD)
+      abort("bounded memory: guard byte changed")
+  unit
+
+clear_buffer(base: U64) -> Unit
+  for i in 0..CAP
+    volatile_write_u8(base + U64(i), U8(0))
+  unit
+
+only_span(base: U64, offset: Int, width: Int) -> Unit
+  for i in 0..CAP
+    if (i < offset or i >= offset + width) and volatile_read_u8(base + U64(i)) != U8(0)
+      abort("bounded memory: write escaped its span")
+  unit
+
+// Predicate only. Addresses other than base are never dereferenced.
+span_cases(base: U64) -> Unit
+  for width in [1, 2, 4, 8]
+    must_hold(bounded_ok(base, CAP, 0, width), "first span rejected")
+    must_hold(bounded_ok(base, CAP, CAP - width, width), "last span rejected")
+    must_hold(not bounded_ok(base, CAP, CAP - width + 1, width), "truncated span accepted")
+    must_hold(not bounded_ok(base, CAP, CAP, width), "span at end accepted")
+    must_hold(not bounded_ok(base, CAP, -1, width), "negative offset accepted")
+    must_hold(not bounded_ok(base, CAP, LOW_INT, width), "minimum offset accepted")
+    must_hold(not bounded_ok(base, CAP, HIGH_INT, width), "maximum offset accepted")
+    must_hold(not bounded_ok(base, -1, 0, width), "negative capacity accepted")
+    must_hold(not bounded_ok(base, LOW_INT, 0, width), "minimum capacity accepted")
+    must_hold(not bounded_ok(base, width - 1, 0, width), "short capacity accepted")
+    must_hold(bounded_ok(base, width, 0, width), "exact capacity rejected")
+    must_hold(not bounded_ok(U64(0), CAP, 0, width), "null address accepted")
+    // The exclusive end must be representable: at most 2^64 - 1.
+    must_hold(bounded_ok(~U64(width), width, 0, width), "top span rejected")
+    must_hold(not bounded_ok(~U64(width - 1), width, 0, width), "end wrapping to zero accepted")
+    must_hold(not bounded_ok(~U64(width), width + 1, 0, width), "end past the top accepted")
+  must_hold(not bounded_ok(base, CAP, 0, 0), "empty width accepted")
+  must_hold(not bounded_ok(base, CAP, 0, -1), "negative width accepted")
+  must_hold(not bounded_ok(base, CAP, 0, LOW_INT), "minimum width accepted")
+  must_hold(not bounded_ok(base, CAP, 0, HIGH_INT), "maximum width accepted")
+  must_hold(not bounded_ok(base, 0, 0, 1), "empty buffer accepted")
+  must_hold(not bounded_ok(U64(0), 0, 0, 1), "null empty buffer accepted")
+  low = U64(4096)
+  must_hold(bounded_ok(low, HIGH_INT, HIGH_INT - 8, 8), "maximum capacity rejected")
+  must_hold(not bounded_ok(low, HIGH_INT, HIGH_INT - 7, 8), "maximum capacity overrun accepted")
+  half = U64(1) << 63
+  must_hold(bounded_ok(half, HIGH_INT, HIGH_INT - 1, 1), "high half span rejected")
+  must_hold(not bounded_ok(half + U64(1), HIGH_INT, 0, 1), "high half wrap accepted")
+  must_hold(not bounded_ok(~U64(15), 32, 20, 1), "wrapped offset accepted")
+  unit
+
+read_cases(raw: U64, base: U64) -> Unit
+  pattern = [0x81, 0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8]
+  last_start = CAP - 8
+  clear_buffer(base)
+  for i in 0..8
+    volatile_write_u8(base + U64(i), U8(pattern[i]))
+    volatile_write_u8(base + U64(last_start + i), U8(pattern[i]))
+  // Same pattern at the first and the last possible u64 offset.
+  for start in [0, last_start]
+    must_hold(read_u8_or(base, CAP, start, U8(0)) == U8(0x81), "u8 read")
+    must_hold(read_u8_or(base, CAP, start + 7, U8(0)) == U8(0xf8), "last u8 read")
+    must_hold(read_u16_be_or(base, CAP, start + 6, U16(0)) == U16(0xe7f8), "u16 be read")
+    must_hold(read_u16_le_or(base, CAP, start + 6, U16(0)) == U16(0xf8e7), "u16 le read")
+    must_hold(read_u16_le_or(base, CAP, start + 3, U16(0)) == U16(0xc5b4), "odd u16 le read")
+    must_hold(read_u32_be_or(base, CAP, start + 4, U32(0)) == U32(0xc5d6e7f8), "u32 be read")
+    must_hold(read_u32_le_or(base, CAP, start + 4, U32(0)) == U32(0xf8e7d6c5), "u32 le read")
+    must_hold(read_u32_be_or(base, CAP, start + 1, U32(0)) == U32(0x92a3b4c5), "odd u32 be read")
+    must_hold(read_u32_le_or(base, CAP, start + 1, U32(0)) == U32(0xc5b4a392), "odd u32 le read")
+    must_hold(read_u64_be_or(base, CAP, start, U64(0)) == HIGH, "u64 be read")
+    must_hold(read_u64_le_or(base, CAP, start, U64(0)) == HIGH_SWAPPED, "u64 le read")
+  // One byte earlier, the leading zero moves to the opposite end on reversal.
+  must_hold(read_u64_be_or(base, CAP, last_start - 1, U64(0)) == U64(0x8192a3b4c5d6e7), "shifted u64 be read")
+  must_hold(read_u64_le_or(base, CAP, last_start - 1, U64(0)) == ~U64(0x18293a4b5c6d7eff), "shifted u64 le read")
+  bytes_are(base, pattern, "head reads")
+  bytes_are(base + U64(last_start), pattern, "tail reads")
+  guards_hold(raw)
+
+write_cases(raw: U64, base: U64) -> Unit
+  clear_buffer(base)
+  must_hold(write_u64_be(base, CAP, CAP - 8, HIGH), "valid write")
+  must_hold(write_u64_le(base, CAP, 0, HIGH), "valid write")
+  bytes_are(base, [0xf8, 0xe7, 0xd6, 0xc5, 0xb4, 0xa3, 0x92, 0x81, 0], "u64 le head write")
+  bytes_are(base + U64(CAP - 9), [0, 0x81, 0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8], "u64 be tail write")
+  must_hold(read_u64_le_or(base, CAP, CAP - 8, U64(0)) == HIGH_SWAPPED and read_u64_be_or(base, CAP, 0, U64(0)) == HIGH_SWAPPED, "u64 swap")
+  guards_hold(raw)
+  clear_buffer(base)
+  must_hold(write_u32_be(base, CAP, CAP - 4, U32(0xdeadbeef)), "valid write")
+  must_hold(write_u32_le(base, CAP, 9, U32(0xdeadbeef)), "valid write")
+  bytes_are(base + U64(CAP - 5), [0, 0xde, 0xad, 0xbe, 0xef], "u32 be tail write")
+  bytes_are(base + U64(8), [0, 0xef, 0xbe, 0xad, 0xde, 0], "odd u32 le write")
+  must_hold(read_u32_le_or(base, CAP, CAP - 4, U32(0)) == U32(0xefbeadde) and read_u32_be_or(base, CAP, 9, U32(0)) == U32(0xefbeadde), "u32 swap")
+  guards_hold(raw)
+  clear_buffer(base)
+  must_hold(write_u16_be(base, CAP, CAP - 2, U16(0x80fe)), "valid write")
+  must_hold(write_u16_le(base, CAP, 1, U16(0x80fe)), "valid write")
+  bytes_are(base + U64(CAP - 3), [0, 0x80, 0xfe], "u16 be tail write")
+  bytes_are(base, [0, 0xfe, 0x80, 0], "odd u16 le write")
+  must_hold(read_u16_le_or(base, CAP, CAP - 2, U16(0)) == U16(0xfe80) and read_u16_be_or(base, CAP, 1, U16(0)) == U16(0xfe80), "u16 swap")
+  must_hold(write_u8(base, CAP, 0, U8(255)), "valid write")
+  must_hold(write_u8(base, CAP, CAP - 1, U8(0x80)), "valid write")
+  bytes_are(base, [0xff, 0xfe, 0x80, 0], "u8 head write")
+  bytes_are(base + U64(CAP - 3), [0, 0x80, 0x80], "u8 tail write")
+  guards_hold(raw)
+  // All-zero and all-one words are ordinary data. A failure never hides in a value.
+  clear_buffer(base)
+  must_hold(write_u64_le(base, CAP, 5, ~U64(0)), "valid write")
+  must_hold(read_u64_be_or(base, CAP, 5, U64(0)) == ~U64(0), "all-ones u64")
+  must_hold(write_u16_be(base, CAP, 7, U16(0)), "valid write")
+  must_hold(read_u64_be_or(base, CAP, 5, U64(0)) == ~U64(0xffff00000000), "u16 inside u64")
+  must_hold(write_u64_be(base, CAP, 5, U64(0)), "valid write")
+  must_hold(read_u64_le_or(base, CAP, 5, U64(0)) == U64(0), "all-zero u64")
+  must_hold(write_u32_le(base, CAP, CAP - 4, U32(4294967295)), "valid write")
+  must_hold(read_u32_be_or(base, CAP, CAP - 4, U32(0)) == U32(4294967295), "all-ones u32")
+  bytes_are(base + U64(CAP - 5), [0, 255, 255, 255, 255], "all-ones u32 write")
+  guards_hold(raw)
+
+// Every legal offset for every width, including both end boundaries.
+sweep_cases(raw: U64, base: U64) -> Unit
+  ends8 = CAP - 7
+  for offset in 0..ends8
+    clear_buffer(base)
+    must_hold(write_u64_be(base, CAP, offset, HIGH), "valid write")
+    must_hold(read_u64_le_or(base, CAP, offset, U64(0)) == HIGH_SWAPPED, "u64 be sweep")
+    only_span(base, offset, 8)
+    must_hold(write_u64_le(base, CAP, offset, HIGH), "valid write")
+    must_hold(read_u64_be_or(base, CAP, offset, U64(0)) == HIGH_SWAPPED, "u64 le sweep")
+    only_span(base, offset, 8)
+  ends4 = CAP - 3
+  for offset in 0..ends4
+    clear_buffer(base)
+    must_hold(write_u32_le(base, CAP, offset, U32(0x8badf00d)), "valid write")
+    must_hold(read_u32_be_or(base, CAP, offset, U32(0)) == U32(0x0df0ad8b), "u32 le sweep")
+    only_span(base, offset, 4)
+    must_hold(write_u32_be(base, CAP, offset, U32(0x8badf00d)), "valid write")
+    must_hold(read_u32_le_or(base, CAP, offset, U32(0)) == U32(0x0df0ad8b), "u32 be sweep")
+    only_span(base, offset, 4)
+  ends2 = CAP - 1
+  for offset in 0..ends2
+    clear_buffer(base)
+    must_hold(write_u16_be(base, CAP, offset, U16(0x8001)), "valid write")
+    must_hold(read_u16_le_or(base, CAP, offset, U16(0)) == U16(0x0180), "u16 be sweep")
+    only_span(base, offset, 2)
+    must_hold(write_u16_le(base, CAP, offset, U16(0x8001)), "valid write")
+    must_hold(read_u16_be_or(base, CAP, offset, U16(0)) == U16(0x0180), "u16 le sweep")
+    only_span(base, offset, 2)
+  for offset in 0..CAP
+    clear_buffer(base)
+    must_hold(write_u8(base, CAP, offset, U8(0x80)), "valid write")
+    must_hold(read_u8_or(base, CAP, offset, U8(0)) == U8(0x80), "u8 sweep")
+    only_span(base, offset, 1)
+  guards_hold(raw)
+
+failed_access(raw: U64, base: U64) -> Unit
+  clear_buffer(base)
+  must_hold(read_u64_le_or(base, CAP, CAP - 7, HIGH) == HIGH, "short read")
+  must_hold(read_u32_be_or(U64(0), CAP, 0, U32(7)) == U32(7), "null read")
+  must_hold(read_u16_le_or(~U64(1), 4, 0, U16(9)) == U16(9), "wrapped read")
+  must_hold(read_u8_or(base, CAP, -1, U8(33)) == U8(33), "negative offset")
+  must_hold(not write_u64_le(base, CAP, CAP - 7, HIGH), "short write")
+  must_hold(not write_u32_be(base, -1, 0, U32(255)), "negative size")
+  must_hold(not write_u8(base, CAP, HIGH_INT, U8(0)), "wrapped offset")
+  must_hold(not write_u16_le(~U64(1), 4, 0, U16(99)), "wrapped address")
+  must_hold(not write_u8(U64(0), 1, 0, U8(0)), "null write")
+  only_span(base, 0, 0)
+  guards_hold(raw)
+
+main() -> Unit
+  raw = c_call_ptr("calloc", "uu", U64(1), U64(TOTAL))
+  if raw == U64(0)
+    abort("allocation")
+  base = raw + U64(LEAD)
+  for i in 0..TOTAL
+    volatile_write_u8(raw + U64(i), U8(GUARD))
+  span_cases(base)
+  read_cases(raw, base)
+  write_cases(raw, base)
+  sweep_cases(raw, base)
+  failed_access(raw, base)
+  c_call_void("free", "p", raw)
+  print("PASS bounded memory spans, endian access, fallbacks and guard bytes")
+
+main()

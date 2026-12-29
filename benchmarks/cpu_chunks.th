@@ -1,0 +1,217 @@
+// Same scalar workload for all variants: no allocation or shared writes per item.
+import threads
+import os
+from threads import ByteQueue, BlockWriter, BlockReader
+from option import Some, None
+
+sum_ranges(first: Int, stop: Int, seed: U64) -> U64
+  mut sum = U64(0)
+  mut i = first
+  while i < stop
+    mut x = seed ^ U64(i)
+    mut step = 0
+    while step < 96
+      x = (x ^ (x >> 12)) * U64(0x2545f4914f6cdd1d)
+      x = x ^ (x << 25)
+      x = x ^ (x >> 27)
+      step = step + 1
+    sum = sum + x
+    i = i + 1
+  sum
+
+worker(job: U64) -> U64
+  chunk = threads.chunk_from_payload(job)
+  sum_ranges(chunk.first, chunk.stop, chunk.payload)
+
+sum_parts(parts: List[U64]) -> U64
+  mut total = U64(0)
+  for value in parts
+    total = total + value
+  total
+
+batch_benchmark(mode: String, workers: Int, count: Int, seed: U64, repeat: Int) -> U64
+  if workers < 1 or repeat < 1
+    abort("batch benchmark needs positive workers and repetitions")
+  entry = c_thread_entry(worker)
+  mut payloads: List[U64] = []
+  mut i = repeat
+  while i > 0
+    i = i - 1
+    payloads = [seed + U64(i)] + payloads
+  mut sum = U64(0)
+  if mode == "reuse"
+    rows = threads.run_chunk_batches(entry, payloads, count, workers, 1)
+    for parts in rows
+      sum = sum + sum_parts(parts)
+  elif mode == "restart"
+    for payload in payloads
+      sum = sum + sum_parts(threads.run_chunks(entry, payload, count, workers, 1))
+  else
+    abort("batch benchmark mode must be reuse or restart")
+  sum
+
+// Sum the intensities above a threshold in a shared word-per-pixel frame.
+score_pixels(job: U64) -> U64
+  part = threads.chunk_from_payload(job)
+  pixels = threads.shared_from_payload(part.payload)
+  mut i = part.first
+  mut sum = U64(0)
+  while i < part.stop
+    intensity = pixels.load(i)
+    if intensity > U64(127)
+      sum = sum + intensity
+    i += 1
+  pixels.release()
+  sum
+
+// Time the batches including worker launch, descriptor reuse, and joins.
+// Populate the frame once outside the timer, and only read it in workers.
+shared_frames(workers: Int, size: Int, repeat: Int) -> Unit
+  if workers < 1 or size < 1 or repeat < 1
+    abort("shared frames need positive workers, count and repetitions")
+  pixels = threads.shared_buffer(size, U64(0))
+  mut i = 0
+  while i < size
+    pixels.store(i, U64((73 * i + 13) % 256))
+    i += 1
+  mut frames: List[U64] = []
+  i = 0
+  while i < repeat
+    frames = [pixels.payload()] + frames
+    i += 1
+  start = os.monotonic_ns()
+  rows = threads.run_chunk_batches(c_thread_entry(score_pixels), frames, size, workers, 1)
+  elapsed = os.monotonic_ns() - start
+  pixels.release()
+  mut checksum = U64(0)
+  for row in rows
+    mut sum = U64(0)
+    for value in row
+      sum = sum + value
+    checksum = checksum + sum
+  print(checksum)
+  print(elapsed)
+  unit
+
+// Scan binary log files for LF delimiters without making a managed copy.
+// A byte contributes 1 iff XORing it with LF gives zero: add 127 to the
+// low seven bits (no carry between lanes), then test both high bits.
+line_count(block: BlockReader) -> U64
+  ones = U64(0x0101010101010101)
+  low = U64(0x7f7f7f7f7f7f7f7f)
+  size = block.len()
+  mut count = U64(0)
+  mut at = 0
+  while at <= size - 8
+    if (at & 65535) == 0 and block.cancelled()
+      return U64(0)
+    x = block.word_le(at) ^ U64(0x0a0a0a0a0a0a0a0a)
+    hits = ~(((x & low) + low) | x | low)
+    count = count + (((hits >> 7) * ones) >> 56)
+    at += 8
+  while at < size
+    if block.at(at) == U8(10)
+      count = count + U64(1)
+    at += 1
+  count
+
+scan_worker(job: U64) -> U64 = threads.with_received_block(job, line_count)
+
+stream_file(path: String, workers: Int, block_bytes: Int, stop_after: Int) -> Unit
+  slots = 16
+  run(q: ByteQueue) -> Unit
+    size = q.open_source(path)
+    if size < 0
+      abort("cannot open benchmark input")
+    mut offset = 0
+    mut completed = 0
+    mut lines = U64(0)
+    mut checksum = U64(0)
+    mut peak = 0
+    mut last = os.monotonic_ns()
+    mut gap = 0
+    mut misses = 0
+    mut ticks = 0
+    mut dropped = 0
+    mut cancel_ns = 0
+    while offset < size or q.pending() > 0
+      // Each turn admits at most one block and retires at most one result.
+      // Measure the longest gap between chances to service the caller.
+      mut progressed = false
+      if offset < size and q.pending() < slots
+        start = offset
+        fill(b: BlockWriter) -> Int = b.read_at(start)
+        match threads.try_send_block(q, fill)
+          Some(n)
+            if n <= 0
+              abort("incomplete benchmark input")
+            offset += n
+            progressed = true
+          None()
+            abort("unexpected queue backpressure")
+      if q.pending() > peak
+        peak = q.pending()
+      if stop_after > 0 and offset >= stop_after
+        before = os.monotonic_ns()
+        dropped = q.cancel()
+        cancel_ns = os.monotonic_ns() - before
+        break
+      match q.try_take()
+        Some(n)
+          completed += 1
+          lines = lines + n
+          checksum = checksum + U64(completed) * n
+          progressed = true
+        None()
+          unit
+      if not progressed
+        os.sleep_ms(1)
+      now = os.monotonic_ns()
+      dt = now - last
+      if dt > gap
+        gap = dt
+      if dt > 16666667
+        misses += 1
+      ticks += 1
+      last = now
+    if q.pending() != 0
+      abort("queue did not drain")
+    print(offset)
+    print(completed)
+    print(lines)
+    print(checksum)
+    print(peak)
+    print(ticks)
+    print(gap)
+    print(misses)
+    print(dropped)
+    print(cancel_ns)
+    unit
+  threads.with_byte_queue(c_thread_entry(scan_worker), workers, slots, block_bytes, run)
+
+benchmark() -> Unit
+  args = arguments()
+  if len(args) == 4 and args[0] == "shared"
+    return shared_frames(parse_number(args[1]), parse_number(args[2]), parse_number(args[3]))
+  if len(args) == 5 and args[0] == "stream"
+    return stream_file(args[1], parse_number(args[2]), parse_number(args[3]), parse_number(args[4]))
+  if len(args) != 3 and len(args) != 5
+    abort("usage: cpu_chunks WORKERS ITEM_COUNT SEED [reuse|restart REPEAT] (0 workers runs the serial control)")
+  workers = parse_number(args[0])
+  count = parse_number(args[1])
+  seed = U64(parse_number(args[2]))
+  if workers < 0 or count < 0
+    abort("worker and item counts must be nonnegative")
+  mut sum = U64(0)
+  if len(args) == 5
+    sum = batch_benchmark(args[3], workers, count, seed, parse_number(args[4]))
+  elif workers == 0
+    sum = sum_ranges(0, count, seed)
+  else
+    results = threads.run_chunks(c_thread_entry(worker), seed, count, workers, 16384)
+    for value in results
+      sum = sum + value
+  print(sum)
+  unit
+
+benchmark()

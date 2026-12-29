@@ -1,0 +1,1088 @@
+from thea.language.program.tokens import *
+from thea.language.source_location import Diagnostic, Span, diagnostic, diagnostic_utf8_width, span
+from bytes import ByteBuffer, byte_buffer
+
+// Results produced while scanning source text. They belong to the lexer,
+// not to the language's program syntax.
+type LexResult
+  LexOk(tokens: List[Token])
+  LexError(error: Diagnostic)
+
+type StringScanResult
+  StringReady(value: String, next_index: Int, next_col: Int)
+  StringProblem(error: Diagnostic)
+
+type NumberScanResult
+  NumberReady(index: Int, is_float: Bool)
+  BasedNumberReady(index: Int, value: Int)
+  NumberProblem(error: Diagnostic)
+
+// Turns UTF-8 source bytes into program-language tokens.
+
+is_digit_code(code)
+  if code >= 48
+    if code <= 57
+      true
+    else
+      false
+  else
+    false
+
+is_letter_code(code)
+  if code >= 65
+    if code <= 90
+      true
+    else
+      if code >= 97
+        if code <= 122
+          true
+        else
+          false
+      else
+        false
+  else
+    false
+
+is_name_code(code)
+  if is_letter_code(code)
+    true
+  else
+    if is_digit_code(code)
+      true
+    else
+      if code == 95
+        true
+      else
+        false
+
+keyword_kind(text: String) -> Int
+  n = len(text)
+  if n < 2 or n > 8
+    return 2
+  c = byte_at(text, 0)
+  if c == 105
+    if text == "if" then 3 elif text == "import" then 7 else 2
+  elif c == 101
+    if text == "else" then 4 elif text == "export" then 49 else 2
+  elif c == 116
+    if text == "type" then 5 elif text == "true" then 8 else 2
+  elif c == 102
+    if text == "from" then 47 elif text == "false" then 9 elif text == "for" then 50 else 2
+  elif c == 99
+    if text == "class" then 31 elif text == "continue" then 59 else 2
+  elif c == 97
+    if text == "and" then 36 elif text == "as" then 48 else 2
+  elif c == 109
+    if text == "match" then 6 else 2
+  elif c == 110
+    if text == "not" then 38 else 2
+  elif c == 111
+    if text == "or" then 37 else 2
+  elif c == 119
+    if text == "while" then 51 else 2
+  elif c == 114
+    if text == "return" then 57 else 2
+  elif c == 98
+    if text == "break" then 58 else 2
+  else
+    2
+
+identifier_end(source: String, index: Int) -> Int
+  mut i = index
+  n = len(source)
+  while i < n
+    c = byte_at(source, i)
+    if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or (c >= 48 and c <= 57)
+      i = i + 1
+    else
+      break
+  i
+
+digits_end(source: String, index: Int) -> Int
+  mut i = index
+  n = len(source)
+  while i < n
+    c = byte_at(source, i)
+    if (c >= 48 and c <= 57) or c == 95
+      i = i + 1
+    else
+      break
+  i
+
+strip_numeric_underscores(s: String) -> String
+  n = len(s)
+  mut has_us = false
+  mut i = 0
+  while i < n
+    if byte_at(s, i) == 95
+      has_us = true
+      break
+    i = i + 1
+  if not has_us
+    return s
+  mut out = byte_buffer()
+  mut chunk = 0
+  mut j = 0
+  while j < n
+    if byte_at(s, j) == 95
+      if j > chunk
+        out = out.append(s[chunk:j])
+      chunk = j + 1
+    j = j + 1
+  if chunk < n
+    out = out.append(s[chunk:n])
+  out.finish()
+
+validate_digit_separators(source: String, path: String, start: Int, end: Int, line: Int, col: Int, span_base: Int) -> String
+  if end <= start
+    return ""
+  if byte_at(source, start) == 95
+    return "numeric separator '_' must sit between digits"
+  if byte_at(source, end - 1) == 95
+    return "trailing '_' is not allowed in numeric literal"
+  mut i = start
+  mut prev_us = false
+  while i < end
+    c = byte_at(source, i)
+    if c == 95
+      if prev_us
+        return "consecutive '_' separators are not allowed in numeric literal"
+      prev_us = true
+    else
+      prev_us = false
+    i = i + 1
+  ""
+
+based_digit_value(code)
+  if code >= 48
+    if code <= 57
+      code - 48
+    else
+      if code >= 65
+        if code <= 70
+          code - 55
+        else
+          if code >= 97
+            if code <= 102
+              code - 87
+            else
+              -1
+          else
+            -1
+      else
+        if code >= 97
+          if code <= 102
+            code - 87
+          else
+            -1
+        else
+          -1
+  else
+    -1
+
+based_digits_end(source: String, index: Int, base: Int) -> Int
+  mut i = index
+  n = len(source)
+  while i < n
+    c = byte_at(source, i)
+    if c == 95
+      i = i + 1
+    else
+      digit = based_digit_value(c)
+      if digit >= 0 and digit < base
+        i = i + 1
+      else
+        break
+  i
+
+LEX_WRAP32 = 4294967295
+
+lex_wrap_add(a, b)
+  low = (a & LEX_WRAP32) + (b & LEX_WRAP32)
+  high = ((a >> 32) & LEX_WRAP32) + ((b >> 32) & LEX_WRAP32) + (low >> 32)
+  ((high & LEX_WRAP32) << 32) | (low & LEX_WRAP32)
+
+lex_scale(value, base)
+  if base == 2
+    value << 1
+  else
+    if base == 8
+      value << 3
+    else
+      if base == 16
+        value << 4
+      else
+        lex_wrap_add(value << 3, value << 1)
+
+lex_based_step(value, base, digit)
+  lex_wrap_add(lex_scale(value, base), digit)
+
+parse_based_digits(source: String, index: Int, end: Int, base: Int, value: Int) -> Int
+  mut i = index
+  mut v = value
+  while i < end
+    c = byte_at(source, i)
+    if c != 95
+      digit = based_digit_value(c)
+      v = lex_based_step(v, base, digit)
+    i = i + 1
+  v
+
+integer_literal_fits(source: String, index: Int, end: Int, base: Int, value: Int) -> Bool
+  maximum = 9223372036854775807
+  quotient = (maximum / base) * 2 + ((maximum % base) * 2 + 1) / base
+  last_digit = ((maximum % base) * 2 + 1) % base
+  mut i = index
+  mut v = value
+  while i < end
+    c = byte_at(source, i)
+    if c != 95
+      digit = based_digit_value(c)
+      if v < 0 or v > quotient or (v == quotient and digit > last_digit)
+        return false
+      v = lex_based_step(v, base, digit)
+    i = i + 1
+  true
+
+checked_based_literal(source, path, start, end, line, col, base)
+  sep_err = validate_digit_separators(source, path, start + 2, end, line, col, start)
+  if len(sep_err) > 0
+    NumberProblem(diagnostic(path, line, col, col + end - start, sep_err))
+  elif integer_literal_fits(source, start + 2, end, base, 0)
+    BasedNumberReady(end, parse_based_digits(source, start + 2, end, base, 0))
+  else
+    NumberProblem(diagnostic(path, line, col, col + end - start, "integer literal exceeds 64 bits"))
+
+scan_based_literal(source, path, start, line, col, base)
+  digits_start = start + 2
+  if digits_start >= len(source)
+    NumberProblem(diagnostic(path, line, col, col + 2, "based integer literal needs digits"))
+  else
+    end = based_digits_end(source, digits_start, base)
+    if end == digits_start
+      NumberProblem(diagnostic(path, line, col, col + 2, "based integer literal needs digits"))
+    else
+      if end < len(source)
+        next = byte_at(source, end)
+        if is_name_code(next)
+          NumberProblem(diagnostic(path, line, col, col + end - start + 1, "invalid digit in base-" + number_text(base) + " integer literal"))
+        else
+          checked_based_literal(source, path, start, end, line, col, base)
+      else
+        checked_based_literal(source, path, start, end, line, col, base)
+
+scan_exponent(source, path, index, line, col)
+  if index >= len(source)
+    NumberProblem(diagnostic(path, line, col, col + 1, "float exponent needs digits"))
+  else
+    b = byte_at(source, index)
+    if b == 43 or b == 45
+      scan_exponent_digits(source, path, index + 1, line, col + 1)
+    else
+      scan_exponent_digits(source, path, index, line, col)
+
+scan_exponent_digits(source, path, index, line, col)
+  if index >= len(source)
+    NumberProblem(diagnostic(path, line, col, col + 1, "float exponent needs digits"))
+  else
+    if is_digit_code(byte_at(source, index))
+      exp_end = digits_end(source, index + 1)
+      exp_err = validate_digit_separators(source, path, index, exp_end, line, col, index)
+      if len(exp_err) > 0
+        NumberProblem(diagnostic(path, line, col, col + exp_end - index, exp_err))
+      else
+        NumberReady(exp_end, true)
+    else
+      NumberProblem(diagnostic(path, line, col, col + 1, "float exponent needs digits"))
+
+scan_number_literal(source, path, start, integer_end, line, col)
+  if start + 1 < len(source)
+    if byte_at(source, start) == 48
+      p = byte_at(source, start + 1)
+      if p == 98 or p == 66
+        scan_based_literal(source, path, start, line, col, 2)
+      elif p == 111 or p == 79
+        scan_based_literal(source, path, start, line, col, 8)
+      elif p == 120 or p == 88
+        scan_based_literal(source, path, start, line, col, 16)
+      else
+        scan_decimal_literal(source, path, start, integer_end, line, col)
+    else
+      scan_decimal_literal(source, path, start, integer_end, line, col)
+  else
+    NumberReady(integer_end, false)
+
+scan_decimal_literal(source, path, start, integer_end, line, col)
+  int_err = validate_digit_separators(source, path, start, integer_end, line, col, start)
+  if len(int_err) > 0
+    return NumberProblem(diagnostic(path, line, col, col + integer_end - start, int_err))
+  if integer_end < len(source)
+    b = byte_at(source, integer_end)
+    if b == 46
+      fraction_start = integer_end + 1
+      if fraction_start < len(source) and is_digit_code(byte_at(source, fraction_start))
+        fraction_end = digits_end(source, fraction_start + 1)
+        frac_err = validate_digit_separators(source, path, fraction_start, fraction_end, line, col, start)
+        if len(frac_err) > 0
+          return NumberProblem(diagnostic(path, line, col, col + fraction_end - start, frac_err))
+        if fraction_end < len(source)
+          eb = byte_at(source, fraction_end)
+          if eb == 101 or eb == 69
+            scan_exponent(source, path, fraction_end + 1, line, col + fraction_end - start + 1)
+          else
+            NumberReady(fraction_end, true)
+        else
+          NumberReady(fraction_end, true)
+      elif fraction_start + 1 < len(source) and byte_at(source, fraction_start) == 95 and is_digit_code(byte_at(source, fraction_start + 1))
+        NumberProblem(diagnostic(path, line, col, col + fraction_start - start + 1, "numeric separator '_' must sit between digits"))
+      else
+        NumberReady(integer_end, false)
+    elif b == 101 or b == 69
+      scan_exponent(source, path, integer_end + 1, line, col + integer_end - start + 1)
+    else
+      NumberReady(integer_end, false)
+  else
+    NumberReady(integer_end, false)
+
+comment_end(source: String, index: Int) -> Int
+  mut i = index
+  n = len(source)
+  while i < n and byte_at(source, i) != 10
+    i = i + 1
+  i
+
+reverse_tokens(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+close_indents(indents: List[Int], tokens: List[Token], path: String, line: Int, col: Int) -> List[Token]
+  mut cur_indents = indents
+  mut cur_tokens = tokens
+  while len(cur_indents) > 1
+    cur_tokens = [token(TOKEN_DEDENT, "", 0, path, line, col, col)] + cur_tokens
+    cur_indents = tail(cur_indents)
+  [token(TOKEN_END, "", 0, path, line, col, col)] + cur_tokens
+
+// Bound recursive parser and type-checker work, including combinations of
+// indentation, expressions and type arguments. Count tokens so delimiters in
+// comments and string contents never affect the limit.
+SOURCE_NESTING_LIMIT = 512
+
+finish_lex(indents, tokens, path, line, col)
+  ordered = reverse_tokens(close_indents(indents, tokens, path, line, col), [])
+  mut depth = 0
+  for t in ordered
+    k = t.kind
+    if k == TOKEN_INDENT or k == TOKEN_LEFT_PAREN or k == TOKEN_LEFT_BRACKET or k == TOKEN_LEFT_BRACE
+      depth += 1
+      if depth > SOURCE_NESTING_LIMIT
+        return LexError(Diagnostic("source nesting exceeds " + number_text(SOURCE_NESTING_LIMIT) + " levels", t.span))
+    elif k == TOKEN_DEDENT or k == TOKEN_RIGHT_PAREN or k == TOKEN_RIGHT_BRACKET or k == TOKEN_RIGHT_BRACE
+      if depth > 0
+        depth -= 1
+  LexOk(ordered)
+
+scan_delimited_string(source: String, path: String, index: Int, line: Int, start_col: Int, col: Int, delim: String, value: String) -> StringScanResult
+  delim_code = byte_at(delim, 0)
+  n = len(source)
+  mut i = index
+  mut c = col
+  mut chunk = index
+  mut has_acc = len(value) > 0
+  mut acc = if has_acc then byte_buffer().append(value) else byte_buffer()
+  while i < n
+    b = byte_at(source, i)
+    if b == 10
+      return StringProblem(diagnostic(path, line, start_col, c, "unterminated string"))
+    elif b == delim_code
+      if not has_acc
+        return StringReady(if i > chunk then source[chunk:i] else "", i + 1, c + 1)
+      if i > chunk
+        acc = acc.append(source[chunk:i])
+      return StringReady(acc.finish(), i + 1, c + 1)
+    elif b == 92
+      if i + 1 >= n
+        return StringProblem(diagnostic(path, line, c, c + 1, "unterminated string escape"))
+      if i > chunk
+        acc = acc.append(source[chunk:i])
+      has_acc = true
+      eb = byte_at(source, i + 1)
+      if eb == 34
+        acc = acc.append("\"")
+      elif eb == 39
+        acc = acc.append("'")
+      elif eb == 92
+        acc = acc.append("\\")
+      elif eb == 110
+        acc = acc.append("\n")
+      elif eb == 114
+        acc = acc.append("\r")
+      elif eb == 116
+        acc = acc.append("\t")
+      else
+        return StringProblem(diagnostic(path, line, c, c + 2, "unknown string escape"))
+      i = i + 2
+      c = c + 2
+      chunk = i
+    else
+      i = i + 1
+      c = c + 1
+  StringProblem(diagnostic(path, line, start_col, c, "unterminated string"))
+
+scan_escaped_quote_string(source: String, path: String, index: Int, line: Int, start_col: Int, col: Int, value: String) -> StringScanResult
+  n = len(source)
+  mut i = index
+  mut c = col
+  mut chunk = index
+  mut has_acc = len(value) > 0
+  mut acc = if has_acc then byte_buffer().append(value) else byte_buffer()
+  while i < n
+    b = byte_at(source, i)
+    if b == 10
+      return StringProblem(diagnostic(path, line, start_col, c, "unterminated string"))
+    elif b == 92
+      if i + 1 >= n
+        return StringProblem(diagnostic(path, line, c, c + 1, "unterminated string escape"))
+      eb = byte_at(source, i + 1)
+      if eb == 34
+        if not has_acc
+          return StringReady(if i > chunk then source[chunk:i] else "", i + 2, c + 2)
+        if i > chunk
+          acc = acc.append(source[chunk:i])
+        return StringReady(acc.finish(), i + 2, c + 2)
+      if i > chunk
+        acc = acc.append(source[chunk:i])
+      has_acc = true
+      if eb == 92
+        acc = acc.append("\\")
+      elif eb == 110
+        acc = acc.append("\n")
+      elif eb == 114
+        acc = acc.append("\r")
+      elif eb == 116
+        acc = acc.append("\t")
+      else
+        return StringProblem(diagnostic(path, line, c, c + 2, "unknown string escape"))
+      i = i + 2
+      c = c + 2
+      chunk = i
+    else
+      i = i + 1
+      c = c + 1
+  StringProblem(diagnostic(path, line, start_col, c, "unterminated string"))
+
+scan_string(source, path, index, line, start_col, col, value) = scan_delimited_string(source, path, index, line, start_col, col, "\"", value)
+
+scan_b(source: String, path: String, index: Int, line: Int, col: Int, bol: Bool, indents: List[Int], tokens: List[Token], fdepths: List[Int], bdepth: Int) -> LexResult
+  n = len(source)
+  mut i = index
+  mut l = line
+  mut c = col
+  mut at_bol = bol
+  mut cur_indents = indents
+  mut cur_tokens = tokens
+  mut cur_fdepths = fdepths
+  mut cur_bdepth = bdepth
+  mut in_fstring = false
+  mut fstart_col = 0
+  while true
+    if in_fstring
+      seg_col = c
+      mut chunk = i
+      mut has_acc = false
+      mut acc = byte_buffer()
+      mut closed = false
+      while i < n
+        b = byte_at(source, i)
+        if b == 10
+          return LexError(diagnostic(path, l, fstart_col, c, "unterminated f-string"))
+        elif b == 34
+          val = if has_acc then (if i > chunk then acc.append(source[chunk:i]).finish() else acc.finish()) else (if i > chunk then source[chunk:i] else "")
+          if len(val) > 0
+            cur_tokens = [Token(1, val, 0, Span(path, l, seg_col, l, c))] + cur_tokens
+          cur_tokens = [Token(56, "\"", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+          in_fstring = false
+          at_bol = false
+          closed = true
+          break
+        elif b == 92
+          if i + 1 >= n
+            return LexError(diagnostic(path, l, c, c + 1, "unterminated string escape"))
+          if i > chunk
+            acc = acc.append(source[chunk:i])
+          has_acc = true
+          eb = byte_at(source, i + 1)
+          if eb == 34
+            acc = acc.append("\"")
+          elif eb == 92
+            acc = acc.append("\\")
+          elif eb == 110
+            acc = acc.append("\n")
+          elif eb == 114
+            acc = acc.append("\r")
+          elif eb == 116
+            acc = acc.append("\t")
+          else
+            return LexError(diagnostic(path, l, c, c + 2, "unknown string escape"))
+          i = i + 2
+          c = c + 2
+          chunk = i
+        elif b == 123
+          if i + 1 < n and byte_at(source, i + 1) == 123
+            if i > chunk
+              acc = acc.append(source[chunk:i])
+            has_acc = true
+            acc = acc.append("{")
+            i = i + 2
+            c = c + 2
+            chunk = i
+          else
+            val = if has_acc then (if i > chunk then acc.append(source[chunk:i]).finish() else acc.finish()) else (if i > chunk then source[chunk:i] else "")
+            if len(val) > 0
+              cur_tokens = [Token(1, val, 0, Span(path, l, seg_col, l, c))] + cur_tokens
+            cur_tokens = [Token(52, "{", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+            cur_fdepths = [0] + cur_fdepths
+            i = i + 1
+            c = c + 1
+            in_fstring = false
+            at_bol = false
+            closed = true
+            break
+        elif b == 125
+          if i + 1 < n and byte_at(source, i + 1) == 125
+            if i > chunk
+              acc = acc.append(source[chunk:i])
+            has_acc = true
+            acc = acc.append("}")
+            i = i + 2
+            c = c + 2
+            chunk = i
+          else
+            return LexError(diagnostic(path, l, c, c + 1, "single '}' is not allowed in f-string; use '}}'"))
+        else
+          i = i + 1
+          c = c + 1
+      if not closed
+        return LexError(diagnostic(path, l, fstart_col, c, "unterminated f-string"))
+    elif at_bol
+      if i >= n
+        if len(cur_fdepths) > 0
+          return LexError(diagnostic(path, l, c, c + 1, "unterminated '{' in f-string"))
+        return finish_lex(cur_indents, cur_tokens, path, l, c)
+      mut w = 0
+      while i < n
+        ib = byte_at(source, i)
+        if ib == 32
+          i = i + 1
+          w = w + 1
+        elif ib == 13
+          i = i + 1
+        elif ib == 9
+          return LexError(diagnostic(path, l, w + 1, w + 2, "use spaces, not tabs"))
+        else
+          break
+      if i >= n
+        return finish_lex(cur_indents, cur_tokens, path, l, w + 1)
+      lb = byte_at(source, i)
+      if lb == 10
+        i = i + 1
+        l = l + 1
+        c = 1
+      elif lb == 47 and i + 1 < n and byte_at(source, i + 1) == 47
+        mut ce = i + 2
+        while ce < n and byte_at(source, ce) != 10
+          ce = ce + 1
+        if ce < n
+          i = ce + 1
+          l = l + 1
+          c = 1
+        else
+          return finish_lex(cur_indents, cur_tokens, path, l, w + 1)
+      else
+        cur_w = head(cur_indents)
+        if w == cur_w
+          c = w + 1
+          at_bol = false
+        elif w > cur_w
+          cur_indents = [w] + cur_indents
+          cur_tokens = [Token(28, "", 0, Span(path, l, 1, l, w + 1))] + cur_tokens
+          c = w + 1
+          at_bol = false
+        else
+          while w < head(cur_indents)
+            cur_indents = tail(cur_indents)
+            cur_tokens = [Token(29, "", 0, Span(path, l, w + 1, l, w + 1))] + cur_tokens
+            if w > head(cur_indents)
+              return LexError(diagnostic(path, l, w + 1, w + 1, "unindent does not match any indent level"))
+          c = w + 1
+          at_bol = false
+    else
+      while i < n
+        ws = byte_at(source, i)
+        if ws == 32
+          i = i + 1
+          c = c + 1
+        elif ws == 13
+          i = i + 1
+        else
+          break
+      if i >= n
+        if len(cur_fdepths) > 0
+          return LexError(diagnostic(path, l, c, c + 1, "unterminated '{' in f-string"))
+        return finish_lex(cur_indents, [Token(27, "", 0, Span(path, l, c, l, c))] + cur_tokens, path, l, c)
+      b = byte_at(source, i)
+      if (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+        if b == 102 and i + 1 < n and byte_at(source, i + 1) == 34
+          cur_tokens = [Token(55, "f\"", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          fstart_col = c
+          i = i + 2
+          c = c + 2
+          in_fstring = true
+        else
+          mut end = i + 1
+          while end < n
+            ch = byte_at(source, end)
+            if (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95 or (ch >= 48 and ch <= 57)
+              end = end + 1
+            else
+              break
+          text = source[i:end]
+          slen = end - i
+          kind = if b >= 97 and slen >= 2 and slen <= 8 then keyword_kind(text) else 2
+          cur_tokens = [Token(kind, text, 0, Span(path, l, c, l, c + slen))] + cur_tokens
+          i = end
+          c = c + slen
+      elif b == 10
+        if len(cur_fdepths) > 0
+          return LexError(diagnostic(path, l, c, c + 1, "unterminated '{' in f-string"))
+        elif cur_bdepth > 0
+          i = i + 1
+          l = l + 1
+          c = 1
+        else
+          cur_tokens = [Token(27, "", 0, Span(path, l, c, l, c))] + cur_tokens
+          i = i + 1
+          l = l + 1
+          c = 1
+          at_bol = true
+      elif b == 40
+        if len(cur_fdepths) > 0
+          cur_fdepths = [head(cur_fdepths) + 1] + tail(cur_fdepths)
+        else
+          cur_bdepth = cur_bdepth + 1
+        cur_tokens = [Token(23, "(", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 41
+        if len(cur_fdepths) > 0
+          if head(cur_fdepths) > 0
+            cur_fdepths = [head(cur_fdepths) - 1] + tail(cur_fdepths)
+        elif cur_bdepth > 0
+          cur_bdepth = cur_bdepth - 1
+        cur_tokens = [Token(24, ")", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 44
+        cur_tokens = [Token(21, ",", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 46
+        if i + 1 < n and byte_at(source, i + 1) == 46
+          if i + 2 < n and byte_at(source, i + 2) == 61
+            cur_tokens = [Token(66, "..=", 0, Span(path, l, c, l, c + 3))] + cur_tokens
+            i = i + 3
+            c = c + 3
+          else
+            cur_tokens = [Token(65, "..", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+        else
+          cur_tokens = [Token(32, ".", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 61
+        if i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(15, "==", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(14, "=", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 58
+        cur_tokens = [Token(22, ":", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        if len(cur_fdepths) > 0 and head(cur_fdepths) == 0
+          spec_start = i + 1
+          spec_start_col = c + 1
+          mut si = spec_start
+          mut sc = spec_start_col
+          mut spec_closed = false
+          while si < n
+            sb = byte_at(source, si)
+            if sb == 10
+              return LexError(diagnostic(path, l, spec_start_col, sc, "unterminated format specifier in f-string"))
+            elif sb == 125
+              spec_tok = Token(1, source[spec_start:si], 0, Span(path, l, spec_start_col, l, sc))
+              close_tok = Token(53, "}", 0, Span(path, l, sc, l, sc + 1))
+              cur_tokens = [close_tok, spec_tok] + cur_tokens
+              cur_fdepths = tail(cur_fdepths)
+              fstart_col = sc
+              i = si + 1
+              c = sc + 1
+              in_fstring = true
+              spec_closed = true
+              break
+            else
+              si = si + 1
+              sc = sc + 1
+          if not spec_closed
+            return LexError(diagnostic(path, l, spec_start_col, sc, "unterminated format specifier in f-string"))
+        else
+          i = i + 1
+          c = c + 1
+      elif b >= 48 and b <= 57
+        mut is_fast = true
+        mut end = i + 1
+        mut val = b - 48
+        if b == 48 and end < n
+          p = byte_at(source, end)
+          if p == 98 or p == 66 or p == 111 or p == 79 or p == 120 or p == 88
+            is_fast = false
+        if is_fast
+          while end < n
+            ch = byte_at(source, end)
+            if ch >= 48 and ch <= 57
+              if end - i < 18
+                val = val * 10 + (ch - 48)
+                end = end + 1
+              else
+                is_fast = false
+                break
+            else
+              if ch == 95 or ch == 46 or ch == 101 or ch == 69
+                is_fast = false
+              break
+        if is_fast
+          slen = end - i
+          cur_tokens = [Token(0, source[i:end], val, Span(path, l, c, l, c + slen))] + cur_tokens
+          i = end
+          c = c + slen
+        else
+          integer_end = digits_end(source, i + 1)
+          match scan_number_literal(source, path, i, integer_end, l, c)
+            NumberReady(num_end, is_float)
+              text = strip_numeric_underscores(source[i:num_end])
+              num_len = num_end - i
+              if is_float
+                cur_tokens = [Token(35, text, 0, Span(path, l, c, l, c + num_len))] + cur_tokens
+                i = num_end
+                c = c + num_len
+              else
+                if integer_literal_fits(source, i, num_end, 10, 0)
+                  num_val = parse_based_digits(source, i, num_end, 10, 0)
+                  cur_tokens = [Token(0, text, num_val, Span(path, l, c, l, c + num_len))] + cur_tokens
+                  i = num_end
+                  c = c + num_len
+                else
+                  return LexError(diagnostic(path, l, c, c + num_len, "integer literal exceeds 64 bits"))
+            BasedNumberReady(num_end, num_val)
+              text = strip_numeric_underscores(source[i:num_end])
+              num_len = num_end - i
+              cur_tokens = [Token(0, text, num_val, Span(path, l, c, l, c + num_len))] + cur_tokens
+              i = num_end
+              c = c + num_len
+            NumberProblem(error)
+              return LexError(error)
+      elif b == 34
+        match scan_delimited_string(source, path, i + 1, l, c, c + 1, "\"", "")
+          StringReady(value, next_index, next_col)
+            cur_tokens = [Token(1, value, 0, Span(path, l, c, l, next_col))] + cur_tokens
+            i = next_index
+            c = next_col
+          StringProblem(error)
+            return LexError(error)
+      elif b == 95
+        mut end = i + 1
+        while end < n
+          ch = byte_at(source, end)
+          if (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95 or (ch >= 48 and ch <= 57)
+            end = end + 1
+          else
+            break
+        slen = end - i
+        cur_tokens = [Token(2, source[i:end], 0, Span(path, l, c, l, c + slen))] + cur_tokens
+        i = end
+        c = c + slen
+      elif b == 43
+        if i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(60, "+=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(10, "+", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 45
+        if i + 1 < n
+          nb = byte_at(source, i + 1)
+          if nb == 62
+            cur_tokens = [Token(33, "->", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          elif nb == 61
+            cur_tokens = [Token(61, "-=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          else
+            cur_tokens = [Token(11, "-", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+            i = i + 1
+            c = c + 1
+        else
+          cur_tokens = [Token(11, "-", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 91
+        if len(cur_fdepths) > 0
+          cur_fdepths = [head(cur_fdepths) + 1] + tail(cur_fdepths)
+        else
+          cur_bdepth = cur_bdepth + 1
+        cur_tokens = [Token(25, "[", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 93
+        if len(cur_fdepths) > 0
+          if head(cur_fdepths) > 0
+            cur_fdepths = [head(cur_fdepths) - 1] + tail(cur_fdepths)
+        elif cur_bdepth > 0
+          cur_bdepth = cur_bdepth - 1
+        cur_tokens = [Token(26, "]", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 47
+        if i + 1 < n and byte_at(source, i + 1) == 47
+          mut ce = i + 2
+          while ce < n and byte_at(source, ce) != 10
+            ce = ce + 1
+          i = ce
+        elif i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(63, "/=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(13, "/", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 42
+        if i + 1 < n
+          nb = byte_at(source, i + 1)
+          if nb == 42
+            cur_tokens = [Token(40, "**", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          elif nb == 61
+            cur_tokens = [Token(62, "*=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          else
+            cur_tokens = [Token(12, "*", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+            i = i + 1
+            c = c + 1
+        else
+          cur_tokens = [Token(12, "*", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 33
+        if i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(16, "!=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          return LexError(diagnostic(path, l, c, c + 1, "unexpected !"))
+      elif b == 60
+        if i + 1 < n
+          nb = byte_at(source, i + 1)
+          if nb == 61
+            cur_tokens = [Token(19, "<=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          elif nb == 60
+            if i + 2 < n and byte_at(source, i + 2) == 61
+              cur_tokens = [Token(71, "<<=", 0, Span(path, l, c, l, c + 3))] + cur_tokens
+              i = i + 3
+              c = c + 3
+            else
+              cur_tokens = [Token(45, "<<", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+              i = i + 2
+              c = c + 2
+          else
+            cur_tokens = [Token(17, "<", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+            i = i + 1
+            c = c + 1
+        else
+          cur_tokens = [Token(17, "<", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 62
+        if i + 1 < n
+          nb = byte_at(source, i + 1)
+          if nb == 61
+            cur_tokens = [Token(20, ">=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          elif nb == 62
+            if i + 2 < n and byte_at(source, i + 2) == 61
+              cur_tokens = [Token(72, ">>=", 0, Span(path, l, c, l, c + 3))] + cur_tokens
+              i = i + 3
+              c = c + 3
+            else
+              cur_tokens = [Token(46, ">>", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+              i = i + 2
+              c = c + 2
+          else
+            cur_tokens = [Token(18, ">", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+            i = i + 1
+            c = c + 1
+        else
+          cur_tokens = [Token(18, ">", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 37
+        if i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(64, "%=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(39, "%", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 126
+        cur_tokens = [Token(41, "~", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 38
+        if i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(68, "&=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(42, "&", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 124
+        if i + 1 < n
+          nb = byte_at(source, i + 1)
+          if nb == 62
+            cur_tokens = [Token(67, "|>", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          elif nb == 61
+            cur_tokens = [Token(69, "|=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+            i = i + 2
+            c = c + 2
+          else
+            cur_tokens = [Token(43, "|", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+            i = i + 1
+            c = c + 1
+        else
+          cur_tokens = [Token(43, "|", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 94
+        if i + 1 < n and byte_at(source, i + 1) == 61
+          cur_tokens = [Token(70, "^=", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(44, "^", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 59
+        cur_tokens = [Token(34, ";", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 63
+        if i + 1 < n and byte_at(source, i + 1) == 63
+          cur_tokens = [Token(73, "??", 0, Span(path, l, c, l, c + 2))] + cur_tokens
+          i = i + 2
+          c = c + 2
+        else
+          cur_tokens = [Token(54, "?", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+          i = i + 1
+          c = c + 1
+      elif b == 64
+        cur_tokens = [Token(74, "@", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 123
+        if len(cur_fdepths) > 0
+          cur_fdepths = [head(cur_fdepths) + 1] + tail(cur_fdepths)
+        else
+          cur_bdepth = cur_bdepth + 1
+        cur_tokens = [Token(52, "{", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        i = i + 1
+        c = c + 1
+      elif b == 125
+        cur_tokens = [Token(53, "}", 0, Span(path, l, c, l, c + 1))] + cur_tokens
+        if len(cur_fdepths) > 0
+          if head(cur_fdepths) == 0
+            cur_fdepths = tail(cur_fdepths)
+            fstart_col = c
+            i = i + 1
+            c = c + 1
+            in_fstring = true
+          else
+            cur_fdepths = [head(cur_fdepths) - 1] + tail(cur_fdepths)
+            i = i + 1
+            c = c + 1
+        else
+          if cur_bdepth > 0
+            cur_bdepth = cur_bdepth - 1
+          i = i + 1
+          c = c + 1
+      elif b == 9
+        return LexError(diagnostic(path, l, c, c + 1, "use spaces, not tabs"))
+      elif b == 39 and len(cur_fdepths) > 0
+        match scan_delimited_string(source, path, i + 1, l, c, c + 1, "'", "")
+          StringReady(value, next_index, next_col)
+            cur_tokens = [Token(1, value, 0, Span(path, l, c, l, next_col))] + cur_tokens
+            i = next_index
+            c = next_col
+          StringProblem(error)
+            return LexError(error)
+      elif b == 92 and len(cur_fdepths) > 0 and i + 1 < n and byte_at(source, i + 1) == 34
+        match scan_escaped_quote_string(source, path, i + 2, l, c, c + 2, "")
+          StringReady(value, next_index, next_col)
+            cur_tokens = [Token(1, value, 0, Span(path, l, c, l, next_col))] + cur_tokens
+            i = next_index
+            c = next_col
+          StringProblem(error)
+            return LexError(error)
+      else
+        return LexError(diagnostic(path, l, c, c + 1, "unexpected byte " + number_text(b)))
+  finish_lex(cur_indents, cur_tokens, path, l, c)
+
+lex(source: String, path: String) -> LexResult
+  // Check the source bytes before the scanner skips comments or copies a
+  // quoted chunk. Runtime Strings can still contain arbitrary bytes.
+  mut i = 0
+  mut line = 1
+  mut start = 0
+  while i < len(source)
+    b = byte_at(source, i)
+    if b == 0 or b >= 128
+      width = diagnostic_utf8_width(source, i, b)
+      if width == 0
+        col = i - start + 1
+        message = if b == 0 then "unexpected NUL byte in source" else "invalid UTF-8 in source"
+        return LexError(diagnostic(path, line, col, col + 1, message))
+      i += width
+    else
+      i += 1
+      if b == 10
+        line += 1
+        start = i
+  scan_b(source, path, 0, 1, 1, true, [0], [], [], 0)

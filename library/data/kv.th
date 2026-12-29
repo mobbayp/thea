@@ -1,0 +1,759 @@
+// Pure-Thea Crash-Safe CRC32 Log-Structured Key-Value Store (`import kv`).
+// Bitcask-style append-only WAL with IEEE 802.3 CRC32 integrity checks, flat
+// packed `Array[U8]` arenas + O(1) open-addressed FNV-1a hash index, atomic
+// temp-file + rename compaction, torn-tail crash recovery, and strict mid-file
+// / bit-flip corruption detection. 100% pure Thea (zero C FFI, zero `export`).
+import io
+import crypto
+from strings import find_from
+from os import random_bytes
+from bytes import chunked_buffer
+from option import Optional, Some, None, Result, Ok, Err
+
+private
+
+// WAL record header layout (17 bytes):
+//   [0..4)  magic   = "TKV1" (0x54, 0x4B, 0x56, 0x31)
+//   [4..8)  crc32   = IEEE 802.3 CRC32 LE over [8 .. 17 + key_len + val_len)
+//   [8..12) key_len = U32 LE
+//   [12..16) val_len = U32 LE
+//   [16]    flags   = 1 (PUT) | 2 (TOMBSTONE)
+WAL_HEADER_BYTES = 17
+WAL_MAGIC_0 = 84
+WAL_MAGIC_1 = 75
+WAL_MAGIC_2 = 86
+WAL_MAGIC_3 = 49
+FLAG_PUT = 1
+FLAG_TOMBSTONE = 2
+
+MAX_KEY_BYTES = 16777216
+MAX_VAL_BYTES = 67108864
+
+SLOT_EMPTY = 0
+SLOT_OCCUPIED = 1
+SLOT_TOMBSTONE = 2
+
+@inline
+read_u32_le_str(s: String, off: Int) -> U32
+  b0 = U32(byte_at(s, off))
+  b1 = U32(byte_at(s, off + 1)) << 8
+  b2 = U32(byte_at(s, off + 2)) << 16
+  b3 = U32(byte_at(s, off + 3)) << 24
+  b0 | b1 | b2 | b3
+
+write_u32_le(buf: Array[U8], off: Int, value: U32) -> Unit
+  array_write(buf, off, U8(Int(value & U32(255))))
+  array_write(buf, off + 1, U8(Int((value >> 8) & U32(255))))
+  array_write(buf, off + 2, U8(Int((value >> 16) & U32(255))))
+  array_write(buf, off + 3, U8(Int((value >> 24) & U32(255))))
+  unit
+
+encode_meta_9(klen: Int, vlen: Int, flags: Int) -> String
+  meta = array_filled(9, U8(0))
+  write_u32_le(meta, 0, U32(klen))
+  write_u32_le(meta, 4, U32(vlen))
+  array_write(meta, 8, U8(flags))
+  byte_string(meta)
+
+encode_wal_record(key: String, val: String, flags: Int) -> String
+  // Fixed-size binary headers avoid building a list of one-byte strings.
+  meta = encode_meta_9(len(key), len(val), flags)
+  mut crc = crypto.crc32_update(crypto.crc32(meta), key)
+  if len(val) > 0
+    crc = crypto.crc32_update(crc, val)
+  prefix = array_filled(8, U8(0))
+  array_write(prefix, 0, U8(WAL_MAGIC_0))
+  array_write(prefix, 1, U8(WAL_MAGIC_1))
+  array_write(prefix, 2, U8(WAL_MAGIC_2))
+  array_write(prefix, 3, U8(WAL_MAGIC_3))
+  write_u32_le(prefix, 4, crc)
+  ((byte_string(prefix) + meta) + key) + val
+
+@inline
+arena_eq_str(buf: Array[U8], off: Int, slen: Int, s: String) -> Bool
+  if slen != len(s)
+    return false
+  mut i = 0
+  while i < slen
+    if Int(buf[off + i]) != byte_at(s, i)
+      return false
+    i = i + 1
+  true
+
+arena_slice_str(buf: Array[U8], off: Int, slen: Int) -> String
+  if slen == 0
+    return ""
+  // Copy just this record. A returned String must survive arena reuse.
+  bytes = array_filled(slen, U8(0))
+  mut i = 0
+  while i < slen
+    array_write(bytes, i, buf[off + i])
+    i += 1
+  byte_string(bytes)
+
+grow_u8_buf(buf: Array[U8], used: Int, cap: Int, extra: Int) -> (Array[U8], Int)
+  if extra <= 0 or extra <= cap - used
+    return (buf, cap)
+  min_cap = used + extra
+  mut next_cap = if cap > 0 then cap else 1024
+  while next_cap < min_cap
+    if next_cap >= 4611686018427387904
+      next_cap = min_cap
+    else
+      next_cap = next_cap * 2
+  mut next_buf = array_filled(next_cap, U8(0))
+  mut i = 0
+  while i < used
+    array_write(next_buf, i, buf[i])
+    i = i + 1
+  (next_buf, next_cap)
+
+copy_str_into_u8(buf: Array[U8], off: Int, s: String) -> Unit
+  n = len(s)
+  mut i = 0
+  while i < n
+    array_write(buf, off + i, U8(byte_at(s, i)))
+    i = i + 1
+  unit
+
+read_whole_file(path: String) -> Result[String, String]
+  match io.read(path)
+    io.FileRead(contents) => Ok(contents)
+    io.ReadError(_, msg) => Err("kv.open: cannot read '" + path + "': " + msg)
+
+write_file_atomic_str(path: String, data: String) -> Result[Unit, String]
+  match io.write_atomic(path, data)
+    io.FileWritten(_) => Ok(unit)
+    io.WriteError(_, msg) => Err("kv: atomic write failed for '" + path + "': " + msg)
+
+// A damaged length can make a complete record look torn. Before trimming,
+// check for a valid CRC with either length corrected to EOF, or a later
+// intact record. Prefer an error over deleting ambiguous data.
+corrupt_length(raw: String, off: Int, klen: Int, vlen: Int, flags: Int, crc: U32) -> Bool
+  payload = raw[off + WAL_HEADER_BYTES:]
+  n = len(payload)
+  if n >= vlen and crypto.crc32_update(crypto.crc32(encode_meta_9(n - vlen, vlen, flags)), payload) == crc
+    return true
+  if n >= klen and crypto.crc32_update(crypto.crc32(encode_meta_9(klen, n - klen, flags)), payload) == crc
+    return true
+  mut at = find_from(payload, "TKV1", 0)
+  // Bound checksum work even for many overlapping candidate headers.
+  mut budget = n
+  while at >= 0 and n - at >= WAL_HEADER_BYTES
+    kind = byte_at(payload, at + 16)
+    keys = Int(read_u32_le_str(payload, at + 8))
+    vals = Int(read_u32_le_str(payload, at + 12))
+    size = WAL_HEADER_BYTES + keys + vals
+    if (kind == FLAG_PUT or (kind == FLAG_TOMBSTONE and vals == 0)) and size <= n - at
+      if size > budget or crypto.crc32(payload[at + 8:at + size]) == read_u32_le_str(payload, at + 4)
+        return true
+      budget -= size
+    at = find_from(payload, "TKV1", at + 4)
+  false
+
+public
+
+class KvStats
+  live_keys: Int
+  total_records: Int
+  dead_records: Int
+  log_bytes: Int
+  recovered_truncated_bytes: Int
+
+class KvStore
+  private path: String
+  private log_file: io.File
+  private closed: Bool
+  private sync_writes: Bool
+  private log_bytes: Int
+  private total_records: Int
+  private dead_records: Int
+  private truncated_bytes: Int
+  // Open-addressed hash table (cap is always a power of two)
+  private ht_cap: Int
+  private ht_live: Int
+  private ht_tomb: Int
+  private ht_state: Array[Int]
+  private ht_hash: Array[U64]
+  private ht_koff: Array[Int]
+  private ht_klen: Array[Int]
+  private ht_voff: Array[Int]
+  private ht_vlen: Array[Int]
+  // Flat packed key & value byte arenas (O(1) zero-List mutation!)
+  private key_buf: Array[U8]
+  private key_used: Int
+  private key_cap: Int
+  private val_buf: Array[U8]
+  private val_used: Int
+  private val_cap: Int
+
+  private ensure_key_space(mut self, extra: Int) -> Unit
+    if extra <= self.key_cap - self.key_used
+      return unit
+    grown = grow_u8_buf(self.key_buf, self.key_used, self.key_cap, extra)
+    self.key_buf = grown.0
+    self.key_cap = grown.1
+    unit
+
+  private ensure_val_space(mut self, extra: Int) -> Unit
+    if extra <= self.val_cap - self.val_used
+      return unit
+    grown = grow_u8_buf(self.val_buf, self.val_used, self.val_cap, extra)
+    self.val_buf = grown.0
+    self.val_cap = grown.1
+    unit
+
+  private rehash(mut self, new_cap: Int) -> Unit
+    old_cap = self.ht_cap
+    old_state = self.ht_state
+    old_hash = self.ht_hash
+    old_koff = self.ht_koff
+    old_klen = self.ht_klen
+    old_voff = self.ht_voff
+    old_vlen = self.ht_vlen
+
+    mut ns = array_filled(new_cap, SLOT_EMPTY)
+    mut nh = array_filled(new_cap, U64(0))
+    mut nko = array_filled(new_cap, 0)
+    mut nkl = array_filled(new_cap, 0)
+    mut nvo = array_filled(new_cap, 0)
+    mut nvl = array_filled(new_cap, 0)
+    mask = U64(new_cap - 1)
+
+    mut i = 0
+    while i < old_cap
+      if old_state[i] == SLOT_OCCUPIED
+        h = old_hash[i]
+        mut slot = Int(h & mask)
+        while ns[slot] == SLOT_OCCUPIED
+          slot = (slot + 1) & (new_cap - 1)
+        array_write(ns, slot, SLOT_OCCUPIED)
+        array_write(nh, slot, h)
+        array_write(nko, slot, old_koff[i])
+        array_write(nkl, slot, old_klen[i])
+        array_write(nvo, slot, old_voff[i])
+        array_write(nvl, slot, old_vlen[i])
+      i = i + 1
+
+    self.ht_cap = new_cap
+    self.ht_tomb = 0
+    self.ht_state = ns
+    self.ht_hash = nh
+    self.ht_koff = nko
+    self.ht_klen = nkl
+    self.ht_voff = nvo
+    self.ht_vlen = nvl
+    unit
+
+  private index_put(mut self, key: String, val: String) -> Bool
+    // Maintain <= 60% load factor (live + tombstones)
+    if (self.ht_live + self.ht_tomb + 1) * 10 >= self.ht_cap * 6
+      next_cap = if self.ht_live * 4 >= self.ht_cap then self.ht_cap * 2 else self.ht_cap
+      self.rehash(next_cap)
+
+    h = crypto.fnv1a_64(key)
+    mask_i = self.ht_cap - 1
+    mut slot = Int(h & U64(mask_i))
+    mut first_tomb = -1
+    mut found = -1
+    mut probes = 0
+    while probes < self.ht_cap
+      st = self.ht_state[slot]
+      if st == SLOT_EMPTY
+        probes = self.ht_cap
+      elif st == SLOT_OCCUPIED
+        if self.ht_hash[slot] == h and arena_eq_str(self.key_buf, self.ht_koff[slot], self.ht_klen[slot], key)
+          found = slot
+          probes = self.ht_cap
+        else
+          slot = (slot + 1) & mask_i
+          probes = probes + 1
+      else
+        if first_tomb < 0
+          first_tomb = slot
+        slot = (slot + 1) & mask_i
+        probes = probes + 1
+
+    vlen = len(val)
+    if found >= 0
+      // Overwrite existing key: reuse value arena slot if new value fits!
+      old_vlen = self.ht_vlen[found]
+      if vlen <= old_vlen
+        copy_str_into_u8(self.val_buf, self.ht_voff[found], val)
+        array_write(self.ht_vlen, found, vlen)
+      else
+        self.ensure_val_space(vlen)
+        voff = self.val_used
+        copy_str_into_u8(self.val_buf, voff, val)
+        self.val_used = voff + vlen
+        array_write(self.ht_voff, found, voff)
+        array_write(self.ht_vlen, found, vlen)
+      true
+    else
+      target = if first_tomb >= 0 then first_tomb else slot
+      if first_tomb >= 0
+        self.ht_tomb = self.ht_tomb - 1
+      klen = len(key)
+      self.ensure_key_space(klen)
+      koff = self.key_used
+      copy_str_into_u8(self.key_buf, koff, key)
+      self.key_used = koff + klen
+      self.ensure_val_space(vlen)
+      voff = self.val_used
+      copy_str_into_u8(self.val_buf, voff, val)
+      self.val_used = voff + vlen
+      array_write(self.ht_state, target, SLOT_OCCUPIED)
+      array_write(self.ht_hash, target, h)
+      array_write(self.ht_koff, target, koff)
+      array_write(self.ht_klen, target, klen)
+      array_write(self.ht_voff, target, voff)
+      array_write(self.ht_vlen, target, vlen)
+      self.ht_live = self.ht_live + 1
+      false
+
+  private index_delete(mut self, key: String) -> Bool
+    h = crypto.fnv1a_64(key)
+    mask_i = self.ht_cap - 1
+    mut slot = Int(h & U64(mask_i))
+    mut probes = 0
+    while probes < self.ht_cap
+      st = self.ht_state[slot]
+      if st == SLOT_EMPTY
+        return false
+      if st == SLOT_OCCUPIED and self.ht_hash[slot] == h and arena_eq_str(self.key_buf, self.ht_koff[slot], self.ht_klen[slot], key)
+        array_write(self.ht_state, slot, SLOT_TOMBSTONE)
+        self.ht_live = self.ht_live - 1
+        self.ht_tomb = self.ht_tomb + 1
+        return true
+      slot = (slot + 1) & mask_i
+      probes = probes + 1
+    false
+
+  private find_slot(self, key: String) -> Int
+    h = crypto.fnv1a_64(key)
+    mask_i = self.ht_cap - 1
+    mut slot = Int(h & U64(mask_i))
+    mut probes = 0
+    while probes < self.ht_cap
+      st = self.ht_state[slot]
+      if st == SLOT_EMPTY
+        return -1
+      if st == SLOT_OCCUPIED and self.ht_hash[slot] == h and arena_eq_str(self.key_buf, self.ht_koff[slot], self.ht_klen[slot], key)
+        return slot
+      slot = (slot + 1) & mask_i
+      probes = probes + 1
+    -1
+
+  len(self) -> Int = self.ht_live
+
+  is_empty(self) -> Bool = self.ht_live == 0
+
+  stats(self) -> KvStats
+    KvStats(self.ht_live, self.total_records, self.dead_records, self.log_bytes, self.truncated_bytes)
+
+  contains(self, key: String) -> Bool = self.find_slot(key) >= 0
+
+  get(self, key: String) -> Optional[String]
+    slot = self.find_slot(key)
+    if slot < 0
+      None()
+    else
+      Some(arena_slice_str(self.val_buf, self.ht_voff[slot], self.ht_vlen[slot]))
+
+  // A failed write may have left a partial record. Do not allow another
+  // append behind it, or the next replay could lose acknowledged writes.
+  private append_record(mut self, rec: String) -> Result[Unit, String]
+    mut failure = ""
+    match self.log_file.write_str(rec)
+      Err(e)
+        failure = "WAL write failed: " + e
+      Ok(n)
+        if n != len(rec)
+          failure = "incomplete WAL write"
+    if failure == "" and self.sync_writes
+      match self.log_file.flush()
+        Err(e)
+          failure = "WAL flush failed: " + e
+        Ok(_) => unit
+    if failure != ""
+      self.closed = true
+      _ = self.log_file.close()
+      return Err("kv: " + failure)
+    self.log_bytes += len(rec)
+    self.total_records += 1
+    Ok(unit)
+
+  put(mut self, key: String, value: String) -> Result[Unit, String]
+    if self.closed
+      return Err("kv.put: store is closed")
+    if len(key) > MAX_KEY_BYTES
+      return Err("kv.put: key exceeds 16 MiB limit")
+    if len(value) > MAX_VAL_BYTES
+      return Err("kv.put: value exceeds 64 MiB limit")
+    rec = encode_wal_record(key, value, FLAG_PUT)
+    _ = self.append_record(rec)?
+    existed = self.index_put(key, value)
+    if existed
+      self.dead_records = self.dead_records + 1
+    Ok(unit)
+
+  delete(mut self, key: String) -> Result[Bool, String]
+    if self.closed
+      return Err("kv.delete: store is closed")
+    if len(key) > MAX_KEY_BYTES
+      return Err("kv.delete: key exceeds 16 MiB limit")
+    if self.find_slot(key) < 0
+      return Ok(false)
+    rec = encode_wal_record(key, "", FLAG_TOMBSTONE)
+    _ = self.append_record(rec)?
+    removed = self.index_delete(key)
+    if removed
+      self.dead_records = self.dead_records + 2
+    Ok(removed)
+
+  keys(self) -> List[String]
+    mut out: List[String] = []
+    mut i = 0
+    while i < self.ht_cap
+      if self.ht_state[i] == SLOT_OCCUPIED
+        out = [arena_slice_str(self.key_buf, self.ht_koff[i], self.ht_klen[i])] + out
+      i = i + 1
+    list_compact(list_reverse(out))
+
+  sync(self) -> Result[Unit, String]
+    if self.closed
+      return Err("kv.sync: store is closed")
+    self.log_file.flush()
+
+  // Atomic temp-file + close + rename + reopen compaction (Windows & POSIX safe!).
+  // Reclaims both dead WAL disk bytes and dead in-memory arena/tombstone space.
+  compact(mut self) -> Result[Int, String]
+    if self.closed
+      return Err("kv.compact: store is closed")
+    // Never truncate a caller's pre-existing sibling or stale temp file.
+    tmp_path = self.path + ".compact." + crypto.hex_encode(random_bytes(12))
+    mut tmp_file = match io.open_write(tmp_path)
+      Err(e)
+        return Err("kv.compact: cannot open temp file: " + e)
+      Ok(f)
+        f
+
+    // Build tightly packed new key/value arenas + stream live WAL records to temp file
+    mut new_kcap = 1024
+    mut new_vcap = 1024
+    mut new_kbuf = array_filled(new_kcap, U8(0))
+    mut new_vbuf = array_filled(new_vcap, U8(0))
+    mut new_kused = 0
+    mut new_vused = 0
+    mut new_log_bytes = 0
+    mut chunk = chunked_buffer()
+    mut chunk_len = 0
+
+    mut new_cap = 64
+    while new_cap * 6 <= (self.ht_live + 1) * 10
+      new_cap = new_cap * 2
+    mut ns = array_filled(new_cap, SLOT_EMPTY)
+    mut nh = array_filled(new_cap, U64(0))
+    mut nko = array_filled(new_cap, 0)
+    mut nkl = array_filled(new_cap, 0)
+    mut nvo = array_filled(new_cap, 0)
+    mut nvl = array_filled(new_cap, 0)
+    mask = U64(new_cap - 1)
+
+    mut i = 0
+    while i < self.ht_cap
+      if self.ht_state[i] == SLOT_OCCUPIED
+        k = arena_slice_str(self.key_buf, self.ht_koff[i], self.ht_klen[i])
+        v = arena_slice_str(self.val_buf, self.ht_voff[i], self.ht_vlen[i])
+        rec = encode_wal_record(k, v, FLAG_PUT)
+        chunk = chunk.append(rec)
+        chunk_len = chunk_len + len(rec)
+        new_log_bytes = new_log_bytes + len(rec)
+        if chunk_len >= 65536
+          blob = chunk.finish()
+          match tmp_file.write_str(blob)
+            Err(e)
+              _ = tmp_file.close()
+              _ = io.remove(tmp_path)
+              return Err("kv.compact: temp write failed: " + e)
+            Ok(wn)
+              if wn != len(blob)
+                _ = tmp_file.close()
+                _ = io.remove(tmp_path)
+                return Err("kv.compact: incomplete temp write")
+          chunk = chunked_buffer()
+          chunk_len = 0
+
+        // Copy into compacted in-memory arenas & re-insert into clean hash table
+        kl = len(k)
+        vl = len(v)
+        if kl > new_kcap - new_kused
+          gk = grow_u8_buf(new_kbuf, new_kused, new_kcap, kl)
+          new_kbuf = gk.0
+          new_kcap = gk.1
+        koff = new_kused
+        copy_str_into_u8(new_kbuf, koff, k)
+        new_kused = koff + kl
+
+        if vl > new_vcap - new_vused
+          gv = grow_u8_buf(new_vbuf, new_vused, new_vcap, vl)
+          new_vbuf = gv.0
+          new_vcap = gv.1
+        voff = new_vused
+        copy_str_into_u8(new_vbuf, voff, v)
+        new_vused = voff + vl
+
+        h = self.ht_hash[i]
+        mut slot = Int(h & mask)
+        while ns[slot] == SLOT_OCCUPIED
+          slot = (slot + 1) & (new_cap - 1)
+        array_write(ns, slot, SLOT_OCCUPIED)
+        array_write(nh, slot, h)
+        array_write(nko, slot, koff)
+        array_write(nkl, slot, kl)
+        array_write(nvo, slot, voff)
+        array_write(nvl, slot, vl)
+      i = i + 1
+
+    if chunk_len > 0
+      blob = chunk.finish()
+      match tmp_file.write_str(blob)
+        Err(e)
+          _ = tmp_file.close()
+          _ = io.remove(tmp_path)
+          return Err("kv.compact: final temp write failed: " + e)
+        Ok(wn)
+          if wn != len(blob)
+            _ = tmp_file.close()
+            _ = io.remove(tmp_path)
+            return Err("kv.compact: incomplete final temp write")
+
+    match tmp_file.flush()
+      Err(e)
+        _ = tmp_file.close()
+        _ = io.remove(tmp_path)
+        return Err("kv.compact: temp flush failed: " + e)
+      Ok(_)
+        unit
+
+    match tmp_file.close()
+      Err(e)
+        _ = io.remove(tmp_path)
+        return Err("kv.compact: temp close failed: " + e)
+      Ok(_)
+        unit
+
+    // Close active WAL handle BEFORE atomic rename (mandatory on Windows!)
+    match self.log_file.close()
+      Err(e)
+        _ = io.remove(tmp_path)
+        self.closed = true
+        return Err("kv.compact: close active WAL failed: " + e)
+      Ok(_)
+        unit
+
+    match io.rename(tmp_path, self.path)
+      Err(e)
+        _ = io.remove(tmp_path)
+        // Best-effort reopen original WAL so store isn't left broken
+        match io.open_append(self.path)
+          Ok(f_old)
+            self.log_file = f_old
+          Err(_)
+            self.closed = true
+        return Err("kv.compact: atomic rename failed: " + e)
+      Ok(_)
+        unit
+
+    reopened = match io.open_append(self.path)
+      Err(e)
+        self.closed = true
+        return Err("kv.compact: reopen compacted WAL failed: " + e)
+      Ok(f)
+        f
+
+    old_bytes = self.log_bytes
+    self.log_file = reopened
+    self.log_bytes = new_log_bytes
+    self.total_records = self.ht_live
+    self.dead_records = 0
+    self.truncated_bytes = 0
+    self.ht_cap = new_cap
+    self.ht_tomb = 0
+    self.ht_state = ns
+    self.ht_hash = nh
+    self.ht_koff = nko
+    self.ht_klen = nkl
+    self.ht_voff = nvo
+    self.ht_vlen = nvl
+    self.key_buf = new_kbuf
+    self.key_used = new_kused
+    self.key_cap = new_kcap
+    self.val_buf = new_vbuf
+    self.val_used = new_vused
+    self.val_cap = new_vcap
+    reclaimed = if old_bytes > new_log_bytes then old_bytes - new_log_bytes else 0
+    Ok(reclaimed)
+
+  close(mut self) -> Result[Unit, String]
+    if self.closed
+      return Ok(unit)
+    self.closed = true
+    flushed = self.log_file.flush()
+    closed = self.log_file.close()
+    match flushed
+      Err(e) => Err(e)
+      Ok(_) => closed
+
+// Open (or create) a crash-safe CRC32 log-structured KV store at `path`.
+// - Torn tail (truncated final record) is safely recovered and trimmed atomically.
+// - Mid-file or complete-record CRC32/magic/flag corruption returns explicit `Err`.
+open(path: String, sync_writes: Bool = false) -> Result[KvStore, String]
+  init_cap = 64
+  mut raw = ""
+  has_file = io.exists(path)
+  if has_file
+    raw = match read_whole_file(path)
+      Err(e)
+        return Err(e)
+      Ok(s)
+        s
+
+  // Check append access before attempting an atomic repair.
+  mut tmp_handle = io.open_append(path)
+  if not has_file
+    // Fresh store: no replay needed
+    f = match tmp_handle
+      Err(e)
+        return Err("kv.open: cannot create '" + path + "': " + e)
+      Ok(fh)
+        fh
+    return Ok(KvStore(
+      path, f, false, sync_writes, 0, 0, 0, 0,
+      init_cap, 0, 0,
+      array_filled(init_cap, SLOT_EMPTY),
+      array_filled(init_cap, U64(0)),
+      array_filled(init_cap, 0),
+      array_filled(init_cap, 0),
+      array_filled(init_cap, 0),
+      array_filled(init_cap, 0),
+      array_filled(4096, U8(0)), 0, 4096,
+      array_filled(4096, U8(0)), 0, 4096
+    ))
+
+  // Close temporary handle before replay/possible atomic torn-tail trim
+  match tmp_handle
+    Ok(fh)
+      _ = fh.close()
+    Err(e)
+      return Err("kv.open: cannot open '" + path + "' for append: " + e)
+
+  // Replay WAL records from `raw`
+  n = len(raw)
+  mut off = 0
+  mut torn_bytes = 0
+  mut total_recs = 0
+  mut dead_recs = 0
+
+  // Validate before changing the file or constructing the in-memory index.
+  mut done_scan = false
+  while off < n and not done_scan
+    rem = n - off
+    if rem < WAL_HEADER_BYTES
+      // Only a prefix of a possible header is recoverable. In particular,
+      // opening an unrelated short file must never silently erase it.
+      prefix = if rem < 4 then rem else 4
+      if raw[off:off + prefix] != "TKV1"[:prefix]
+        return Err("kv.open: corrupt partial WAL magic at offset " + number_text(off))
+      if rem >= 12 and read_u32_le_str(raw, off + 8) > U32(MAX_KEY_BYTES)
+        return Err("kv.open: corrupt partial WAL key length")
+      if rem >= 16 and read_u32_le_str(raw, off + 12) > U32(MAX_VAL_BYTES)
+        return Err("kv.open: corrupt partial WAL value length")
+      torn_bytes = rem
+      done_scan = true
+    else
+      m0 = byte_at(raw, off)
+      m1 = byte_at(raw, off + 1)
+      m2 = byte_at(raw, off + 2)
+      m3 = byte_at(raw, off + 3)
+      if m0 != WAL_MAGIC_0 or m1 != WAL_MAGIC_1 or m2 != WAL_MAGIC_2 or m3 != WAL_MAGIC_3
+        return Err("kv.open: corrupt WAL magic at offset " + number_text(off))
+      stored_crc = read_u32_le_str(raw, off + 4)
+      klen_u = read_u32_le_str(raw, off + 8)
+      vlen_u = read_u32_le_str(raw, off + 12)
+      flags = byte_at(raw, off + 16)
+      if flags != FLAG_PUT and flags != FLAG_TOMBSTONE
+        return Err("kv.open: corrupt WAL flags at offset " + number_text(off))
+      if klen_u > U32(MAX_KEY_BYTES) or vlen_u > U32(MAX_VAL_BYTES)
+        return Err("kv.open: corrupt WAL record length at offset " + number_text(off))
+      klen = Int(klen_u)
+      vlen = Int(vlen_u)
+      if flags == FLAG_TOMBSTONE and vlen != 0
+        return Err("kv.open: corrupt WAL tombstone val_len at offset " + number_text(off))
+      rec_len = WAL_HEADER_BYTES + klen + vlen
+      if rec_len > rem
+        if corrupt_length(raw, off, klen, vlen, flags, stored_crc)
+          return Err("kv.open: corrupt WAL length at offset " + number_text(off))
+        torn_bytes = rem
+        done_scan = true
+      else
+        // Complete record: verify CRC32 over bytes [off + 8 .. off + rec_len)
+        payload_crc = crypto.crc32(raw[off + 8:off + rec_len])
+        if payload_crc != stored_crc
+          return Err("kv.open: CRC32 corruption at offset " + number_text(off))
+        off = off + rec_len
+
+  valid_len = off
+  if torn_bytes > 0
+    // Atomically trim torn tail so subsequent appends begin on an exact record boundary!
+    match write_file_atomic_str(path, raw[0:valid_len])
+      Err(e)
+        return Err(e)
+      Ok(_)
+        unit
+
+  f_app = match io.open_append(path)
+    Err(e)
+      return Err("kv.open: cannot open '" + path + "' for append: " + e)
+    Ok(fh)
+      fh
+
+  mut store = KvStore(
+    path, f_app, false, sync_writes, valid_len, 0, 0, torn_bytes,
+    init_cap, 0, 0,
+    array_filled(init_cap, SLOT_EMPTY),
+    array_filled(init_cap, U64(0)),
+    array_filled(init_cap, 0),
+    array_filled(init_cap, 0),
+    array_filled(init_cap, 0),
+    array_filled(init_cap, 0),
+    array_filled(4096, U8(0)), 0, 4096,
+    array_filled(4096, U8(0)), 0, 4096
+  )
+
+  // Replay verified prefix [0 .. valid_len) into in-memory hash index
+  mut roff = 0
+  while roff < valid_len
+    klen = Int(read_u32_le_str(raw, roff + 8))
+    vlen = Int(read_u32_le_str(raw, roff + 12))
+    flags = byte_at(raw, roff + 16)
+    k = raw[roff + WAL_HEADER_BYTES:roff + WAL_HEADER_BYTES + klen]
+    total_recs = total_recs + 1
+    if flags == FLAG_PUT
+      v = raw[roff + WAL_HEADER_BYTES + klen:roff + WAL_HEADER_BYTES + klen + vlen]
+      existed = store.index_put(k, v)
+      if existed
+        dead_recs = dead_recs + 1
+    else
+      removed = store.index_delete(k)
+      if removed
+        dead_recs = dead_recs + 2
+      else
+        dead_recs = dead_recs + 1
+    roff = roff + WAL_HEADER_BYTES + klen + vlen
+
+  store.total_records = total_recs
+  store.dead_records = dead_recs
+  Ok(store)
+
+open_sync(path: String) -> Result[KvStore, String] = open(path, true)

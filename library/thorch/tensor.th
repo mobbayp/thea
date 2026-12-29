@@ -1,0 +1,3345 @@
+// Core Tensor type and O(V + E) reverse-mode DAG autograd engine (GradTape).
+// Packed contiguous Array[Float] storage with ARM64-accelerated array_matmul
+// and exact analytic backward passes for every differentiable operation.
+import memory.scalar_buffer as scratch
+
+public
+// ============================================================================
+// Shape & stride utilities
+// ============================================================================
+
+shape_numel(shape: List[Int]) -> Int
+  mut prod = 1
+  for d in shape
+    if d < 0
+      abort("Tensor shape dimension cannot be negative")
+    prod = prod * d
+  prod
+
+shapes_equal(a: List[Int], b: List[Int]) -> Bool
+  na = len(a)
+  if na != len(b)
+    return false
+  mut i = 0
+  while i < na
+    if a[i] != b[i]
+      return false
+    i = i + 1
+  true
+
+private
+shape_strides(shape: List[Int]) -> List[Int]
+  n = len(shape)
+  if n == 0
+    return []
+  mut rev: List[Int] = []
+  mut stride = 1
+  mut i = n - 1
+  while i >= 0
+    rev = [stride] + rev
+    stride = stride * shape[i]
+    i = i - 1
+  list_compact(rev)
+
+normalize_axis(axis: Int, rank: Int) -> Int
+  ax = if axis < 0 then rank + axis else axis
+  if ax < 0 or ax >= rank
+    abort("Tensor axis out of bounds: " + number_text(axis) + " for rank " + number_text(rank))
+  ax
+
+public
+broadcast_shape(a: List[Int], b: List[Int]) -> List[Int]
+  na = len(a)
+  nb = len(b)
+  rank = if na > nb then na else nb
+  mut out: List[Int] = buffer()
+  mut i = 0
+  while i < rank
+    ia = i - (rank - na)
+    ib = i - (rank - nb)
+    da = if ia < 0 then 1 else a[ia]
+    db = if ib < 0 then 1 else b[ib]
+    if da == db
+      out = buffer_push(out, da)
+    elif da == 1
+      out = buffer_push(out, db)
+    elif db == 1
+      out = buffer_push(out, da)
+    else
+      abort("Tensor shapes cannot broadcast")
+    i = i + 1
+  list_compact(freeze(out))
+
+// ============================================================================
+// Core Tensor value (packed contiguous Array[Float] + shape)
+// ============================================================================
+
+class Tensor
+  data: Array[Float]
+  shape: List[Int]
+  numel: Int
+
+  rank(self) -> Int = len(self.shape)
+
+  size(self) -> Int = self.numel
+
+  dim(self, axis: Int) -> Int
+    ax = normalize_axis(axis, len(self.shape))
+    self.shape[ax]
+
+  at_flat(self, index: Int) -> Float
+    if index < 0 or index >= self.numel
+      abort("Tensor flat index out of bounds")
+    self.data[index]
+
+  at(self, indices: List[Int]) -> Float
+    r = len(self.shape)
+    if len(indices) != r
+      abort("Tensor index rank mismatch")
+    mut off = 0
+    mut i = 0
+    while i < r
+      c = indices[i]
+      d = self.shape[i]
+      if c < 0 or c >= d
+        abort("Tensor index out of bounds")
+      off = off * d + c
+      i = i + 1
+    self.data[off]
+
+  item(self) -> Float
+    if self.numel != 1
+      abort("Tensor.item() requires a 1-element tensor, got " + number_text(self.numel))
+    self.data[0]
+
+  to_list(self) -> List[Float]
+    mut out: List[Float] = buffer()
+    mut i = 0
+    while i < self.numel
+      out = buffer_push(out, self.data[i])
+      i = i + 1
+    list_compact(freeze(out))
+
+  reshape(self, new_shape: List[Int]) -> Tensor
+    ns = list_compact(new_shape)
+    n = shape_numel(ns)
+    if n != self.numel
+      abort("Tensor.reshape element count mismatch: " + number_text(self.numel) + " vs " + number_text(n))
+    Tensor(self.data, ns, n)
+
+  squeeze(self, axis: Int) -> Tensor
+    r = len(self.shape)
+    ax = normalize_axis(axis, r)
+    if self.shape[ax] != 1
+      abort("Tensor.squeeze requires dimension size 1")
+    mut ns: List[Int] = buffer()
+    mut i = 0
+    while i < r
+      if i != ax
+        ns = buffer_push(ns, self.shape[i])
+      i = i + 1
+    sh = list_compact(freeze(ns))
+    Tensor(self.data, sh, self.numel)
+
+  unsqueeze(self, axis: Int) -> Tensor
+    r = len(self.shape)
+    ax = if axis < 0 then r + 1 + axis else axis
+    if ax < 0 or ax > r
+      abort("Tensor.unsqueeze axis out of bounds")
+    mut ns: List[Int] = buffer()
+    mut i = 0
+    while i <= r
+      if i == ax
+        ns = buffer_push(ns, 1)
+      if i < r
+        ns = buffer_push(ns, self.shape[i])
+      i = i + 1
+    sh = list_compact(freeze(ns))
+    Tensor(self.data, sh, self.numel)
+
+  transpose(self) -> Tensor = t_transpose(self)
+
+  transpose_dims(self, d0: Int, d1: Int) -> Tensor = t_transpose_dims(self, d0, d1)
+
+// ============================================================================
+// Tensor Constructors & Deterministic Seeded Initializers
+// ============================================================================
+
+tensor_from_array(shape: List[Int], arr: Array[Float]) -> Tensor
+  sh = list_compact(shape)
+  n = shape_numel(sh)
+  if len(arr) != n
+    abort("tensor_from_array length mismatch: expected " + number_text(n) + ", got " + number_text(len(arr)))
+  Tensor(arr, sh, n)
+
+tensor(shape: List[Int], data: List[Float]) -> Tensor
+  tensor_from_array(shape, Array(data))
+
+tensor_scalar(val: Float) -> Tensor
+  Tensor(Array([val]), [1], 1)
+
+tensor_1d(vals: List[Float]) -> Tensor
+  arr = Array(vals)
+  n = len(arr)
+  Tensor(arr, [n], n)
+
+tensor_2d(rows: List[List[Float]]) -> Tensor
+  nr = len(rows)
+  if nr == 0
+    return Tensor(Array([]), [0, 0], 0)
+  nc = len(rows[0])
+  mut flat: List[Float] = buffer()
+  mut r = 0
+  while r < nr
+    row = rows[r]
+    if len(row) != nc
+      abort("tensor_2d rows must all have equal length")
+    mut c = 0
+    while c < nc
+      flat = buffer_push(flat, row[c])
+      c = c + 1
+    r = r + 1
+  arr = Array(freeze(flat))
+  Tensor(arr, [nr, nc], nr * nc)
+
+full(shape: List[Int], val: Float) -> Tensor
+  sh = list_compact(shape)
+  n = shape_numel(sh)
+  Tensor(array_filled(n, val), sh, n)
+
+zeros(shape: List[Int]) -> Tensor = full(shape, 0.0)
+
+ones(shape: List[Int]) -> Tensor = full(shape, 1.0)
+
+zeros_like(t: Tensor) -> Tensor = zeros(t.shape)
+
+ones_like(t: Tensor) -> Tensor = ones(t.shape)
+
+arange(start: Float, stop: Float, step: Float = 1.0) -> Tensor
+  if step == 0.0
+    abort("arange step must be non-zero")
+  mut out: List[Float] = buffer()
+  mut x = start
+  if step > 0.0
+    while x < stop
+      out = buffer_push(out, x)
+      x = x + step
+  else
+    while x > stop
+      out = buffer_push(out, x)
+      x = x + step
+  arr = Array(freeze(out))
+  Tensor(arr, [len(arr)], len(arr))
+
+private
+// SplitMix64 deterministic PRNG
+prng_step(state: Int) -> Int
+  wrapping_add(state, -7046029254386353131)
+
+prng_mix(s: Int) -> Int
+  z1 = wrapping_mul(s ^ ((s >> 30) & 17179869183), -4658895280553007687)
+  z2 = wrapping_mul(z1 ^ ((z1 >> 27) & 137438953471), -7723592293110705685)
+  z2 ^ ((z2 >> 31) & 8589934591)
+
+prng_unit_open(mixed: Int) -> Float
+  // Strict (0, 1) float using 52 random bits, safe for ln() in Box-Muller.
+  bits = mixed & 4503599627370495
+  (Float(bits) + 0.5) / 4503599627370496.0
+
+public
+rand_seeded(shape: List[Int], seed: Int) -> Tensor
+  sh = list_compact(shape)
+  n = shape_numel(sh)
+  mut st = seed
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < n
+    st = prng_step(st)
+    u = prng_unit_open(prng_mix(st))
+    out = buffer_push(out, u)
+    i = i + 1
+  Tensor(Array(freeze(out)), sh, n)
+
+randn_seeded(shape: List[Int], seed: Int) -> Tensor
+  sh = list_compact(shape)
+  n = shape_numel(sh)
+  mut st = seed
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < n
+    st = prng_step(st)
+    u1 = prng_unit_open(prng_mix(st))
+    st = prng_step(st)
+    u2 = prng_unit_open(prng_mix(st))
+    r = sqrt(-2.0 * ln(u1))
+    theta = 6.283185307179586 * u2
+    out = buffer_push(out, r * cos(theta))
+    i = i + 1
+    if i < n
+      out = buffer_push(out, r * sin(theta))
+      i = i + 1
+  Tensor(Array(freeze(out)), sh, n)
+
+kaiming_seeded(shape: List[Int], fan_in: Int, seed: Int) -> Tensor
+  if fan_in <= 0
+    abort("kaiming_seeded fan_in must be positive")
+  std = sqrt(2.0 / Float(fan_in))
+  t_scale(randn_seeded(shape, seed), std)
+
+xavier_seeded(shape: List[Int], fan_in: Int, fan_out: Int, seed: Int) -> Tensor
+  if fan_in <= 0 or fan_out <= 0
+    abort("xavier_seeded fan_in and fan_out must be positive")
+  std = sqrt(2.0 / Float(fan_in + fan_out))
+  t_scale(randn_seeded(shape, seed), std)
+
+private
+// ============================================================================
+// Broadcasted Binary Ops, Reductions & Shape Ops
+// ============================================================================
+
+BIN_ADD = 0
+BIN_SUB = 1
+BIN_MUL = 2
+BIN_DIV = 3
+
+apply_bin(op: Int, a: Float, b: Float) -> Float
+  if op == BIN_ADD
+    a + b
+  elif op == BIN_SUB
+    a - b
+  elif op == BIN_MUL
+    a * b
+  else
+    a / b
+
+// Precompute padded broadcast strides of length out_rank for a source shape.
+padded_broadcast_strides(src_shape: List[Int], out_rank: Int) -> List[Int]
+  ns = len(src_shape)
+  s_strides = shape_strides(src_shape)
+  lead = out_rank - ns
+  mut out: List[Int] = buffer()
+  mut i = 0
+  while i < out_rank
+    if i < lead
+      out = buffer_push(out, 0)
+    else
+      si = i - lead
+      if src_shape[si] == 1
+        out = buffer_push(out, 0)
+      else
+        out = buffer_push(out, s_strides[si])
+    i = i + 1
+  list_compact(freeze(out))
+
+t_binary(a: Tensor, b: Tensor, op: Int) -> Tensor
+  if shapes_equal(a.shape, b.shape)
+    n = a.numel
+    mut out: List[Float] = buffer()
+    mut i = 0
+    while i < n
+      out = buffer_push(out, apply_bin(op, a.data[i], b.data[i]))
+      i = i + 1
+    return Tensor(Array(freeze(out)), a.shape, n)
+  out_shape = broadcast_shape(a.shape, b.shape)
+  out_rank = len(out_shape)
+  out_n = shape_numel(out_shape)
+  out_strides = shape_strides(out_shape)
+  sa = padded_broadcast_strides(a.shape, out_rank)
+  sb = padded_broadcast_strides(b.shape, out_rank)
+  mut out: List[Float] = buffer()
+  mut idx = 0
+  while idx < out_n
+    mut rem = idx
+    mut oa = 0
+    mut ob = 0
+    mut d = 0
+    while d < out_rank
+      st = out_strides[d]
+      coord = rem / st
+      rem = rem - coord * st
+      oa = oa + coord * sa[d]
+      ob = ob + coord * sb[d]
+      d = d + 1
+    out = buffer_push(out, apply_bin(op, a.data[oa], b.data[ob]))
+    idx = idx + 1
+  Tensor(Array(freeze(out)), out_shape, out_n)
+
+public
+t_add(a: Tensor, b: Tensor) -> Tensor = t_binary(a, b, BIN_ADD)
+t_sub(a: Tensor, b: Tensor) -> Tensor = t_binary(a, b, BIN_SUB)
+t_mul(a: Tensor, b: Tensor) -> Tensor = t_binary(a, b, BIN_MUL)
+t_div(a: Tensor, b: Tensor) -> Tensor = t_binary(a, b, BIN_DIV)
+
+impl Add for Tensor
+  add(self, other: Tensor) -> Tensor = t_add(self, other)
+
+impl Sub for Tensor
+  sub(self, other: Tensor) -> Tensor = t_sub(self, other)
+
+impl Mul for Tensor
+  mul(self, other: Tensor) -> Tensor = t_mul(self, other)
+
+impl Div for Tensor
+  div(self, other: Tensor) -> Tensor = t_div(self, other)
+
+t_neg(a: Tensor) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    out = buffer_push(out, 0.0 - a.data[i])
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_scale(a: Tensor, s: Float) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    out = buffer_push(out, a.data[i] * s)
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_add_scalar(a: Tensor, s: Float) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    out = buffer_push(out, a.data[i] + s)
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_pow_scalar(a: Tensor, p: Float) -> Tensor
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    x = a.data[i]
+    v = if p == 0.0 then 1.0 else if p == 1.0 then x else if p == 2.0 then x * x else pow(x, p)
+    array_write(out, i, v)
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_exp(a: Tensor) -> Tensor
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    array_write(out, i, exp(a.data[i]))
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_log(a: Tensor) -> Tensor
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    array_write(out, i, ln(a.data[i]))
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_sqrt(a: Tensor) -> Tensor
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    array_write(out, i, sqrt(a.data[i]))
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_abs(a: Tensor) -> Tensor
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    array_write(out, i, abs_float(a.data[i]))
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_clamp(a: Tensor, min_v: Float, max_v: Float) -> Tensor
+  if min_v > max_v
+    abort("t_clamp requires min_v <= max_v")
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    v = a.data[i]
+    cv = if v < min_v then min_v else if v > max_v then max_v else v
+    array_write(out, i, cv)
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_broadcast_to(a: Tensor, target_shape: List[Int]) -> Tensor
+  ts = list_compact(target_shape)
+  if shapes_equal(a.shape, ts)
+    return a
+  bc = broadcast_shape(a.shape, ts)
+  if not shapes_equal(bc, ts)
+    abort("Cannot broadcast tensor to requested shape")
+  t_add(a, zeros(ts))
+
+t_sum_to_shape(a: Tensor, target_shape: List[Int]) -> Tensor
+  ts = list_compact(target_shape)
+  if shapes_equal(a.shape, ts)
+    return a
+  bc = broadcast_shape(ts, a.shape)
+  if not shapes_equal(bc, a.shape)
+    abort("Cannot sum_to_shape from non-broadcast shape")
+  t_n = shape_numel(ts)
+  a_rank = len(a.shape)
+  a_strides = shape_strides(a.shape)
+  dst_strides = padded_broadcast_strides(ts, a_rank)
+  fill(buf: scratch.Buffer[Float]) -> List[Float]
+    mut idx = 0
+    while idx < a.numel
+      mut rem = idx
+      mut dst_i = 0
+      mut d = 0
+      while d < a_rank
+        st = a_strides[d]
+        coord = rem / st
+        rem = rem - coord * st
+        dst_i = dst_i + coord * dst_strides[d]
+        d = d + 1
+      buf.set(dst_i, buf.at(dst_i) + a.data[idx])
+      idx = idx + 1
+    buf.snapshot()
+  res = scratch.with_floats(t_n, 0.0, fill)
+  Tensor(Array(res), ts, t_n)
+
+private
+// ============================================================================
+// Matrix Multiplication (2D array_matmul, N-D @ 2D, and 3D/4D Batched bmm)
+// ============================================================================
+
+slice_subarray(src: Array[Float], start: Int, count: Int) -> Array[Float]
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < count
+    out = buffer_push(out, src[start + i])
+    i = i + 1
+  Array(freeze(out))
+
+public
+t_matmul(a: Tensor, b: Tensor) -> Tensor
+  ra = len(a.shape)
+  rb = len(b.shape)
+  if ra < 2 or rb < 2
+    abort("matmul requires inputs of rank >= 2")
+  m = a.shape[ra - 2]
+  k = a.shape[ra - 1]
+  k2 = b.shape[rb - 2]
+  n = b.shape[rb - 1]
+  if k != k2
+    abort("matmul inner dimension mismatch: " + number_text(k) + " vs " + number_text(k2))
+  // Fast path 1: 2D @ 2D -> direct ARM64 array_matmul
+  if ra == 2 and rb == 2
+    res = array_matmul(a.data, m, k, b.data, n)
+    return Tensor(res, [m, n], m * n)
+  // Fast path 2: [...batch..., M, K] @ [K, N] -> flatten leading dims into single array_matmul!
+  if rb == 2
+    lead_m = a.numel / k
+    res = array_matmul(a.data, lead_m, k, b.data, n)
+    mut out_sh: List[Int] = buffer()
+    mut i = 0
+    while i < ra - 1
+      out_sh = buffer_push(out_sh, a.shape[i])
+      i = i + 1
+    out_sh = buffer_push(out_sh, n)
+    sh = list_compact(freeze(out_sh))
+    return Tensor(res, sh, lead_m * n)
+  // General batched 3D/4D/... matmul with NumPy broadcasting on leading batch dims
+  mut ba: List[Int] = buffer()
+  mut i = 0
+  while i < ra - 2
+    ba = buffer_push(ba, a.shape[i])
+    i = i + 1
+  mut bb: List[Int] = buffer()
+  mut j = 0
+  while j < rb - 2
+    bb = buffer_push(bb, b.shape[j])
+    j = j + 1
+  ba_sh = list_compact(freeze(ba))
+  bb_sh = list_compact(freeze(bb))
+  b_out_sh = broadcast_shape(ba_sh, bb_sh)
+  b_rank = len(b_out_sh)
+  b_count = shape_numel(b_out_sh)
+  b_strides = shape_strides(b_out_sh)
+  sa = padded_broadcast_strides(ba_sh, b_rank)
+  sb = padded_broadcast_strides(bb_sh, b_rank)
+  mat_a = m * k
+  mat_b = k * n
+  mat_c = m * n
+  mut out: List[Float] = buffer()
+  mut bi = 0
+  while bi < b_count
+    mut rem = bi
+    mut ia = 0
+    mut ib = 0
+    mut d = 0
+    while d < b_rank
+      st = b_strides[d]
+      coord = rem / st
+      rem = rem - coord * st
+      ia = ia + coord * sa[d]
+      ib = ib + coord * sb[d]
+      d = d + 1
+    a_slice = slice_subarray(a.data, ia * mat_a, mat_a)
+    b_slice = slice_subarray(b.data, ib * mat_b, mat_b)
+    c_slice = array_matmul(a_slice, m, k, b_slice, n)
+    mut ci = 0
+    while ci < mat_c
+      out = buffer_push(out, c_slice[ci])
+      ci = ci + 1
+    bi = bi + 1
+  out_sh = list_compact(b_out_sh + [m, n])
+  Tensor(Array(freeze(out)), out_sh, b_count * mat_c)
+
+t_transpose_dims(a: Tensor, d0_in: Int, d1_in: Int) -> Tensor
+  r = len(a.shape)
+  d0 = normalize_axis(d0_in, r)
+  d1 = normalize_axis(d1_in, r)
+  if d0 == d1
+    return a
+  mut ns: List[Int] = buffer()
+  mut i = 0
+  while i < r
+    if i == d0
+      ns = buffer_push(ns, a.shape[d1])
+    elif i == d1
+      ns = buffer_push(ns, a.shape[d0])
+    else
+      ns = buffer_push(ns, a.shape[i])
+    i = i + 1
+  out_sh = list_compact(freeze(ns))
+  // Fast path: 2D transpose
+  if r == 2
+    rows = a.shape[0]
+    cols = a.shape[1]
+    mut out: List[Float] = buffer()
+    mut c = 0
+    while c < cols
+      mut row = 0
+      while row < rows
+        out = buffer_push(out, a.data[row * cols + c])
+        row = row + 1
+      c = c + 1
+    return Tensor(Array(freeze(out)), out_sh, a.numel)
+  in_strides = shape_strides(a.shape)
+  out_strides = shape_strides(out_sh)
+  mut src_for_out: List[Int] = buffer()
+  mut j = 0
+  while j < r
+    if j == d0
+      src_for_out = buffer_push(src_for_out, in_strides[d1])
+    elif j == d1
+      src_for_out = buffer_push(src_for_out, in_strides[d0])
+    else
+      src_for_out = buffer_push(src_for_out, in_strides[j])
+    j = j + 1
+  sfo = list_compact(freeze(src_for_out))
+  mut out: List[Float] = buffer()
+  mut idx = 0
+  while idx < a.numel
+    mut rem = idx
+    mut src_off = 0
+    mut d = 0
+    while d < r
+      st = out_strides[d]
+      coord = rem / st
+      rem = rem - coord * st
+      src_off = src_off + coord * sfo[d]
+      d = d + 1
+    out = buffer_push(out, a.data[src_off])
+    idx = idx + 1
+  Tensor(Array(freeze(out)), out_sh, a.numel)
+
+t_transpose(a: Tensor) -> Tensor
+  r = len(a.shape)
+  if r < 2
+    abort("transpose requires rank >= 2")
+  t_transpose_dims(a, r - 2, r - 1)
+
+t_reshape(a: Tensor, new_shape: List[Int]) -> Tensor = a.reshape(new_shape)
+
+t_concat(a: Tensor, b: Tensor, axis_in: Int) -> Tensor
+  ra = len(a.shape)
+  if ra != len(b.shape)
+    abort("concat requires tensors of equal rank")
+  axis = normalize_axis(axis_in, ra)
+  mut out_sh: List[Int] = buffer()
+  mut outer = 1
+  mut inner = 1
+  mut i = 0
+  while i < ra
+    if i == axis
+      out_sh = buffer_push(out_sh, a.shape[i] + b.shape[i])
+    else
+      if a.shape[i] != b.shape[i]
+        abort("concat non-axis dimensions must match")
+      out_sh = buffer_push(out_sh, a.shape[i])
+      if i < axis
+        outer = outer * a.shape[i]
+      else
+        inner = inner * a.shape[i]
+    i = i + 1
+  sh = list_compact(freeze(out_sh))
+  chunk_a = a.shape[axis] * inner
+  chunk_b = b.shape[axis] * inner
+  mut out: List[Float] = buffer()
+  mut o = 0
+  while o < outer
+    base_a = o * chunk_a
+    mut ka = 0
+    while ka < chunk_a
+      out = buffer_push(out, a.data[base_a + ka])
+      ka = ka + 1
+    base_b = o * chunk_b
+    mut kb = 0
+    while kb < chunk_b
+      out = buffer_push(out, b.data[base_b + kb])
+      kb = kb + 1
+    o = o + 1
+  Tensor(Array(freeze(out)), sh, a.numel + b.numel)
+
+t_slice_axis(a: Tensor, axis_in: Int, start: Int, length: Int) -> Tensor
+  r = len(a.shape)
+  axis = normalize_axis(axis_in, r)
+  if start < 0 or length < 0 or start + length > a.shape[axis]
+    abort("t_slice_axis range out of bounds")
+  mut out_sh: List[Int] = buffer()
+  mut outer = 1
+  mut inner = 1
+  mut i = 0
+  while i < r
+    if i == axis
+      out_sh = buffer_push(out_sh, length)
+    else
+      out_sh = buffer_push(out_sh, a.shape[i])
+      if i < axis
+        outer = outer * a.shape[i]
+      else
+        inner = inner * a.shape[i]
+    i = i + 1
+  sh = list_compact(freeze(out_sh))
+  src_chunk = a.shape[axis] * inner
+  dst_chunk = length * inner
+  off_in_chunk = start * inner
+  mut out: List[Float] = buffer()
+  mut o = 0
+  while o < outer
+    base = o * src_chunk + off_in_chunk
+    mut k = 0
+    while k < dst_chunk
+      out = buffer_push(out, a.data[base + k])
+      k = k + 1
+    o = o + 1
+  Tensor(Array(freeze(out)), sh, outer * dst_chunk)
+
+private
+// ============================================================================
+// Activations & Scalar Helpers
+// ============================================================================
+
+sigmoid_scalar(x: Float) -> Float
+  if x >= 0.0
+    1.0 / (1.0 + exp(0.0 - x))
+  else
+    ex = exp(x)
+    ex / (1.0 + ex)
+
+// Matches Metal's tanh-approximation GELU for bit-close CPU/GPU parity.
+GELU_SQRT_2_OVER_PI = 0.7978845608028654
+
+gelu_scalar(x: Float) -> Float
+  inner = GELU_SQRT_2_OVER_PI * (x + 0.044715 * x * x * x)
+  0.5 * x * (1.0 + tanh(inner))
+
+gelu_grad_scalar(x: Float) -> Float
+  x2 = x * x
+  inner = GELU_SQRT_2_OVER_PI * (x + 0.044715 * x2 * x)
+  th = tanh(inner)
+  sech2 = 1.0 - th * th
+  dinner = GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * 0.044715 * x2)
+  0.5 * (1.0 + th) + 0.5 * x * sech2 * dinner
+
+public
+t_relu(a: Tensor) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    v = a.data[i]
+    out = buffer_push(out, if v > 0.0 then v else 0.0)
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_leaky_relu(a: Tensor, slope: Float = 0.01) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    v = a.data[i]
+    out = buffer_push(out, if v > 0.0 then v else v * slope)
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_gelu(a: Tensor) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    out = buffer_push(out, gelu_scalar(a.data[i]))
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_silu(a: Tensor) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    x = a.data[i]
+    out = buffer_push(out, x * sigmoid_scalar(x))
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_sigmoid(a: Tensor) -> Tensor
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < a.numel
+    out = buffer_push(out, sigmoid_scalar(a.data[i]))
+    i = i + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_tanh(a: Tensor) -> Tensor
+  mut out = array_filled(a.numel, 0.0)
+  mut i = 0
+  while i < a.numel
+    array_write(out, i, tanh(a.data[i]))
+    i = i + 1
+  Tensor(out, a.shape, a.numel)
+
+t_swiglu(gate: Tensor, up: Tensor) -> Tensor
+  if not shapes_equal(gate.shape, up.shape)
+    abort("swiglu requires matching gate and up shapes")
+  mut out = array_filled(gate.numel, 0.0)
+  mut i = 0
+  while i < gate.numel
+    g = gate.data[i]
+    array_write(out, i, g * sigmoid_scalar(g) * up.data[i])
+    i = i + 1
+  Tensor(out, gate.shape, gate.numel)
+
+t_softmax(a: Tensor) -> Tensor
+  r = len(a.shape)
+  if r == 0
+    abort("softmax requires rank >= 1")
+  cols = a.shape[r - 1]
+  if cols <= 0
+    abort("softmax requires non-empty last axis")
+  rows = a.numel / cols
+  mut out: List[Float] = buffer()
+  mut row = 0
+  while row < rows
+    base = row * cols
+    mut mx = a.data[base]
+    mut c = 1
+    while c < cols
+      v = a.data[base + c]
+      if v > mx
+        mx = v
+      c = c + 1
+    mut sum_e = 0.0
+    mut exps: List[Float] = buffer()
+    mut c2 = 0
+    while c2 < cols
+      e = exp(a.data[base + c2] - mx)
+      sum_e = sum_e + e
+      exps = buffer_push(exps, e)
+      c2 = c2 + 1
+    ev = freeze(exps)
+    inv = 1.0 / sum_e
+    mut c3 = 0
+    while c3 < cols
+      out = buffer_push(out, ev[c3] * inv)
+      c3 = c3 + 1
+    row = row + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+t_log_softmax(a: Tensor) -> Tensor
+  r = len(a.shape)
+  if r == 0
+    abort("log_softmax requires rank >= 1")
+  cols = a.shape[r - 1]
+  if cols <= 0
+    abort("log_softmax requires non-empty last axis")
+  rows = a.numel / cols
+  mut out: List[Float] = buffer()
+  mut row = 0
+  while row < rows
+    base = row * cols
+    mut mx = a.data[base]
+    mut c = 1
+    while c < cols
+      v = a.data[base + c]
+      if v > mx
+        mx = v
+      c = c + 1
+    mut sum_e = 0.0
+    mut c2 = 0
+    while c2 < cols
+      sum_e = sum_e + exp(a.data[base + c2] - mx)
+      c2 = c2 + 1
+    lse = mx + ln(sum_e)
+    mut c3 = 0
+    while c3 < cols
+      out = buffer_push(out, a.data[base + c3] - lse)
+      c3 = c3 + 1
+    row = row + 1
+  Tensor(Array(freeze(out)), a.shape, a.numel)
+
+private
+// ============================================================================
+// LayerNorm & RMSNorm (with saved stats helper for exact backward)
+// ============================================================================
+
+class NormForwardCache
+  out: Tensor
+  aux0: Tensor
+  aux1: Tensor
+
+layer_norm_forward_cached(x: Tensor, gain: Tensor, bias: Tensor, eps: Float) -> NormForwardCache
+  r = len(x.shape)
+  if r == 0
+    abort("layer_norm requires rank >= 1")
+  cols = x.shape[r - 1]
+  if gain.numel != cols or bias.numel != cols
+    abort("layer_norm gain/bias size must match last dim")
+  rows = x.numel / cols
+  fcols = Float(cols)
+  mut out_buf: List[Float] = buffer()
+  mut xhat_buf: List[Float] = buffer()
+  mut inv_buf: List[Float] = buffer()
+  mut row = 0
+  while row < rows
+    base = row * cols
+    mut sm = 0.0
+    mut c = 0
+    while c < cols
+      sm = sm + x.data[base + c]
+      c = c + 1
+    mean = sm / fcols
+    mut sv = 0.0
+    mut c2 = 0
+    while c2 < cols
+      d = x.data[base + c2] - mean
+      sv = sv + d * d
+      c2 = c2 + 1
+    inv_std = 1.0 / sqrt(sv / fcols + eps)
+    inv_buf = buffer_push(inv_buf, inv_std)
+    mut c3 = 0
+    while c3 < cols
+      xh = (x.data[base + c3] - mean) * inv_std
+      xhat_buf = buffer_push(xhat_buf, xh)
+      out_buf = buffer_push(out_buf, xh * gain.data[c3] + bias.data[c3])
+      c3 = c3 + 1
+    row = row + 1
+  NormForwardCache(Tensor(Array(freeze(out_buf)), x.shape, x.numel), Tensor(Array(freeze(xhat_buf)), x.shape, x.numel), Tensor(Array(freeze(inv_buf)), [rows], rows))
+
+public
+t_layer_norm(x: Tensor, gain: Tensor, bias: Tensor, eps: Float = 0.00001) -> Tensor
+  layer_norm_forward_cached(x, gain, bias, eps).out
+
+private
+rms_norm_forward_cached(x: Tensor, gain: Tensor, eps: Float) -> NormForwardCache
+  r = len(x.shape)
+  if r == 0
+    abort("rms_norm requires rank >= 1")
+  cols = x.shape[r - 1]
+  if gain.numel != cols
+    abort("rms_norm gain size must match last dim")
+  rows = x.numel / cols
+  fcols = Float(cols)
+  mut out_buf: List[Float] = buffer()
+  mut inv_buf: List[Float] = buffer()
+  mut row = 0
+  while row < rows
+    base = row * cols
+    mut ss = 0.0
+    mut c = 0
+    while c < cols
+      v = x.data[base + c]
+      ss = ss + v * v
+      c = c + 1
+    inv = 1.0 / sqrt(ss / fcols + eps)
+    inv_buf = buffer_push(inv_buf, inv)
+    mut c2 = 0
+    while c2 < cols
+      out_buf = buffer_push(out_buf, x.data[base + c2] * inv * gain.data[c2])
+      c2 = c2 + 1
+    row = row + 1
+  inv_t = Tensor(Array(freeze(inv_buf)), [rows], rows)
+  NormForwardCache(Tensor(Array(freeze(out_buf)), x.shape, x.numel), inv_t, inv_t)
+
+public
+t_rms_norm(x: Tensor, gain: Tensor, eps: Float = 0.000001) -> Tensor
+  rms_norm_forward_cached(x, gain, eps).out
+
+private
+batch_norm1d_forward_cached(x: Tensor, gain: Tensor, bias: Tensor, eps: Float) -> NormForwardCache
+  if len(x.shape) != 2
+    abort("batch_norm1d requires 2D input [N, C]")
+  n = x.shape[0]
+  cols = x.shape[1]
+  if n <= 0 or cols <= 0
+    abort("batch_norm1d requires non-empty dimensions")
+  if gain.numel != cols or bias.numel != cols
+    abort("batch_norm1d gain/bias size must match C")
+  fn = Float(n)
+  mut out_arr = array_filled(x.numel, 0.0)
+  mut xhat_arr = array_filled(x.numel, 0.0)
+  mut inv_arr = array_filled(cols, 0.0)
+  mut c = 0
+  while c < cols
+    mut sm = 0.0
+    mut r = 0
+    while r < n
+      sm = sm + x.data[r * cols + c]
+      r = r + 1
+    mean_v = sm / fn
+    mut sv = 0.0
+    mut r2 = 0
+    while r2 < n
+      d = x.data[r2 * cols + c] - mean_v
+      sv = sv + d * d
+      r2 = r2 + 1
+    inv_std = 1.0 / sqrt(sv / fn + eps)
+    array_write(inv_arr, c, inv_std)
+    g_c = gain.data[c]
+    b_c = bias.data[c]
+    mut r3 = 0
+    while r3 < n
+      idx = r3 * cols + c
+      xh = (x.data[idx] - mean_v) * inv_std
+      array_write(xhat_arr, idx, xh)
+      array_write(out_arr, idx, xh * g_c + b_c)
+      r3 = r3 + 1
+    c = c + 1
+  NormForwardCache(Tensor(out_arr, x.shape, x.numel), Tensor(xhat_arr, x.shape, x.numel), Tensor(inv_arr, [cols], cols))
+
+public
+t_batch_norm1d(x: Tensor, gain: Tensor, bias: Tensor, eps: Float = 0.00001) -> Tensor
+  batch_norm1d_forward_cached(x, gain, bias, eps).out
+
+private
+rope_apply(x: Tensor, theta: Float, inverse: Bool) -> Tensor
+  r = len(x.shape)
+  if r != 2 and r != 3 and r != 4
+    abort("rope requires input of shape [seq, dim], [seq, heads, head_dim], or [batch, seq, heads, head_dim]")
+  if theta <= 0.0
+    abort("rope theta must be positive")
+  batches = if r == 4 then x.shape[0] else 1
+  seq_len = if r == 4 then x.shape[1] else x.shape[0]
+  heads = if r == 2 then 1 else if r == 3 then x.shape[1] else x.shape[2]
+  head_dim = x.shape[r - 1]
+  if head_dim <= 0 or (head_dim % 2) != 0
+    abort("rope head_dim must be positive and even")
+  half = head_dim / 2
+  mut inv_freqs = array_filled(half, 0.0)
+  mut d = 0
+  while d < half
+    array_write(inv_freqs, d, 1.0 / pow(theta, (2.0 * Float(d)) / Float(head_dim)))
+    d = d + 1
+  mut out = array_filled(x.numel, 0.0)
+  mut b = 0
+  while b < batches
+    mut s = 0
+    while s < seq_len
+      fs = Float(s)
+      mut h = 0
+      while h < heads
+        base = ((b * seq_len + s) * heads + h) * head_dim
+        mut di = 0
+        while di < half
+          ang = fs * inv_freqs[di]
+          cv = cos(ang)
+          sv_raw = sin(ang)
+          sv = if inverse then 0.0 - sv_raw else sv_raw
+          x0 = x.data[base + di]
+          x1 = x.data[base + di + half]
+          array_write(out, base + di, x0 * cv - x1 * sv)
+          array_write(out, base + di + half, x1 * cv + x0 * sv)
+          di = di + 1
+        h = h + 1
+      s = s + 1
+    b = b + 1
+  Tensor(out, x.shape, x.numel)
+
+public
+t_rope(x: Tensor, theta: Float = 10000.0) -> Tensor
+  rope_apply(x, theta, false)
+
+private
+dropout_forward_cached(x: Tensor, p: Float, training: Bool, seed: Int) -> NormForwardCache
+  if p < 0.0 or p >= 1.0
+    abort("dropout probability p must be in [0.0, 1.0)")
+  if not training or p == 0.0
+    return NormForwardCache(x, zeros([1]), zeros([1]))
+  scale = 1.0 / (1.0 - p)
+  mut out = array_filled(x.numel, 0.0)
+  mut mask = array_filled(x.numel, 0.0)
+  mut st = seed
+  mut i = 0
+  while i < x.numel
+    st = prng_step(st)
+    u = prng_unit_open(prng_mix(st))
+    if u >= p
+      array_write(mask, i, scale)
+      array_write(out, i, x.data[i] * scale)
+    i = i + 1
+  NormForwardCache(Tensor(out, x.shape, x.numel), Tensor(mask, x.shape, x.numel), zeros([1]))
+
+public
+t_dropout(x: Tensor, p: Float, training: Bool, seed: Int) -> Tensor
+  dropout_forward_cached(x, p, training, seed).out
+
+private
+conv1d_core(x: Tensor, weight: Tensor, has_bias: Bool, bias: Tensor, stride: Int, padding: Int) -> Tensor
+  if len(x.shape) != 3 or len(weight.shape) != 3
+    abort("conv1d requires 3D input [N, Cin, L] and 3D weight [Cout, Cin, K]")
+  if stride <= 0 or padding < 0
+    abort("conv1d stride must be > 0 and padding >= 0")
+  n = x.shape[0]
+  cin = x.shape[1]
+  l_in = x.shape[2]
+  cout = weight.shape[0]
+  if weight.shape[1] != cin
+    abort("conv1d Cin mismatch")
+  ks = weight.shape[2]
+  if has_bias and bias.numel != cout
+    abort("conv1d bias size must match Cout")
+  l_out = (l_in + 2 * padding - ks) / stride + 1
+  if l_out <= 0
+    abort("conv1d output length must be positive")
+  cl = cin * l_in
+  k_cl = cin * ks
+  o_cl = cout * l_out
+  mut out = array_filled(n * o_cl, 0.0)
+  mut bi = 0
+  while bi < n
+    x_n = bi * cl
+    mut co = 0
+    while co < cout
+      w_co = co * k_cl
+      bval = if has_bias then bias.data[co] else 0.0
+      o_base = bi * o_cl + co * l_out
+      mut ol = 0
+      while ol < l_out
+        il_base = ol * stride - padding
+        mut acc = bval
+        mut ci = 0
+        while ci < cin
+          x_nc = x_n + ci * l_in
+          w_cc = w_co + ci * ks
+          mut k = 0
+          while k < ks
+            il = il_base + k
+            if il >= 0 and il < l_in
+              acc = acc + x.data[x_nc + il] * weight.data[w_cc + k]
+            k = k + 1
+          ci = ci + 1
+        array_write(out, o_base + ol, acc)
+        ol = ol + 1
+      co = co + 1
+    bi = bi + 1
+  Tensor(out, [n, cout, l_out], n * o_cl)
+
+public
+t_conv1d(x: Tensor, weight: Tensor, bias: Tensor, stride: Int = 1, padding: Int = 0) -> Tensor
+  conv1d_core(x, weight, true, bias, stride, padding)
+
+t_conv1d_no_bias(x: Tensor, weight: Tensor, stride: Int = 1, padding: Int = 0) -> Tensor
+  conv1d_core(x, weight, false, zeros([1]), stride, padding)
+
+private
+class MaxPool2dCache
+  out: Tensor
+  argmax_idx: List[Int]
+
+max_pool2d_forward_cached(x: Tensor, kernel_size: Int, stride: Int) -> MaxPool2dCache
+  if len(x.shape) != 4
+    abort("max_pool2d requires 4D input [N, C, H, W]")
+  if kernel_size <= 0 or stride <= 0
+    abort("max_pool2d kernel_size and stride must be positive")
+  n = x.shape[0]
+  ch = x.shape[1]
+  h = x.shape[2]
+  w = x.shape[3]
+  h_out = (h - kernel_size) / stride + 1
+  w_out = (w - kernel_size) / stride + 1
+  if h_out <= 0 or w_out <= 0
+    abort("max_pool2d output dimensions must be positive")
+  hw = h * w
+  chw = ch * hw
+  o_total = n * ch * h_out * w_out
+  mut out = array_filled(o_total, 0.0)
+  mut idxs: List[Int] = buffer()
+  mut oi = 0
+  mut bi = 0
+  while bi < n
+    mut ci = 0
+    while ci < ch
+      base = bi * chw + ci * hw
+      mut oh = 0
+      while oh < h_out
+        mut ow = 0
+        while ow < w_out
+          mut best_i = base + (oh * stride) * w + (ow * stride)
+          mut best_v = x.data[best_i]
+          mut kr = 0
+          while kr < kernel_size
+            ih = oh * stride + kr
+            mut kc = 0
+            while kc < kernel_size
+              iw = ow * stride + kc
+              xi = base + ih * w + iw
+              v = x.data[xi]
+              if v > best_v
+                best_v = v
+                best_i = xi
+              kc = kc + 1
+            kr = kr + 1
+          array_write(out, oi, best_v)
+          idxs = buffer_push(idxs, best_i)
+          oi = oi + 1
+          ow = ow + 1
+        oh = oh + 1
+      ci = ci + 1
+    bi = bi + 1
+  MaxPool2dCache(Tensor(out, [n, ch, h_out, w_out], o_total), list_compact(freeze(idxs)))
+
+public
+t_max_pool2d(x: Tensor, kernel_size: Int, stride: Int) -> Tensor
+  max_pool2d_forward_cached(x, kernel_size, stride).out
+
+// ============================================================================
+// Embedding, Conv2d, AvgPool2d, Causal Mask
+// ============================================================================
+
+t_embedding(weight: Tensor, token_ids: List[Int]) -> Tensor
+  if len(weight.shape) != 2
+    abort("embedding weight must be rank 2 [V, D]")
+  vocab = weight.shape[0]
+  dim = weight.shape[1]
+  t_len = len(token_ids)
+  mut out: List[Float] = buffer()
+  mut i = 0
+  while i < t_len
+    tid = token_ids[i]
+    if tid < 0 or tid >= vocab
+      abort("embedding token id out of bounds: " + number_text(tid))
+    base = tid * dim
+    mut d = 0
+    while d < dim
+      out = buffer_push(out, weight.data[base + d])
+      d = d + 1
+    i = i + 1
+  Tensor(Array(freeze(out)), [t_len, dim], t_len * dim)
+
+private
+conv2d_core(x: Tensor, weight: Tensor, has_bias: Bool, bias: Tensor, stride: Int, padding: Int) -> Tensor
+  if len(x.shape) != 4 or len(weight.shape) != 4
+    abort("conv2d requires 4D input [N,Cin,H,W] and 4D weight [Cout,Cin,Kh,Kw]")
+  if stride <= 0 or padding < 0
+    abort("conv2d stride must be > 0 and padding >= 0")
+  n = x.shape[0]
+  cin = x.shape[1]
+  h = x.shape[2]
+  w = x.shape[3]
+  cout = weight.shape[0]
+  if weight.shape[1] != cin
+    abort("conv2d Cin mismatch")
+  kh = weight.shape[2]
+  kw = weight.shape[3]
+  if has_bias and bias.numel != cout
+    abort("conv2d bias size must match Cout")
+  h_out = (h + 2 * padding - kh) / stride + 1
+  w_out = (w + 2 * padding - kw) / stride + 1
+  if h_out <= 0 or w_out <= 0
+    abort("conv2d output spatial dimensions must be positive")
+  hw = h * w
+  chw = cin * hw
+  k_hw = kh * kw
+  k_chw = cin * k_hw
+  mut out: List[Float] = buffer()
+  mut bi = 0
+  while bi < n
+    x_n = bi * chw
+    mut co = 0
+    while co < cout
+      w_co = co * k_chw
+      bval = if has_bias then bias.data[co] else 0.0
+      mut oh = 0
+      while oh < h_out
+        ih_base = oh * stride - padding
+        mut ow = 0
+        while ow < w_out
+          iw_base = ow * stride - padding
+          mut acc = bval
+          mut ci = 0
+          while ci < cin
+            x_nc = x_n + ci * hw
+            w_cc = w_co + ci * k_hw
+            mut r = 0
+            while r < kh
+              ih = ih_base + r
+              if ih >= 0 and ih < h
+                x_row = x_nc + ih * w
+                w_row = w_cc + r * kw
+                mut c = 0
+                while c < kw
+                  iw = iw_base + c
+                  if iw >= 0 and iw < w
+                    acc = acc + x.data[x_row + iw] * weight.data[w_row + c]
+                  c = c + 1
+              r = r + 1
+            ci = ci + 1
+          out = buffer_push(out, acc)
+          ow = ow + 1
+        oh = oh + 1
+      co = co + 1
+    bi = bi + 1
+  Tensor(Array(freeze(out)), [n, cout, h_out, w_out], n * cout * h_out * w_out)
+
+public
+t_conv2d(x: Tensor, weight: Tensor, bias: Tensor, stride: Int = 1, padding: Int = 0) -> Tensor
+  conv2d_core(x, weight, true, bias, stride, padding)
+
+t_conv2d_no_bias(x: Tensor, weight: Tensor, stride: Int = 1, padding: Int = 0) -> Tensor
+  conv2d_core(x, weight, false, zeros([1]), stride, padding)
+
+t_avg_pool2d(x: Tensor, kernel_size: Int, stride: Int) -> Tensor
+  if len(x.shape) != 4
+    abort("avg_pool2d requires 4D input [N, C, H, W]")
+  if kernel_size <= 0 or stride <= 0
+    abort("avg_pool2d kernel_size and stride must be positive")
+  n = x.shape[0]
+  ch = x.shape[1]
+  h = x.shape[2]
+  w = x.shape[3]
+  h_out = (h - kernel_size) / stride + 1
+  w_out = (w - kernel_size) / stride + 1
+  if h_out <= 0 or w_out <= 0
+    abort("avg_pool2d output dimensions must be positive")
+  inv = 1.0 / Float(kernel_size * kernel_size)
+  hw = h * w
+  chw = ch * hw
+  mut out: List[Float] = buffer()
+  mut bi = 0
+  while bi < n
+    mut ci = 0
+    while ci < ch
+      base = bi * chw + ci * hw
+      mut oh = 0
+      while oh < h_out
+        mut ow = 0
+        while ow < w_out
+          mut acc = 0.0
+          mut kr = 0
+          while kr < kernel_size
+            ih = oh * stride + kr
+            mut kc = 0
+            while kc < kernel_size
+              iw = ow * stride + kc
+              acc = acc + x.data[base + ih * w + iw]
+              kc = kc + 1
+            kr = kr + 1
+          out = buffer_push(out, acc * inv)
+          ow = ow + 1
+        oh = oh + 1
+      ci = ci + 1
+    bi = bi + 1
+  Tensor(Array(freeze(out)), [n, ch, h_out, w_out], n * ch * h_out * w_out)
+
+t_causal_mask_add(scores: Tensor) -> Tensor
+  r = len(scores.shape)
+  if r < 2
+    abort("causal_mask_add requires rank >= 2")
+  t_rows = scores.shape[r - 2]
+  t_cols = scores.shape[r - 1]
+  mat = t_rows * t_cols
+  batches = scores.numel / mat
+  mut out: List[Float] = buffer()
+  mut b = 0
+  while b < batches
+    base = b * mat
+    mut row = 0
+    while row < t_rows
+      mut col = 0
+      while col < t_cols
+        v = scores.data[base + row * t_cols + col]
+        out = buffer_push(out, if col > row then v - 1000000000.0 else v)
+        col = col + 1
+      row = row + 1
+    b = b + 1
+  Tensor(Array(freeze(out)), scores.shape, scores.numel)
+
+private
+// Tiled FlashAttention-style scaled dot-product attention (online softmax, O(N) memory).
+// Supports 2D [seq, d], 3D [batch, seq, d], or 4D [batch, heads, seq, d] tensors.
+class FlashAttnCache
+  out: Tensor
+  lse: Tensor
+
+flash_attention_forward_cached(q: Tensor, k: Tensor, v: Tensor, causal: Bool = false, tile_size: Int = 16) -> FlashAttnCache
+  rq = len(q.shape)
+  rk = len(k.shape)
+  rv = len(v.shape)
+  if rq < 2 or rq != rk or rq != rv
+    abort("t_flash_attention requires q, k, v with matching rank >= 2")
+  mut bi = 0
+  while bi < rq - 2
+    if q.shape[bi] != k.shape[bi] or q.shape[bi] != v.shape[bi]
+      abort("t_flash_attention batch dimensions must match")
+    bi = bi + 1
+  seq_q = q.shape[rq - 2]
+  d_k = q.shape[rq - 1]
+  seq_kv = k.shape[rk - 2]
+  d_v = v.shape[rv - 1]
+  if k.shape[rk - 1] != d_k or v.shape[rv - 2] != seq_kv
+    abort("t_flash_attention q/k/v inner dimensions mismatch")
+  if causal and seq_q != seq_kv
+    abort("t_flash_attention causal mode requires seq_q == seq_kv")
+  bs = if tile_size < 1 then 1 else tile_size
+  batches = q.numel / (seq_q * d_k)
+  scale = 1.0 / sqrt(Float(d_k))
+  mut out_shape: List[Int] = []
+  mut si = 0
+  while si < rq - 1
+    out_shape = out_shape + [q.shape[si]]
+    si = si + 1
+  out_shape = out_shape + [d_v]
+  out_numel = batches * seq_q * d_v
+  lse_numel = batches * seq_q
+
+  run_out(obuf: scratch.Buffer[Float]) -> FlashAttnCache
+    run_lse(lbuf: scratch.Buffer[Float]) -> FlashAttnCache
+      run_m(mbuf: scratch.Buffer[Float]) -> FlashAttnCache
+        run_l(lmbuf: scratch.Buffer[Float]) -> FlashAttnCache
+          mut b = 0
+          while b < batches
+            q_base = b * seq_q * d_k
+            k_base = b * seq_kv * d_k
+            v_base = b * seq_kv * d_v
+            o_base = b * seq_q * d_v
+            lse_base = b * seq_q
+            mut qs = 0
+            while qs < seq_q
+              qe = if qs + bs < seq_q then qs + bs else seq_q
+              mut kv_s = 0
+              while kv_s < seq_kv
+                kv_e = if kv_s + bs < seq_kv then kv_s + bs else seq_kv
+                if not causal or kv_s < qe
+                  mut qi = qs
+                  while qi < qe
+                    j_lim = if causal and qi + 1 < kv_e then qi + 1 else kv_e
+                    if kv_s < j_lim
+                      q_row = q_base + qi * d_k
+                      o_row = o_base + qi * d_v
+                      m_prev = mbuf.at(lse_base + qi)
+                      l_prev = lmbuf.at(lse_base + qi)
+                      // Pass 1 over tile: compute row max m_ij
+                      mut m_ij = -1000000000000000000000000000000.0
+                      mut j = kv_s
+                      while j < j_lim
+                        k_row = k_base + j * d_k
+                        mut acc = 0.0
+                        mut d = 0
+                        while d < d_k
+                          acc = acc + q.data[q_row + d] * k.data[k_row + d]
+                          d = d + 1
+                        s_ij = acc * scale
+                        if s_ij > m_ij
+                          m_ij = s_ij
+                        j = j + 1
+                      m_new = if m_prev > m_ij then m_prev else m_ij
+                      alpha = if l_prev == 0.0 then 0.0 else exp(m_prev - m_new)
+                      mut d0 = 0
+                      while d0 < d_v
+                        obuf.set(o_row + d0, obuf.at(o_row + d0) * alpha)
+                        d0 = d0 + 1
+                      mut l_new = l_prev * alpha
+                      // Pass 2 over tile: accumulate exp(s_ij - m_new) * V_j
+                      mut j2 = kv_s
+                      while j2 < j_lim
+                        k_row = k_base + j2 * d_k
+                        v_row = v_base + j2 * d_v
+                        mut acc = 0.0
+                        mut d = 0
+                        while d < d_k
+                          acc = acc + q.data[q_row + d] * k.data[k_row + d]
+                          d = d + 1
+                        p_ij = exp(acc * scale - m_new)
+                        l_new = l_new + p_ij
+                        mut dv_i = 0
+                        while dv_i < d_v
+                          obuf.set(o_row + dv_i, obuf.at(o_row + dv_i) + p_ij * v.data[v_row + dv_i])
+                          dv_i = dv_i + 1
+                        j2 = j2 + 1
+                      mbuf.set(lse_base + qi, m_new)
+                      lmbuf.set(lse_base + qi, l_new)
+                    qi = qi + 1
+                kv_s = kv_s + bs
+              mut qi2 = qs
+              while qi2 < qe
+                li = lmbuf.at(lse_base + qi2)
+                mi = mbuf.at(lse_base + qi2)
+                o_row = o_base + qi2 * d_v
+                if li > 0.0
+                  inv_l = 1.0 / li
+                  mut d = 0
+                  while d < d_v
+                    obuf.set(o_row + d, obuf.at(o_row + d) * inv_l)
+                    d = d + 1
+                  lbuf.set(lse_base + qi2, mi + ln(li))
+                else
+                  lbuf.set(lse_base + qi2, -1000000000000000000000000000000.0)
+                qi2 = qi2 + 1
+              qs = qs + bs
+            b = b + 1
+          FlashAttnCache(Tensor(Array(obuf.snapshot()), out_shape, out_numel), Tensor(Array(lbuf.snapshot()), [batches, seq_q], lse_numel))
+        scratch.with_floats(lse_numel, 0.0, run_l)
+      scratch.with_floats(lse_numel, -1000000000000000000000000000000.0, run_m)
+    scratch.with_floats(lse_numel, 0.0, run_lse)
+  scratch.with_floats(out_numel, 0.0, run_out)
+
+public
+t_flash_attention(q: Tensor, k: Tensor, v: Tensor, causal: Bool = false, tile_size: Int = 16) -> Tensor
+  flash_attention_forward_cached(q, k, v, causal, tile_size).out
+
+// ============================================================================
+// Reductions & Loss Functions
+// ============================================================================
+
+t_sum(a: Tensor) -> Tensor
+  mut acc = 0.0
+  mut i = 0
+  while i < a.numel
+    acc = acc + a.data[i]
+    i = i + 1
+  tensor_scalar(acc)
+
+t_mean(a: Tensor) -> Tensor
+  if a.numel == 0
+    abort("mean requires non-empty tensor")
+  tensor_scalar(t_sum(a).data[0] / Float(a.numel))
+
+t_sum_axis(a: Tensor, axis_in: Int) -> Tensor
+  r = len(a.shape)
+  axis = normalize_axis(axis_in, r)
+  if r == 1
+    return t_sum(a)
+  mut out_sh: List[Int] = buffer()
+  mut outer = 1
+  mut inner = 1
+  mut i = 0
+  while i < r
+    if i != axis
+      out_sh = buffer_push(out_sh, a.shape[i])
+      if i < axis
+        outer = outer * a.shape[i]
+      else
+        inner = inner * a.shape[i]
+    i = i + 1
+  sh = list_compact(freeze(out_sh))
+  dim_len = a.shape[axis]
+  mut out: List[Float] = buffer()
+  mut o = 0
+  while o < outer
+    base_o = o * dim_len * inner
+    mut inn = 0
+    while inn < inner
+      mut acc = 0.0
+      mut k = 0
+      while k < dim_len
+        acc = acc + a.data[base_o + k * inner + inn]
+        k = k + 1
+      out = buffer_push(out, acc)
+      inn = inn + 1
+    o = o + 1
+  Tensor(Array(freeze(out)), sh, outer * inner)
+
+t_mean_axis(a: Tensor, axis_in: Int) -> Tensor
+  r = len(a.shape)
+  axis = normalize_axis(axis_in, r)
+  d = a.shape[axis]
+  if d == 0
+    abort("mean_axis requires non-empty axis")
+  t_scale(t_sum_axis(a, axis), 1.0 / Float(d))
+
+private
+var_axis_forward_cached(a: Tensor, axis_in: Int) -> NormForwardCache
+  r = len(a.shape)
+  axis = normalize_axis(axis_in, r)
+  dim_len = a.shape[axis]
+  if dim_len <= 0
+    abort("var_axis requires non-empty axis")
+  fd = Float(dim_len)
+  if r == 1
+    mut sm = 0.0
+    mut i = 0
+    while i < dim_len
+      sm = sm + a.data[i]
+      i = i + 1
+    mu = sm / fd
+    mut sv = 0.0
+    mut j = 0
+    while j < dim_len
+      dv = a.data[j] - mu
+      sv = sv + dv * dv
+      j = j + 1
+    return NormForwardCache(tensor_scalar(sv / fd), tensor_scalar(mu), zeros([1]))
+  mut out_sh: List[Int] = buffer()
+  mut outer = 1
+  mut inner = 1
+  mut i = 0
+  while i < r
+    if i != axis
+      out_sh = buffer_push(out_sh, a.shape[i])
+      if i < axis
+        outer = outer * a.shape[i]
+      else
+        inner = inner * a.shape[i]
+    i = i + 1
+  sh = list_compact(freeze(out_sh))
+  out_n = outer * inner
+  mut var_arr = array_filled(out_n, 0.0)
+  mut mean_arr = array_filled(out_n, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * dim_len * inner
+    mut inn = 0
+    while inn < inner
+      mut sm = 0.0
+      mut k = 0
+      while k < dim_len
+        sm = sm + a.data[base_o + k * inner + inn]
+        k = k + 1
+      mu = sm / fd
+      mut sv = 0.0
+      mut k2 = 0
+      while k2 < dim_len
+        dv = a.data[base_o + k2 * inner + inn] - mu
+        sv = sv + dv * dv
+        k2 = k2 + 1
+      idx = o * inner + inn
+      array_write(mean_arr, idx, mu)
+      array_write(var_arr, idx, sv / fd)
+      inn = inn + 1
+    o = o + 1
+  NormForwardCache(Tensor(var_arr, sh, out_n), Tensor(mean_arr, sh, out_n), zeros([1]))
+
+public
+t_var_axis(a: Tensor, axis_in: Int) -> Tensor
+  var_axis_forward_cached(a, axis_in).out
+
+t_argmax_last(a: Tensor) -> List[Int]
+  r = len(a.shape)
+  if r == 0
+    abort("argmax_last requires rank >= 1")
+  cols = a.shape[r - 1]
+  rows = a.numel / cols
+  mut out: List[Int] = buffer()
+  mut row = 0
+  while row < rows
+    base = row * cols
+    mut best_i = 0
+    mut best_v = a.data[base]
+    mut c = 1
+    while c < cols
+      v = a.data[base + c]
+      if v > best_v
+        best_v = v
+        best_i = c
+      c = c + 1
+    out = buffer_push(out, best_i)
+    row = row + 1
+  list_compact(freeze(out))
+
+t_l2_norm(a: Tensor) -> Float
+  mut ss = 0.0
+  mut i = 0
+  while i < a.numel
+    v = a.data[i]
+    ss = ss + v * v
+    i = i + 1
+  sqrt(ss)
+
+t_mse_loss(pred: Tensor, target: Tensor) -> Tensor
+  if not shapes_equal(pred.shape, target.shape)
+    abort("mse_loss requires matching shapes")
+  if pred.numel == 0
+    abort("mse_loss requires non-empty tensors")
+  mut acc = 0.0
+  mut i = 0
+  while i < pred.numel
+    d = pred.data[i] - target.data[i]
+    acc = acc + d * d
+    i = i + 1
+  tensor_scalar(acc / Float(pred.numel))
+
+t_l1_loss(pred: Tensor, target: Tensor) -> Tensor
+  if not shapes_equal(pred.shape, target.shape)
+    abort("l1_loss requires matching shapes")
+  if pred.numel == 0
+    abort("l1_loss requires non-empty tensors")
+  mut acc = 0.0
+  mut i = 0
+  while i < pred.numel
+    acc = acc + abs_float(pred.data[i] - target.data[i])
+    i = i + 1
+  tensor_scalar(acc / Float(pred.numel))
+
+t_bce_with_logits_loss(logits: Tensor, targets: Tensor) -> Tensor
+  if not shapes_equal(logits.shape, targets.shape)
+    abort("bce_with_logits_loss requires matching shapes")
+  if logits.numel == 0
+    abort("bce_with_logits_loss requires non-empty tensors")
+  mut acc = 0.0
+  mut i = 0
+  while i < logits.numel
+    z = logits.data[i]
+    y = targets.data[i]
+    m = if z > 0.0 then z else 0.0
+    acc = acc + (m - z * y + ln(1.0 + exp(0.0 - abs_float(z))))
+    i = i + 1
+  tensor_scalar(acc / Float(logits.numel))
+
+private
+class CeForwardCache
+  loss: Tensor
+  probs: Tensor
+
+cross_entropy_forward_cached(logits: Tensor, targets: List[Int]) -> CeForwardCache
+  r = len(logits.shape)
+  if r != 1 and r != 2
+    abort("cross_entropy_loss requires logits of shape [N, C] or [C]")
+  rows = if r == 1 then 1 else logits.shape[0]
+  cols = if r == 1 then logits.shape[0] else logits.shape[1]
+  if len(targets) != rows
+    abort("cross_entropy_loss targets length must match batch size")
+  mut probs_buf: List[Float] = buffer()
+  mut total_loss = 0.0
+  mut row = 0
+  while row < rows
+    tgt = targets[row]
+    if tgt < 0 or tgt >= cols
+      abort("cross_entropy_loss target index out of range: " + number_text(tgt))
+    base = row * cols
+    mut mx = logits.data[base]
+    mut c = 1
+    while c < cols
+      v = logits.data[base + c]
+      if v > mx
+        mx = v
+      c = c + 1
+    mut sum_e = 0.0
+    mut exps: List[Float] = buffer()
+    mut c2 = 0
+    while c2 < cols
+      e = exp(logits.data[base + c2] - mx)
+      sum_e = sum_e + e
+      exps = buffer_push(exps, e)
+      c2 = c2 + 1
+    ev = freeze(exps)
+    inv = 1.0 / sum_e
+    mut c3 = 0
+    while c3 < cols
+      probs_buf = buffer_push(probs_buf, ev[c3] * inv)
+      c3 = c3 + 1
+    total_loss = total_loss + (ln(sum_e) - (logits.data[base + tgt] - mx))
+    row = row + 1
+  CeForwardCache(tensor_scalar(total_loss / Float(rows)), Tensor(Array(freeze(probs_buf)), logits.shape, logits.numel))
+
+public
+t_cross_entropy_loss(logits: Tensor, targets: List[Int]) -> Tensor
+  cross_entropy_forward_cached(logits, targets).loss
+
+t_huber_loss(pred: Tensor, target: Tensor, delta: Float = 1.0) -> Tensor
+  if not shapes_equal(pred.shape, target.shape)
+    abort("huber_loss requires matching shapes")
+  if pred.numel == 0
+    abort("huber_loss requires non-empty tensors")
+  if delta <= 0.0
+    abort("huber_loss delta must be positive")
+  mut acc = 0.0
+  mut i = 0
+  while i < pred.numel
+    d = pred.data[i] - target.data[i]
+    ad = abs_float(d)
+    acc = acc + (if ad <= delta then 0.5 * d * d else delta * (ad - 0.5 * delta))
+    i = i + 1
+  tensor_scalar(acc / Float(pred.numel))
+
+t_kl_div_loss(log_probs: Tensor, target_probs: Tensor) -> Tensor
+  if not shapes_equal(log_probs.shape, target_probs.shape)
+    abort("kl_div_loss requires matching shapes")
+  r = len(log_probs.shape)
+  if r == 0
+    abort("kl_div_loss requires rank >= 1")
+  rows = if r == 1 then 1 else log_probs.shape[0]
+  mut acc = 0.0
+  mut i = 0
+  while i < log_probs.numel
+    tp = target_probs.data[i]
+    if tp > 0.0
+      acc = acc + tp * (ln(tp) - log_probs.data[i])
+    i = i + 1
+  tensor_scalar(acc / Float(rows))
+
+t_cosine_similarity_loss(a: Tensor, b: Tensor, eps: Float = 0.00000001) -> Tensor
+  if not shapes_equal(a.shape, b.shape)
+    abort("cosine_similarity_loss requires matching shapes")
+  r = len(a.shape)
+  if r == 0
+    abort("cosine_similarity_loss requires rank >= 1")
+  cols = a.shape[r - 1]
+  if cols <= 0
+    abort("cosine_similarity_loss requires non-empty last dimension")
+  rows = a.numel / cols
+  mut cos_sum = 0.0
+  mut row = 0
+  while row < rows
+    base = row * cols
+    mut dot = 0.0
+    mut sa = 0.0
+    mut sb = 0.0
+    mut c = 0
+    while c < cols
+      av = a.data[base + c]
+      bv = b.data[base + c]
+      dot = dot + av * bv
+      sa = sa + av * av
+      sb = sb + bv * bv
+      c = c + 1
+    cos_sum = cos_sum + dot / (sqrt(sa + eps) * sqrt(sb + eps))
+    row = row + 1
+  tensor_scalar(1.0 - cos_sum / Float(rows))
+
+private
+// ============================================================================
+// O(V + E) Reverse-Mode Autograd Tape (GradTape + GradResult)
+// ============================================================================
+
+OP_VAR = 0
+OP_CONST = 1
+OP_ADD = 2
+OP_SUB = 3
+OP_MUL = 4
+OP_DIV = 5
+OP_NEG = 6
+OP_SCALE = 7
+OP_ADD_SCALAR = 8
+OP_POW_SCALAR = 9
+OP_MATMUL = 10
+OP_TRANSPOSE = 11
+OP_TRANSPOSE_DIMS = 12
+OP_RESHAPE = 13
+OP_CONCAT = 14
+OP_RELU = 15
+OP_LEAKY_RELU = 16
+OP_GELU = 17
+OP_SILU = 18
+OP_SIGMOID = 19
+OP_TANH = 20
+OP_SOFTMAX = 21
+OP_LOG_SOFTMAX = 22
+OP_LAYER_NORM = 23
+OP_RMS_NORM = 24
+OP_EMBEDDING = 25
+OP_CONV2D = 26
+OP_AVG_POOL2D = 27
+OP_CAUSAL_MASK = 28
+OP_SUM = 29
+OP_MEAN = 30
+OP_SUM_AXIS = 31
+OP_MEAN_AXIS = 32
+OP_MSE_LOSS = 33
+OP_L1_LOSS = 34
+OP_BCE_WITH_LOGITS = 35
+OP_CROSS_ENTROPY = 36
+OP_EXP = 37
+OP_LOG = 38
+OP_SQRT = 39
+OP_ABS = 40
+OP_CLAMP = 41
+OP_SLICE_AXIS = 42
+OP_VAR_AXIS = 43
+OP_SWIGLU = 44
+OP_ROPE = 45
+OP_DROPOUT = 46
+OP_CONV1D = 47
+OP_MAX_POOL2D = 48
+OP_BATCH_NORM1D = 49
+OP_HUBER_LOSS = 50
+OP_KL_DIV_LOSS = 51
+OP_COSINE_SIM_LOSS = 52
+OP_FLASH_ATTN = 53
+
+TAPE_CHUNK_SIZE = 64
+
+class TapeNode
+  op: Int
+  value: Tensor
+  in0: Int
+  in1: Int
+  in2: Int
+  f_param: Float
+  i_param0: Int
+  i_param1: Int
+  ints: List[Int]
+  aux0: Tensor
+  aux1: Tensor
+  requires_grad: Bool
+
+public
+class TapeStep
+  tape: GradTape
+  id: Int
+
+private
+class GradSlot
+  value: Tensor
+  valid: Bool
+
+public
+class GradResult
+  slots: List[GradSlot]
+  nodes: List[TapeNode]
+
+  has_grad(self, id: Int) -> Bool
+    if id < 0 or id >= len(self.slots)
+      false
+    else
+      self.slots[id].valid
+
+  grad_of(self, id: Int) -> Tensor
+    if id < 0 or id >= len(self.slots)
+      abort("grad_of node id out of bounds")
+    slot = self.slots[id]
+    if slot.valid
+      slot.value
+    else
+      zeros(self.nodes[id].value.shape)
+
+grad_of(grads: GradResult, id: Int) -> Tensor = grads.grad_of(id)
+has_grad(grads: GradResult, id: Int) -> Bool = grads.has_grad(id)
+
+private
+// Expand gradient from sum_axis / mean_axis back to src_shape along axis.
+expand_axis_grad(up: Tensor, src_shape: List[Int], axis: Int, scale: Float) -> Tensor
+  r = len(src_shape)
+  if r == 1
+    return full(src_shape, up.data[0] * scale)
+  mut outer = 1
+  mut inner = 1
+  mut i = 0
+  while i < r
+    if i < axis
+      outer = outer * src_shape[i]
+    elif i > axis
+      inner = inner * src_shape[i]
+    i = i + 1
+  dim_len = src_shape[axis]
+  mut out: List[Float] = buffer()
+  mut o = 0
+  while o < outer
+    base_up = o * inner
+    mut k = 0
+    while k < dim_len
+      mut inn = 0
+      while inn < inner
+        out = buffer_push(out, up.data[base_up + inn] * scale)
+        inn = inn + 1
+      k = k + 1
+    o = o + 1
+  Tensor(Array(freeze(out)), src_shape, shape_numel(src_shape))
+
+public
+class GradTape
+  chunks: List[List[TapeNode]]
+  num_chunks: Int
+  pending_rev: List[TapeNode]
+  pending_len: Int
+  count: Int
+  zero_t: Tensor
+
+  len(self) -> Int = self.count
+
+  node_at(self, id: Int) -> TapeNode
+    if id < 0 or id >= self.count
+      abort("GradTape node id out of bounds: " + number_text(id))
+    ci = id / TAPE_CHUNK_SIZE
+    ri = id - ci * TAPE_CHUNK_SIZE
+    if ci < self.num_chunks
+      self.chunks[ci][ri]
+    else
+      // Item sits in pending_rev (at most TAPE_CHUNK_SIZE - 1 items).
+      mut steps_from_head = (self.pending_len - 1) - ri
+      mut cur = self.pending_rev
+      while steps_from_head > 0
+        cur = tail(cur)
+        steps_from_head = steps_from_head - 1
+      head(cur)
+
+  value_of(self, id: Int) -> Tensor = self.node_at(id).value
+
+  flatten_nodes(self) -> List[TapeNode]
+    mut out: List[TapeNode] = buffer()
+    mut ci = 0
+    while ci < self.num_chunks
+      ch = self.chunks[ci]
+      mut j = 0
+      while j < TAPE_CHUNK_SIZE
+        out = buffer_push(out, ch[j])
+        j = j + 1
+      ci = ci + 1
+    if self.pending_len > 0
+      rem = list_compact(list_reverse(self.pending_rev))
+      mut k = 0
+      while k < len(rem)
+        out = buffer_push(out, rem[k])
+        k = k + 1
+    list_compact(freeze(out))
+
+  push_node(self, node: TapeNode) -> TapeStep
+    next_rev = [node] + self.pending_rev
+    next_plen = self.pending_len + 1
+    if next_plen == TAPE_CHUNK_SIZE
+      chunk = list_compact(list_reverse(next_rev))
+      next_chunks = list_compact(self.chunks + [chunk])
+      TapeStep(GradTape(next_chunks, self.num_chunks + 1, [], 0, self.count + 1, self.zero_t), self.count)
+    else
+      TapeStep(GradTape(self.chunks, self.num_chunks, next_rev, next_plen, self.count + 1, self.zero_t), self.count)
+
+  req1(self, a: Int) -> Bool
+    if a < 0 then false else self.node_at(a).requires_grad
+
+  req2(self, a: Int, b: Int) -> Bool
+    self.req1(a) or self.req1(b)
+
+  req3(self, a: Int, b: Int, c: Int) -> Bool
+    self.req1(a) or self.req1(b) or self.req1(c)
+
+  // Node registration
+  var(self, t: Tensor) -> TapeStep
+    self.push_node(TapeNode(OP_VAR, t, -1, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, true))
+
+  param(self, t: Tensor) -> TapeStep = self.var(t)
+
+  const(self, t: Tensor) -> TapeStep
+    self.push_node(TapeNode(OP_CONST, t, -1, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, false))
+
+  // Elementwise binary
+  add(self, a: Int, b: Int) -> TapeStep
+    v = t_add(self.value_of(a), self.value_of(b))
+    self.push_node(TapeNode(OP_ADD, v, a, b, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(a, b)))
+
+  sub(self, a: Int, b: Int) -> TapeStep
+    v = t_sub(self.value_of(a), self.value_of(b))
+    self.push_node(TapeNode(OP_SUB, v, a, b, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(a, b)))
+
+  mul(self, a: Int, b: Int) -> TapeStep
+    v = t_mul(self.value_of(a), self.value_of(b))
+    self.push_node(TapeNode(OP_MUL, v, a, b, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(a, b)))
+
+  div(self, a: Int, b: Int) -> TapeStep
+    v = t_div(self.value_of(a), self.value_of(b))
+    self.push_node(TapeNode(OP_DIV, v, a, b, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(a, b)))
+
+  // Scalar / unary arithmetic
+  neg(self, a: Int) -> TapeStep
+    v = t_neg(self.value_of(a))
+    self.push_node(TapeNode(OP_NEG, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  scale(self, a: Int, s: Float) -> TapeStep
+    v = t_scale(self.value_of(a), s)
+    self.push_node(TapeNode(OP_SCALE, v, a, -1, -1, s, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  add_scalar(self, a: Int, s: Float) -> TapeStep
+    v = t_add_scalar(self.value_of(a), s)
+    self.push_node(TapeNode(OP_ADD_SCALAR, v, a, -1, -1, s, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  pow_scalar(self, a: Int, p: Float) -> TapeStep
+    v = t_pow_scalar(self.value_of(a), p)
+    self.push_node(TapeNode(OP_POW_SCALAR, v, a, -1, -1, p, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  // Linear algebra & shape ops
+  matmul(self, a: Int, b: Int) -> TapeStep
+    v = t_matmul(self.value_of(a), self.value_of(b))
+    self.push_node(TapeNode(OP_MATMUL, v, a, b, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(a, b)))
+
+  transpose(self, a: Int) -> TapeStep
+    v = t_transpose(self.value_of(a))
+    self.push_node(TapeNode(OP_TRANSPOSE, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  transpose_dims(self, a: Int, d0: Int, d1: Int) -> TapeStep
+    va = self.value_of(a)
+    r = len(va.shape)
+    nd0 = normalize_axis(d0, r)
+    nd1 = normalize_axis(d1, r)
+    v = t_transpose_dims(va, nd0, nd1)
+    self.push_node(TapeNode(OP_TRANSPOSE_DIMS, v, a, -1, -1, 0.0, nd0, nd1, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  reshape(self, a: Int, new_shape: List[Int]) -> TapeStep
+    v = self.value_of(a).reshape(new_shape)
+    self.push_node(TapeNode(OP_RESHAPE, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  concat(self, a: Int, b: Int, axis: Int) -> TapeStep
+    va = self.value_of(a)
+    ax = normalize_axis(axis, len(va.shape))
+    v = t_concat(va, self.value_of(b), ax)
+    self.push_node(TapeNode(OP_CONCAT, v, a, b, -1, 0.0, ax, 0, [], self.zero_t, self.zero_t, self.req2(a, b)))
+
+  // Activations
+  relu(self, a: Int) -> TapeStep
+    v = t_relu(self.value_of(a))
+    self.push_node(TapeNode(OP_RELU, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  leaky_relu(self, a: Int, slope: Float = 0.01) -> TapeStep
+    v = t_leaky_relu(self.value_of(a), slope)
+    self.push_node(TapeNode(OP_LEAKY_RELU, v, a, -1, -1, slope, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  gelu(self, a: Int) -> TapeStep
+    v = t_gelu(self.value_of(a))
+    self.push_node(TapeNode(OP_GELU, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  silu(self, a: Int) -> TapeStep
+    v = t_silu(self.value_of(a))
+    self.push_node(TapeNode(OP_SILU, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  sigmoid(self, a: Int) -> TapeStep
+    v = t_sigmoid(self.value_of(a))
+    self.push_node(TapeNode(OP_SIGMOID, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  tanh(self, a: Int) -> TapeStep
+    v = t_tanh(self.value_of(a))
+    self.push_node(TapeNode(OP_TANH, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  softmax(self, a: Int) -> TapeStep
+    v = t_softmax(self.value_of(a))
+    self.push_node(TapeNode(OP_SOFTMAX, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  log_softmax(self, a: Int) -> TapeStep
+    v = t_log_softmax(self.value_of(a))
+    self.push_node(TapeNode(OP_LOG_SOFTMAX, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  // Normalization
+  layer_norm(self, x: Int, gain: Int, bias: Int, eps: Float = 0.00001) -> TapeStep
+    cache = layer_norm_forward_cached(self.value_of(x), self.value_of(gain), self.value_of(bias), eps)
+    self.push_node(TapeNode(OP_LAYER_NORM, cache.out, x, gain, bias, eps, 0, 0, [], cache.aux0, cache.aux1, self.req3(x, gain, bias)))
+
+  rms_norm(self, x: Int, gain: Int, eps: Float = 0.000001) -> TapeStep
+    cache = rms_norm_forward_cached(self.value_of(x), self.value_of(gain), eps)
+    self.push_node(TapeNode(OP_RMS_NORM, cache.out, x, gain, -1, eps, 0, 0, [], cache.aux0, self.zero_t, self.req2(x, gain)))
+
+  // Embedding, Conv2d, AvgPool2d, Causal Mask
+  embedding(self, weight: Int, token_ids: List[Int]) -> TapeStep
+    ids = list_compact(token_ids)
+    v = t_embedding(self.value_of(weight), ids)
+    self.push_node(TapeNode(OP_EMBEDDING, v, weight, -1, -1, 0.0, 0, 0, ids, self.zero_t, self.zero_t, self.req1(weight)))
+
+  conv2d(self, x: Int, weight: Int, bias: Int, stride: Int = 1, padding: Int = 0) -> TapeStep
+    has_b = bias >= 0
+    b_val = if has_b then self.value_of(bias) else self.zero_t
+    v = conv2d_core(self.value_of(x), self.value_of(weight), has_b, b_val, stride, padding)
+    self.push_node(TapeNode(OP_CONV2D, v, x, weight, bias, 0.0, stride, padding, [], self.zero_t, self.zero_t, self.req3(x, weight, bias)))
+
+  avg_pool2d(self, x: Int, kernel_size: Int, stride: Int) -> TapeStep
+    v = t_avg_pool2d(self.value_of(x), kernel_size, stride)
+    self.push_node(TapeNode(OP_AVG_POOL2D, v, x, -1, -1, 0.0, kernel_size, stride, [], self.zero_t, self.zero_t, self.req1(x)))
+
+  causal_mask_add(self, scores: Int) -> TapeStep
+    v = t_causal_mask_add(self.value_of(scores))
+    self.push_node(TapeNode(OP_CAUSAL_MASK, v, scores, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(scores)))
+
+  flash_attention(self, q_id: Int, k_id: Int, v_id: Int, causal: Bool = false, tile_size: Int = 16) -> TapeStep
+    cache = flash_attention_forward_cached(self.value_of(q_id), self.value_of(k_id), self.value_of(v_id), causal, tile_size)
+    c_flag = if causal then 1 else 0
+    bs = if tile_size < 1 then 1 else tile_size
+    self.push_node(TapeNode(OP_FLASH_ATTN, cache.out, q_id, k_id, v_id, 0.0, c_flag, bs, [], cache.lse, self.zero_t, self.req3(q_id, k_id, v_id)))
+
+  // Reductions & Losses
+  sum(self, a: Int) -> TapeStep
+    v = t_sum(self.value_of(a))
+    self.push_node(TapeNode(OP_SUM, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  mean(self, a: Int) -> TapeStep
+    v = t_mean(self.value_of(a))
+    self.push_node(TapeNode(OP_MEAN, v, a, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  sum_axis(self, a: Int, axis: Int) -> TapeStep
+    va = self.value_of(a)
+    ax = normalize_axis(axis, len(va.shape))
+    v = t_sum_axis(va, ax)
+    self.push_node(TapeNode(OP_SUM_AXIS, v, a, -1, -1, 0.0, ax, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  mean_axis(self, a: Int, axis: Int) -> TapeStep
+    va = self.value_of(a)
+    ax = normalize_axis(axis, len(va.shape))
+    v = t_mean_axis(va, ax)
+    self.push_node(TapeNode(OP_MEAN_AXIS, v, a, -1, -1, 0.0, ax, 0, [], self.zero_t, self.zero_t, self.req1(a)))
+
+  mse_loss(self, pred: Int, target: Int) -> TapeStep
+    v = t_mse_loss(self.value_of(pred), self.value_of(target))
+    self.push_node(TapeNode(OP_MSE_LOSS, v, pred, target, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(pred, target)))
+
+  l1_loss(self, pred: Int, target: Int) -> TapeStep
+    v = t_l1_loss(self.value_of(pred), self.value_of(target))
+    self.push_node(TapeNode(OP_L1_LOSS, v, pred, target, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(pred, target)))
+
+  bce_with_logits_loss(self, logits: Int, targets: Int) -> TapeStep
+    v = t_bce_with_logits_loss(self.value_of(logits), self.value_of(targets))
+    self.push_node(TapeNode(OP_BCE_WITH_LOGITS, v, logits, targets, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(logits, targets)))
+
+  cross_entropy_loss(self, logits: Int, targets: List[Int]) -> TapeStep
+    tgts = list_compact(targets)
+    cache = cross_entropy_forward_cached(self.value_of(logits), tgts)
+    self.push_node(TapeNode(OP_CROSS_ENTROPY, cache.loss, logits, -1, -1, 0.0, 0, 0, tgts, cache.probs, self.zero_t, self.req1(logits)))
+
+  // Expanded Unary Math, Tensor Ops, Deep Learning Ops & Losses
+  exp(self, id: Int) -> TapeStep
+    v = t_exp(self.value_of(id))
+    self.push_node(TapeNode(OP_EXP, v, id, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(id)))
+
+  log(self, id: Int) -> TapeStep
+    v = t_log(self.value_of(id))
+    self.push_node(TapeNode(OP_LOG, v, id, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(id)))
+
+  sqrt(self, id: Int) -> TapeStep
+    v = t_sqrt(self.value_of(id))
+    self.push_node(TapeNode(OP_SQRT, v, id, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(id)))
+
+  abs(self, id: Int) -> TapeStep
+    v = t_abs(self.value_of(id))
+    self.push_node(TapeNode(OP_ABS, v, id, -1, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req1(id)))
+
+  clamp(self, id: Int, min_v: Float, max_v: Float) -> TapeStep
+    v = t_clamp(self.value_of(id), min_v, max_v)
+    self.push_node(TapeNode(OP_CLAMP, v, id, -1, -1, min_v, 0, 0, [], tensor_scalar(max_v), self.zero_t, self.req1(id)))
+
+  slice_axis(self, id: Int, axis: Int, start: Int, end: Int) -> TapeStep
+    va = self.value_of(id)
+    ax = normalize_axis(axis, len(va.shape))
+    if start < 0 or end < start or end > va.shape[ax]
+      abort("GradTape.slice_axis range out of bounds")
+    v = t_slice_axis(va, ax, start, end - start)
+    self.push_node(TapeNode(OP_SLICE_AXIS, v, id, -1, -1, 0.0, ax, start, [], self.zero_t, self.zero_t, self.req1(id)))
+
+  var_axis(self, id: Int, axis: Int) -> TapeStep
+    va = self.value_of(id)
+    ax = normalize_axis(axis, len(va.shape))
+    cache = var_axis_forward_cached(va, ax)
+    self.push_node(TapeNode(OP_VAR_AXIS, cache.out, id, -1, -1, 0.0, ax, 0, [], cache.aux0, self.zero_t, self.req1(id)))
+
+  swiglu(self, gate_id: Int, up_id: Int) -> TapeStep
+    v = t_swiglu(self.value_of(gate_id), self.value_of(up_id))
+    self.push_node(TapeNode(OP_SWIGLU, v, gate_id, up_id, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(gate_id, up_id)))
+
+  rope(self, x_id: Int, theta: Float = 10000.0) -> TapeStep
+    v = t_rope(self.value_of(x_id), theta)
+    self.push_node(TapeNode(OP_ROPE, v, x_id, -1, -1, theta, 0, 0, [], self.zero_t, self.zero_t, self.req1(x_id)))
+
+  dropout(self, x_id: Int, p: Float, training: Bool, seed: Int) -> TapeStep
+    cache = dropout_forward_cached(self.value_of(x_id), p, training, seed)
+    active_flag = if training and p > 0.0 then 1 else 0
+    self.push_node(TapeNode(OP_DROPOUT, cache.out, x_id, -1, -1, p, active_flag, seed, [], cache.aux0, self.zero_t, self.req1(x_id)))
+
+  conv1d(self, x_id: Int, w_id: Int, b_id: Int, stride: Int = 1, padding: Int = 0) -> TapeStep
+    has_b = b_id >= 0
+    b_val = if has_b then self.value_of(b_id) else self.zero_t
+    v = conv1d_core(self.value_of(x_id), self.value_of(w_id), has_b, b_val, stride, padding)
+    self.push_node(TapeNode(OP_CONV1D, v, x_id, w_id, b_id, 0.0, stride, padding, [], self.zero_t, self.zero_t, self.req3(x_id, w_id, b_id)))
+
+  max_pool2d(self, x_id: Int, kernel_size: Int, stride: Int) -> TapeStep
+    cache = max_pool2d_forward_cached(self.value_of(x_id), kernel_size, stride)
+    self.push_node(TapeNode(OP_MAX_POOL2D, cache.out, x_id, -1, -1, 0.0, kernel_size, stride, cache.argmax_idx, self.zero_t, self.zero_t, self.req1(x_id)))
+
+  batch_norm1d(self, x_id: Int, gamma_id: Int, beta_id: Int, eps: Float = 0.00001) -> TapeStep
+    cache = batch_norm1d_forward_cached(self.value_of(x_id), self.value_of(gamma_id), self.value_of(beta_id), eps)
+    self.push_node(TapeNode(OP_BATCH_NORM1D, cache.out, x_id, gamma_id, beta_id, eps, 0, 0, [], cache.aux0, cache.aux1, self.req3(x_id, gamma_id, beta_id)))
+
+  huber_loss(self, pred_id: Int, target_id: Int, delta: Float = 1.0) -> TapeStep
+    v = t_huber_loss(self.value_of(pred_id), self.value_of(target_id), delta)
+    self.push_node(TapeNode(OP_HUBER_LOSS, v, pred_id, target_id, -1, delta, 0, 0, [], self.zero_t, self.zero_t, self.req2(pred_id, target_id)))
+
+  kl_div_loss(self, log_probs_id: Int, target_probs_id: Int) -> TapeStep
+    v = t_kl_div_loss(self.value_of(log_probs_id), self.value_of(target_probs_id))
+    self.push_node(TapeNode(OP_KL_DIV_LOSS, v, log_probs_id, target_probs_id, -1, 0.0, 0, 0, [], self.zero_t, self.zero_t, self.req2(log_probs_id, target_probs_id)))
+
+  cosine_similarity_loss(self, a_id: Int, b_id: Int, eps: Float = 0.00000001) -> TapeStep
+    v = t_cosine_similarity_loss(self.value_of(a_id), self.value_of(b_id), eps)
+    self.push_node(TapeNode(OP_COSINE_SIM_LOSS, v, a_id, b_id, -1, eps, 0, 0, [], self.zero_t, self.zero_t, self.req2(a_id, b_id)))
+
+  // Single O(V + E) reverse topological backward pass
+  backward_from(self, root_id: Int, upstream: Tensor) -> GradResult
+    ns = self.flatten_nodes()
+    n = len(ns)
+    if root_id < 0 or root_id >= n
+      abort("GradTape.backward root_id out of bounds")
+    if not shapes_equal(upstream.shape, ns[root_id].value.shape)
+      abort("GradTape.backward upstream gradient shape mismatch")
+    z = self.zero_t
+    // Mark ancestors before allocating. A disconnected branch of the tape
+    // should cost no gradient storage. The list owns fresh scalar arrays, so
+    // writing a partial sum never changes a forward value or the upstream.
+    active = array_filled(n, 0)
+    array_write(active, root_id, 1)
+    mut cursor = root_id
+    while cursor >= 0
+      if active[cursor] == 1 and ns[cursor].requires_grad
+        node = ns[cursor]
+        if node.in0 >= 0
+          array_write(active, node.in0, 1)
+        if node.in1 >= 0
+          array_write(active, node.in1, 1)
+        if node.in2 >= 0
+          array_write(active, node.in2, 1)
+      cursor -= 1
+    mut storage: List[Tensor] = buffer()
+    for id in 0..n
+      grad = if active[id] == 1 and ns[id].requires_grad then zeros_like(ns[id].value) else z
+      storage = buffer_push(storage, grad)
+      array_write(active, id, 0)
+    grads = list_compact(freeze(storage))
+    sweep() -> List[GradSlot]
+      accum(id: Int, delta: Tensor) -> Unit
+        if id < 0 or not ns[id].requires_grad
+          return unit
+        dst = grads[id]
+        if not shapes_equal(dst.shape, delta.shape)
+          abort("gradient shape mismatch")
+        add = active[id] == 1
+        for j in 0..dst.numel
+          array_write(dst.data, j, if add then dst.data[j] + delta.data[j] else delta.data[j])
+        array_write(active, id, 1)
+      accum(root_id, upstream)
+      mut i = root_id
+      while i >= 0
+        if active[i] == 1
+          s = ns[i]
+          up = grads[i]
+          if s.op == OP_ADD
+            accum(s.in0, t_sum_to_shape(up, ns[s.in0].value.shape))
+            accum(s.in1, t_sum_to_shape(up, ns[s.in1].value.shape))
+          elif s.op == OP_SUB
+            accum(s.in0, t_sum_to_shape(up, ns[s.in0].value.shape))
+            accum(s.in1, t_sum_to_shape(t_neg(up), ns[s.in1].value.shape))
+          elif s.op == OP_MUL
+            va = ns[s.in0].value
+            vb = ns[s.in1].value
+            accum(s.in0, t_sum_to_shape(t_mul(up, vb), va.shape))
+            accum(s.in1, t_sum_to_shape(t_mul(up, va), vb.shape))
+          elif s.op == OP_DIV
+            va = ns[s.in0].value
+            vb = ns[s.in1].value
+            accum(s.in0, t_sum_to_shape(t_div(up, vb), va.shape))
+            accum(s.in1, t_sum_to_shape(t_neg(t_div(t_mul(up, va), t_mul(vb, vb))), vb.shape))
+          elif s.op == OP_NEG
+            accum(s.in0, t_neg(up))
+          elif s.op == OP_SCALE
+            accum(s.in0, t_scale(up, s.f_param))
+          elif s.op == OP_ADD_SCALAR
+            accum(s.in0, up)
+          elif s.op == OP_POW_SCALAR
+            va = ns[s.in0].value
+            p = s.f_param
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < va.numel
+              x = va.data[k]
+              deriv = if p == 0.0 then 0.0 else if p == 1.0 then 1.0 else if p == 2.0 then 2.0 * x else p * pow(x, p - 1.0)
+              g = buffer_push(g, up.data[k] * deriv)
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), va.shape, va.numel))
+          elif s.op == OP_MATMUL
+            va = ns[s.in0].value
+            vb = ns[s.in1].value
+            if len(va.shape) > 2 and len(vb.shape) == 2
+              k_dim = vb.shape[0]
+              n_dim = vb.shape[1]
+              p_dim = va.numel / k_dim
+              a2 = va.reshape([p_dim, k_dim])
+              u2 = up.reshape([p_dim, n_dim])
+              if ns[s.in0].requires_grad
+                accum(s.in0, t_matmul(u2, t_transpose(vb)).reshape(va.shape))
+              if ns[s.in1].requires_grad
+                accum(s.in1, t_matmul(t_transpose(a2), u2))
+            else
+              if ns[s.in0].requires_grad
+                accum(s.in0, t_sum_to_shape(t_matmul(up, t_transpose(vb)), va.shape))
+              if ns[s.in1].requires_grad
+                accum(s.in1, t_sum_to_shape(t_matmul(t_transpose(va), up), vb.shape))
+          elif s.op == OP_TRANSPOSE
+            accum(s.in0, t_transpose(up))
+          elif s.op == OP_TRANSPOSE_DIMS
+            accum(s.in0, t_transpose_dims(up, s.i_param0, s.i_param1))
+          elif s.op == OP_RESHAPE
+            accum(s.in0, up.reshape(ns[s.in0].value.shape))
+          elif s.op == OP_CONCAT
+            va = ns[s.in0].value
+            vb = ns[s.in1].value
+            ax = s.i_param0
+            if ns[s.in0].requires_grad
+              accum(s.in0, t_slice_axis(up, ax, 0, va.shape[ax]))
+            if ns[s.in1].requires_grad
+              accum(s.in1, t_slice_axis(up, ax, va.shape[ax], vb.shape[ax]))
+          elif s.op == OP_RELU
+            va = ns[s.in0].value
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < va.numel
+              g = buffer_push(g, if va.data[k] > 0.0 then up.data[k] else 0.0)
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), va.shape, va.numel))
+          elif s.op == OP_LEAKY_RELU
+            va = ns[s.in0].value
+            sl = s.f_param
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < va.numel
+              g = buffer_push(g, if va.data[k] > 0.0 then up.data[k] else up.data[k] * sl)
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), va.shape, va.numel))
+          elif s.op == OP_GELU
+            va = ns[s.in0].value
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < va.numel
+              g = buffer_push(g, up.data[k] * gelu_grad_scalar(va.data[k]))
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), va.shape, va.numel))
+          elif s.op == OP_SILU
+            va = ns[s.in0].value
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < va.numel
+              x = va.data[k]
+              sg = sigmoid_scalar(x)
+              g = buffer_push(g, up.data[k] * sg * (1.0 + x * (1.0 - sg)))
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), va.shape, va.numel))
+          elif s.op == OP_SIGMOID
+            vy = s.value
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < vy.numel
+              y = vy.data[k]
+              g = buffer_push(g, up.data[k] * y * (1.0 - y))
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), vy.shape, vy.numel))
+          elif s.op == OP_TANH
+            vy = s.value
+            mut g: List[Float] = buffer()
+            mut k = 0
+            while k < vy.numel
+              y = vy.data[k]
+              g = buffer_push(g, up.data[k] * (1.0 - y * y))
+              k = k + 1
+            accum(s.in0, Tensor(Array(freeze(g)), vy.shape, vy.numel))
+          elif s.op == OP_SOFTMAX
+            vy = s.value
+            cols = vy.shape[len(vy.shape) - 1]
+            rows = vy.numel / cols
+            mut g: List[Float] = buffer()
+            mut row = 0
+            while row < rows
+              base = row * cols
+              mut dot = 0.0
+              mut c = 0
+              while c < cols
+                dot = dot + vy.data[base + c] * up.data[base + c]
+                c = c + 1
+              mut c2 = 0
+              while c2 < cols
+                g = buffer_push(g, vy.data[base + c2] * (up.data[base + c2] - dot))
+                c2 = c2 + 1
+              row = row + 1
+            accum(s.in0, Tensor(Array(freeze(g)), vy.shape, vy.numel))
+          elif s.op == OP_LOG_SOFTMAX
+            vy = s.value
+            cols = vy.shape[len(vy.shape) - 1]
+            rows = vy.numel / cols
+            mut g: List[Float] = buffer()
+            mut row = 0
+            while row < rows
+              base = row * cols
+              mut sum_up = 0.0
+              mut c = 0
+              while c < cols
+                sum_up = sum_up + up.data[base + c]
+                c = c + 1
+              mut c2 = 0
+              while c2 < cols
+                g = buffer_push(g, up.data[base + c2] - exp(vy.data[base + c2]) * sum_up)
+                c2 = c2 + 1
+              row = row + 1
+            accum(s.in0, Tensor(Array(freeze(g)), vy.shape, vy.numel))
+          elif s.op == OP_LAYER_NORM
+            vx = ns[s.in0].value
+            vg = ns[s.in1].value
+            xhat = s.aux0
+            inv_std = s.aux1
+            cols = vx.shape[len(vx.shape) - 1]
+            rows = vx.numel / cols
+            fcols = Float(cols)
+            if ns[s.in0].requires_grad
+              mut dx_buf: List[Float] = buffer()
+              mut row = 0
+              while row < rows
+                base = row * cols
+                inv = inv_std.data[row]
+                mut s1 = 0.0
+                mut s2 = 0.0
+                mut c = 0
+                while c < cols
+                  dyg = up.data[base + c] * vg.data[c]
+                  s1 = s1 + dyg
+                  s2 = s2 + dyg * xhat.data[base + c]
+                  c = c + 1
+                m1 = s1 / fcols
+                m2 = s2 / fcols
+                mut c2 = 0
+                while c2 < cols
+                  dyg = up.data[base + c2] * vg.data[c2]
+                  dx_buf = buffer_push(dx_buf, inv * (dyg - m1 - xhat.data[base + c2] * m2))
+                  c2 = c2 + 1
+                row = row + 1
+              accum(s.in0, Tensor(Array(freeze(dx_buf)), vx.shape, vx.numel))
+            if ns[s.in1].requires_grad
+              mut dg_buf: List[Float] = buffer()
+              mut c = 0
+              while c < cols
+                mut acc = 0.0
+                mut row = 0
+                while row < rows
+                  acc = acc + up.data[row * cols + c] * xhat.data[row * cols + c]
+                  row = row + 1
+                dg_buf = buffer_push(dg_buf, acc)
+                c = c + 1
+              accum(s.in1, Tensor(Array(freeze(dg_buf)), vg.shape, cols))
+            if ns[s.in2].requires_grad
+              vb = ns[s.in2].value
+              mut db_buf: List[Float] = buffer()
+              mut c = 0
+              while c < cols
+                mut acc = 0.0
+                mut row = 0
+                while row < rows
+                  acc = acc + up.data[row * cols + c]
+                  row = row + 1
+                db_buf = buffer_push(db_buf, acc)
+                c = c + 1
+              accum(s.in2, Tensor(Array(freeze(db_buf)), vb.shape, cols))
+          elif s.op == OP_RMS_NORM
+            vx = ns[s.in0].value
+            vg = ns[s.in1].value
+            inv_rms = s.aux0
+            cols = vx.shape[len(vx.shape) - 1]
+            rows = vx.numel / cols
+            fcols = Float(cols)
+            if ns[s.in0].requires_grad
+              mut dx_buf: List[Float] = buffer()
+              mut row = 0
+              while row < rows
+                base = row * cols
+                inv = inv_rms.data[row]
+                mut dot = 0.0
+                mut c = 0
+                while c < cols
+                  dot = dot + up.data[base + c] * vg.data[c] * vx.data[base + c]
+                  c = c + 1
+                coeff = dot * inv * inv * inv / fcols
+                mut c2 = 0
+                while c2 < cols
+                  dx_buf = buffer_push(dx_buf, up.data[base + c2] * vg.data[c2] * inv - vx.data[base + c2] * coeff)
+                  c2 = c2 + 1
+                row = row + 1
+              accum(s.in0, Tensor(Array(freeze(dx_buf)), vx.shape, vx.numel))
+            if ns[s.in1].requires_grad
+              mut dg_buf: List[Float] = buffer()
+              mut c = 0
+              while c < cols
+                mut acc = 0.0
+                mut row = 0
+                while row < rows
+                  acc = acc + up.data[row * cols + c] * vx.data[row * cols + c] * inv_rms.data[row]
+                  row = row + 1
+                dg_buf = buffer_push(dg_buf, acc)
+                c = c + 1
+              accum(s.in1, Tensor(Array(freeze(dg_buf)), vg.shape, cols))
+          elif s.op == OP_EMBEDDING
+            if ns[s.in0].requires_grad
+              vw = ns[s.in0].value
+              dim = vw.shape[1]
+              ids = s.ints
+              t_len = len(ids)
+              scatter(eb: scratch.Buffer[Float]) -> List[Float]
+                mut ti = 0
+                while ti < t_len
+                  w_base = ids[ti] * dim
+                  u_base = ti * dim
+                  mut d = 0
+                  while d < dim
+                    eb.set(w_base + d, eb.at(w_base + d) + up.data[u_base + d])
+                    d = d + 1
+                  ti = ti + 1
+                eb.snapshot()
+              dw_list = scratch.with_floats(vw.numel, 0.0, scatter)
+              accum(s.in0, Tensor(Array(dw_list), vw.shape, vw.numel))
+          elif s.op == OP_CONV2D
+            vx = ns[s.in0].value
+            vw = ns[s.in1].value
+            stride = s.i_param0
+            pad = s.i_param1
+            bn = vx.shape[0]
+            cin = vx.shape[1]
+            h = vx.shape[2]
+            w = vx.shape[3]
+            cout = vw.shape[0]
+            kh = vw.shape[2]
+            kw = vw.shape[3]
+            h_out = up.shape[2]
+            w_out = up.shape[3]
+            hw = h * w
+            chw = cin * hw
+            k_hw = kh * kw
+            k_chw = cin * k_hw
+            o_hw = h_out * w_out
+            o_chw = cout * o_hw
+            if ns[s.in0].requires_grad
+              fill_dx(dxb: scratch.Buffer[Float]) -> List[Float]
+                mut bi = 0
+                while bi < bn
+                  mut co = 0
+                  while co < cout
+                    mut oh = 0
+                    while oh < h_out
+                      ih_base = oh * stride - pad
+                      mut ow = 0
+                      while ow < w_out
+                        iw_base = ow * stride - pad
+                        dy_v = up.data[bi * o_chw + co * o_hw + oh * w_out + ow]
+                        mut ci = 0
+                        while ci < cin
+                          mut r = 0
+                          while r < kh
+                            ih = ih_base + r
+                            if ih >= 0 and ih < h
+                              mut c = 0
+                              while c < kw
+                                iw = iw_base + c
+                                if iw >= 0 and iw < w
+                                  xi = bi * chw + ci * hw + ih * w + iw
+                                  wi = co * k_chw + ci * k_hw + r * kw + c
+                                  dxb.set(xi, dxb.at(xi) + dy_v * vw.data[wi])
+                                c = c + 1
+                            r = r + 1
+                          ci = ci + 1
+                        ow = ow + 1
+                      oh = oh + 1
+                    co = co + 1
+                  bi = bi + 1
+                dxb.snapshot()
+              accum(s.in0, Tensor(Array(scratch.with_floats(vx.numel, 0.0, fill_dx)), vx.shape, vx.numel))
+            if ns[s.in1].requires_grad
+              fill_dw(dwb: scratch.Buffer[Float]) -> List[Float]
+                mut bi = 0
+                while bi < bn
+                  mut co = 0
+                  while co < cout
+                    mut oh = 0
+                    while oh < h_out
+                      ih_base = oh * stride - pad
+                      mut ow = 0
+                      while ow < w_out
+                        iw_base = ow * stride - pad
+                        dy_v = up.data[bi * o_chw + co * o_hw + oh * w_out + ow]
+                        mut ci = 0
+                        while ci < cin
+                          mut r = 0
+                          while r < kh
+                            ih = ih_base + r
+                            if ih >= 0 and ih < h
+                              mut c = 0
+                              while c < kw
+                                iw = iw_base + c
+                                if iw >= 0 and iw < w
+                                  xi = bi * chw + ci * hw + ih * w + iw
+                                  wi = co * k_chw + ci * k_hw + r * kw + c
+                                  dwb.set(wi, dwb.at(wi) + dy_v * vx.data[xi])
+                                c = c + 1
+                            r = r + 1
+                          ci = ci + 1
+                        ow = ow + 1
+                      oh = oh + 1
+                    co = co + 1
+                  bi = bi + 1
+                dwb.snapshot()
+              accum(s.in1, Tensor(Array(scratch.with_floats(vw.numel, 0.0, fill_dw)), vw.shape, vw.numel))
+            if s.in2 >= 0 and ns[s.in2].requires_grad
+              vb = ns[s.in2].value
+              mut db_buf: List[Float] = buffer()
+              mut co = 0
+              while co < cout
+                mut acc = 0.0
+                mut bi = 0
+                while bi < bn
+                  base = bi * o_chw + co * o_hw
+                  mut k = 0
+                  while k < o_hw
+                    acc = acc + up.data[base + k]
+                    k = k + 1
+                  bi = bi + 1
+                db_buf = buffer_push(db_buf, acc)
+                co = co + 1
+              accum(s.in2, Tensor(Array(freeze(db_buf)), vb.shape, cout))
+          elif s.op == OP_AVG_POOL2D
+            if ns[s.in0].requires_grad
+              vx = ns[s.in0].value
+              ks = s.i_param0
+              st = s.i_param1
+              bn = vx.shape[0]
+              ch = vx.shape[1]
+              h = vx.shape[2]
+              w = vx.shape[3]
+              h_out = up.shape[2]
+              w_out = up.shape[3]
+              inv = 1.0 / Float(ks * ks)
+              hw = h * w
+              chw = ch * hw
+              o_hw = h_out * w_out
+              o_chw = ch * o_hw
+              fill_pool(pb: scratch.Buffer[Float]) -> List[Float]
+                mut bi = 0
+                while bi < bn
+                  mut ci = 0
+                  while ci < ch
+                    mut oh = 0
+                    while oh < h_out
+                      mut ow = 0
+                      while ow < w_out
+                        dv = up.data[bi * o_chw + ci * o_hw + oh * w_out + ow] * inv
+                        mut kr = 0
+                        while kr < ks
+                          ih = oh * st + kr
+                          mut kc = 0
+                          while kc < ks
+                            iw = ow * st + kc
+                            xi = bi * chw + ci * hw + ih * w + iw
+                            pb.set(xi, pb.at(xi) + dv)
+                            kc = kc + 1
+                          kr = kr + 1
+                        ow = ow + 1
+                      oh = oh + 1
+                    ci = ci + 1
+                  bi = bi + 1
+                pb.snapshot()
+              accum(s.in0, Tensor(Array(scratch.with_floats(vx.numel, 0.0, fill_pool)), vx.shape, vx.numel))
+          elif s.op == OP_CAUSAL_MASK
+            accum(s.in0, up)
+          elif s.op == OP_FLASH_ATTN
+            vq = ns[s.in0].value
+            vk = ns[s.in1].value
+            vv = ns[s.in2].value
+            vo = s.value
+            lse = s.aux0
+            causal = s.i_param0 != 0
+            bs = if s.i_param1 < 1 then 1 else s.i_param1
+            rq = len(vq.shape)
+            seq_q = vq.shape[rq - 2]
+            d_k = vq.shape[rq - 1]
+            seq_kv = vk.shape[len(vk.shape) - 2]
+            d_v = vv.shape[len(vv.shape) - 1]
+            batches = vq.numel / (seq_q * d_k)
+            scale = 1.0 / sqrt(Float(d_k))
+            need_q = ns[s.in0].requires_grad
+            need_k = ns[s.in1].requires_grad
+            need_v = ns[s.in2].requires_grad
+            run_dq(dqb: scratch.Buffer[Float]) -> Int
+              run_dk(dkb: scratch.Buffer[Float]) -> Int
+                run_dv(dvb: scratch.Buffer[Float]) -> Int
+                  mut b = 0
+                  while b < batches
+                    q_base = b * seq_q * d_k
+                    k_base = b * seq_kv * d_k
+                    v_base = b * seq_kv * d_v
+                    o_base = b * seq_q * d_v
+                    lse_base = b * seq_q
+                    mut qs = 0
+                    while qs < seq_q
+                      qe = if qs + bs < seq_q then qs + bs else seq_q
+                      mut kv_s = 0
+                      while kv_s < seq_kv
+                        kv_e = if kv_s + bs < seq_kv then kv_s + bs else seq_kv
+                        if not causal or kv_s < qe
+                          mut qi = qs
+                          while qi < qe
+                            j_lim = if causal and qi + 1 < kv_e then qi + 1 else kv_e
+                            if kv_s < j_lim
+                              q_row = q_base + qi * d_k
+                              o_row = o_base + qi * d_v
+                              li_val = lse.data[lse_base + qi]
+                              mut d_i = 0.0
+                              mut d0 = 0
+                              while d0 < d_v
+                                d_i = d_i + up.data[o_row + d0] * vo.data[o_row + d0]
+                                d0 = d0 + 1
+                              mut j = kv_s
+                              while j < j_lim
+                                k_row = k_base + j * d_k
+                                v_row = v_base + j * d_v
+                                mut acc = 0.0
+                                mut dk_i = 0
+                                while dk_i < d_k
+                                  acc = acc + vq.data[q_row + dk_i] * vk.data[k_row + dk_i]
+                                  dk_i = dk_i + 1
+                                p_ij = exp(acc * scale - li_val)
+                                mut dp_ij = 0.0
+                                mut dv_i = 0
+                                while dv_i < d_v
+                                  dp_ij = dp_ij + up.data[o_row + dv_i] * vv.data[v_row + dv_i]
+                                  dv_i = dv_i + 1
+                                ds_ij = p_ij * (dp_ij - d_i) * scale
+                                if need_v
+                                  mut dv2 = 0
+                                  while dv2 < d_v
+                                    dvb.set(v_row + dv2, dvb.at(v_row + dv2) + p_ij * up.data[o_row + dv2])
+                                    dv2 = dv2 + 1
+                                if need_q
+                                  mut dq_i = 0
+                                  while dq_i < d_k
+                                    dqb.set(q_row + dq_i, dqb.at(q_row + dq_i) + ds_ij * vk.data[k_row + dq_i])
+                                    dq_i = dq_i + 1
+                                if need_k
+                                  mut dk2 = 0
+                                  while dk2 < d_k
+                                    dkb.set(k_row + dk2, dkb.at(k_row + dk2) + ds_ij * vq.data[q_row + dk2])
+                                    dk2 = dk2 + 1
+                                j = j + 1
+                            qi = qi + 1
+                        kv_s = kv_s + bs
+                      qs = qs + bs
+                    b = b + 1
+                  if need_q
+                    accum(s.in0, Tensor(Array(dqb.snapshot()), vq.shape, vq.numel))
+                  if need_k
+                    accum(s.in1, Tensor(Array(dkb.snapshot()), vk.shape, vk.numel))
+                  if need_v
+                    accum(s.in2, Tensor(Array(dvb.snapshot()), vv.shape, vv.numel))
+                  0
+                scratch.with_floats(if need_v then vv.numel else 0, 0.0, run_dv)
+              scratch.with_floats(if need_k then vk.numel else 0, 0.0, run_dk)
+            scratch.with_floats(if need_q then vq.numel else 0, 0.0, run_dq)
+            unit
+          elif s.op == OP_SUM
+            accum(s.in0, full(ns[s.in0].value.shape, up.data[0]))
+          elif s.op == OP_MEAN
+            va = ns[s.in0].value
+            accum(s.in0, full(va.shape, up.data[0] / Float(va.numel)))
+          elif s.op == OP_SUM_AXIS
+            va = ns[s.in0].value
+            accum(s.in0, expand_axis_grad(up, va.shape, s.i_param0, 1.0))
+          elif s.op == OP_MEAN_AXIS
+            va = ns[s.in0].value
+            accum(s.in0, expand_axis_grad(up, va.shape, s.i_param0, 1.0 / Float(va.shape[s.i_param0])))
+          elif s.op == OP_MSE_LOSS
+            vp = ns[s.in0].value
+            vt = ns[s.in1].value
+            sc = (2.0 / Float(vp.numel)) * up.data[0]
+            mut gp: List[Float] = buffer()
+            mut gt: List[Float] = buffer()
+            mut k = 0
+            while k < vp.numel
+              dv = sc * (vp.data[k] - vt.data[k])
+              gp = buffer_push(gp, dv)
+              gt = buffer_push(gt, 0.0 - dv)
+              k = k + 1
+            if ns[s.in0].requires_grad
+              accum(s.in0, Tensor(Array(freeze(gp)), vp.shape, vp.numel))
+            if ns[s.in1].requires_grad
+              accum(s.in1, Tensor(Array(freeze(gt)), vt.shape, vt.numel))
+          elif s.op == OP_L1_LOSS
+            vp = ns[s.in0].value
+            vt = ns[s.in1].value
+            sc = up.data[0] / Float(vp.numel)
+            mut gp: List[Float] = buffer()
+            mut gt: List[Float] = buffer()
+            mut k = 0
+            while k < vp.numel
+              d = vp.data[k] - vt.data[k]
+              dv = if d > 0.0 then sc else if d < 0.0 then 0.0 - sc else 0.0
+              gp = buffer_push(gp, dv)
+              gt = buffer_push(gt, 0.0 - dv)
+              k = k + 1
+            if ns[s.in0].requires_grad
+              accum(s.in0, Tensor(Array(freeze(gp)), vp.shape, vp.numel))
+            if ns[s.in1].requires_grad
+              accum(s.in1, Tensor(Array(freeze(gt)), vt.shape, vt.numel))
+          elif s.op == OP_BCE_WITH_LOGITS
+            vz = ns[s.in0].value
+            vt = ns[s.in1].value
+            sc = up.data[0] / Float(vz.numel)
+            mut gz: List[Float] = buffer()
+            mut gt: List[Float] = buffer()
+            mut k = 0
+            while k < vz.numel
+              zval = vz.data[k]
+              gz = buffer_push(gz, (sigmoid_scalar(zval) - vt.data[k]) * sc)
+              gt = buffer_push(gt, (0.0 - zval) * sc)
+              k = k + 1
+            if ns[s.in0].requires_grad
+              accum(s.in0, Tensor(Array(freeze(gz)), vz.shape, vz.numel))
+            if ns[s.in1].requires_grad
+              accum(s.in1, Tensor(Array(freeze(gt)), vt.shape, vt.numel))
+          elif s.op == OP_CROSS_ENTROPY
+            if ns[s.in0].requires_grad
+              vz = ns[s.in0].value
+              probs = s.aux0
+              tgts = s.ints
+              r = len(vz.shape)
+              rows = if r == 1 then 1 else vz.shape[0]
+              cols = if r == 1 then vz.shape[0] else vz.shape[1]
+              sc = up.data[0] / Float(rows)
+              mut gz: List[Float] = buffer()
+              mut row = 0
+              while row < rows
+                tgt = tgts[row]
+                base = row * cols
+                mut c = 0
+                while c < cols
+                  ind = if c == tgt then 1.0 else 0.0
+                  gz = buffer_push(gz, (probs.data[base + c] - ind) * sc)
+                  c = c + 1
+                row = row + 1
+              accum(s.in0, Tensor(Array(freeze(gz)), vz.shape, vz.numel))
+          elif s.op == OP_EXP
+            vy = s.value
+            mut g = array_filled(vy.numel, 0.0)
+            mut k = 0
+            while k < vy.numel
+              array_write(g, k, up.data[k] * vy.data[k])
+              k = k + 1
+            accum(s.in0, Tensor(g, vy.shape, vy.numel))
+          elif s.op == OP_LOG
+            va = ns[s.in0].value
+            mut g = array_filled(va.numel, 0.0)
+            mut k = 0
+            while k < va.numel
+              array_write(g, k, up.data[k] / va.data[k])
+              k = k + 1
+            accum(s.in0, Tensor(g, va.shape, va.numel))
+          elif s.op == OP_SQRT
+            vy = s.value
+            mut g = array_filled(vy.numel, 0.0)
+            mut k = 0
+            while k < vy.numel
+              yv = vy.data[k]
+              array_write(g, k, if yv > 0.0 then up.data[k] / (2.0 * yv) else 0.0)
+              k = k + 1
+            accum(s.in0, Tensor(g, vy.shape, vy.numel))
+          elif s.op == OP_ABS
+            va = ns[s.in0].value
+            mut g = array_filled(va.numel, 0.0)
+            mut k = 0
+            while k < va.numel
+              xv = va.data[k]
+              gv = if xv > 0.0 then up.data[k] else if xv < 0.0 then 0.0 - up.data[k] else 0.0
+              array_write(g, k, gv)
+              k = k + 1
+            accum(s.in0, Tensor(g, va.shape, va.numel))
+          elif s.op == OP_CLAMP
+            va = ns[s.in0].value
+            min_v = s.f_param
+            max_v = s.aux0.data[0]
+            mut g = array_filled(va.numel, 0.0)
+            mut k = 0
+            while k < va.numel
+              xv = va.data[k]
+              if xv > min_v and xv < max_v
+                array_write(g, k, up.data[k])
+              k = k + 1
+            accum(s.in0, Tensor(g, va.shape, va.numel))
+          elif s.op == OP_SLICE_AXIS
+            if ns[s.in0].requires_grad
+              va = ns[s.in0].value
+              ax = s.i_param0
+              st_off = s.i_param1
+              r = len(va.shape)
+              mut outer = 1
+              mut inner = 1
+              mut d = 0
+              while d < r
+                if d < ax
+                  outer = outer * va.shape[d]
+                elif d > ax
+                  inner = inner * va.shape[d]
+                d = d + 1
+              src_chunk = va.shape[ax] * inner
+              up_chunk = up.shape[ax] * inner
+              off_in_chunk = st_off * inner
+              mut g = array_filled(va.numel, 0.0)
+              mut o = 0
+              while o < outer
+                dst_base = o * src_chunk + off_in_chunk
+                src_base = o * up_chunk
+                mut k = 0
+                while k < up_chunk
+                  array_write(g, dst_base + k, up.data[src_base + k])
+                  k = k + 1
+                o = o + 1
+              accum(s.in0, Tensor(g, va.shape, va.numel))
+          elif s.op == OP_VAR_AXIS
+            if ns[s.in0].requires_grad
+              va = ns[s.in0].value
+              mean_t = s.aux0
+              ax = s.i_param0
+              r = len(va.shape)
+              dim_len = va.shape[ax]
+              sc_base = 2.0 / Float(dim_len)
+              mut g = array_filled(va.numel, 0.0)
+              if r == 1
+                sc = up.data[0] * sc_base
+                mu = mean_t.data[0]
+                mut k = 0
+                while k < dim_len
+                  array_write(g, k, sc * (va.data[k] - mu))
+                  k = k + 1
+              else
+                mut outer = 1
+                mut inner = 1
+                mut d = 0
+                while d < r
+                  if d < ax
+                    outer = outer * va.shape[d]
+                  elif d > ax
+                    inner = inner * va.shape[d]
+                  d = d + 1
+                mut o = 0
+                while o < outer
+                  base_o = o * dim_len * inner
+                  mut inn = 0
+                  while inn < inner
+                    up_idx = o * inner + inn
+                    sc = up.data[up_idx] * sc_base
+                    mu = mean_t.data[up_idx]
+                    mut k = 0
+                    while k < dim_len
+                      si = base_o + k * inner + inn
+                      array_write(g, si, sc * (va.data[si] - mu))
+                      k = k + 1
+                    inn = inn + 1
+                  o = o + 1
+              accum(s.in0, Tensor(g, va.shape, va.numel))
+          elif s.op == OP_SWIGLU
+            vg = ns[s.in0].value
+            vu = ns[s.in1].value
+            need_g = ns[s.in0].requires_grad
+            need_u = ns[s.in1].requires_grad
+            mut dg = array_filled(if need_g then vg.numel else 0, 0.0)
+            mut du = array_filled(if need_u then vu.numel else 0, 0.0)
+            mut k = 0
+            while k < vg.numel
+              gv = vg.data[k]
+              uv = vu.data[k]
+              dy = up.data[k]
+              sg = sigmoid_scalar(gv)
+              if need_g
+                array_write(dg, k, dy * uv * sg * (1.0 + gv * (1.0 - sg)))
+              if need_u
+                array_write(du, k, dy * gv * sg)
+              k = k + 1
+            if need_g
+              accum(s.in0, Tensor(dg, vg.shape, vg.numel))
+            if need_u
+              accum(s.in1, Tensor(du, vu.shape, vu.numel))
+          elif s.op == OP_ROPE
+            if ns[s.in0].requires_grad
+              accum(s.in0, rope_apply(up, s.f_param, true))
+          elif s.op == OP_DROPOUT
+            if ns[s.in0].requires_grad
+              if s.i_param0 == 0
+                accum(s.in0, up)
+              else
+                accum(s.in0, t_mul(up, s.aux0))
+          elif s.op == OP_CONV1D
+            vx = ns[s.in0].value
+            vw = ns[s.in1].value
+            stride = s.i_param0
+            pad = s.i_param1
+            bn = vx.shape[0]
+            cin = vx.shape[1]
+            l_in = vx.shape[2]
+            cout = vw.shape[0]
+            ks = vw.shape[2]
+            l_out = up.shape[2]
+            cl = cin * l_in
+            k_cl = cin * ks
+            o_cl = cout * l_out
+            if ns[s.in0].requires_grad
+              mut dx = array_filled(vx.numel, 0.0)
+              mut bi = 0
+              while bi < bn
+                mut co = 0
+                while co < cout
+                  mut ol = 0
+                  while ol < l_out
+                    il_base = ol * stride - pad
+                    dy_v = up.data[bi * o_cl + co * l_out + ol]
+                    mut ci = 0
+                    while ci < cin
+                      x_nc = bi * cl + ci * l_in
+                      w_cc = co * k_cl + ci * ks
+                      mut k = 0
+                      while k < ks
+                        il = il_base + k
+                        if il >= 0 and il < l_in
+                          xi = x_nc + il
+                          array_write(dx, xi, dx[xi] + dy_v * vw.data[w_cc + k])
+                        k = k + 1
+                      ci = ci + 1
+                    ol = ol + 1
+                  co = co + 1
+                bi = bi + 1
+              accum(s.in0, Tensor(dx, vx.shape, vx.numel))
+            if ns[s.in1].requires_grad
+              mut dw = array_filled(vw.numel, 0.0)
+              mut bi = 0
+              while bi < bn
+                mut co = 0
+                while co < cout
+                  mut ol = 0
+                  while ol < l_out
+                    il_base = ol * stride - pad
+                    dy_v = up.data[bi * o_cl + co * l_out + ol]
+                    mut ci = 0
+                    while ci < cin
+                      x_nc = bi * cl + ci * l_in
+                      w_cc = co * k_cl + ci * ks
+                      mut k = 0
+                      while k < ks
+                        il = il_base + k
+                        if il >= 0 and il < l_in
+                          wi = w_cc + k
+                          array_write(dw, wi, dw[wi] + dy_v * vx.data[x_nc + il])
+                        k = k + 1
+                      ci = ci + 1
+                    ol = ol + 1
+                  co = co + 1
+                bi = bi + 1
+              accum(s.in1, Tensor(dw, vw.shape, vw.numel))
+            if s.in2 >= 0 and ns[s.in2].requires_grad
+              vb = ns[s.in2].value
+              mut db = array_filled(cout, 0.0)
+              mut co = 0
+              while co < cout
+                mut acc = 0.0
+                mut bi = 0
+                while bi < bn
+                  base = bi * o_cl + co * l_out
+                  mut ol = 0
+                  while ol < l_out
+                    acc = acc + up.data[base + ol]
+                    ol = ol + 1
+                  bi = bi + 1
+                array_write(db, co, acc)
+                co = co + 1
+              accum(s.in2, Tensor(db, vb.shape, cout))
+          elif s.op == OP_MAX_POOL2D
+            if ns[s.in0].requires_grad
+              vx = ns[s.in0].value
+              idxs = s.ints
+              mut dx = array_filled(vx.numel, 0.0)
+              mut oi = 0
+              while oi < up.numel
+                xi = idxs[oi]
+                array_write(dx, xi, dx[xi] + up.data[oi])
+                oi = oi + 1
+              accum(s.in0, Tensor(dx, vx.shape, vx.numel))
+          elif s.op == OP_BATCH_NORM1D
+            vx = ns[s.in0].value
+            vg = ns[s.in1].value
+            xhat = s.aux0
+            inv_std = s.aux1
+            bn = vx.shape[0]
+            cols = vx.shape[1]
+            fbn = Float(bn)
+            need_x = ns[s.in0].requires_grad
+            need_g = ns[s.in1].requires_grad
+            need_b = ns[s.in2].requires_grad
+            mut dx = array_filled(if need_x then vx.numel else 0, 0.0)
+            mut dg = array_filled(if need_g then cols else 0, 0.0)
+            mut db = array_filled(if need_b then cols else 0, 0.0)
+            mut c = 0
+            while c < cols
+              mut sum_dy = 0.0
+              mut sum_dy_xh = 0.0
+              mut r = 0
+              while r < bn
+                idx = r * cols + c
+                dyv = up.data[idx]
+                sum_dy = sum_dy + dyv
+                sum_dy_xh = sum_dy_xh + dyv * xhat.data[idx]
+                r = r + 1
+              if need_g
+                array_write(dg, c, sum_dy_xh)
+              if need_b
+                array_write(db, c, sum_dy)
+              if need_x
+                coeff = vg.data[c] * inv_std.data[c] / fbn
+                mut r2 = 0
+                while r2 < bn
+                  idx = r2 * cols + c
+                  array_write(dx, idx, coeff * (fbn * up.data[idx] - sum_dy - xhat.data[idx] * sum_dy_xh))
+                  r2 = r2 + 1
+              c = c + 1
+            if need_x
+              accum(s.in0, Tensor(dx, vx.shape, vx.numel))
+            if need_g
+              accum(s.in1, Tensor(dg, vg.shape, cols))
+            if need_b
+              accum(s.in2, Tensor(db, ns[s.in2].value.shape, cols))
+          elif s.op == OP_HUBER_LOSS
+            vp = ns[s.in0].value
+            vt = ns[s.in1].value
+            delta = s.f_param
+            sc = up.data[0] / Float(vp.numel)
+            need_p = ns[s.in0].requires_grad
+            need_t = ns[s.in1].requires_grad
+            mut gp = array_filled(if need_p then vp.numel else 0, 0.0)
+            mut gt = array_filled(if need_t then vt.numel else 0, 0.0)
+            mut k = 0
+            while k < vp.numel
+              d = vp.data[k] - vt.data[k]
+              ad = abs_float(d)
+              dv = if ad <= delta then d * sc else if d > 0.0 then delta * sc else 0.0 - delta * sc
+              if need_p
+                array_write(gp, k, dv)
+              if need_t
+                array_write(gt, k, 0.0 - dv)
+              k = k + 1
+            if need_p
+              accum(s.in0, Tensor(gp, vp.shape, vp.numel))
+            if need_t
+              accum(s.in1, Tensor(gt, vt.shape, vt.numel))
+          elif s.op == OP_KL_DIV_LOSS
+            vlp = ns[s.in0].value
+            vtp = ns[s.in1].value
+            r = len(vlp.shape)
+            rows = if r == 1 then 1 else vlp.shape[0]
+            sc = up.data[0] / Float(rows)
+            if ns[s.in0].requires_grad
+              mut glp = array_filled(vlp.numel, 0.0)
+              mut k = 0
+              while k < vlp.numel
+                array_write(glp, k, 0.0 - vtp.data[k] * sc)
+                k = k + 1
+              accum(s.in0, Tensor(glp, vlp.shape, vlp.numel))
+            if ns[s.in1].requires_grad
+              mut gtp = array_filled(vtp.numel, 0.0)
+              mut k = 0
+              while k < vtp.numel
+                tp = vtp.data[k]
+                if tp > 0.0
+                  array_write(gtp, k, (ln(tp) + 1.0 - vlp.data[k]) * sc)
+                k = k + 1
+              accum(s.in1, Tensor(gtp, vtp.shape, vtp.numel))
+          elif s.op == OP_COSINE_SIM_LOSS
+            va = ns[s.in0].value
+            vb = ns[s.in1].value
+            eps = s.f_param
+            cols = va.shape[len(va.shape) - 1]
+            rows = va.numel / cols
+            w = (0.0 - up.data[0]) / Float(rows)
+            need_a = ns[s.in0].requires_grad
+            need_b = ns[s.in1].requires_grad
+            mut ga = array_filled(if need_a then va.numel else 0, 0.0)
+            mut gb = array_filled(if need_b then vb.numel else 0, 0.0)
+            mut row = 0
+            while row < rows
+              base = row * cols
+              mut dot = 0.0
+              mut sa = 0.0
+              mut sb = 0.0
+              mut c = 0
+              while c < cols
+                av = va.data[base + c]
+                bv = vb.data[base + c]
+                dot = dot + av * bv
+                sa = sa + av * av
+                sb = sb + bv * bv
+                c = c + 1
+              na2 = sa + eps
+              nb2 = sb + eps
+              na = sqrt(na2)
+              nb = sqrt(nb2)
+              inv_nanb = 1.0 / (na * nb)
+              cos_r = dot * inv_nanb
+              mut c2 = 0
+              while c2 < cols
+                idx = base + c2
+                av = va.data[idx]
+                bv = vb.data[idx]
+                if need_a
+                  array_write(ga, idx, w * (bv * inv_nanb - cos_r * av / na2))
+                if need_b
+                  array_write(gb, idx, w * (av * inv_nanb - cos_r * bv / nb2))
+                c2 = c2 + 1
+              row = row + 1
+            if need_a
+              accum(s.in0, Tensor(ga, va.shape, va.numel))
+            if need_b
+              accum(s.in1, Tensor(gb, vb.shape, vb.numel))
+          else
+            unit
+        i = i - 1
+      mut slots: List[GradSlot] = buffer()
+      for id in 0..n
+        slots = buffer_push(slots, GradSlot(if active[id] == 1 then grads[id] else z, active[id] == 1))
+      list_compact(freeze(slots))
+    GradResult(sweep(), ns)
+
+  backward(self, loss_id: Int) -> GradResult
+    self.backward_from(loss_id, ones(self.value_of(loss_id).shape))
+
+grad_tape() -> GradTape
+  GradTape([], 0, [], 0, 0, zeros([1]))
+
+value_of(t: GradTape, id: Int) -> Tensor = t.value_of(id)
+
+global_grad_norm(grads: GradResult, param_ids: List[Int]) -> Float
+  mut ss = 0.0
+  for pid in param_ids
+    g = grads.grad_of(pid)
+    mut i = 0
+    while i < g.numel
+      v = g.data[i]
+      ss = ss + v * v
+      i = i + 1
+  sqrt(ss)
+
+clip_grads(grads: GradResult, param_ids: List[Int], max_norm: Float) -> List[Tensor]
+  norm = global_grad_norm(grads, param_ids)
+  scale = if max_norm > 0.0 and norm > max_norm then max_norm / (norm + 0.000001) else 1.0
+  mut out: List[Tensor] = buffer()
+  for pid in param_ids
+    g = grads.grad_of(pid)
+    out = buffer_push(out, if scale < 1.0 then t_scale(g, scale) else g)
+  list_compact(freeze(out))
+
+clip_grad_norm(grads: GradResult, param_ids: List[Int], max_norm: Float) -> List[Tensor]
+  clip_grads(grads, param_ids, max_norm)
+
+clip_grad_norm_tensors(grads: List[Tensor], max_norm: Float) -> List[Tensor]
+  mut ss = 0.0
+  for g in grads
+    mut i = 0
+    while i < g.numel
+      v = g.data[i]
+      ss = ss + v * v
+      i = i + 1
+  norm = sqrt(ss)
+  scale = if max_norm > 0.0 and norm > max_norm then max_norm / (norm + 0.000001) else 1.0
+  if scale >= 1.0
+    return grads
+  mut out: List[Tensor] = buffer()
+  for g in grads
+    out = buffer_push(out, t_scale(g, scale))
+  list_compact(freeze(out))

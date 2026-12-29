@@ -1,0 +1,416 @@
+// CPU-only integration: strict JSON -> persistent AVL statistics -> SQLite
+// transaction with an independent SQL check -> deterministic CSV.
+import json
+import csv
+import http
+import io
+import compress
+import path
+import strings
+from json import JsonValue, JsonField, JsonLimits
+from option import Optional, Ok, Err, Some, None
+from io import FileRead, ReadError, FileWritten, WriteError
+from http import HttpResponse, HttpError
+from ordered_maps import OrderedMap, ordered_map
+from sqlite import Statement, SqlInt, SqlFloat, SqlText, BatchOk, BatchError, transaction
+from bytes import byte_buffer
+from ui.scene import HitNode, RetainedScene, Z_LAYER_BASE, scene_build, scene_cycle_focus, scene_accessibility_spec
+from ui.style import rect
+from ui.transform import xform_identity
+
+class Sample
+  sensor: String
+  value: Float
+
+class Stats
+  count: Int
+  sum: Float
+  correction: Float
+  absolute_sum: Float
+  minimum: Float
+  maximum: Float
+
+  total(self) -> Float = self.sum + self.correction
+  mean(self) -> Float = self.total() / Float(self.count)
+
+sensor_less(left: String, right: String) -> Bool = left < right
+empty_stats() -> OrderedMap[String, Stats] = ordered_map(sensor_less)
+empty_samples() -> List[Sample] = []
+empty_commands() -> List[Statement] = []
+
+finite(value: Float) -> Bool = value - value == 0.0
+
+object_fields(value: JsonValue) -> List[JsonField]
+  match value
+    json.JsonObject(fields)
+      fields
+    json.JsonNull()
+      abort("expected a JSON object")
+    json.JsonBool(flag)
+      abort("expected a JSON object")
+    json.JsonNumber(number)
+      abort("expected a JSON object")
+    json.JsonString(text)
+      abort("expected a JSON object")
+    json.JsonArray(values)
+      abort("expected a JSON object")
+
+array_values(value: JsonValue) -> List[JsonValue]
+  match value
+    json.JsonArray(values)
+      values
+    json.JsonObject(fields)
+      abort("samples must be a JSON array")
+    json.JsonNull()
+      abort("samples must be a JSON array")
+    json.JsonBool(flag)
+      abort("samples must be a JSON array")
+    json.JsonNumber(number)
+      abort("samples must be a JSON array")
+    json.JsonString(text)
+      abort("samples must be a JSON array")
+
+sensor_text(value: JsonValue) -> String
+  match value
+    json.JsonString(text)
+      if len(text) == 0 or len(text) > 128
+        abort("sensor names need 1..128 UTF-8 bytes")
+      for byte in text
+        if byte < 32 or byte == 127
+          abort("sensor names cannot contain control bytes")
+      text
+    json.JsonObject(fields)
+      abort("sensor must be a JSON string")
+    json.JsonArray(values)
+      abort("sensor must be a JSON string")
+    json.JsonNull()
+      abort("sensor must be a JSON string")
+    json.JsonBool(flag)
+      abort("sensor must be a JSON string")
+    json.JsonNumber(number)
+      abort("sensor must be a JSON string")
+
+sample_number(value: JsonValue) -> Float
+  match value
+    json.JsonNumber(lexeme)
+      if len(lexeme) > 128
+        abort("numeric lexeme exceeds 128 bytes")
+      number = parse_float(lexeme)
+      if not finite(number)
+        abort("sample value must be finite binary64")
+      number
+    json.JsonObject(fields)
+      abort("value must be a JSON number")
+    json.JsonArray(values)
+      abort("value must be a JSON number")
+    json.JsonNull()
+      abort("value must be a JSON number")
+    json.JsonBool(flag)
+      abort("value must be a JSON number")
+    json.JsonString(text)
+      abort("value must be a JSON number")
+
+field(value: JsonValue, name: String) -> JsonValue
+  match json.get(value, name)
+    Some(found)
+      found
+    None()
+      abort("missing field: " + name)
+
+decode(source: String) -> List[Sample]
+  match json.parse_with_limits(source, JsonLimits(1048576, 4, 2000, 1024))
+    Err(error)
+      abort("JSON " + number_text(error.line) + ":" + number_text(error.column) + ": " + error.message)
+    Ok(root)
+      fields = object_fields(root)
+      if len(fields) != 1 or head(fields).key != "samples"
+        abort("root must contain exactly the samples field")
+      values = array_values(head(fields).value)
+      if len(values) == 0 or len(values) > 400
+        abort("input needs 1..400 samples")
+      mut reversed = empty_samples()
+      for value in values
+        members = object_fields(value)
+        if len(members) != 2
+          abort("each sample needs exactly sensor and value")
+        // The strict JSON parser already rejects duplicate decoded keys.
+        sensor = sensor_text(field(value, "sensor"))
+        number = sample_number(field(value, "value"))
+        reversed = [Sample(sensor, number)] + reversed
+      list_reverse(reversed)
+
+aggregate(samples: List[Sample]) -> OrderedMap[String, Stats]
+  mut table = empty_stats()
+  for sample in samples
+    match table.get(sample.sensor)
+      None()
+        table = table.add(sample.sensor, Stats(1, sample.value, 0.0, abs_float(sample.value), sample.value, sample.value))
+        ()
+      Some(previous)
+        // Neumaier compensation preserves small terms during cancellation.
+        next = previous.sum + sample.value
+        correction = previous.correction + (if abs_float(previous.sum) >= abs_float(sample.value) then (previous.sum - next) + sample.value else (sample.value - next) + previous.sum)
+        absolute_sum = previous.absolute_sum + abs_float(sample.value)
+        if not finite(next) or not finite(correction) or not finite(next + correction) or not finite(absolute_sum)
+          abort("sensor aggregate overflows binary64")
+        table = table.add(sample.sensor, Stats(previous.count + 1, next, correction, absolute_sum, if sample.value < previous.minimum then sample.value else previous.minimum, if sample.value > previous.maximum then sample.value else previous.maximum))
+        ()
+    if table.length() > 128
+      abort("input exceeds 128 distinct sensors")
+  if not table.valid()
+    abort("internal: ordered-map invariant failed")
+  table
+
+load(input: String) -> String
+  if strings.starts_with(input, "http://") or strings.starts_with(input, "https://")
+    match http.get_with_limits(input, 5000, 1048576)
+      HttpError(code, message)
+        abort("HTTP: " + message)
+      HttpResponse(response)
+        if not response.success()
+          abort("HTTP status " + number_text(response.status))
+        response.body
+  else
+    match io.read_bounded(input, 1048576)
+      FileRead(contents)
+        contents
+      ReadError(file, message)
+        abort("input: " + message)
+
+csv_text(table: OrderedMap[String, Stats]) -> String
+  mut rows = [["sensor", "count", "total", "minimum", "maximum", "mean"]]
+  mut reversed = []
+  for entry in table.entries()
+    stats = entry.value
+    reversed = [[entry.key, number_text(stats.count), float_text(stats.total()), float_text(stats.minimum), float_text(stats.maximum), float_text(stats.mean())]] + reversed
+  rows = rows + list_reverse(reversed)
+  match csv.stringify_with_limits(rows, csv.CsvLimits(262144, 129, 6, 1024, 774, true))
+    Ok(text)
+      text
+    Err(error)
+      abort("CSV: " + error.message)
+
+store(database: String, samples: List[Sample], table: OrderedMap[String, Stats]) -> Int
+  setup = [Statement("CREATE TABLE IF NOT EXISTS pipeline_samples (sequence INTEGER PRIMARY KEY, sensor TEXT NOT NULL COLLATE BINARY, value REAL NOT NULL)", []), Statement("CREATE TABLE IF NOT EXISTS pipeline_summary (sensor TEXT PRIMARY KEY COLLATE BINARY, count INTEGER NOT NULL, total REAL NOT NULL, minimum REAL NOT NULL, maximum REAL NOT NULL, mean REAL NOT NULL)", []), Statement("DELETE FROM pipeline_samples", []), Statement("DELETE FROM pipeline_summary", [])]
+  mut reversed = empty_commands()
+  mut sequence = 0
+  for sample in samples
+    reversed = [Statement("INSERT INTO pipeline_samples VALUES (?, ?, ?)", [SqlInt(sequence), SqlText(sample.sensor), SqlFloat(sample.value)])] + reversed
+    sequence = sequence + 1
+  raw = list_reverse(reversed)
+  reversed = empty_commands()
+  for entry in table.entries()
+    stats = entry.value
+    reversed = [Statement("INSERT INTO pipeline_summary VALUES (?, ?, ?, ?, ?, ?)", [SqlText(entry.key), SqlInt(stats.count), SqlFloat(stats.total()), SqlFloat(stats.minimum), SqlFloat(stats.maximum), SqlFloat(stats.mean())])] + reversed
+  summaries = list_reverse(reversed)
+  // SQLite independently groups raw values and checks the Map-produced rows
+  // before COMMIT. A CHECK failure rolls back replacement of both tables.
+  // 8*epsilon*n*sum(abs(x)) allows older naive SQLite SUM implementations
+  // without mistaking ordinary cancellation for corrupt data.
+  assertion = "INSERT INTO pipeline_assert SELECT CASE WHEN (SELECT count(*) FROM pipeline_summary) = (SELECT count(*) FROM (SELECT sensor FROM pipeline_samples GROUP BY sensor COLLATE BINARY)) AND NOT EXISTS (SELECT 1 FROM (SELECT sensor, count(*) AS n, sum(value) AS total, min(value) AS lo, max(value) AS hi, avg(value) AS mean, sum(abs(value)) AS absolute_sum FROM pipeline_samples GROUP BY sensor COLLATE BINARY) AS q LEFT JOIN pipeline_summary AS s ON s.sensor=q.sensor COLLATE BINARY WHERE s.sensor IS NULL OR s.count!=q.n OR q.total IS NULL OR abs(q.total)>1.7976931348623157e308 OR q.absolute_sum IS NULL OR abs(q.absolute_sum)>1.7976931348623157e308 OR abs(s.total-q.total)>1e-12+1.7763568394002505e-15*q.n*q.absolute_sum OR s.minimum!=q.lo OR s.maximum!=q.hi OR abs(s.mean-q.mean)>(1e-12+1.7763568394002505e-15*q.n*q.absolute_sum)/q.n) THEN 1 ELSE 0 END"
+  checks = [Statement("CREATE TEMP TABLE pipeline_assert (valid INTEGER NOT NULL CHECK(valid=1))", []), Statement(assertion, [])]
+  match transaction(database, setup + raw + summaries + checks)
+    BatchError(error)
+      abort("SQLite: " + error.message)
+    BatchOk(results)
+      0
+
+working_directory() -> String
+  owned = c_call_ptr("getcwd", "pu", U64(0), U64(0))
+  if owned == U64(0)
+    abort("cannot resolve working directory")
+  text = c_copy_string(owned, Int(c_call_u64("strlen", "p", owned)))
+  c_call_void("free", "p", owned)
+  text
+
+absolute(cwd: String, value: String) -> String
+  joined = path.join(cwd, value)
+  if strings.starts_with(joined, "//") then joined[1:] else joined
+
+// Read-only dashboard over the same bounded readings and aggregates.
+class SensorRow
+  id: String
+  sensor: String
+  stats: Stats
+
+class SensorView
+  rows: List[SensorRow]
+  scene: RetainedScene
+
+sensor_rows(table: OrderedMap[String, Stats]) -> List[SensorRow]
+  mut reversed: List[SensorRow] = []
+  for entry in table.entries()
+    id = "sensor-" + number_text(len(reversed) + 1)
+    reversed = [SensorRow(id, entry.key, entry.value)] + reversed
+  list_compact(list_reverse(reversed))
+
+sensor_summary(stats: Stats) -> String
+  "count=" + number_text(stats.count) + " total=" + float_text(stats.total()) + " min=" + float_text(stats.minimum) + " max=" + float_text(stats.maximum) + " mean=" + float_text(stats.mean())
+
+sensor_view(rows: List[SensorRow], filter: String) -> SensorView
+  if len(filter) > 128
+    abort("dashboard filter exceeds 128 bytes")
+  mut matching: List[SensorRow] = []
+  mut hits: List[HitNode] = []
+  xf = xform_identity()
+  clip = rect(0.0, 0.0, 1.0, Float(len(rows)))
+  for row in rows
+    if filter == "" or strings.contains(row.sensor, filter)
+      index = len(matching)
+      bounds = rect(0.0, Float(index), 1.0, 1.0)
+      hits = [HitNode(row.id, bounds, clip, Z_LAYER_BASE, index, true, false, true, "row", row.sensor, sensor_summary(row.stats), xf, xf)] + hits
+      matching = [row] + matching
+  SensorView(list_compact(list_reverse(matching)), scene_build(hits))
+
+sensor_index(view: SensorView, id: String) -> Int
+  mut index = 0
+  for row in view.rows
+    if row.id == id
+      return index
+    index += 1
+  -1
+
+render_dashboard(view: SensorView, focus: String, total: Int, ax: Bool) -> Unit
+  if ax
+    snapshot = scene_accessibility_spec(view.scene, focus)
+    // One empty line terminates every snapshot, including an empty scene.
+    print(if snapshot == "" then "\n" else snapshot)
+    return unit
+  print("Sensors: " + number_text(len(view.rows)) + " of " + number_text(total))
+  if len(view.rows) == 0
+    print("No matching sensors.")
+    return unit
+  selected = sensor_index(view, focus)
+  start = if selected < 0 then 0 else (selected / 12) * 12
+  mut i = start
+  while i < len(view.rows) and i < start + 12
+    row = view.rows[i]
+    marker = if i == selected then "> " else "  "
+    print(marker + number_text(i + 1) + ". " + row.sensor + "  count=" + number_text(row.stats.count) + " mean=" + float_text(row.stats.mean()))
+    i += 1
+  if selected >= 0
+    row = view.rows[selected]
+    print("Selected " + row.sensor + ": " + sensor_summary(row.stats))
+  unit
+
+// Read one command without letting a redirected line grow memory without bound.
+// libc provides the same line-stream behavior for the native and C routes.
+dashboard_command() -> Optional[String]
+  mut buf = byte_buffer()
+  mut n = 0
+  while true
+    ch = Int(c_call_i32("getchar", ""))
+    if ch < 0
+      return if n == 0 then None() else Some(buf.finish())
+    if ch == 10
+      return Some(buf.finish())
+    if n == 256
+      abort("dashboard command exceeds 256 bytes")
+    buf = buf.append_byte(ch)
+    n += 1
+  None()
+
+dashboard_row_number(text: String) -> Int
+  if len(text) == 0 or len(text) > 3
+    return -1
+  mut value = 0
+  for byte in text
+    if byte < 48 or byte > 57
+      return -1
+    value = value * 10 + byte - 48
+  value
+
+dashboard_usage() -> String
+  "usage: pipeline --view LOCAL.json [--filter TEXT] [--interactive] [--ax]"
+
+dashboard(args: List[String]) -> Int
+  if len(args) < 2 or args[1] == "" or strings.starts_with(args[1], "http://") or strings.starts_with(args[1], "https://")
+    abort(dashboard_usage())
+  mut query = ""
+  mut interactive = false
+  mut ax = false
+  mut i = 2
+  while i < len(args)
+    arg = args[i]
+    if arg == "--filter"
+      if i + 1 >= len(args) or strings.starts_with(args[i + 1], "--")
+        abort(dashboard_usage())
+      query = args[i + 1]
+      i += 1
+    elif strings.starts_with(arg, "--filter=")
+      query = arg[9:]
+    elif arg == "--interactive"
+      interactive = true
+    elif arg == "--ax"
+      ax = true
+    else
+      abort(dashboard_usage())
+    i += 1
+
+  rows = sensor_rows(aggregate(decode(load(absolute(working_directory(), args[1])))))
+  mut view = sensor_view(rows, query)
+  mut focus = scene_cycle_focus(view.scene, "", false)
+  render_dashboard(view, focus, len(rows), ax)
+  if not interactive
+    return 0
+  if not ax
+    print("Commands (then Enter): n next, p previous, s NUMBER select, f TEXT filter, f clear, q quit.")
+  while true
+    match dashboard_command()
+      None()
+        return 0
+      Some(line)
+        command = strings.trim(line)
+        if command == "q"
+          return 0
+        elif command == "n" or command == "p"
+          focus = scene_cycle_focus(view.scene, focus, command == "p")
+        elif command == "f" or strings.starts_with(command, "f ")
+          view = sensor_view(rows, if command == "f" then "" else strings.trim(command[2:]))
+          if sensor_index(view, focus) < 0
+            focus = scene_cycle_focus(view.scene, "", false)
+        elif strings.starts_with(command, "s ")
+          selected = dashboard_row_number(strings.trim(command[2:]))
+          if selected < 1 or selected > len(view.rows)
+            abort("dashboard row number is outside the current view")
+          focus = view.rows[selected - 1].id
+        elif command != ""
+          abort("dashboard command: use n, p, s NUMBER, f TEXT, f, or q")
+        if command != ""
+          render_dashboard(view, focus, len(rows), ax)
+        unit
+  0
+
+main(args: List[String]) -> Int
+  if len(args) > 0 and args[0] == "--view"
+    return dashboard(args)
+  if len(args) == 2 and args[0] == "--crc32"
+    match compress.crc32_file(absolute(working_directory(), args[1]))
+      Ok(checksum)
+        print(checksum)
+        return 0
+      Err(e)
+        abort("checksum failed: " + e)
+  if len(args) != 3
+    abort("usage: pipeline INPUT.json-or-URL DATABASE.sqlite OUTPUT.csv | --crc32 FILE")
+  if args[0] == "" or args[1] == "" or args[2] == ""
+    abort("input, database and output paths must be nonempty")
+  cwd = working_directory()
+  remote = strings.starts_with(args[0], "http://") or strings.starts_with(args[0], "https://")
+  input = if remote then args[0] else absolute(cwd, args[0])
+  database = absolute(cwd, args[1])
+  output = absolute(cwd, args[2])
+  if database == output or (not remote and (input == database or input == output))
+    abort("input, database and output must be different files")
+  samples = decode(load(input))
+  table = aggregate(samples)
+  text = csv_text(table)
+  stored = store(database, samples, table)
+  match io.write_atomic(output, text)
+    WriteError(file, message)
+      abort("database committed; CSV write failed: " + message)
+    FileWritten(bytes)
+      print("stored " + number_text(len(samples)) + " samples across " + number_text(table.length()) + " sensors")
+      0
+
+exit(main(arguments()))

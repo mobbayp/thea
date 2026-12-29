@@ -1,0 +1,570 @@
+from bytes import byte_buffer, ByteBuffer
+from thea.language.program.syntax import *
+from thea.language.source_location import Span, diagnostic_json_quote
+
+private
+outline_type_ref_text(tr: TypeRefNode) -> String
+  match tr
+    NamedTypeRefNode(name, args, const_args, _)
+      if len(args) == 0 and len(const_args) == 0
+        name
+      else
+        mut out = name + "["
+        mut first = true
+        for a in args
+          if not first
+            out = out + ", "
+          first = false
+          out = out + outline_type_ref_text(a)
+        for c in const_args
+          if not first
+            out = out + ", "
+          first = false
+          out = out + number_text(c)
+        out + "]"
+    FunctionTypeRefNode(params, result, _)
+      mut out = "("
+      mut first = true
+      for p in params
+        if not first
+          out = out + ", "
+        first = false
+        out = out + outline_type_ref_text(p)
+      out + ") -> " + outline_type_ref_text(result)
+
+outline_opt_type_text(opt: OptionalTypeRef) -> String
+  match opt
+    NoTypeRef()
+      ""
+    SomeTypeRef(tr)
+      outline_type_ref_text(tr)
+
+outline_opt_expr_present(opt: OptionalExpr) -> Bool
+  match opt
+    NoExpr()
+      false
+    SomeExpr(_)
+      true
+
+outline_is_async_body(body: List[Stmt]) -> Bool
+  clean = strip_function_markers(body)
+  if len(clean) == 1
+    match head(clean)
+      ExprStmt(val, _)
+        match val
+          CallExpr(callee, _, _)
+            match callee
+              NameExpr(nm, _)
+                nm == "__async_fn"
+              _
+                false
+          _
+            false
+      _
+        false
+  else
+    false
+
+outline_body_attrs(body: List[Stmt]) -> List[String]
+  mut attrs: List[String] = []
+  if stmts_have_inline(body)
+    attrs = attrs + ["inline"]
+  if stmts_have_noinline(body)
+    attrs = attrs + ["noinline"]
+  if stmts_have_cold(body)
+    attrs = attrs + ["cold"]
+  if stmts_have_must_use(body)
+    attrs = attrs + ["must_use"]
+  attrs
+
+outline_param_list_text(params: List[ParameterNode], mut_self: Bool) -> String
+  mut out = ""
+  mut idx = 0
+  for p in params
+    if idx > 0
+      out = out + ", "
+    if idx == 0 and mut_self and p.name == "self"
+      out = out + "mut self"
+    else
+      out = out + p.name
+    pt = outline_opt_type_text(p.type_ref)
+    if pt != ""
+      out = out + ": " + pt
+    if outline_opt_expr_present(p.default_value)
+      out = out + " = ..."
+    idx = idx + 1
+  out
+
+outline_fn_signature(name: String, type_params: List[String], params: List[ParameterNode], result: OptionalTypeRef, mut_self: Bool) -> String
+  mut out = name
+  if len(type_params) > 0
+    out = out + "["
+    mut first = true
+    for tp in type_params
+      if not first
+        out = out + ", "
+      first = false
+      out = out + tp
+    out = out + "]"
+  out = out + "(" + outline_param_list_text(params, mut_self) + ")"
+  rt = outline_opt_type_text(result)
+  if rt != ""
+    out = out + " -> " + rt
+  out
+
+outline_find_export(name: String, exports: List[ExportNode]) -> List[ExportNode]
+  for ex in exports
+    if ex.name == name
+      return [ex]
+  []
+
+outline_decl_visibility(name: String, exports: List[ExportNode], sections: List[VisibilitySection]) -> String
+  if len(exports) == 0 and len(sections) == 0
+    "public"
+  elif len(outline_find_export(name, exports)) > 0
+    "public"
+  else
+    "private"
+
+outline_decl_opaque(name: String, exports: List[ExportNode]) -> Bool
+  hit = outline_find_export(name, exports)
+  if len(hit) > 0
+    head(hit).opaque
+  else
+    false
+
+outline_decl_extern_c(name: String, exports: List[ExportNode]) -> String
+  hit = outline_find_export(name, exports)
+  if len(hit) > 0
+    head(hit).extern_c
+  else
+    ""
+
+outline_json_bool(flag: Bool) -> String
+  if flag then "true" else "false"
+
+outline_json_str_list(items: List[String], builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("[")
+  mut first = true
+  for item in items
+    if not first
+      out = out.append(",")
+    first = false
+    out = diagnostic_json_quote(item, out)
+  out.append("]")
+
+outline_json_params(params: List[ParameterNode], builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("[")
+  mut first = true
+  for p in params
+    if not first
+      out = out.append(",")
+    first = false
+    out = out.append("{\"name\":")
+    out = diagnostic_json_quote(p.name, out)
+    out = out.append(",\"type\":")
+    out = diagnostic_json_quote(outline_opt_type_text(p.type_ref), out)
+    out = out.append(",\"has_default\":" + outline_json_bool(outline_opt_expr_present(p.default_value)) + "}")
+  out.append("]")
+
+outline_json_fields(fields: List[FieldNode], builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("[")
+  mut first = true
+  for f in fields
+    if not first
+      out = out.append(",")
+    first = false
+    vis = if f.is_private then "private" else "public"
+    out = out.append("{\"name\":")
+    out = diagnostic_json_quote(f.name, out)
+    out = out.append(",\"type\":")
+    out = diagnostic_json_quote(outline_type_ref_text(f.type_ref), out)
+    out = out.append(",\"visibility\":\"" + vis + "\"")
+    out = out.append(",\"has_default\":" + outline_json_bool(outline_opt_expr_present(f.default_value)))
+    out = out.append(",\"line\":" + number_text(f.span.start_line) + ",\"col\":" + number_text(f.span.start_col) + "}")
+  out.append("]")
+
+outline_json_class_methods(methods: List[ClassMethodNode], builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("[")
+  mut first = true
+  for m in methods
+    if not first
+      out = out.append(",")
+    first = false
+    vis = if m.is_private then "private" else "public"
+    ms = stmts_have_mut_self(m.body)
+    na = stmts_have_no_alloc(m.body)
+    as_fn = outline_is_async_body(m.body)
+    attrs = outline_body_attrs(m.body)
+    sig = outline_fn_signature(m.name, [], m.params, m.result, ms)
+    out = out.append("{\"name\":")
+    out = diagnostic_json_quote(m.name, out)
+    out = out.append(",\"visibility\":\"" + vis + "\"")
+    out = out.append(",\"mut_self\":" + outline_json_bool(ms))
+    out = out.append(",\"async\":" + outline_json_bool(as_fn))
+    out = out.append(",\"no_alloc\":" + outline_json_bool(na))
+    out = out.append(",\"attributes\":")
+    out = outline_json_str_list(attrs, out)
+    out = out.append(",\"params\":")
+    out = outline_json_params(m.params, out)
+    out = out.append(",\"return_type\":")
+    out = diagnostic_json_quote(outline_opt_type_text(m.result), out)
+    out = out.append(",\"signature\":")
+    out = diagnostic_json_quote(sig, out)
+    out = out.append(",\"line\":" + number_text(m.span.start_line) + ",\"col\":" + number_text(m.span.start_col) + "}")
+  out.append("]")
+
+outline_json_variants(variants: List[VariantNode], builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("[")
+  mut first = true
+  for v in variants
+    if not first
+      out = out.append(",")
+    first = false
+    out = out.append("{\"name\":")
+    out = diagnostic_json_quote(v.name, out)
+    out = out.append(",\"fields\":")
+    out = outline_json_fields(v.fields, out)
+    out = out.append(",\"line\":" + number_text(v.span.start_line) + ",\"col\":" + number_text(v.span.start_col) + "}")
+  out.append("]")
+
+outline_json_trait_methods(methods: List[TraitMethodNode], builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("[")
+  mut first = true
+  for m in methods
+    if not first
+      out = out.append(",")
+    first = false
+    ms = stmts_have_mut_self(m.body)
+    sig = outline_fn_signature(m.name, [], m.params, m.result, ms)
+    out = out.append("{\"name\":")
+    out = diagnostic_json_quote(m.name, out)
+    out = out.append(",\"mut_self\":" + outline_json_bool(ms))
+    out = out.append(",\"has_default\":" + outline_json_bool(m.has_default))
+    out = out.append(",\"params\":")
+    out = outline_json_params(m.params, out)
+    out = out.append(",\"return_type\":")
+    out = diagnostic_json_quote(outline_opt_type_text(m.result), out)
+    out = out.append(",\"signature\":")
+    out = diagnostic_json_quote(sig, out)
+    out = out.append(",\"line\":" + number_text(m.span.start_line) + ",\"col\":" + number_text(m.span.start_col) + "}")
+  out.append("]")
+
+outline_emit_import_json(imp: ImportNode, builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("{\"module\":")
+  out = diagnostic_json_quote(imp.module, out)
+  match imp.mode
+    ImportNamespace(alias)
+      out = out.append(",\"kind\":\"namespace\",\"alias\":")
+      out = diagnostic_json_quote(alias, out)
+    ImportNames(names)
+      out = out.append(",\"kind\":\"names\",\"names\":[")
+      mut nf = true
+      for item in names
+        if not nf
+          out = out.append(",")
+        nf = false
+        label = if item.local != "" and item.local != item.source then item.source + " as " + item.local else item.source
+        out = diagnostic_json_quote(label, out)
+      out = out.append("]")
+  out = out.append(",\"public\":" + outline_json_bool(imp.reexport))
+  out.append(",\"line\":" + number_text(imp.span.start_line) + ",\"col\":" + number_text(imp.span.start_col) + "}")
+
+outline_emit_class_json(name: String, type_params: List[String], fields: List[FieldNode], methods: List[ClassMethodNode], layout: Bool, sp: Span, exports: List[ExportNode], sections: List[VisibilitySection], builder: ByteBuffer) -> ByteBuffer
+  vis = outline_decl_visibility(name, exports, sections)
+  op = outline_decl_opaque(name, exports)
+  mut out = builder.append("{\"name\":")
+  out = diagnostic_json_quote(name, out)
+  out = out.append(",\"visibility\":\"" + vis + "\"")
+  out = out.append(",\"opaque\":" + outline_json_bool(op))
+  out = out.append(",\"layout\":" + outline_json_bool(layout))
+  out = out.append(",\"type_params\":")
+  out = outline_json_str_list(type_params, out)
+  out = out.append(",\"fields\":")
+  out = outline_json_fields(fields, out)
+  out = out.append(",\"methods\":")
+  out = outline_json_class_methods(methods, out)
+  out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+
+outline_emit_fn_json(name: String, type_params: List[String], params: List[ParameterNode], result: OptionalTypeRef, body: List[Stmt], sp: Span, exports: List[ExportNode], sections: List[VisibilitySection], builder: ByteBuffer) -> ByteBuffer
+  vis = outline_decl_visibility(name, exports, sections)
+  ec = outline_decl_extern_c(name, exports)
+  as_fn = outline_is_async_body(body)
+  na = stmts_have_no_alloc(body)
+  nb = stmts_have_no_block(body)
+  attrs = outline_body_attrs(body)
+  sig = outline_fn_signature(name, type_params, params, result, false)
+  mut out = builder.append("{\"name\":")
+  out = diagnostic_json_quote(name, out)
+  out = out.append(",\"visibility\":\"" + vis + "\"")
+  out = out.append(",\"extern_c\":")
+  out = diagnostic_json_quote(ec, out)
+  out = out.append(",\"async\":" + outline_json_bool(as_fn))
+  out = out.append(",\"no_alloc\":" + outline_json_bool(na))
+  out = out.append(",\"no_block\":" + outline_json_bool(nb))
+  out = out.append(",\"attributes\":")
+  out = outline_json_str_list(attrs, out)
+  out = out.append(",\"type_params\":")
+  out = outline_json_str_list(type_params, out)
+  out = out.append(",\"params\":")
+  out = outline_json_params(params, out)
+  out = out.append(",\"return_type\":")
+  out = diagnostic_json_quote(outline_opt_type_text(result), out)
+  out = out.append(",\"signature\":")
+  out = diagnostic_json_quote(sig, out)
+  out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+
+public
+format_outline_json(path: String, program: ProgramNode) -> String
+  mut out = byte_buffer().append("{\"file\":")
+  out = diagnostic_json_quote(path, out)
+
+  // Imports
+  out = out.append(",\"imports\":[")
+  mut first_imp = true
+  for imp in program.imports
+    if not first_imp
+      out = out.append(",")
+    first_imp = false
+    out = outline_emit_import_json(imp, out)
+  out = out.append("]")
+
+  // Visibility sections
+  out = out.append(",\"visibility_sections\":[")
+  mut first_sec = true
+  for sec in program.sections
+    if sec.span.start_line > 0
+      if not first_sec
+        out = out.append(",")
+      first_sec = false
+      vlabel = if sec.is_public then "public" else "private"
+      out = out.append("{\"visibility\":\"" + vlabel + "\",\"line\":" + number_text(sec.span.start_line) + "}")
+  out = out.append("]")
+
+  // Classes
+  out = out.append(",\"classes\":[")
+  mut first_cls = true
+  for st in program.statements
+    match st
+      ClassStmt(nm, fs, ms, lay, sp)
+        if not first_cls
+          out = out.append(",")
+        first_cls = false
+        out = outline_emit_class_json(nm, [], fs, ms, lay, sp, program.exports, program.sections, out)
+      GenericClassStmt(nm, tp, _, fs, ms, lay, sp)
+        if not first_cls
+          out = out.append(",")
+        first_cls = false
+        out = outline_emit_class_json(nm, tp, fs, ms, lay, sp, program.exports, program.sections, out)
+      _
+        unit
+  out = out.append("]")
+
+  // Types (enums + aliases)
+  out = out.append(",\"types\":[")
+  mut first_ty = true
+  for st in program.statements
+    match st
+      TypeStmt(nm, vs, _, sp)
+        if not first_ty
+          out = out.append(",")
+        first_ty = false
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        op = outline_decl_opaque(nm, program.exports)
+        out = out.append("{\"name\":")
+        out = diagnostic_json_quote(nm, out)
+        out = out.append(",\"kind\":\"enum\",\"visibility\":\"" + vis + "\",\"opaque\":" + outline_json_bool(op) + ",\"type_params\":[],\"variants\":")
+        out = outline_json_variants(vs, out)
+        out = out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      GenericTypeStmt(nm, tp, _, vs, _, sp)
+        if not first_ty
+          out = out.append(",")
+        first_ty = false
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        op = outline_decl_opaque(nm, program.exports)
+        out = out.append("{\"name\":")
+        out = diagnostic_json_quote(nm, out)
+        out = out.append(",\"kind\":\"enum\",\"visibility\":\"" + vis + "\",\"opaque\":" + outline_json_bool(op) + ",\"type_params\":")
+        out = outline_json_str_list(tp, out)
+        out = out.append(",\"variants\":")
+        out = outline_json_variants(vs, out)
+        out = out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      TypeAliasStmt(nm, tp, target_ref, sp)
+        if not first_ty
+          out = out.append(",")
+        first_ty = false
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("{\"name\":")
+        out = diagnostic_json_quote(nm, out)
+        out = out.append(",\"kind\":\"alias\",\"visibility\":\"" + vis + "\",\"opaque\":false,\"type_params\":")
+        out = outline_json_str_list(tp, out)
+        out = out.append(",\"target\":")
+        out = diagnostic_json_quote(outline_type_ref_text(target_ref), out)
+        out = out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      _
+        unit
+  out = out.append("]")
+
+  // Functions
+  out = out.append(",\"functions\":[")
+  mut first_fn = true
+  for st in program.statements
+    match st
+      FunctionStmt(nm, ps, res, body, sp)
+        if not first_fn
+          out = out.append(",")
+        first_fn = false
+        out = outline_emit_fn_json(nm, [], ps, res, body, sp, program.exports, program.sections, out)
+      GenericFunctionStmt(nm, tp, _, ps, res, body, sp)
+        if not first_fn
+          out = out.append(",")
+        first_fn = false
+        out = outline_emit_fn_json(nm, tp, ps, res, body, sp, program.exports, program.sections, out)
+      _
+        unit
+  out = out.append("]")
+
+  // Traits
+  out = out.append(",\"traits\":[")
+  mut first_tr = true
+  for st in program.statements
+    match st
+      TraitStmt(nm, ms, sp)
+        if not first_tr
+          out = out.append(",")
+        first_tr = false
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("{\"name\":")
+        out = diagnostic_json_quote(nm, out)
+        out = out.append(",\"visibility\":\"" + vis + "\",\"methods\":")
+        out = outline_json_trait_methods(ms, out)
+        out = out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      _
+        unit
+  out = out.append("]")
+
+  // Impls
+  out = out.append(",\"impls\":[")
+  mut first_im = true
+  for st in program.statements
+    match st
+      ImplStmt(tp, _, tn, tgt, ms, sp)
+        if not first_im
+          out = out.append(",")
+        first_im = false
+        out = out.append("{\"trait\":")
+        out = diagnostic_json_quote(tn, out)
+        out = out.append(",\"target\":")
+        out = diagnostic_json_quote(outline_type_ref_text(tgt), out)
+        out = out.append(",\"type_params\":")
+        out = outline_json_str_list(tp, out)
+        out = out.append(",\"methods\":")
+        out = outline_json_class_methods(ms, out)
+        out = out.append(",\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      _
+        unit
+  out = out.append("]")
+
+  // Top-level globals / constants
+  out = out.append(",\"globals\":[")
+  mut first_gl = true
+  for st in program.statements
+    match st
+      BindStmt(nm, _, sp)
+        if nm != "_"
+          if not first_gl
+            out = out.append(",")
+          first_gl = false
+          vis = outline_decl_visibility(nm, program.exports, program.sections)
+          out = out.append("{\"name\":")
+          out = diagnostic_json_quote(nm, out)
+          out = out.append(",\"visibility\":\"" + vis + "\",\"mutable\":false,\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      MutBindStmt(nm, _, sp)
+        if not first_gl
+          out = out.append(",")
+        first_gl = false
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("{\"name\":")
+        out = diagnostic_json_quote(nm, out)
+        out = out.append(",\"visibility\":\"" + vis + "\",\"mutable\":true,\"line\":" + number_text(sp.start_line) + ",\"col\":" + number_text(sp.start_col) + "}")
+      _
+        unit
+  out.append("]}").finish()
+
+format_outline_text(path: String, program: ProgramNode) -> String
+  mut out = byte_buffer().append("file: " + path + "\n")
+  if len(program.imports) > 0
+    out = out.append("imports:\n")
+    for imp in program.imports
+      pub_pfx = if imp.reexport then "public " else ""
+      out = out.append("  L" + number_text(imp.span.start_line) + " " + pub_pfx + imp.module + "\n")
+  for st in program.statements
+    match st
+      ClassStmt(nm, fs, ms, lay, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        op = if outline_decl_opaque(nm, program.exports) then "opaque " else ""
+        lk = if lay then "layout " else ""
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " " + op + lk + "class " + nm + "\n")
+        for f in fs
+          fv = if f.is_private then "private " else ""
+          out = out.append("  L" + number_text(f.span.start_line) + " " + fv + f.name + ": " + outline_type_ref_text(f.type_ref) + "\n")
+        for m in ms
+          mv = if m.is_private then "private " else ""
+          msf = stmts_have_mut_self(m.body)
+          out = out.append("  L" + number_text(m.span.start_line) + " " + mv + outline_fn_signature(m.name, [], m.params, m.result, msf) + "\n")
+      GenericClassStmt(nm, tp, _, fs, ms, lay, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        op = if outline_decl_opaque(nm, program.exports) then "opaque " else ""
+        lk = if lay then "layout " else ""
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " " + op + lk + "class " + nm + "[...]\n")
+        for f in fs
+          fv = if f.is_private then "private " else ""
+          out = out.append("  L" + number_text(f.span.start_line) + " " + fv + f.name + ": " + outline_type_ref_text(f.type_ref) + "\n")
+        for m in ms
+          mv = if m.is_private then "private " else ""
+          msf = stmts_have_mut_self(m.body)
+          out = out.append("  L" + number_text(m.span.start_line) + " " + mv + outline_fn_signature(m.name, [], m.params, m.result, msf) + "\n")
+      TypeStmt(nm, vs, _, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        op = if outline_decl_opaque(nm, program.exports) then "opaque " else ""
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " " + op + "type " + nm + "\n")
+        for v in vs
+          out = out.append("  L" + number_text(v.span.start_line) + " " + v.name + "\n")
+      GenericTypeStmt(nm, _, _, vs, _, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        op = if outline_decl_opaque(nm, program.exports) then "opaque " else ""
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " " + op + "type " + nm + "[...]\n")
+        for v in vs
+          out = out.append("  L" + number_text(v.span.start_line) + " " + v.name + "\n")
+      TypeAliasStmt(nm, _, tgt, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " type " + nm + " = " + outline_type_ref_text(tgt) + "\n")
+      FunctionStmt(nm, ps, res, _, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        ec = outline_decl_extern_c(nm, program.exports)
+        ec_pfx = if ec != "" then "extern \"C\" " else ""
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " " + ec_pfx + "fn " + outline_fn_signature(nm, [], ps, res, false) + "\n")
+      GenericFunctionStmt(nm, tp, _, ps, res, _, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " fn " + outline_fn_signature(nm, tp, ps, res, false) + "\n")
+      TraitStmt(nm, ms, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " trait " + nm + "\n")
+        for m in ms
+          msf = stmts_have_mut_self(m.body)
+          out = out.append("  L" + number_text(m.span.start_line) + " " + outline_fn_signature(m.name, [], m.params, m.result, msf) + "\n")
+      ImplStmt(_, _, tn, tgt, ms, sp)
+        out = out.append("L" + number_text(sp.start_line) + " impl " + tn + " for " + outline_type_ref_text(tgt) + "\n")
+        for m in ms
+          msf = stmts_have_mut_self(m.body)
+          out = out.append("  L" + number_text(m.span.start_line) + " " + outline_fn_signature(m.name, [], m.params, m.result, msf) + "\n")
+      BindStmt(nm, _, sp)
+        if nm != "_"
+          vis = outline_decl_visibility(nm, program.exports, program.sections)
+          out = out.append("L" + number_text(sp.start_line) + " " + vis + " val " + nm + "\n")
+      MutBindStmt(nm, _, sp)
+        vis = outline_decl_visibility(nm, program.exports, program.sections)
+        out = out.append("L" + number_text(sp.start_line) + " " + vis + " mut " + nm + "\n")
+      _
+        unit
+  out.finish()

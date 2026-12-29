@@ -1,0 +1,504 @@
+// Monolithic numerical solvers:
+// - Sparse CSR matrices (CsrMatrix: from_coo, spmv, to_dense, transpose, nnz)
+// - ODE integration (rk4_step, rk4_solve for scalar and vector IVPs)
+// - Root finding (bisect_root, newton_root, secant_root)
+// - Unconstrained optimization (minimize_bfgs with Armijo backtracking, minimize_nelder_mead)
+from option import Optional, Some, None, Result, Ok, Err
+
+private
+// ============================================================================
+// Vector Helpers (Pure Lists of Float)
+// ============================================================================
+
+vec_add(a: List[Float], b: List[Float]) -> List[Float]
+  n = len(a)
+  mut out: List[Float] = []
+  mut i = 0
+  while i < n
+    out = [a[i] + b[i]] + out
+    i += 1
+  list_reverse(out)
+
+vec_sub(a: List[Float], b: List[Float]) -> List[Float]
+  n = len(a)
+  mut out: List[Float] = []
+  mut i = 0
+  while i < n
+    out = [a[i] - b[i]] + out
+    i += 1
+  list_reverse(out)
+
+vec_scale(a: List[Float], s: Float) -> List[Float]
+  mut out: List[Float] = []
+  for x in a
+    out = [x * s] + out
+  list_reverse(out)
+
+vec_dot(a: List[Float], b: List[Float]) -> Float
+  n = len(a)
+  mut s = 0.0
+  mut i = 0
+  while i < n
+    s = s + a[i] * b[i]
+    i += 1
+  s
+
+vec_norm(a: List[Float]) -> Float
+  sqrt(vec_dot(a, a))
+
+public
+// ============================================================================
+// Sparse CSR Matrix (Compressed Sparse Row)
+// ============================================================================
+
+class CsrEntry
+  row: Int
+  col: Int
+  value: Float
+
+class CsrMatrix
+  rows: Int
+  cols: Int
+  row_ptr: List[Int]
+  col_idx: List[Int]
+  values: List[Float]
+
+  nnz(self) -> Int = len(self.values)
+
+  spmv(self, x: List[Float]) -> Result[List[Float], String]
+    if len(x) != self.cols
+      Err("CSR spmv dimension mismatch")
+    else
+      mut out: List[Float] = []
+      mut r = 0
+      while r < self.rows
+        start = self.row_ptr[r]
+        stop = self.row_ptr[r + 1]
+        mut acc = 0.0
+        mut k = start
+        while k < stop
+          acc = acc + self.values[k] * x[self.col_idx[k]]
+          k += 1
+        out = [acc] + out
+        r += 1
+      Ok(list_reverse(out))
+
+  to_dense(self) -> List[List[Float]]
+    mut mat: List[List[Float]] = []
+    mut r = 0
+    while r < self.rows
+      mut row = array_filled(self.cols, 0.0)
+      mut k = self.row_ptr[r]
+      stop = self.row_ptr[r + 1]
+      while k < stop
+        c = self.col_idx[k]
+        row[c] = row[c] + self.values[k]
+        k += 1
+      mut row_list: List[Float] = []
+      mut c = 0
+      while c < self.cols
+        row_list = [row[c]] + row_list
+        c += 1
+      mat = [list_reverse(row_list)] + mat
+      r += 1
+    list_reverse(mat)
+
+  transpose(self) -> CsrMatrix
+    mut entries: List[CsrEntry] = []
+    mut r = 0
+    while r < self.rows
+      mut k = self.row_ptr[r]
+      stop = self.row_ptr[r + 1]
+      while k < stop
+        entries = [CsrEntry(self.col_idx[k], r, self.values[k])] + entries
+        k += 1
+      r += 1
+    match csr_from_coo(self.cols, self.rows, list_reverse(entries))
+      Ok(m)
+        m
+      Err(e)
+        abort(e)
+
+csr_from_coo(rows: Int, cols: Int, entries: List[CsrEntry]) -> Result[CsrMatrix, String]
+  if rows < 0 or cols < 0
+    return Err("CSR dimensions must be non-negative")
+  for e in entries
+    if e.row < 0 or e.row >= rows or e.col < 0 or e.col >= cols
+      return Err("CSR COO entry out of bounds")
+  mut buckets: List[List[CsrEntry]] = []
+  mut r = 0
+  while r < rows
+    buckets = [[]] + buckets
+    r += 1
+  for e in entries
+    if e.value != 0.0
+      buckets[e.row] = [e] + buckets[e.row]
+  mut row_ptr: List[Int] = [0]
+  mut col_idx: List[Int] = []
+  mut values: List[Float] = []
+  mut total = 0
+  r = 0
+  while r < rows
+    // Accumulate duplicates in the same row via sorted column merge
+    row_items = list_reverse(buckets[r])
+    // Insertion sort by column index for deterministic CSR ordering
+    mut sorted: List[CsrEntry] = []
+    for item in row_items
+      mut placed = false
+      mut next_s: List[CsrEntry] = []
+      for s in sorted
+        if not placed and item.col == s.col
+          next_s = [CsrEntry(s.row, s.col, s.value + item.value)] + next_s
+          placed = true
+        elif not placed and item.col < s.col
+          next_s = [s, item] + next_s
+          placed = true
+        else
+          next_s = [s] + next_s
+      if not placed
+        next_s = [item] + next_s
+      sorted = list_reverse(next_s)
+    for s in sorted
+      if s.value != 0.0
+        col_idx = [s.col] + col_idx
+        values = [s.value] + values
+        total += 1
+    row_ptr = [total] + row_ptr
+    r += 1
+  Ok(CsrMatrix(rows, cols, list_reverse(row_ptr), list_reverse(col_idx), list_reverse(values)))
+
+csr_from_dense(mat: List[List[Float]]) -> CsrMatrix
+  rows = len(mat)
+  cols = if rows == 0 then 0 else len(mat[0])
+  mut entries: List[CsrEntry] = []
+  mut r = 0
+  while r < rows
+    row = mat[r]
+    mut c = 0
+    while c < cols
+      v = row[c]
+      if v != 0.0
+        entries = [CsrEntry(r, c, v)] + entries
+      c += 1
+    r += 1
+  match csr_from_coo(rows, cols, list_reverse(entries))
+    Ok(m)
+      m
+    Err(e)
+      abort(e)
+
+// ============================================================================
+// ODE Integration: 4th-Order Runge-Kutta (RK4)
+// ============================================================================
+
+class OdePoint
+  t: Float
+  y: List[Float]
+
+rk4_step_scalar(f: (Float, Float) -> Float, t: Float, y: Float, h: Float) -> Float
+  k1 = f(t, y)
+  k2 = f(t + 0.5 * h, y + 0.5 * h * k1)
+  k3 = f(t + 0.5 * h, y + 0.5 * h * k2)
+  k4 = f(t + h, y + h * k3)
+  y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+rk4_solve_scalar(f: (Float, Float) -> Float, t0: Float, y0: Float, t_end: Float, steps: Int) -> List[(Float, Float)]
+  if steps <= 0
+    [(t0, y0)]
+  else
+    h = (t_end - t0) / Float(steps)
+    mut t = t0
+    mut y = y0
+    mut out: List[(Float, Float)] = [(t0, y0)]
+    mut i = 0
+    while i < steps
+      y = rk4_step_scalar(f, t, y, h)
+      t = t0 + Float(i + 1) * h
+      out = [(t, y)] + out
+      i += 1
+    list_reverse(out)
+
+rk4_step_vec(f: (Float, List[Float]) -> List[Float], t: Float, y: List[Float], h: Float) -> List[Float]
+  k1 = f(t, y)
+  k2 = f(t + 0.5 * h, vec_add(y, vec_scale(k1, 0.5 * h)))
+  k3 = f(t + 0.5 * h, vec_add(y, vec_scale(k2, 0.5 * h)))
+  k4 = f(t + h, vec_add(y, vec_scale(k3, h)))
+  n = len(y)
+  mut out: List[Float] = []
+  mut i = 0
+  while i < n
+    dy = (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])
+    out = [y[i] + dy] + out
+    i += 1
+  list_reverse(out)
+
+rk4_solve_vec(f: (Float, List[Float]) -> List[Float], t0: Float, y0: List[Float], t_end: Float, steps: Int) -> List[OdePoint]
+  if steps <= 0
+    [OdePoint(t0, y0)]
+  else
+    h = (t_end - t0) / Float(steps)
+    mut t = t0
+    mut y = y0
+    mut out: List[OdePoint] = [OdePoint(t0, y0)]
+    mut i = 0
+    while i < steps
+      y = rk4_step_vec(f, t, y, h)
+      t = t0 + Float(i + 1) * h
+      out = [OdePoint(t, y)] + out
+      i += 1
+    list_reverse(out)
+
+// ============================================================================
+// Root Finding: Bisection, Newton-Raphson, Secant
+// ============================================================================
+
+bisect_root(f: (Float) -> Float, a: Float, b: Float, tol: Float = 1.0e-12, max_iter: Int = 200) -> Result[Float, String]
+  mut lo = a
+  mut hi = b
+  mut flo = f(lo)
+  mut fhi = f(hi)
+  if abs_float(flo) <= tol
+    return Ok(lo)
+  if abs_float(fhi) <= tol
+    return Ok(hi)
+  if (flo > 0.0 and fhi > 0.0) or (flo < 0.0 and fhi < 0.0)
+    return Err("bisect_root requires f(a) and f(b) to have opposite signs")
+  mut iter = 0
+  while iter < max_iter
+    mid = 0.5 * (lo + hi)
+    fmid = f(mid)
+    if abs_float(fmid) <= tol or 0.5 * abs_float(hi - lo) <= tol
+      return Ok(mid)
+    if (flo < 0.0 and fmid < 0.0) or (flo > 0.0 and fmid > 0.0)
+      lo = mid
+      flo = fmid
+    else
+      hi = mid
+      fhi = fmid
+    iter += 1
+  Ok(0.5 * (lo + hi))
+
+newton_root(f: (Float) -> Float, df: (Float) -> Float, x0: Float, tol: Float = 1.0e-12, max_iter: Int = 100) -> Result[Float, String]
+  mut x = x0
+  mut iter = 0
+  while iter < max_iter
+    fx = f(x)
+    if abs_float(fx) <= tol
+      return Ok(x)
+    dfx = df(x)
+    if abs_float(dfx) < 1.0e-15
+      return Err("newton_root encountered near-zero derivative")
+    nx = x - fx / dfx
+    if abs_float(nx - x) <= tol
+      return Ok(nx)
+    x = nx
+    iter += 1
+  Err("newton_root did not converge within max_iter")
+
+secant_root(f: (Float) -> Float, x0: Float, x1: Float, tol: Float = 1.0e-12, max_iter: Int = 100) -> Result[Float, String]
+  mut a = x0
+  mut b = x1
+  mut fa = f(a)
+  mut fb = f(b)
+  mut iter = 0
+  while iter < max_iter
+    if abs_float(fb) <= tol
+      return Ok(b)
+    denom = fb - fa
+    if abs_float(denom) < 1.0e-15
+      return Err("secant_root encountered zero secant slope")
+    c = b - fb * (b - a) / denom
+    if abs_float(c - b) <= tol
+      return Ok(c)
+    a = b
+    fa = fb
+    b = c
+    fb = f(c)
+    iter += 1
+  Err("secant_root did not converge within max_iter")
+
+// ============================================================================
+// Multivariate Optimization: BFGS (Quasi-Newton) & Nelder-Mead Simplex
+// ============================================================================
+
+class OptResult
+  x: List[Float]
+  fx: Float
+  iterations: Int
+  converged: Bool
+
+private
+mat_identity(n: Int) -> List[List[Float]]
+  mut rows: List[List[Float]] = []
+  mut i = 0
+  while i < n
+    mut row: List[Float] = []
+    mut j = 0
+    while j < n
+      row = [if i == j then 1.0 else 0.0] + row
+      j += 1
+    rows = [list_reverse(row)] + rows
+    i += 1
+  list_reverse(rows)
+
+mat_vec(m: List[List[Float]], v: List[Float]) -> List[Float]
+  mut out: List[Float] = []
+  for row in m
+    out = [vec_dot(row, v)] + out
+  list_reverse(out)
+
+bfgs_update_inv_hessian(h: List[List[Float]], s: List[Float], y: List[Float]) -> List[List[Float]]
+  sy = vec_dot(s, y)
+  if sy <= 1.0e-14
+    return h
+  rho = 1.0 / sy
+  n = len(s)
+  hy = mat_vec(h, y)
+  yhy = vec_dot(y, hy)
+  // H_next = H + rho*(1 + rho*y^T H y)*(s s^T) - rho*(H y s^T + s (H y)^T)
+  c1 = rho * (1.0 + rho * yhy)
+  mut rows: List[List[Float]] = []
+  mut i = 0
+  while i < n
+    h_row = h[i]
+    si = s[i]
+    hyi = hy[i]
+    mut row: List[Float] = []
+    mut j = 0
+    while j < n
+      val = h_row[j] + c1 * si * s[j] - rho * (hyi * s[j] + si * hy[j])
+      row = [val] + row
+      j += 1
+    rows = [list_reverse(row)] + rows
+    i += 1
+  list_reverse(rows)
+
+public
+minimize_bfgs(f: (List[Float]) -> Float, grad: (List[Float]) -> List[Float], x0: List[Float], tol: Float = 1.0e-8, max_iter: Int = 200) -> OptResult
+  n = len(x0)
+  mut x = x0
+  mut fx = f(x)
+  mut g = grad(x)
+  mut h = mat_identity(n)
+  mut iter = 0
+  while iter < max_iter
+    if vec_norm(g) <= tol
+      return OptResult(x, fx, iter, true)
+    // Descent direction p = -H * g
+    hg = mat_vec(h, g)
+    mut p = vec_scale(hg, -1.0)
+    mut slope = vec_dot(g, p)
+    if slope >= 0.0
+      h = mat_identity(n)
+      p = vec_scale(g, -1.0)
+      slope = vec_dot(g, p)
+    // Backtracking Armijo line search
+    mut alpha = 1.0
+    mut nx = vec_add(x, vec_scale(p, alpha))
+    mut nfx = f(nx)
+    mut ls = 0
+    while nfx > fx + 1.0e-4 * alpha * slope and ls < 40
+      alpha = alpha * 0.5
+      nx = vec_add(x, vec_scale(p, alpha))
+      nfx = f(nx)
+      ls += 1
+    s = vec_sub(nx, x)
+    ng = grad(nx)
+    y = vec_sub(ng, g)
+    h = bfgs_update_inv_hessian(h, s, y)
+    x = nx
+    fx = nfx
+    g = ng
+    iter += 1
+  OptResult(x, fx, iter, vec_norm(g) <= tol)
+
+private
+class SimplexVertex
+  x: List[Float]
+  fx: Float
+
+sort_simplex(vs: List[SimplexVertex]) -> List[SimplexVertex]
+  mut sorted: List[SimplexVertex] = []
+  for v in vs
+    mut inserted = false
+    mut next_s: List[SimplexVertex] = []
+    for s in sorted
+      if not inserted and v.fx < s.fx
+        next_s = [s, v] + next_s
+        inserted = true
+      else
+        next_s = [s] + next_s
+    if not inserted
+      next_s = [v] + next_s
+    sorted = list_reverse(next_s)
+  sorted
+
+simplex_centroid(vs: List[SimplexVertex], n: Int) -> List[Float]
+  mut sums = array_filled(n, 0.0)
+  mut i = 0
+  while i < n
+    vx = vs[i].x
+    mut j = 0
+    while j < n
+      sums[j] = sums[j] + vx[j]
+      j += 1
+    i += 1
+  mut out: List[Float] = []
+  mut j = 0
+  while j < n
+    out = [sums[j] / Float(n)] + out
+    j += 1
+  list_reverse(out)
+
+public
+minimize_nelder_mead(f: (List[Float]) -> Float, x0: List[Float], step: Float = 0.5, tol: Float = 1.0e-8, max_iter: Int = 1000) -> OptResult
+  n = len(x0)
+  mut simplex: List[SimplexVertex] = [SimplexVertex(x0, f(x0))]
+  mut i = 0
+  while i < n
+    mut pt: List[Float] = []
+    mut j = 0
+    while j < n
+      pt = [if i == j then x0[j] + step else x0[j]] + pt
+      j += 1
+    p = list_reverse(pt)
+    simplex = [SimplexVertex(p, f(p))] + simplex
+    i += 1
+  simplex = sort_simplex(simplex)
+  mut iter = 0
+  while iter < max_iter
+    best = simplex[0]
+    worst = simplex[n]
+    second_worst = simplex[n - 1]
+    if abs_float(worst.fx - best.fx) <= tol and vec_norm(vec_sub(worst.x, best.x)) <= tol
+      return OptResult(best.x, best.fx, iter, true)
+    c = simplex_centroid(simplex, n)
+    // Reflection
+    xr = vec_add(c, vec_scale(vec_sub(c, worst.x), 1.0))
+    fr = f(xr)
+    if fr < second_worst.fx and fr >= best.fx
+      simplex = sort_simplex(simplex[0:n] + [SimplexVertex(xr, fr)])
+    elif fr < best.fx
+      // Expansion
+      xe = vec_add(c, vec_scale(vec_sub(xr, c), 2.0))
+      fe = f(xe)
+      chosen = if fe < fr then SimplexVertex(xe, fe) else SimplexVertex(xr, fr)
+      simplex = sort_simplex(simplex[0:n] + [chosen])
+    else
+      // Contraction
+      xc = if fr < worst.fx then vec_add(c, vec_scale(vec_sub(xr, c), 0.5)) else vec_add(c, vec_scale(vec_sub(worst.x, c), 0.5))
+      fc = f(xc)
+      if fc < worst.fx
+        simplex = sort_simplex(simplex[0:n] + [SimplexVertex(xc, fc)])
+      else
+        // Shrink toward best
+        mut shrunk: List[SimplexVertex] = [best]
+        mut k = 1
+        while k <= n
+          xs = vec_add(best.x, vec_scale(vec_sub(simplex[k].x, best.x), 0.5))
+          shrunk = [SimplexVertex(xs, f(xs))] + shrunk
+          k += 1
+        simplex = sort_simplex(list_reverse(shrunk))
+    iter += 1
+  best = simplex[0]
+  OptResult(best.x, best.fx, iter, false)

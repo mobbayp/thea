@@ -1,0 +1,3947 @@
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import *
+from thea.language.program.exact_width import *
+from thea.language.program.simd import *
+from thea.language.program.layout import *
+from thea.language.program.module_visibility import *
+from thea.language.program.syntax import *
+from thea.language.program.tokens import TOKEN_NOT, TOKEN_LESS, TOKEN_LESS_EQUAL, TOKEN_GREATER, TOKEN_GREATER_EQUAL
+from thea.language.source_location import Diagnostic, Span
+
+SYMBOL_GLOBAL = 0
+SYMBOL_INITIALIZED = 1
+SYMBOL_NOMINAL = 2
+SYMBOL_VARIANT = 3
+SYMBOL_TYPE_VARIANTS = 4
+SYMBOL_FUNCTION_ID = 5
+SYMBOL_BYTECODE_NAME = 6
+SYMBOL_BYTECODE_GLOBAL = 7
+SYMBOL_SCALAR_STORAGE = 8
+SYMBOL_C_FFI_SIGNATURE = 9
+SYMBOL_HAS_LAYOUT = 10
+SYMBOL_MUT_SELF = 11
+
+symbol_hash(space: Int, name: String) -> Int
+  n = len(name)
+  mut h = wrapping_add(wrapping_mul(wrapping_add(space, 1), 2654435761), n)
+  if n > 0
+    h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 1))
+    if n > 1
+      h = wrapping_add(wrapping_mul(h, 131), byte_at(name, 0))
+      if n > 2
+        h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 2))
+        if n > 3
+          h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n >> 1))
+          if n > 4
+            h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 3))
+            if n > 5
+              h = wrapping_add(wrapping_mul(h, 131), byte_at(name, n - 4))
+  (h ^ (h >> 15)) & 32767
+
+symbol_entry_lookup(space: Int, name: String, entries: List[SymbolEntry]) -> SymbolLookup
+  mut i = 0
+  n = len(entries)
+  while i < n
+    entry = entries[i]
+    if entry.space == space and entry.name == name
+      return SymbolFound(entry.value)
+    i = wrapping_add(i, 1)
+  SymbolMissing()
+
+symbol_map_lookup_at(id: Int, space: Int, name: String, symbols: SymbolMap) -> SymbolLookup
+  mut cur_id = id
+  mut cur = symbols
+  while true
+    match cur
+      EmptySymbolMap()
+        return SymbolMissing()
+      SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return symbol_entry_lookup(space, name, entries)
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+      SymbolMapNode(entries, zero, one)
+        if cur_id == 0
+          return symbol_entry_lookup(space, name, entries)
+        bit = cur_id & 1
+        cur_id = cur_id >> 1
+        cur = if bit == 0 then zero else one
+        unit
+      LayeredSymbolMap(primary, fallback)
+        match symbol_map_lookup_at(cur_id, space, name, primary)
+          SymbolFound(value)
+            return SymbolFound(value)
+          SymbolMissing()
+            cur = fallback
+            unit
+  SymbolMissing()
+
+symbol_map_lookup(space, name, symbols)
+  symbol_map_lookup_at(symbol_hash(space, name), space, name, symbols)
+
+symbol_map_put_at(id, entry, symbols)
+  match symbols
+    EmptySymbolMap()
+      e = EmptySymbolMap()
+      if id == 0
+        SymbolMapNode8([entry], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        child = symbol_map_put_at(id >> 3, entry, e)
+        if d == 0
+          SymbolMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          SymbolMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          SymbolMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          SymbolMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          SymbolMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          SymbolMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          SymbolMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          SymbolMapNode8([], e, e, e, e, e, e, e, child)
+    SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        SymbolMapNode8([entry] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next_id = id >> 3
+        if d == 0
+          SymbolMapNode8(entries, symbol_map_put_at(next_id, entry, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          SymbolMapNode8(entries, c0, symbol_map_put_at(next_id, entry, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          SymbolMapNode8(entries, c0, c1, symbol_map_put_at(next_id, entry, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          SymbolMapNode8(entries, c0, c1, c2, symbol_map_put_at(next_id, entry, c3), c4, c5, c6, c7)
+        elif d == 4
+          SymbolMapNode8(entries, c0, c1, c2, c3, symbol_map_put_at(next_id, entry, c4), c5, c6, c7)
+        elif d == 5
+          SymbolMapNode8(entries, c0, c1, c2, c3, c4, symbol_map_put_at(next_id, entry, c5), c6, c7)
+        elif d == 6
+          SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, symbol_map_put_at(next_id, entry, c6), c7)
+        else
+          SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, symbol_map_put_at(next_id, entry, c7))
+    SymbolMapNode(entries, zero, one)
+      if id == 0
+        SymbolMapNode([entry] + entries, zero, one)
+      else
+        half = id >> 1
+        if (id & 1) == 0
+          SymbolMapNode(entries, symbol_map_put_at(half, entry, zero), one)
+        else
+          SymbolMapNode(entries, zero, symbol_map_put_at(half, entry, one))
+    LayeredSymbolMap(primary, fallback)
+      LayeredSymbolMap(symbol_map_put_at(id, entry, primary), fallback)
+
+symbol_map_put(space, name, value, symbols)
+  entry = SymbolEntry(space, name, value)
+  symbol_map_put_at(symbol_hash(space, name), entry, symbols)
+
+empty_check_context_with_visibility(visibility) = CheckContext(empty_type_state(), EmptySymbolMap(), visibility, [], empty_nominal_work(), EmptyDefaultsMap(), empty_control_flow(), empty_trait_state_with(builtin_trait_defs()))
+empty_check_context() = empty_check_context_with_visibility(empty_module_visibility())
+
+reverse_context_strings(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+context_state(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      state
+
+context_symbols(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      symbols
+
+context_visibility(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      visibility
+
+context_defaults(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      defaults
+
+context_flow(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      flow
+
+context_traits(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      traits
+
+context_with_state(context, next_state)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(next_state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+
+context_with_symbol(context, space, name, value)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbol_map_put(space, name, value, symbols), visibility, aliases, nominal_work, defaults, flow, traits)
+
+context_with_symbols(context, next_symbols)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, next_symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+
+context_with_defaults(context, next_defaults)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbols, visibility, aliases, nominal_work, next_defaults, flow, traits)
+
+context_with_flow(context, next_flow)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, next_flow, traits)
+
+context_with_traits(context, next_traits)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, next_traits)
+
+defaults_map_put_at(id: Int, entry: FunctionDefaultEntry, m: FunctionDefaultsMap) -> FunctionDefaultsMap
+  match m
+    EmptyDefaultsMap()
+      e = EmptyDefaultsMap()
+      if id == 0
+        DefaultsMapNode8([entry], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        next_id = id >> 3
+        child = defaults_map_put_at(next_id, entry, e)
+        if d == 0
+          DefaultsMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          DefaultsMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          DefaultsMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          DefaultsMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          DefaultsMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          DefaultsMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          DefaultsMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          DefaultsMapNode8([], e, e, e, e, e, e, e, child)
+    DefaultsMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        DefaultsMapNode8([entry] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next_id = id >> 3
+        if d == 0
+          DefaultsMapNode8(entries, defaults_map_put_at(next_id, entry, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          DefaultsMapNode8(entries, c0, defaults_map_put_at(next_id, entry, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          DefaultsMapNode8(entries, c0, c1, defaults_map_put_at(next_id, entry, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          DefaultsMapNode8(entries, c0, c1, c2, defaults_map_put_at(next_id, entry, c3), c4, c5, c6, c7)
+        elif d == 4
+          DefaultsMapNode8(entries, c0, c1, c2, c3, defaults_map_put_at(next_id, entry, c4), c5, c6, c7)
+        elif d == 5
+          DefaultsMapNode8(entries, c0, c1, c2, c3, c4, defaults_map_put_at(next_id, entry, c5), c6, c7)
+        elif d == 6
+          DefaultsMapNode8(entries, c0, c1, c2, c3, c4, c5, defaults_map_put_at(next_id, entry, c6), c7)
+        else
+          DefaultsMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, defaults_map_put_at(next_id, entry, c7))
+
+defaults_map_put(symbol: String, values: List[OptionalExpr], m: FunctionDefaultsMap) -> FunctionDefaultsMap
+  defaults_map_put_at(symbol_hash(0, symbol), FunctionDefaultEntry(symbol, values), m)
+
+defaults_map_lookup_bucket(symbol: String, entries: List[FunctionDefaultEntry]) -> List[OptionalExpr]
+  mut cur = entries
+  while len(cur) > 0
+    entry = head(cur)
+    if entry.symbol == symbol
+      return entry.defaults
+    cur = tail(cur)
+  []
+
+defaults_map_lookup(symbol: String, m: FunctionDefaultsMap) -> List[OptionalExpr]
+  mut cur_id = symbol_hash(0, symbol)
+  mut cur = m
+  while true
+    match cur
+      EmptyDefaultsMap()
+        return []
+      DefaultsMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if cur_id == 0
+          return defaults_map_lookup_bucket(symbol, entries)
+        d = cur_id & 7
+        cur_id = cur_id >> 3
+        if d < 4
+          if d < 2
+            cur = if d == 0 then c0 else c1
+          else
+            cur = if d == 2 then c2 else c3
+        else
+          if d < 6
+            cur = if d == 4 then c4 else c5
+          else
+            cur = if d == 6 then c6 else c7
+        unit
+  []
+
+context_add_function_defaults(context, symbol, values)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbols, visibility, aliases, nominal_work, defaults_map_put(symbol, values, defaults), flow, traits)
+
+strip_indexed_symbol_owner_at(name: String, index: Int) -> String
+  if index >= len(name)
+    ""
+  elif name[index:index + 1] == ":"
+    name[index + 1:]
+  else
+    strip_indexed_symbol_owner_at(name, index + 1)
+
+nominal_method_default_owner(symbol: String) -> String
+  if len(symbol) > 16 and symbol[:16] == "@nominal-method:"
+    strip_indexed_symbol_owner_at(symbol, 16)
+  else
+    ""
+
+context_function_defaults(symbol: String, context: CheckContext) -> List[OptionalExpr]
+  defaults = context_defaults(context)
+  direct = defaults_map_lookup(symbol, defaults)
+  if len(direct) > 0
+    direct
+  else
+    owner = nominal_method_default_owner(symbol)
+    if owner == ""
+      []
+    else
+      defaults_map_lookup(owner, defaults)
+
+parameter_defaults_from(params: List[ParameterNode], reversed: List[OptionalExpr]) -> List[OptionalExpr]
+  if len(params) == 0
+    list_reverse(reversed)
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        parameter_defaults_from(tail(params), [default_value] + reversed)
+
+parameter_defaults(params: List[ParameterNode]) -> List[OptionalExpr]
+  parameter_defaults_from(params, [])
+
+parameter_has_defaults(params: List[ParameterNode]) -> Bool
+  if len(params) == 0
+    false
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        match default_value
+          NoExpr()
+            parameter_has_defaults(tail(params))
+          SomeExpr(value)
+            true
+
+field_defaults_from(fields: List[FieldNode], reversed: List[OptionalExpr]) -> List[OptionalExpr]
+  if len(fields) == 0
+    list_reverse(reversed)
+  else
+    match head(fields)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        field_defaults_from(tail(fields), [default_value] + reversed)
+
+field_defaults(fields: List[FieldNode]) -> List[OptionalExpr]
+  field_defaults_from(fields, [])
+
+field_has_defaults(fields: List[FieldNode]) -> Bool
+  if len(fields) == 0
+    false
+  else
+    match head(fields)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        match default_value
+          NoExpr()
+            field_has_defaults(tail(fields))
+          SomeExpr(value)
+            true
+
+module_authority_for_path(path, origins)
+  if len(origins) == 0
+    ""
+  else
+    match head(origins)
+      ModuleOrigin(origin_path, authority)
+        if origin_path == path
+          authority
+        else
+          module_authority_for_path(path, tail(origins))
+
+opaque_owner_for_type(type_name, opaques)
+  if len(opaques) == 0
+    ""
+  else
+    match head(opaques)
+      OpaqueNominal(entry_name, display_name, owner_authority)
+        if entry_name == type_name
+          owner_authority
+        else
+          opaque_owner_for_type(type_name, tail(opaques))
+
+opaque_display_name_for_type(type_name, opaques)
+  if len(opaques) == 0
+    type_name
+  else
+    match head(opaques)
+      OpaqueNominal(entry_name, display_name, owner_authority)
+        if entry_name == type_name
+          display_name
+        else
+          opaque_display_name_for_type(type_name, tail(opaques))
+
+context_module_authority(value_span, context)
+  match context_visibility(context)
+    ModuleVisibility(origins, opaques, privates)
+      match value_span
+        Span(path, start_line, start_col, end_line, end_col)
+          module_authority_for_path(path, origins)
+
+context_opaque_owner(type_name, context)
+  match context_visibility(context)
+    ModuleVisibility(origins, opaques, privates)
+      opaque_owner_for_type(type_name, opaques)
+
+context_opaque_display_name(type_name, context)
+  match context_visibility(context)
+    ModuleVisibility(origins, opaques, privates)
+      opaque_display_name_for_type(type_name, opaques)
+
+private_member_owner_for(owner_type: String, member_name: String, privates: List[PrivateMember]) -> String
+  if len(privates) == 0
+    ""
+  else
+    entry = head(privates)
+    if entry.owner_type == owner_type and entry.member_name == member_name
+      entry.owner_authority
+    else
+      private_member_owner_for(owner_type, member_name, tail(privates))
+
+context_private_member_owner(owner_type: String, member_name: String, context: CheckContext) -> String
+  match context_visibility(context)
+    ModuleVisibility(origins, opaques, privates)
+      private_member_owner_for(owner_type, member_name, privates)
+
+context_can_access_private_member(owner_type: String, member_name: String, value_span: Span, context: CheckContext) -> Bool
+  owner = context_private_member_owner(owner_type, member_name, context)
+  owner == "" or context_module_authority(value_span, context) == owner
+
+private_member_diagnostic(owner_type: String, member_name: String, kind: String, value_span: Span, context: CheckContext) -> Diagnostic
+  display_name = trait_display_name(context_opaque_display_name(owner_type, context))
+  if member_name == "@construct"
+    Diagnostic("class '" + display_name + "' has private fields and cannot be " + kind + " outside its defining module", value_span)
+  else
+    Diagnostic("private " + kind + " '" + member_name + "' of '" + display_name + "' cannot be accessed outside its defining module", value_span)
+
+context_can_access_opaque(type_name, value_span, context)
+  owner = context_opaque_owner(type_name, context)
+  owner == "" or context_module_authority(value_span, context) == owner
+
+opaque_access_diagnostic(type_name, action, value_span, context)
+  if context_can_access_opaque(type_name, value_span, context)
+    return private_member_diagnostic(type_name, "@construct", action, value_span, context)
+  display_name = context_opaque_display_name(type_name, context)
+  Diagnostic("opaque type '" + display_name + "' cannot be " + action + " outside its defining module", value_span)
+
+symbol_mutable_global() -> Int = 10
+
+context_add_global(context, name, value_type)
+  context_with_symbol(context, SYMBOL_GLOBAL, name, GlobalSymbol(value_type))
+
+context_mark_mutable_global(context, name)
+  context_with_symbol(context, symbol_mutable_global(), name, InitializedSymbol())
+
+context_is_mutable_global(name, context)
+  context_has_symbol(symbol_mutable_global(), name, context)
+
+context_initialize(context, name)
+  context_with_symbol(context, SYMBOL_INITIALIZED, name, InitializedSymbol())
+
+context_add_nominal(context, name, value_type)
+  with_nominal = context_with_symbol(context, SYMBOL_NOMINAL, name, NominalSymbol(value_type))
+  context_with_symbol(with_nominal, SYMBOL_TYPE_VARIANTS, name, TypeVariantsSymbol([]))
+
+context_add_variant(context, entry)
+  match entry
+    VariantEntry(type_name, name, value_type, field_names, field_types, layout)
+      next = context_with_symbol(context, SYMBOL_VARIANT, name, VariantSymbol(entry))
+      if layout.enabled
+        context_with_symbol(next, SYMBOL_HAS_LAYOUT, "", InitializedSymbol())
+      else
+        next
+
+context_add_type_variant(context, name, variant)
+  variants = context_type_variant_names(name, context)
+  context_with_symbol(context, SYMBOL_TYPE_VARIANTS, name, TypeVariantsSymbol(variants + [variant]))
+
+context_has_symbol(space, name, context)
+  match symbol_map_lookup(space, name, context_symbols(context))
+    SymbolMissing()
+      false
+    SymbolFound(value)
+      true
+
+context_has_global(name, context) = context_has_symbol(SYMBOL_GLOBAL, name, context)
+context_is_initialized(name, context) = context_has_symbol(SYMBOL_INITIALIZED, name, context)
+context_has_nominal(name, context) = context_has_symbol(SYMBOL_NOMINAL, name, context)
+context_has_variant(name, context) = context_has_symbol(SYMBOL_VARIANT, name, context)
+
+symbol_must_use_type() -> Int = 11
+symbol_must_use_fn() -> Int = 12
+
+context_add_must_use_type(context, name)
+  context_with_symbol(context, symbol_must_use_type(), name, InitializedSymbol())
+
+context_is_must_use_type(name, context) = context_has_symbol(symbol_must_use_type(), name, context)
+
+context_add_must_use_fn(context, name)
+  context_with_symbol(context, symbol_must_use_fn(), name, InitializedSymbol())
+
+context_is_must_use_fn(name, context) = context_has_symbol(symbol_must_use_fn(), name, context)
+
+field_lookup(name, names, types, index)
+  mut i = 0
+  n = len(names)
+  while i < n
+    if names[i] == name
+      return FieldLookupFound(index + i, types[i])
+    i = i + 1
+  FieldLookupMissing()
+
+context_is_record_type(type_name, context)
+  context_has_variant(type_name, context) and len(context_type_variant_names(type_name, context)) == 1
+
+context_field(type_name, name, context)
+  if context_is_record_type(type_name, context)
+    match context_variant_entry(type_name, context)
+      VariantEntry(owner, constructor, value_type, field_names, field_types, layout)
+        if owner == type_name
+          field_lookup(name, field_names, field_types, 0)
+        else
+          FieldLookupMissing()
+  else
+    FieldLookupMissing()
+
+context_global_type(name, context)
+  match symbol_map_lookup(SYMBOL_GLOBAL, name, context_symbols(context))
+    SymbolMissing()
+      abort("internal: missing global " + name)
+    SymbolFound(value)
+      match value
+        GlobalSymbol(value_type)
+          value_type
+        InitializedSymbol()
+          abort("internal: global namespace mismatch")
+        NominalSymbol(value_type)
+          abort("internal: global namespace mismatch")
+        VariantSymbol(entry)
+          abort("internal: global namespace mismatch")
+        TypeVariantsSymbol(variants)
+          abort("internal: global namespace mismatch")
+        IndexSymbol(index)
+          abort("internal: global namespace mismatch")
+
+context_nominal_type(name, context)
+  match symbol_map_lookup(SYMBOL_NOMINAL, name, context_symbols(context))
+    SymbolMissing()
+      abort("internal: missing nominal " + name)
+    SymbolFound(value)
+      match value
+        GlobalSymbol(value_type)
+          abort("internal: nominal namespace mismatch")
+        InitializedSymbol()
+          abort("internal: nominal namespace mismatch")
+        NominalSymbol(value_type)
+          value_type
+        VariantSymbol(entry)
+          abort("internal: nominal namespace mismatch")
+        TypeVariantsSymbol(variants)
+          abort("internal: nominal namespace mismatch")
+        IndexSymbol(index)
+          abort("internal: nominal namespace mismatch")
+
+context_variant_entry(name, context)
+  match symbol_map_lookup(SYMBOL_VARIANT, name, context_symbols(context))
+    SymbolMissing()
+      abort("internal: missing variant " + name)
+    SymbolFound(value)
+      match value
+        GlobalSymbol(value_type)
+          abort("internal: variant namespace mismatch")
+        InitializedSymbol()
+          abort("internal: variant namespace mismatch")
+        NominalSymbol(value_type)
+          abort("internal: variant namespace mismatch")
+        VariantSymbol(entry)
+          entry
+        TypeVariantsSymbol(variants)
+          abort("internal: variant namespace mismatch")
+        IndexSymbol(index)
+          abort("internal: variant namespace mismatch")
+
+function_params_key(name) = "@params:" + name
+generic_function_key(name) = "@genericfn:" + name
+
+context_add_function_params(context, name, names)
+  entry = VariantEntry("", name, NumberType(), names, [], ordinary_layout_info())
+  context_with_symbol(context, SYMBOL_VARIANT, function_params_key(name), VariantSymbol(entry))
+
+context_function_params(name, context)
+  if context_has_variant(function_params_key(name), context)
+    match context_variant_entry(function_params_key(name), context)
+      VariantEntry(type_name, entry_name, value_type, field_names, field_types, layout)
+        field_names
+  else
+    []
+
+// Type parameters are lexical names. Each expanded function instance owns its
+// inference variables; nominal templates substitute per-application arguments.
+context_mark_type_params(context, key, names)
+  entry = VariantEntry("", key, NumberType(), names, type_param_values(names, context, []), ordinary_layout_info())
+  context_with_symbol(context, SYMBOL_VARIANT, key, VariantSymbol(entry))
+
+type_param_values(names, context, reversed)
+  if len(names) == 0
+    reverse_types(reversed, [])
+  else
+    type_param_values(tail(names), context, [context_nominal_type(head(names), context)] + reversed)
+
+generic_type_key(name) = "@generictype:" + name
+
+context_is_generic_type(name, context)
+  context_has_variant(generic_type_key(name), context)
+
+symbol_entries_without(space, name, entries, reversed)
+  if len(entries) == 0
+    reverse_symbol_entries(reversed, [])
+  else
+    match head(entries)
+      SymbolEntry(entry_space, entry_name, value)
+        if entry_space == space and entry_name == name
+          symbol_entries_without(space, name, tail(entries), reversed)
+        else
+          symbol_entries_without(space, name, tail(entries), [head(entries)] + reversed)
+
+reverse_symbol_entries(values, reversed)
+  if len(reversed) == 0
+    list_reverse(values)
+  else
+    list_reverse(values) + reversed
+
+symbol_map_remove_at(id, space, name, symbols)
+  match symbols
+    EmptySymbolMap()
+      symbols
+    SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        SymbolMapNode8(symbol_entries_without(space, name, entries, []), c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        next_id = id >> 3
+        if d == 0
+          SymbolMapNode8(entries, symbol_map_remove_at(next_id, space, name, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          SymbolMapNode8(entries, c0, symbol_map_remove_at(next_id, space, name, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          SymbolMapNode8(entries, c0, c1, symbol_map_remove_at(next_id, space, name, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          SymbolMapNode8(entries, c0, c1, c2, symbol_map_remove_at(next_id, space, name, c3), c4, c5, c6, c7)
+        elif d == 4
+          SymbolMapNode8(entries, c0, c1, c2, c3, symbol_map_remove_at(next_id, space, name, c4), c5, c6, c7)
+        elif d == 5
+          SymbolMapNode8(entries, c0, c1, c2, c3, c4, symbol_map_remove_at(next_id, space, name, c5), c6, c7)
+        elif d == 6
+          SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, symbol_map_remove_at(next_id, space, name, c6), c7)
+        else
+          SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, symbol_map_remove_at(next_id, space, name, c7))
+    SymbolMapNode(entries, zero, one)
+      if id == 0
+        SymbolMapNode(symbol_entries_without(space, name, entries, []), zero, one)
+      else
+        half = id >> 1
+        if (id & 1) == 0
+          SymbolMapNode(entries, symbol_map_remove_at(half, space, name, zero), one)
+        else
+          SymbolMapNode(entries, zero, symbol_map_remove_at(half, space, name, one))
+    LayeredSymbolMap(primary, fallback)
+      LayeredSymbolMap(symbol_map_remove_at(id, space, name, primary), fallback)
+
+restore_type_param_names(names, outer, inner)
+  if len(names) == 0
+    inner
+  else
+    name = head(names)
+    match symbol_map_lookup(SYMBOL_NOMINAL, name, context_symbols(outer))
+      SymbolFound(value)
+        restore_type_param_names(tail(names), outer, context_with_symbol(inner, SYMBOL_NOMINAL, name, value))
+      SymbolMissing()
+        match inner
+          CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+            restored = CheckContext(state, symbol_map_remove_at(symbol_hash(SYMBOL_NOMINAL, name), SYMBOL_NOMINAL, name, symbols), visibility, aliases, nominal_work, defaults, flow, traits)
+            restore_type_param_names(tail(names), outer, restored)
+
+bind_existing_type_params(names, values, context)
+  if len(names) == 0
+    context
+  else
+    bound = context_with_symbol(context, SYMBOL_NOMINAL, head(names), NominalSymbol(head(values)))
+    bind_existing_type_params(tail(names), tail(values), bound)
+
+context_enter_type_params(key, context)
+  match context_variant_entry(key, context)
+    VariantEntry(owner, name, value_type, names, values, layout)
+      bind_existing_type_params(names, values, context)
+
+resolve_generic_nominal_args(name, args, context, value_span)
+  match context_variant_entry(generic_type_key(name), context)
+    VariantEntry(owner, entry_name, value_type, names, values, layout)
+      if len(args) != len(names)
+        TypeRefError(Diagnostic(name + " takes " + number_text(len(names)) + " type arguments", value_span))
+      else
+        match resolve_function_type_params(args, context, [])
+          ParameterTypesOk(actual, same_context)
+            TypeRefOk(AppliedNominalType(name, actual))
+          ParameterTypesError(error)
+            TypeRefError(error)
+
+context_type_variant_names(name, context)
+  if name == "Unit" or name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name)
+    []
+  else
+    match symbol_map_lookup(SYMBOL_TYPE_VARIANTS, name, context_symbols(context))
+      SymbolMissing()
+        base = nominal_base_name(name)
+        if base == name
+          abort("internal: missing variant list " + name)
+        else
+          context_type_variant_names(base, context)
+      SymbolFound(value)
+        match value
+          GlobalSymbol(value_type)
+            abort("internal: type-variant namespace mismatch")
+          InitializedSymbol()
+            abort("internal: type-variant namespace mismatch")
+          NominalSymbol(value_type)
+            abort("internal: type-variant namespace mismatch")
+          VariantSymbol(entry)
+            abort("internal: type-variant namespace mismatch")
+          TypeVariantsSymbol(variants)
+            variants
+          IndexSymbol(index)
+            abort("internal: type-variant namespace mismatch")
+
+type_list_contains_layout(values, context, seen)
+  if len(values) == 0
+    false
+  else
+    if type_contains_layout(head(values), context, seen)
+      true
+    else
+      type_list_contains_layout(tail(values), context, seen)
+
+context_has_layout(type_name: String, context: CheckContext) -> Bool
+  variants = context_type_variant_names(type_name, context)
+  if len(variants) != 1
+    false
+  else
+    match context_variant_entry(head(variants), context)
+      VariantEntry(_, _, _, _, _, layout)
+        layout.enabled
+
+variant_list_contains_layout(variants, context, seen)
+  if len(variants) == 0
+    false
+  else
+    match context_variant_entry(head(variants), context)
+      VariantEntry(type_name, name, value_type, field_names, field_types, layout)
+        if layout.enabled
+          true
+        else
+          if type_list_contains_layout(field_types, context, seen)
+            true
+          else
+            variant_list_contains_layout(tail(variants), context, seen)
+
+type_contains_layout(value_type, context, seen)
+  if not context_has_symbol(SYMBOL_HAS_LAYOUT, "", context)
+    false
+  elif type_structure_is_bounded(value_type, context_state(context)) == false
+    false
+  else
+    bounded_type_contains_layout(value_type, context, seen)
+
+bounded_type_contains_layout(value_type, context, seen)
+  resolved = prune_type(value_type, context_state(context))
+  match resolved
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(kind)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      type_contains_layout(element, context, seen)
+    ArrayType(element)
+      type_contains_layout(element, context, seen)
+    FixedArrayType(element, length)
+      type_contains_layout(element, context, seen)
+    FunctionType(params, result)
+      if type_list_contains_layout(params, context, seen)
+        true
+      else
+        type_contains_layout(result, context, seen)
+    NominalType(name)
+      if string_member(name, seen)
+        false
+      else
+        variant_list_contains_layout(context_type_variant_names(name, context), context, [name] + seen)
+
+    AppliedNominalType(name, applied_args)
+      applied_nominal_contains(0, resolved, context, seen)
+
+type_list_contains_array(values, context, seen)
+  if len(values) == 0
+    false
+  else
+    if type_contains_array(head(values), context, seen)
+      true
+    else
+      type_list_contains_array(tail(values), context, seen)
+
+variant_list_contains_array(variants, context, seen)
+  if len(variants) == 0
+    false
+  else
+    match context_variant_entry(head(variants), context)
+      VariantEntry(type_name, name, value_type, field_names, field_types, layout)
+        if type_list_contains_array(field_types, context, seen)
+          true
+        else
+          variant_list_contains_array(tail(variants), context, seen)
+
+type_contains_array(value_type, context, seen)
+  if type_structure_is_bounded(value_type, context_state(context)) == false
+    false
+  else
+    bounded_type_contains_array(value_type, context, seen)
+
+bounded_type_contains_array(value_type, context, seen)
+  resolved = prune_type(value_type, context_state(context))
+  match resolved
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(kind)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      type_contains_array(element, context, seen)
+    ArrayType(element)
+      true
+    FixedArrayType(element, length)
+      type_contains_array(element, context, seen)
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      if string_member(name, seen)
+        false
+      else
+        variant_list_contains_array(context_type_variant_names(name, context), context, [name] + seen)
+
+    AppliedNominalType(name, applied_args)
+      applied_nominal_contains(1, resolved, context, seen)
+
+type_list_contains_unit(values, context, seen)
+  if len(values) == 0
+    false
+  else
+    if type_contains_unit(head(values), context, seen)
+      true
+    else
+      type_list_contains_unit(tail(values), context, seen)
+
+variant_list_contains_unit(variants, context, seen)
+  if len(variants) == 0
+    false
+  else
+    match context_variant_entry(head(variants), context)
+      VariantEntry(type_name, name, value_type, field_names, field_types, layout)
+        if type_list_contains_unit(field_types, context, seen)
+          true
+        else
+          variant_list_contains_unit(tail(variants), context, seen)
+
+type_contains_unit(value_type, context, seen)
+  if type_structure_is_bounded(value_type, context_state(context)) == false
+    false
+  else
+    bounded_type_contains_unit(value_type, context, seen)
+
+bounded_type_contains_unit(value_type, context, seen)
+  resolved = prune_type(value_type, context_state(context))
+  match resolved
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(kind)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      type_contains_unit(element, context, seen)
+    ArrayType(element)
+      type_contains_unit(element, context, seen)
+    FixedArrayType(element, length)
+      type_contains_unit(element, context, seen)
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      if name == "Unit"
+        true
+      else
+        if name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name) or string_member(name, seen)
+          false
+        else
+          variant_list_contains_unit(context_type_variant_names(name, context), context, [name] + seen)
+
+    AppliedNominalType(name, applied_args)
+      applied_nominal_contains(2, resolved, context, seen)
+
+first_inaccessible_opaque_types(values, value_span, context, seen)
+  if len(values) == 0
+    ""
+  else
+    found = first_inaccessible_opaque(head(values), value_span, context, seen)
+    if found == ""
+      first_inaccessible_opaque_types(tail(values), value_span, context, seen)
+    else
+      found
+
+first_inaccessible_opaque_variants(variants, value_span, context, seen)
+  if len(variants) == 0
+    ""
+  else
+    match context_variant_entry(head(variants), context)
+      VariantEntry(type_name, name, value_type, field_names, field_types, layout)
+        found = first_inaccessible_opaque_types(field_types, value_span, context, seen)
+        if found == ""
+          first_inaccessible_opaque_variants(tail(variants), value_span, context, seen)
+        else
+          found
+
+first_inaccessible_opaque(value_type, value_span, context, seen)
+  if type_structure_is_bounded(value_type, context_state(context)) == false
+    ""
+  else
+    bounded_first_inaccessible_opaque(value_type, value_span, context, seen)
+
+// Structural operations inspect the same representation as destructuring.
+// The built-in collections expose their entries, never their private trie fields.
+can_inspect_structure(name: String, value_span: Span, context: CheckContext) -> Bool
+  if not context_can_access_opaque(name, value_span, context)
+    return false
+  is_hashmap_owner(name) or is_hashset_owner(name) or context_can_access_private_member(name, "@construct", value_span, context)
+
+bounded_first_inaccessible_opaque(value_type, value_span, context, seen)
+  resolved = prune_type(value_type, context_state(context))
+  match resolved
+    VariableType(id)
+      ""
+    NumberType()
+      ""
+    FixedIntType(kind)
+      ""
+    FloatType()
+      ""
+    F32Type()
+      ""
+    SimdType(kind)
+      ""
+    BoolType()
+      ""
+    StringType()
+      ""
+    ListType(element)
+      first_inaccessible_opaque(element, value_span, context, seen)
+    ArrayType(element)
+      first_inaccessible_opaque(element, value_span, context, seen)
+    FixedArrayType(element, length)
+      first_inaccessible_opaque(element, value_span, context, seen)
+    FunctionType(params, result)
+      ""
+    NominalType(name)
+      if can_inspect_structure(name, value_span, context) == false
+        name
+      else
+        if string_member(name, seen)
+          ""
+        else
+          variants = context_type_variant_names(name, context)
+          first_inaccessible_opaque_variants(variants, value_span, context, [name] + seen)
+
+    AppliedNominalType(name, applied_args)
+      if can_inspect_structure(name, value_span, context) == false
+        name
+      else
+        if context_scalar_storage_safe(name, applied_args, context)
+          ""
+        else
+          first_inaccessible_applied_full(resolved, name, value_span, context, seen)
+
+first_inaccessible_applied_full(resolved, name, value_span, context, seen)
+  if len(seen) >= 256
+    ""
+  else
+    key = type_identity_key(resolved, context_state(context))
+    if string_member(key, seen)
+      ""
+    else
+      first_inaccessible_applied_variants(resolved, context_type_variant_names(name, context), value_span, context, [key] + seen)
+
+
+first_inaccessible_opaque_pair(left_type, right_type, value_span, context)
+  found = first_inaccessible_opaque(left_type, value_span, context, [])
+  if found == ""
+    first_inaccessible_opaque(right_type, value_span, context, [])
+  else
+    found
+
+direct_inaccessible_opaque(value_type, value_span, context)
+  match prune_type(value_type, context_state(context))
+    NominalType(name)
+      if context_can_access_opaque(name, value_span, context)
+        ""
+      else
+        name
+    AppliedNominalType(name, applied_args)
+      if context_can_access_opaque(name, value_span, context)
+        ""
+      else
+        name
+    VariableType(id)
+      ""
+    NumberType()
+      ""
+    FixedIntType(kind)
+      ""
+    FloatType()
+      ""
+    F32Type()
+      ""
+    SimdType(kind)
+      ""
+    BoolType()
+      ""
+    StringType()
+      ""
+    ListType(element)
+      ""
+    ArrayType(element)
+      ""
+    FixedArrayType(element, length)
+      ""
+    FunctionType(params, result)
+      ""
+
+symbol_index(space, name, symbols)
+  match symbol_map_lookup(space, name, symbols)
+    SymbolMissing()
+      -1
+    SymbolFound(value)
+      match value
+        GlobalSymbol(value_type)
+          abort("internal: index namespace mismatch")
+        InitializedSymbol()
+          abort("internal: index namespace mismatch")
+        NominalSymbol(value_type)
+          abort("internal: index namespace mismatch")
+        VariantSymbol(entry)
+          abort("internal: index namespace mismatch")
+        TypeVariantsSymbol(variants)
+          abort("internal: index namespace mismatch")
+        IndexSymbol(index)
+          index
+
+string_member(name, values)
+  mut i = 0
+  n = len(values)
+  while i < n
+    if values[i] == name
+      return true
+    i = i + 1
+  false
+
+reserved_name(name)
+  thea_reserved_name(name)
+
+has_name_type(name, entries)
+  if len(entries) == 0
+    false
+  else
+    match head(entries)
+      NameType(entry_name, value_type, mutable)
+        if entry_name == name
+          true
+        else
+          has_name_type(name, tail(entries))
+
+name_is_mutable(name, entries)
+  if len(entries) == 0
+    false
+  else
+    match head(entries)
+      NameType(entry_name, value_type, mutable)
+        if entry_name == name
+          mutable
+        else
+          name_is_mutable(name, tail(entries))
+
+get_name_type(name, entries)
+  match head(entries)
+    NameType(entry_name, value_type, mutable)
+      if entry_name == name
+        value_type
+      else
+        get_name_type(name, tail(entries))
+
+context_instantiate(value, context)
+  match instantiate_type(value, context_state(context))
+    InstantiatedType(next, state)
+      InstantiatedContext(next, context_with_state(context, state))
+
+context_fresh(context)
+  match fresh_type(context_state(context))
+    FreshType(value, state)
+      ContextFresh(value, context_with_state(context, state))
+
+context_fresh_list(count, context)
+  match fresh_type_list(count, context_state(context), [])
+    FreshTypeList(values, state)
+      ContextFreshList(values, context_with_state(context, state))
+
+context_unify(left, right, context, value_span)
+  match unify_types(left, right, context_state(context), value_span)
+    TypeStateOk(state)
+      ContextOk(context_with_state(context, state))
+    TypeStateError(error)
+      ContextError(error)
+
+context_assign(expected, actual, context, value_span)
+  match assign_types(expected, actual, context_state(context), value_span)
+    TypeStateOk(state)
+      ContextOk(context_with_state(context, state))
+    TypeStateError(error)
+      ContextError(error)
+
+context_add_constraint(kind, value, result, value_span, context)
+  next_state = add_type_constraint(kind, value, result, value_span, context_state(context))
+  context_with_state(context, next_state)
+
+parameter_names_from(params, reversed)
+  if len(params) == 0
+    reverse_context_strings(reversed, [])
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        parameter_names_from(tail(params), [name] + reversed)
+
+parameter_names(params) = parameter_names_from(params, [])
+
+resolve_optional_type_ref(value, context)
+  match value
+    NoTypeRef()
+      match context_fresh(context)
+        ContextFresh(value_type, next_context)
+          OptionalTypeRefOk(value_type, next_context)
+    SomeTypeRef(type_ref)
+      match resolve_type_ref_node(type_ref, context)
+        TypeRefOk(value_type)
+          OptionalTypeRefOk(value_type, context)
+        TypeRefError(error)
+          OptionalTypeRefError(error)
+
+resolve_parameter_types(params, context, reversed)
+  if len(params) == 0
+    ParameterTypesOk(reverse_types(reversed, []), context)
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        match resolve_optional_type_ref(type_ref, context)
+          OptionalTypeRefOk(value_type, next_context)
+            resolve_parameter_types(tail(params), next_context, [value_type] + reversed)
+          OptionalTypeRefError(error)
+            ParameterTypesError(error)
+
+resolve_function_type_params(values, context, reversed)
+  if len(values) == 0
+    ParameterTypesOk(reverse_types(reversed, []), context)
+  else
+    match resolve_type_ref_node(head(values), context)
+      TypeRefOk(value_type)
+        resolve_function_type_params(tail(values), context, [value_type] + reversed)
+      TypeRefError(error)
+        ParameterTypesError(error)
+
+resolve_type_ref_node(value, context)
+  if len(context_aliases(context)) == 0
+    resolve_expanded_type_ref_node(value, context)
+  else
+    match expand_alias_ref(value, context_aliases(context), [])
+      ExpandedAliasRef(expanded)
+        resolve_expanded_type_ref_node(expanded, context)
+      AliasRefError(error)
+        TypeRefError(error)
+
+resolve_expanded_type_ref_node(value, context)
+  match value
+    FunctionTypeRefNode(params, result, value_span)
+      match resolve_function_type_params(params, context, [])
+        ParameterTypesOk(param_types, same_context)
+          match resolve_type_ref_node(result, same_context)
+            TypeRefOk(result_type)
+              TypeRefOk(FunctionType(param_types, result_type))
+            TypeRefError(error)
+              TypeRefError(error)
+        ParameterTypesError(error)
+          TypeRefError(error)
+    NamedTypeRefNode(name, args, const_args, value_span)
+      if name == "Int" or name == "Unit" or name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name)
+        if len(args) != 0 or len(const_args) != 0
+          TypeRefError(Diagnostic(name + " takes no type arguments", value_span))
+        else
+          if name == "Int"
+            TypeRefOk(NumberType())
+          elif name == "Unit"
+            TypeRefOk(unit_type())
+          elif name == "StaticBytes"
+            TypeRefOk(static_bytes_type())
+          elif name == "ThreadPool"
+            TypeRefOk(thread_pool_type())
+          elif name == "AtomicI64"
+            TypeRefOk(atomic_i64_type())
+          elif name == "AtomicU64"
+            TypeRefOk(atomic_u64_type())
+          else
+            TypeRefOk(never_type())
+      else
+        fixed_kind = exact_width_kind(name)
+        if fixed_kind >= 0
+          if len(args) == 0 and len(const_args) == 0
+            TypeRefOk(FixedIntType(fixed_kind))
+          else
+            TypeRefError(Diagnostic(exact_width_name(fixed_kind) + " takes no type arguments", value_span))
+        elif simd_kind(name) >= 0
+          if len(args) == 0 and len(const_args) == 0
+            TypeRefOk(SimdType(simd_kind(name)))
+          else
+            TypeRefError(Diagnostic(name + " takes no type arguments", value_span))
+        else
+          if name == "Float"
+            if len(args) == 0 and len(const_args) == 0
+              TypeRefOk(FloatType())
+            else
+              TypeRefError(Diagnostic("Float takes no type arguments", value_span))
+          elif name == "F32"
+            if len(args) == 0 and len(const_args) == 0
+              TypeRefOk(F32Type())
+            else
+              TypeRefError(Diagnostic("F32 takes no type arguments", value_span))
+          else
+            if name == "Bool"
+              if len(args) == 0 and len(const_args) == 0
+                TypeRefOk(BoolType())
+              else
+                TypeRefError(Diagnostic("Bool takes no type arguments", value_span))
+            else
+              if name == "Number"
+                TypeRefError(Diagnostic("Number is retired; use Int", value_span))
+              else
+                if name == "String"
+                  if len(args) == 0 and len(const_args) == 0
+                    TypeRefOk(StringType())
+                  else
+                    TypeRefError(Diagnostic("String takes no type arguments", value_span))
+                else
+                  if name == "List"
+                    if len(args) == 1 and len(const_args) == 0
+                      match resolve_type_ref_node(head(args), context)
+                        TypeRefOk(element)
+                          TypeRefOk(ListType(element))
+                        TypeRefError(error)
+                          TypeRefError(error)
+                    else
+                      TypeRefError(Diagnostic("List takes 1 type argument", value_span))
+                  else
+                    if name == "Array"
+                      if len(args) == 1 and len(const_args) == 0
+                        match resolve_type_ref_node(head(args), context)
+                          TypeRefOk(element)
+                            match element
+                              FloatType()
+                                TypeRefOk(ArrayType(element))
+                              F32Type()
+                                TypeRefOk(ArrayType(element))
+                              SimdType(sk)
+                                TypeRefOk(ArrayType(element))
+                              NumberType()
+                                TypeRefOk(ArrayType(element))
+                              BoolType()
+                                TypeRefOk(ArrayType(element))
+                              FixedIntType(kind)
+                                TypeRefOk(ArrayType(element))
+                              VariableType(id)
+                                TypeRefOk(ArrayType(element))
+                              StringType()
+                                TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                              ListType(inner)
+                                TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                              ArrayType(inner)
+                                TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                              FixedArrayType(inner, length)
+                                TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                              FunctionType(params, result)
+                                TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                              NominalType(type_name)
+                                if context_has_layout(type_name, context)
+                                  TypeRefOk(ArrayType(element))
+                                else
+                                  TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                              AppliedNominalType(type_name, applied_args)
+                                TypeRefError(Diagnostic("Array supports scalar elements only", value_span))
+                          TypeRefError(error)
+                            TypeRefError(error)
+                      else
+                        TypeRefError(Diagnostic("Array takes 1 type argument", value_span))
+                    else
+                      if name == "FixedArray"
+                        if len(args) != 1 or len(const_args) != 1
+                          TypeRefError(Diagnostic("FixedArray takes 1 type argument and 1 constant length: FixedArray[T; N]", value_span))
+                        else
+                          length = head(const_args)
+                          if length < 1 or length > FIXED_ARRAY_MAX_BYTES
+                            TypeRefError(Diagnostic("FixedArray length must be between 1 and 4096", value_span))
+                          else
+                            match resolve_type_ref_node(head(args), context)
+                              TypeRefOk(element)
+                                match element
+                                  FixedIntType(kind)
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  NumberType()
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  FloatType()
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  F32Type()
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  SimdType(sk)
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  BoolType()
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  VariableType(id)
+                                    TypeRefOk(FixedArrayType(element, length))
+                                  StringType()
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                                  ListType(inner)
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                                  ArrayType(inner)
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                                  FixedArrayType(inner, inner_length)
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                                  FunctionType(params, result)
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                                  NominalType(type_name)
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                                  AppliedNominalType(type_name, applied_args)
+                                    TypeRefError(Diagnostic("FixedArray supports scalar elements only", value_span))
+                              TypeRefError(error)
+                                TypeRefError(error)
+                      else
+                        if context_has_nominal(name, context)
+                          if len(args) == 0 and len(const_args) == 0
+                            if context_is_generic_type(name, context)
+                              resolve_generic_nominal_args(name, args, context, value_span)
+                            else
+                              TypeRefOk(context_nominal_type(name, context))
+                          else
+                            if len(const_args) != 0
+                              TypeRefError(Diagnostic("nominal type takes no constant arguments", value_span))
+                            else
+                              if context_is_generic_type(name, context)
+                                resolve_generic_nominal_args(name, args, context, value_span)
+                              else
+                                TypeRefError(Diagnostic(name + " takes no type arguments", value_span))
+                        else
+                          type_cands = context_collect_visible_nominals(context) + ["Int", "Float", "F32", "Bool", "String", "Unit", "Never", "List", "Array", "FixedArray", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32x4", "F32x8", "F64x4", "I32x4", "Optional", "Result", "HashMap", "HashSet"]
+                          TypeRefError(diagnostic_with_suggestion("undefined type " + name, name, type_cands, value_span, false))
+
+predeclare_nominals(statements, context)
+  if len(statements) == 0
+    ContextOk(context)
+  else
+    match head(statements)
+      BindStmt(name, value, statement_span)
+        predeclare_nominals(tail(statements), context)
+      FunctionStmt(name, params, result_ref, body, statement_span)
+        predeclare_nominals(tail(statements), context)
+      ExprStmt(value, statement_span)
+        if is_must_use_type_marker(head(statements))
+          predeclare_nominals(tail(statements), context_add_must_use_type(context, must_use_type_marker_name(head(statements))))
+        else
+          predeclare_nominals(tail(statements), context)
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        predeclare_nominals(tail(statements), context)
+      TypeStmt(name, variants, layout, statement_span)
+        if builtin_type_name(name)
+          ContextError(Diagnostic("type " + name + " is already defined", statement_span))
+        else
+          fixed_kind = exact_width_kind(name)
+          if fixed_kind >= 0
+            if name == "Byte"
+              ContextError(Diagnostic("type Byte is the U8 alias", statement_span))
+            else
+              ContextError(Diagnostic("type " + exact_width_name(fixed_kind) + " is already defined", statement_span))
+          else
+            if name == "Float"
+              ContextError(Diagnostic("type Float is already defined", statement_span))
+            else
+              if name == "Bool"
+                ContextError(Diagnostic("type Bool is already defined", statement_span))
+              else
+                if name == "Number"
+                  ContextError(Diagnostic("type Number is retired; use Int", statement_span))
+                else
+                  if name == "String"
+                    ContextError(Diagnostic("type String is already defined", statement_span))
+                  else
+                    if name == "List"
+                      ContextError(Diagnostic("type List is already defined", statement_span))
+                    else
+                      if name == "Array"
+                        ContextError(Diagnostic("type Array is already defined", statement_span))
+                      else
+                        if name == "FixedArray"
+                          ContextError(Diagnostic("type FixedArray is already defined", statement_span))
+                        else
+                          if context_has_nominal(name, context) or context_has_trait(name, context)
+                            ContextError(Diagnostic("type " + name + " is already defined", statement_span))
+                          else
+                            predeclare_nominals(tail(statements), context_add_nominal(context, name, NominalType(name)))
+      ClassStmt(name, fields, methods, layout, statement_span)
+        predeclare_nominals(tail(statements), context)
+      MethodStmt(owner, name, params, result_ref, body, is_private, statement_span)
+        predeclare_nominals(tail(statements), context)
+      MatchStmt(target, arms, statement_span)
+        predeclare_nominals(tail(statements), context)
+      MutBindStmt(name, value, statement_span)
+        predeclare_nominals(tail(statements), context)
+      AssignStmt(name, value, statement_span)
+        predeclare_nominals(tail(statements), context)
+      ForStmt(name, sequence, body, statement_span)
+        predeclare_nominals(tail(statements), context)
+      WhileStmt(condition, body, statement_span)
+        predeclare_nominals(tail(statements), context)
+      TypeAliasStmt(name, type_params, type_ref, statement_span)
+        if builtin_type_name(name) or context_has_nominal(name, context) or context_has_trait(name, context)
+          ContextError(Diagnostic("type " + name + " is already defined", statement_span))
+        else
+          predeclare_nominals(tail(statements), context_add_nominal(context, name, NominalType(name)))
+      GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+        if builtin_type_name(name) or context_has_nominal(name, context) or context_has_trait(name, context)
+          ContextError(Diagnostic("type " + name + " is already defined", statement_span))
+        else
+          match bind_type_params(type_params, context)
+            ContextOk(bound)
+              values = type_param_values(type_params, bound, [])
+              applied = AppliedNominalType(name, values)
+              marked = context_mark_type_params(bound, generic_type_key(name), type_params)
+              restored = restore_type_param_names(type_params, context, marked)
+              with_nominal = context_add_nominal(restored, name, applied)
+              next_context = if len(bounds) > 0 then context_add_generic_bounds(with_nominal, GenericBoundSpec(name, type_params, bounds)) else with_nominal
+              predeclare_nominals(tail(statements), next_context)
+            ContextError(error)
+              ContextError(error)
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span)
+        predeclare_nominals(tail(statements), context)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+        predeclare_nominals(tail(statements), context)
+      TupleBindStmt(names, value, statement_span)
+        predeclare_nominals(tail(statements), context)
+      ReturnStmt(value, statement_span)
+        predeclare_nominals(tail(statements), context)
+      BreakStmt(statement_span)
+        predeclare_nominals(tail(statements), context)
+      ContinueStmt(statement_span)
+        predeclare_nominals(tail(statements), context)
+      TraitStmt(name, methods, statement_span)
+        match predeclare_trait_statement(name, methods, statement_span, context)
+          ContextOk(next_context)
+            predeclare_nominals(tail(statements), next_context)
+          ContextError(error)
+            ContextError(error)
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        predeclare_nominals(tail(statements), context)
+
+field_names_unique(fields, seen)
+  if len(fields) == 0
+    1
+  else
+    match head(fields)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        if string_member(name, seen)
+          0
+        else
+          field_names_unique(tail(fields), [name] + seen)
+
+resolve_fields(fields, context, reversed_names, reversed_types)
+  if len(fields) == 0
+    ResolvedFieldsOk(reverse_context_strings(reversed_names, []), reverse_types(reversed_types, []))
+  else
+    match head(fields)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        match resolve_type_ref_node(type_ref, context)
+          TypeRefOk(value_type)
+            match value_type
+              FixedArrayType(element, length)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              VariableType(id)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              NumberType()
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              FixedIntType(kind)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              FloatType()
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              F32Type()
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              SimdType(sk)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              BoolType()
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              StringType()
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              ListType(element)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              ArrayType(element)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              FunctionType(params, result)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              NominalType(type_name)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+              AppliedNominalType(type_name, applied_args)
+                resolve_fields(tail(fields), context, [name] + reversed_names, [value_type] + reversed_types)
+          TypeRefError(error)
+            ResolvedFieldsError(error)
+
+reverse_layout_numbers(input, output)
+  if len(output) == 0
+    list_reverse(input)
+  else
+    list_reverse(input) + output
+
+layout_scalar_kind(value_type)
+  match value_type
+    NumberType()
+      LAYOUT_SCALAR_INT
+    FixedIntType(kind)
+      kind
+    FloatType()
+      LAYOUT_SCALAR_FLOAT
+    F32Type()
+      LAYOUT_SCALAR_F32()
+    SimdType(sk)
+      if simd_byte_size(sk) == 32 then LAYOUT_SCALAR_SIMD32() else LAYOUT_SCALAR_SIMD16()
+    BoolType()
+      LAYOUT_SCALAR_BOOL
+    VariableType(id)
+      LAYOUT_SCALAR_INVALID
+    StringType()
+      LAYOUT_SCALAR_INVALID
+    ListType(element)
+      LAYOUT_SCALAR_INVALID
+    ArrayType(element)
+      LAYOUT_SCALAR_INVALID
+    FixedArrayType(element, length)
+      LAYOUT_SCALAR_INVALID
+    FunctionType(params, result)
+      LAYOUT_SCALAR_INVALID
+    NominalType(name)
+      if name == "StaticBytes" then LAYOUT_SCALAR_STATIC_BYTES() elif is_builtin_handle_nominal(name) then LAYOUT_SCALAR_HANDLE() else LAYOUT_SCALAR_INVALID
+
+    AppliedNominalType(name, applied_args)
+      LAYOUT_SCALAR_INVALID
+
+layout_fixed_array_length(value_type)
+  match value_type
+    FixedArrayType(element, length)
+      if element == FixedIntType(EXACT_U8)
+        length
+      else
+        -1
+    VariableType(id)
+      -1
+    NumberType()
+      -1
+    FixedIntType(kind)
+      -1
+    FloatType()
+      -1
+    F32Type()
+      -1
+    SimdType(sk)
+      -1
+    BoolType()
+      -1
+    StringType()
+      -1
+    ListType(element)
+      -1
+    ArrayType(element)
+      -1
+    FunctionType(params, result)
+      -1
+    NominalType(name)
+      -1
+
+    AppliedNominalType(name, applied_args)
+      -1
+
+build_layout(fields, field_types, offset, largest_alignment, reversed_offsets, reversed_sizes, reversed_fixed_lengths, layout_span)
+  if len(fields) == 0
+    final_size = layout_finish_size(offset, largest_alignment)
+    if final_size > LAYOUT_MAX_PAYLOAD
+      LayoutError(Diagnostic("layout class payload exceeds 4096 bytes", layout_span))
+    else
+      LayoutOk(LayoutInfo(true, reverse_layout_numbers(reversed_offsets, []), reverse_layout_numbers(reversed_sizes, []), reverse_layout_numbers(reversed_fixed_lengths, []), final_size, largest_alignment))
+  else
+    match head(fields)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        fixed_length = layout_fixed_array_length(head(field_types))
+        if fixed_length >= 0
+          build_layout(tail(fields), tail(field_types), offset + fixed_length, largest_alignment, [offset] + reversed_offsets, [fixed_length] + reversed_sizes, [fixed_length] + reversed_fixed_lengths, layout_span)
+        else
+          size = layout_scalar_size(layout_scalar_kind(head(field_types)))
+          if size == 0
+            LayoutError(Diagnostic("layout field " + name + " needs a scalar or FixedArray[U8; N]", field_span))
+          else
+            aligned = layout_align_up(offset, size)
+            next_alignment = layout_larger_alignment(size, largest_alignment)
+            build_layout(tail(fields), tail(field_types), aligned + size, next_alignment, [aligned] + reversed_offsets, [size] + reversed_sizes, [-1] + reversed_fixed_lengths, layout_span)
+
+ordinary_layout(fields, field_types)
+  LayoutOk(ordinary_layout_info())
+
+build_layout_in_context(fields, field_types, offset, largest_alignment, reversed_offsets, reversed_sizes, reversed_fixed_lengths, layout_span, context)
+  if len(fields) == 0
+    final_size = layout_finish_size(offset, largest_alignment)
+    if final_size > LAYOUT_MAX_PAYLOAD
+      LayoutError(Diagnostic("layout class payload exceeds 4096 bytes", layout_span))
+    else
+      LayoutOk(LayoutInfo(true, reverse_layout_numbers(reversed_offsets, []), reverse_layout_numbers(reversed_sizes, []), reverse_layout_numbers(reversed_fixed_lengths, []), final_size, largest_alignment))
+  else
+    match head(fields)
+      FieldNode(name, type_ref, is_private, default_value, field_span)
+        ft = head(field_types)
+        fixed_length = layout_fixed_array_length(ft)
+        if fixed_length >= 0
+          build_layout_in_context(tail(fields), tail(field_types), offset + fixed_length, largest_alignment, [offset] + reversed_offsets, [fixed_length] + reversed_sizes, [fixed_length] + reversed_fixed_lengths, layout_span, context)
+        else
+          size = layout_scalar_size(layout_scalar_kind(ft))
+          if size > 0
+            aligned = layout_align_up(offset, size)
+            next_alignment = layout_larger_alignment(size, largest_alignment)
+            build_layout_in_context(tail(fields), tail(field_types), aligned + size, next_alignment, [aligned] + reversed_offsets, [size] + reversed_sizes, [-1] + reversed_fixed_lengths, layout_span, context)
+          else
+            nested_info = match ft
+              NominalType(sub_name)
+                if context_has_layout(sub_name, context)
+                  vnames = context_type_variant_names(sub_name, context)
+                  if len(vnames) == 1
+                    context_variant_entry(head(vnames), context).layout
+                  else
+                    ordinary_layout_info()
+                else
+                  ordinary_layout_info()
+              _
+                ordinary_layout_info()
+            if nested_info.enabled and nested_info.size > 0
+              aligned = layout_align_up(offset, nested_info.alignment)
+              next_alignment = layout_larger_alignment(nested_info.alignment, largest_alignment)
+              build_layout_in_context(tail(fields), tail(field_types), aligned + nested_info.size, next_alignment, [aligned] + reversed_offsets, [nested_info.size] + reversed_sizes, [-1] + reversed_fixed_lengths, layout_span, context)
+            else
+              LayoutError(Diagnostic("layout field " + name + " needs a scalar or FixedArray[U8; N]", field_span))
+
+variant_layout_in_context(enabled, fields, field_types, variant_span, context)
+  if enabled == false
+    ordinary_layout(fields, field_types)
+  else
+    if len(fields) == 0
+      LayoutError(Diagnostic("layout class needs at least one field", variant_span))
+    else
+      build_layout_in_context(fields, field_types, 0, 1, [], [], [], variant_span, context)
+
+variant_layout(enabled, fields, field_types, variant_span)
+  if enabled == false
+    ordinary_layout(fields, field_types)
+  else
+    if len(fields) == 0
+      LayoutError(Diagnostic("layout class needs at least one field", variant_span))
+    else
+      build_layout(fields, field_types, 0, 1, [], [], [], variant_span)
+
+predeclare_variant_list(type_name, value_type, variants, layout_enabled, context)
+  if len(variants) == 0
+    ContextOk(context)
+  else
+    match head(variants)
+      VariantNode(name, fields, variant_span)
+        if reserved_name(name)
+          ContextError(Diagnostic(thea_builtin_binding_error(name), variant_span))
+        else
+          if context_has_variant(name, context)
+            ContextError(Diagnostic("variant " + name + " is already defined", variant_span))
+          else
+            if field_names_unique(fields, []) == 0
+              ContextError(Diagnostic("record field is already defined", variant_span))
+            else
+              match resolve_fields(fields, context, [], [])
+                ResolvedFieldsOk(field_names, field_types)
+                  match declared_variant_layout(type_name, layout_enabled, fields, field_types, variant_span, context)
+                    LayoutOk(layout)
+                      constructor_type = FunctionType(field_types, value_type)
+                      entry = VariantEntry(type_name, name, value_type, field_names, field_types, layout)
+                      with_variant = context_add_variant(context, entry)
+                      with_defaults = if field_has_defaults(fields) then context_with_defaults(with_variant, defaults_map_put(name, field_defaults(fields), context_defaults(with_variant))) else with_variant
+                      with_global = context_add_global(with_defaults, name, constructor_type)
+                      initialized = context_initialize(with_global, name)
+                      next_context = context_add_type_variant(initialized, type_name, name)
+                      predeclare_variant_list(type_name, value_type, tail(variants), layout_enabled, next_context)
+                    LayoutError(error)
+                      ContextError(error)
+                ResolvedFieldsError(error)
+                  ContextError(error)
+
+predeclare_variants(statements, context)
+  if len(statements) == 0
+    ContextOk(context)
+  else
+    match head(statements)
+      BindStmt(name, value, statement_span)
+        predeclare_variants(tail(statements), context)
+      FunctionStmt(name, params, result_ref, body, statement_span)
+        predeclare_variants(tail(statements), context)
+      ExprStmt(value, statement_span)
+        predeclare_variants(tail(statements), context)
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        predeclare_variants(tail(statements), context)
+      TypeStmt(name, variants, layout, statement_span)
+        value_type = context_nominal_type(name, context)
+        match predeclare_variant_list(name, value_type, variants, layout, context)
+          ContextOk(next_context)
+            predeclare_variants(tail(statements), next_context)
+          ContextError(error)
+            ContextError(error)
+      ClassStmt(name, fields, methods, layout, statement_span)
+        predeclare_variants(tail(statements), context)
+      MethodStmt(owner, name, params, result_ref, body, is_private, statement_span)
+        predeclare_variants(tail(statements), context)
+      MatchStmt(target, arms, statement_span)
+        predeclare_variants(tail(statements), context)
+      MutBindStmt(name, value, statement_span)
+        predeclare_variants(tail(statements), context)
+      AssignStmt(name, value, statement_span)
+        predeclare_variants(tail(statements), context)
+      ForStmt(name, sequence, body, statement_span)
+        predeclare_variants(tail(statements), context)
+      WhileStmt(condition, body, statement_span)
+        predeclare_variants(tail(statements), context)
+      TypeAliasStmt(name, type_params, type_ref, statement_span)
+        predeclare_variants(tail(statements), context)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+        value_type = context_nominal_type(name, context)
+        bound = context_enter_type_params(generic_type_key(name), context)
+        match predeclare_variant_list(name, value_type, variants, layout, bound)
+          ContextOk(next_context)
+            marked = context_mark_scalar_storage(name, next_context)
+            predeclare_variants(tail(statements), restore_type_param_names(type_params, context, marked))
+          ContextError(error)
+            ContextError(error)
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span)
+        predeclare_variants(tail(statements), context)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+        predeclare_variants(tail(statements), context)
+      TupleBindStmt(names, value, statement_span)
+        predeclare_variants(tail(statements), context)
+      ReturnStmt(value, statement_span)
+        predeclare_variants(tail(statements), context)
+      BreakStmt(statement_span)
+        predeclare_variants(tail(statements), context)
+      ContinueStmt(statement_span)
+        predeclare_variants(tail(statements), context)
+      TraitStmt(name, methods, statement_span)
+        predeclare_variants(tail(statements), context)
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        predeclare_variants(tail(statements), context)
+
+context_add_mut_self(context: CheckContext, symbol: String, kind: Int) -> CheckContext
+  context_with_symbol(context, SYMBOL_MUT_SELF, symbol, IndexSymbol(kind))
+
+context_mut_self_kind(symbol: String, context: CheckContext) -> Int
+  match symbol_map_lookup(SYMBOL_MUT_SELF, symbol, context_symbols(context))
+    SymbolFound(val)
+      match val
+        IndexSymbol(k)
+          k
+        _
+          0
+    SymbolMissing()
+      0
+
+context_is_unit_type(vt: TypeNode) -> Bool
+  match vt
+    NominalType(n)
+      n == "Unit"
+    _
+      false
+
+opt_type_ref_is_missing(ref: OptionalTypeRef) -> Bool
+  match ref
+    NoTypeRef()
+      true
+    SomeTypeRef(_)
+      false
+
+predeclare_method(owner, name, params, result_ref, body, statement_span, context)
+  if context_is_generic_type(owner, context)
+    schema = context_nominal_type(owner, context)
+    match context_variant_entry(generic_type_key(owner), context)
+      VariantEntry(entry_owner, entry_name, value_type, type_names, schema_values, layout)
+        match bind_type_params(type_names, context)
+          ContextError(error)
+            ContextError(error)
+          ContextOk(bound)
+            // A method annotation may constrain its own formals (self: Box[Int])
+            // without ever binding the reusable record declaration's parameters.
+            values = type_param_values(type_names, bound, [])
+            method_key = generic_function_key(class_method_symbol(owner, name))
+            marked = context_mark_type_params(bound, method_key, type_names)
+            scoped = context_with_symbol(marked, SYMBOL_NOMINAL, owner, NominalSymbol(AppliedNominalType(owner, values)))
+            match predeclare_method_in_scope(owner, name, params, result_ref, body, statement_span, scoped)
+              ContextOk(next_context)
+                restored = restore_type_param_names(type_names, context, next_context)
+                ContextOk(context_with_symbol(restored, SYMBOL_NOMINAL, owner, NominalSymbol(schema)))
+              ContextError(error)
+                ContextError(error)
+  else
+    predeclare_method_in_scope(owner, name, params, result_ref, body, statement_span, context)
+
+context_leave_type_params(key, outer, inner)
+  match context_variant_entry(key, outer)
+    VariantEntry(owner, name, value_type, names, values, layout)
+      restore_type_param_names(names, outer, inner)
+
+predeclare_method_in_scope(owner, name, params, result_ref, body, statement_span, context)
+  match context_field(owner, name, context)
+    FieldLookupFound(index, value_type)
+      ContextError(Diagnostic("method " + owner + "." + name + " conflicts with a field", statement_span))
+    FieldLookupMissing()
+      predeclare_unshadowed_method(owner, name, params, result_ref, body, statement_span, context)
+
+predeclare_unshadowed_method(owner, name, params, result_ref, body, statement_span, context)
+  symbol = class_method_symbol(owner, name)
+  names = parameter_names(params)
+  if name == "with"
+    ContextError(Diagnostic("method " + owner + ".with conflicts with the immutable class update operation", statement_span))
+  else
+    if len(params) == 0
+      ContextError(Diagnostic("method " + owner + "." + name + " must declare self first", statement_span))
+    else
+      if head(names) != "self"
+        ContextError(Diagnostic("method " + owner + "." + name + " must declare self first", statement_span))
+      else
+        if context_has_global(symbol, context)
+          ContextError(Diagnostic("method " + owner + "." + name + " is already defined", statement_span))
+        else
+          match resolve_parameter_types(params, context, [])
+            ParameterTypesOk(param_types, params_context)
+              self_type = context_nominal_type(owner, params_context)
+              match context_unify(head(param_types), self_type, params_context, statement_span)
+                ContextOk(self_context)
+                  match resolve_optional_type_ref(result_ref, self_context)
+                    OptionalTypeRefOk(result_type, result_context)
+                      is_mut = stmts_have_mut_self(body)
+                      mut_kind = if not is_mut then 0 elif opt_type_ref_is_missing(result_ref) or context_is_unit_type(prune_type(result_type, context_state(result_context))) then 1 else 2
+                      lowered_result = if mut_kind == 1 then self_type elif mut_kind == 2 then AppliedNominalType(tuple_type_name(2), [self_type, result_type]) else result_type
+                      signature = FunctionType(param_types, lowered_result)
+                      with_global = context_add_global(result_context, symbol, signature)
+                      with_params = context_add_function_params(with_global, symbol, names)
+                      with_mut = if mut_kind > 0 then context_add_mut_self(with_params, symbol, mut_kind) else with_params
+                      next_context = if parameter_has_defaults(params) then context_add_function_defaults(with_mut, symbol, parameter_defaults(params)) else with_mut
+                      ContextOk(next_context)
+                    OptionalTypeRefError(error)
+                      ContextError(error)
+                ContextError(error)
+                  ContextError(error)
+            ParameterTypesError(error)
+              ContextError(error)
+
+predeclare_functions(statements, context)
+  if len(statements) == 0
+    ContextOk(context)
+  else
+    match head(statements)
+      BindStmt(name, value, statement_span)
+        predeclare_functions(tail(statements), context)
+      FunctionStmt(name, params, result_ref, body, statement_span)
+        if reserved_name(name)
+          ContextError(Diagnostic(thea_builtin_binding_error(name), statement_span))
+        else
+          if context_has_global(name, context)
+            ContextError(Diagnostic(name + " is already defined", statement_span))
+          else
+            match resolve_parameter_types(params, context, [])
+              ParameterTypesOk(param_types, params_context)
+                match resolve_optional_type_ref(result_ref, params_context)
+                  OptionalTypeRefOk(result_type, result_context)
+                    signature = FunctionType(param_types, result_type)
+                    with_global = context_add_global(result_context, name, signature)
+                    with_params = context_add_function_params(with_global, name, parameter_names(params))
+                    with_defaults = if parameter_has_defaults(params) then context_add_function_defaults(with_params, name, parameter_defaults(params)) else with_params
+                    next_context = if stmts_have_must_use(body) then context_add_must_use_fn(with_defaults, name) else with_defaults
+                    predeclare_functions(tail(statements), next_context)
+                  OptionalTypeRefError(error)
+                    ContextError(error)
+              ParameterTypesError(error)
+                ContextError(error)
+      ExprStmt(value, statement_span)
+        predeclare_functions(tail(statements), context)
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        predeclare_functions(tail(statements), context)
+      TypeStmt(name, variants, layout, statement_span)
+        predeclare_functions(tail(statements), context)
+      ClassStmt(name, fields, methods, layout, statement_span)
+        predeclare_functions(tail(statements), context)
+      MethodStmt(owner, name, params, result_ref, body, is_private, statement_span)
+        match predeclare_method(owner, name, params, result_ref, body, statement_span, context)
+          ContextOk(next_context)
+            marked_mu = if stmts_have_must_use(body) then context_add_must_use_fn(next_context, class_method_symbol(owner, name)) else next_context
+            predeclare_functions(tail(statements), marked_mu)
+          ContextError(error)
+            ContextError(error)
+      MatchStmt(target, arms, statement_span)
+        predeclare_functions(tail(statements), context)
+      MutBindStmt(name, value, statement_span)
+        predeclare_functions(tail(statements), context)
+      AssignStmt(name, value, statement_span)
+        predeclare_functions(tail(statements), context)
+      ForStmt(name, sequence, body, statement_span)
+        predeclare_functions(tail(statements), context)
+      WhileStmt(condition, body, statement_span)
+        predeclare_functions(tail(statements), context)
+      TypeAliasStmt(name, type_params, type_ref, statement_span)
+        predeclare_functions(tail(statements), context)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+        predeclare_functions(tail(statements), context)
+      GenericFunctionStmt(name, type_params, bounds, params, result_ref, body, statement_span)
+        if reserved_name(name)
+          ContextError(Diagnostic(thea_builtin_binding_error(name), statement_span))
+        else
+          if context_has_global(name, context)
+            ContextError(Diagnostic(name + " is already defined", statement_span))
+          else
+            match validate_bounds_exist(type_params, bounds, context)
+              ContextError(error)
+                ContextError(error)
+              ContextOk(valid_ctx)
+                match bind_type_params(type_params, valid_ctx)
+                  ContextOk(bound)
+                    with_bounds = context_record_generic_fn_bounds(name, type_params, bounds, bound)
+                    match resolve_parameter_types(params, with_bounds, [])
+                      ParameterTypesOk(param_types, params_context)
+                        match resolve_optional_type_ref(result_ref, params_context)
+                          OptionalTypeRefOk(result_type, result_context)
+                            signature = FunctionType(param_types, result_type)
+                            with_global = context_add_global(result_context, name, signature)
+                            with_params = context_add_function_params(with_global, name, parameter_names(params))
+                            with_defaults = if parameter_has_defaults(params) then context_add_function_defaults(with_params, name, parameter_defaults(params)) else with_params
+                            with_mu = if stmts_have_must_use(body) then context_add_must_use_fn(with_defaults, name) else with_defaults
+                            marked = context_mark_type_params(with_mu, generic_function_key(name), type_params)
+                            next_context = restore_type_param_names(type_params, valid_ctx, marked)
+                            predeclare_functions(tail(statements), next_context)
+                          OptionalTypeRefError(error)
+                            ContextError(error)
+                      ParameterTypesError(error)
+                        ContextError(error)
+                  ContextError(error)
+                    ContextError(error)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+        predeclare_functions(tail(statements), context)
+      TupleBindStmt(names, value, statement_span)
+        predeclare_functions(tail(statements), context)
+      ReturnStmt(value, statement_span)
+        predeclare_functions(tail(statements), context)
+      BreakStmt(statement_span)
+        predeclare_functions(tail(statements), context)
+      ContinueStmt(statement_span)
+        predeclare_functions(tail(statements), context)
+      TraitStmt(name, methods, statement_span)
+        predeclare_functions(tail(statements), context)
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        predeclare_functions(tail(statements), context)
+
+builtin_type_name(name)
+  name == "Int" or name == "Float" or name == "F32" or name == "Bool" or name == "String" or name == "List" or name == "Array" or name == "FixedArray" or name == "Unit" or name == "Never" or name == "StaticBytes" or name == "Number" or is_builtin_handle_nominal(name) or simd_kind(name) >= 0 or exact_width_kind(name) >= 0
+
+bind_type_params(names, context)
+  if len(names) == 0
+    ContextOk(context)
+  else
+    if builtin_type_name(head(names))
+      ContextError(Diagnostic("type parameter cannot shadow builtin type " + head(names), Span("", 1, 1, 1, 1)))
+    else
+      match context_fresh(context)
+        ContextFresh(value, next_context)
+          bound = context_with_symbol(next_context, SYMBOL_NOMINAL, head(names), NominalSymbol(value))
+          bind_type_params(tail(names), bound)
+
+predeclare_aliases(statements, context)
+  if len(statements) == 0
+    ContextOk(context)
+  else
+    match head(statements)
+      TypeAliasStmt(name, type_params, type_ref, statement_span)
+        predeclare_aliases(tail(statements), context_add_alias(context, TypeAliasDefinition(name, type_params, type_ref)))
+      BindStmt(name, value, statement_span)
+        predeclare_aliases(tail(statements), context)
+      FunctionStmt(name, params, result_ref, body, statement_span)
+        predeclare_aliases(tail(statements), context)
+      ExprStmt(value, statement_span)
+        predeclare_aliases(tail(statements), context)
+      IfStmt(condition, body, alternative, elif_branch, statement_span)
+        predeclare_aliases(tail(statements), context)
+      TypeStmt(name, variants, layout, statement_span)
+        predeclare_aliases(tail(statements), context)
+      ClassStmt(name, fields, methods, layout, statement_span)
+        predeclare_aliases(tail(statements), context)
+      MethodStmt(owner, name, params, result_ref, body, is_private, statement_span)
+        predeclare_aliases(tail(statements), context)
+      MatchStmt(target, arms, statement_span)
+        predeclare_aliases(tail(statements), context)
+      MutBindStmt(name, value, statement_span)
+        predeclare_aliases(tail(statements), context)
+      AssignStmt(name, value, statement_span)
+        predeclare_aliases(tail(statements), context)
+      ForStmt(name, sequence, body, statement_span)
+        predeclare_aliases(tail(statements), context)
+      WhileStmt(condition, body, statement_span)
+        predeclare_aliases(tail(statements), context)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, statement_span)
+        predeclare_aliases(tail(statements), context)
+      GenericFunctionStmt(name, type_params, bounds, params, result_ref, body, statement_span)
+        predeclare_aliases(tail(statements), context)
+      GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span)
+        predeclare_aliases(tail(statements), context)
+      TupleBindStmt(names, value, statement_span)
+        predeclare_aliases(tail(statements), context)
+      ReturnStmt(value, statement_span)
+        predeclare_aliases(tail(statements), context)
+      BreakStmt(statement_span)
+        predeclare_aliases(tail(statements), context)
+      ContinueStmt(statement_span)
+        predeclare_aliases(tail(statements), context)
+      TraitStmt(name, methods, statement_span)
+        predeclare_aliases(tail(statements), context)
+      ImplStmt(type_params, bounds, trait_name, target, methods, statement_span)
+        predeclare_aliases(tail(statements), context)
+
+predeclare_program_with_visibility(statements, visibility)
+  match predeclare_nominals(statements, empty_check_context_with_visibility(visibility))
+    ContextOk(nominal_context)
+      match predeclare_aliases(statements, nominal_context)
+        ContextOk(alias_context)
+          match predeclare_variants(statements, alias_context)
+            ContextOk(variant_context)
+              match predeclare_impls(statements, variant_context)
+                ContextOk(impl_context)
+                  predeclare_functions(statements, impl_context)
+                ContextError(error)
+                  ContextError(error)
+            ContextError(error)
+              ContextError(error)
+        ContextError(error)
+          ContextError(error)
+    ContextError(error)
+      ContextError(error)
+
+predeclare_program(statements)
+  predeclare_program_with_visibility(statements, empty_module_visibility())
+
+context_resolve_known_constraint(kind, value, result, value_span, context)
+  constraint = TypeConstraint(kind, value, result, value_span)
+  state = context_state(context)
+  if constraint_waits(constraint, state)
+    ContextOk(context)
+  else
+    match resolve_one_constraint(constraint, state)
+      TypeStateOk(next_state)
+        ContextOk(context_with_state(context, next_state))
+      TypeStateError(error)
+        ContextError(error)
+
+// Aliases expand source type references before type checking. Substituting the
+// reference tree retains exact-width, FixedArray, and nested-function checks;
+// unlike string labels, an alias creates no new runtime type or storage shape.
+type AliasRefResult
+  ExpandedAliasRef(value: TypeRefNode)
+  AliasRefError(error: Diagnostic)
+
+type AliasRefsResult
+  ExpandedAliasRefs(values: List[TypeRefNode])
+  AliasRefsError(error: Diagnostic)
+
+context_aliases(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      aliases
+
+context_add_alias(context, alias)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbols, visibility, [alias] + aliases, nominal_work, defaults, flow, traits)
+
+substitute_alias_ref(value, names, args)
+  match value
+    NamedTypeRefNode(name, inner, constants, value_span)
+      replacement = alias_parameter_index(name, names, 0)
+      if replacement >= 0 and len(inner) == 0 and len(constants) == 0
+        args[replacement]
+      else
+        NamedTypeRefNode(name, substitute_alias_refs(inner, names, args, []), constants, value_span)
+    FunctionTypeRefNode(params, result, value_span)
+      FunctionTypeRefNode(substitute_alias_refs(params, names, args, []), substitute_alias_ref(result, names, args), value_span)
+
+alias_parameter_index(name, names, index)
+  if len(names) == 0
+    -1
+  else
+    if name == head(names)
+      index
+    else
+      alias_parameter_index(name, tail(names), index + 1)
+
+substitute_alias_refs(values, names, args, output)
+  if len(values) == 0
+    output
+  else
+    substitute_alias_refs(tail(values), names, args, output + [substitute_alias_ref(head(values), names, args)])
+
+expand_alias_refs(values, aliases, seen, output)
+  if len(values) == 0
+    ExpandedAliasRefs(output)
+  else
+    match expand_alias_ref(head(values), aliases, seen)
+      ExpandedAliasRef(value)
+        expand_alias_refs(tail(values), aliases, seen, output + [value])
+      AliasRefError(error)
+        AliasRefsError(error)
+
+expand_named_alias(name, args, constants, value_span, pending, aliases, seen)
+  if len(pending) == 0
+    match expand_alias_refs(args, aliases, seen, [])
+      ExpandedAliasRefs(expanded_args)
+        ExpandedAliasRef(NamedTypeRefNode(name, expanded_args, constants, value_span))
+      AliasRefsError(error)
+        AliasRefError(error)
+  else
+    match head(pending)
+      TypeAliasDefinition(alias_name, params, body)
+        if name != alias_name
+          expand_named_alias(name, args, constants, value_span, tail(pending), aliases, seen)
+        else
+          if len(constants) != 0 or len(args) != len(params)
+            AliasRefError(Diagnostic(name + " takes " + number_text(len(params)) + " type arguments and no constant arguments", value_span))
+          else
+            if string_member(name, seen)
+              AliasRefError(Diagnostic("cyclic type alias " + name, value_span))
+            else
+              // Resolve caller arguments before entering the alias expansion.
+              // This permits Nest[Nest[Int]] without mistaking it for a cycle.
+              match expand_alias_refs(args, aliases, seen, [])
+                ExpandedAliasRefs(expanded_args)
+                  expanded = substitute_alias_ref(body, params, expanded_args)
+                  expand_alias_ref(expanded, aliases, [name] + seen)
+                AliasRefsError(error)
+                  AliasRefError(error)
+
+expand_alias_ref(value, aliases, seen)
+  match value
+    NamedTypeRefNode(name, args, constants, value_span)
+      expand_named_alias(name, args, constants, value_span, aliases, aliases, seen)
+    FunctionTypeRefNode(params, result, value_span)
+      match expand_alias_refs(params, aliases, seen, [])
+        ExpandedAliasRefs(expanded_params)
+          match expand_alias_ref(result, aliases, seen)
+            ExpandedAliasRef(expanded_result)
+              ExpandedAliasRef(FunctionTypeRefNode(expanded_params, expanded_result, value_span))
+            AliasRefError(error)
+              AliasRefError(error)
+        AliasRefsError(error)
+          AliasRefError(error)
+
+context_generic_type_parameters(owner, context)
+  if context_is_generic_type(owner, context)
+    match context_variant_entry(generic_type_key(owner), context)
+      VariantEntry(entry_owner, name, value_type, names, values, layout)
+        values
+  else
+    []
+
+// A scalar-only ordinary schema cannot acquire a forbidden storage shape
+// when every application argument resolves to a primitive scalar. Cache the
+// declaration proof, not inference results: unknown/compound arguments still
+// take the complete validation path, and opaque owner access is checked apart.
+scalar_storage_schema_fields(values, templates)
+  if len(values) == 0
+    true
+  else
+    match head(values)
+      VariableType(id)
+        if nominal_parameter_index(id, templates, 0) >= 0
+          scalar_storage_schema_fields(tail(values), templates)
+        else
+          false
+      NumberType()
+        scalar_storage_schema_fields(tail(values), templates)
+      FixedIntType(kind)
+        scalar_storage_schema_fields(tail(values), templates)
+      FloatType()
+        scalar_storage_schema_fields(tail(values), templates)
+      F32Type()
+        scalar_storage_schema_fields(tail(values), templates)
+      SimdType(sk)
+        scalar_storage_schema_fields(tail(values), templates)
+      BoolType()
+        scalar_storage_schema_fields(tail(values), templates)
+      StringType()
+        scalar_storage_schema_fields(tail(values), templates)
+      ListType(element)
+        false
+      ArrayType(element)
+        false
+      FixedArrayType(element, length)
+        false
+      FunctionType(params, result)
+        false
+      NominalType(name)
+        false
+      AppliedNominalType(name, args)
+        false
+
+scalar_storage_schema_variants(variants, templates, context)
+  if len(variants) == 0
+    true
+  else
+    entry = context_variant_entry(head(variants), context)
+    if entry.layout.enabled
+      false
+    else
+      if scalar_storage_schema_fields(entry.field_types, templates)
+        scalar_storage_schema_variants(tail(variants), templates, context)
+      else
+        false
+
+context_mark_scalar_storage(owner, context)
+  if scalar_storage_schema_variants(context_type_variant_names(owner, context), context_generic_type_parameters(owner, context), context)
+    context_with_symbol(context, SYMBOL_SCALAR_STORAGE, owner, InitializedSymbol())
+  else
+    context
+
+scalar_storage_arguments(values: List[TypeNode], state, remaining)
+  if len(values) == 0
+    true
+  else
+    if remaining <= 0
+      false
+    else
+      rest = tail(values)
+      next = remaining - 1
+      match head(values)
+        VariableType(id)
+          found = find_substitution(id, state_substitutions(state))
+          if type_variable_id(found) == id
+            false
+          else
+            scalar_storage_arguments([found] + rest, state, next)
+        NumberType()
+          scalar_storage_arguments(rest, state, next)
+        FixedIntType(kind)
+          scalar_storage_arguments(rest, state, next)
+        FloatType()
+          scalar_storage_arguments(rest, state, next)
+        F32Type()
+          scalar_storage_arguments(rest, state, next)
+        SimdType(sk)
+          scalar_storage_arguments(rest, state, next)
+        BoolType()
+          scalar_storage_arguments(rest, state, next)
+        StringType()
+          scalar_storage_arguments(rest, state, next)
+        ListType(element)
+          false
+        ArrayType(element)
+          false
+        FixedArrayType(element, length)
+          false
+        FunctionType(params, result)
+          false
+        NominalType(name)
+          false
+        AppliedNominalType(name, args)
+          false
+
+context_scalar_storage_safe(owner, args, context)
+  context_has_symbol(SYMBOL_SCALAR_STORAGE, owner, context) and scalar_storage_arguments(args, context_state(context), TYPE_STRUCTURE_LIMIT - 1)
+
+context_variant_for_type(constructor, receiver_type, context)
+  match context_variant_entry(constructor, context)
+    VariantEntry(owner, name, value_type, names, values, layout)
+      if context_is_generic_type(owner, context)
+        resolved = prune_type(receiver_type, context_state(context))
+        actual_args = nominal_type_arguments(resolved)
+        templates = context_generic_type_parameters(owner, context)
+        if nominal_type_name(resolved) != owner or len(actual_args) != len(templates)
+          abort("internal: generic variant application mismatch")
+        else
+          field_types = substitute_nominal_types(values, templates, actual_args, context_state(context), [])
+          result_type = AppliedNominalType(owner, actual_args)
+          // Inference and capability queries need substituted fields and the
+          // layout marker. Validate storage at its real source span; lowering
+          // computes concrete offsets after all arguments have been resolved.
+          VariantEntry(owner, name, result_type, names, field_types, layout)
+      else
+        VariantEntry(owner, name, value_type, names, values, layout)
+
+context_variant_signature_for_type(constructor, receiver_type, context)
+  match context_variant_for_type(constructor, receiver_type, context)
+    VariantEntry(owner, name, value_type, names, values, layout)
+      FunctionType(values, value_type)
+
+scalar_constructor_arguments(templates, fields, args, state, reversed)
+  if len(templates) == 0
+    reverse_types(reversed, [])
+  else
+    index = nominal_parameter_index(type_variable_id(head(templates)), fields, 0)
+    if index < 0
+      []
+    else
+      scalar_constructor_arguments(tail(templates), fields, args, state, [prune_type_head(args[index], state)] + reversed)
+
+context_constructor_for_arguments(entry: VariantEntry, args, context)
+  if len(args) == len(entry.field_types) and context_scalar_storage_safe(entry.type_name, args, context)
+    templates = context_generic_type_parameters(entry.type_name, context)
+    applied_args = scalar_constructor_arguments(templates, entry.field_types, args, context_state(context), [])
+    if len(applied_args) == len(templates)
+      fields = substitute_nominal_types(entry.field_types, templates, applied_args, context_state(context), [])
+      InstantiatedContext(FunctionType(fields, AppliedNominalType(entry.type_name, applied_args)), context)
+    else
+      // A phantom parameter still needs its own fresh inference variable.
+      context_instantiate_constructor(entry.name, context)
+  else
+    context_instantiate_constructor(entry.name, context)
+
+context_instantiate_constructor(name, context)
+  match context_variant_entry(name, context)
+    VariantEntry(owner, constructor, value_type, names, values, layout)
+      if context_is_generic_type(owner, context)
+        templates = context_generic_type_parameters(owner, context)
+        match context_fresh_list(len(templates), context)
+          ContextFreshList(actual_args, next_context)
+            result_type = AppliedNominalType(owner, actual_args)
+            field_types = substitute_nominal_types(values, templates, actual_args, context_state(next_context), [])
+            InstantiatedContext(FunctionType(field_types, result_type), next_context)
+      else
+        InstantiatedContext(context_global_type(name, context), context)
+
+context_field_for_type(receiver_type, field, context)
+  owner = nominal_type_name(prune_type(receiver_type, context_state(context)))
+  if context_is_record_type(owner, context)
+    match context_variant_for_type(owner, receiver_type, context)
+      VariantEntry(entry_owner, name, value_type, names, values, layout)
+        field_lookup(field, names, values, 0)
+  else
+    FieldLookupMissing()
+
+nominal_fields_for_layout(names, value_span, reversed)
+  if len(names) == 0
+    reverse_nominal_layout_fields(reversed, [])
+  else
+    // Layout calculation consumes names/spans and resolved types separately.
+    field = FieldNode(head(names), NamedTypeRefNode("", [], [], value_span), false, NoExpr(), value_span)
+    nominal_fields_for_layout(tail(names), value_span, [field] + reversed)
+
+reverse_nominal_layout_fields(values, reversed)
+  if len(reversed) == 0
+    list_reverse(values)
+  else
+    list_reverse(values) + reversed
+
+nominal_ordinary_layout(names, values, value_span)
+  LayoutOk(ordinary_layout_info())
+
+nominal_layout_for_fields(enabled: Bool, names, values, value_span)
+  if enabled
+    variant_layout(true, nominal_fields_for_layout(names, value_span, []), values, value_span)
+  else
+    nominal_ordinary_layout(names, values, value_span)
+
+context_variant_layout(entry, value_span, context)
+  match entry
+    VariantEntry(owner, name, value_type, names, values, layout)
+      resolved = prune_type_list(values, context_state(context))
+      if layout.enabled
+        variant_layout_in_context(true, nominal_fields_for_layout(names, value_span, []), resolved, value_span, context)
+      else
+        nominal_ordinary_layout(names, resolved, value_span)
+
+declared_variant_layout(owner, enabled, fields, values, value_span, context)
+  if context_is_generic_type(owner, context)
+    // Applied fields and packed layout are validated independently for every
+    // inferred application after its variables have concrete substitutions.
+    if enabled
+      if len(fields) == 0
+        LayoutError(Diagnostic("layout class needs at least one field", value_span))
+      else
+        validate_generic_layout_fields(fields, values, context)
+    else
+      ordinary_layout(fields, values)
+  else
+    variant_layout_in_context(enabled, fields, values, value_span, context)
+
+applied_nominal_type_list_contains(kind, values, context, seen)
+  if kind == 0
+    type_list_contains_layout(values, context, seen)
+  else
+    if kind == 1
+      type_list_contains_array(values, context, seen)
+    else
+      type_list_contains_unit(values, context, seen)
+
+applied_nominal_contains(kind, value_type, context, seen)
+  if context_scalar_storage_safe(nominal_type_name(value_type), nominal_type_arguments(value_type), context)
+    false
+  else
+    applied_nominal_contains_full(kind, value_type, context, seen)
+
+applied_nominal_contains_full(kind, value_type, context, seen)
+  if len(seen) >= 256 or type_structure_is_bounded(value_type, context_state(context)) == false
+    false
+  else
+    owner = nominal_type_name(value_type)
+    key = type_identity_key(value_type, context_state(context))
+    if string_member(key, seen)
+      false
+    else
+      applied_nominal_variants_contain(kind, value_type, context_type_variant_names(owner, context), context, [key] + seen)
+
+applied_nominal_variants_contain(kind, value_type, variants, context, seen)
+  if len(variants) == 0
+    false
+  else
+    match context_variant_for_type(head(variants), value_type, context)
+      VariantEntry(owner, name, result_type, names, values, layout)
+        if kind == 0 and layout.enabled
+          true
+        else
+          if applied_nominal_type_list_contains(kind, values, context, seen)
+            true
+          else
+            applied_nominal_variants_contain(kind, value_type, tail(variants), context, seen)
+
+first_inaccessible_applied_variants(value_type, variants, value_span, context, seen)
+  if len(variants) == 0
+    ""
+  else
+    match context_variant_for_type(head(variants), value_type, context)
+      VariantEntry(owner, name, result_type, names, values, layout)
+        found = first_inaccessible_opaque_types(values, value_span, context, seen)
+        if found == ""
+          first_inaccessible_applied_variants(value_type, tail(variants), value_span, context, seen)
+        else
+          found
+
+context_nominal_work(context)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      nominal_work
+
+context_with_nominal_work(context, work)
+  match context
+    CheckContext(state, symbols, visibility, aliases, nominal_work, defaults, flow, traits)
+      CheckContext(state, symbols, visibility, aliases, work, defaults, flow, traits)
+
+validate_generic_layout_fields(fields: List[FieldNode], values: List[TypeNode], context)
+  if len(fields) == 0
+    LayoutOk(LayoutInfo(true, [], [], [], 0, 1))
+  else
+    field = head(fields)
+    value_type = prune_type(head(values), context_state(context))
+    if type_form(value_type) == 0 or type_form(value_type) == 10 or layout_scalar_kind(value_type) != LAYOUT_SCALAR_INVALID
+      validate_generic_layout_fields(tail(fields), tail(values), context)
+    else
+      LayoutError(Diagnostic("layout field " + field.name + " needs a scalar or FixedArray[U8; N]", field.span))
+
+// A separate symbol space records a foreign symbol's asserted prototype.
+// Reusing the existing String-list symbol payload avoids AST or context churn.
+context_register_c_ffi(symbol: String, signature: String, value_span: Span, context: CheckContext) -> ContextResult
+  match symbol_map_lookup(SYMBOL_C_FFI_SIGNATURE, symbol, context_symbols(context))
+    SymbolMissing()
+      ContextOk(context_with_symbol(context, SYMBOL_C_FFI_SIGNATURE, symbol, TypeVariantsSymbol([signature])))
+    SymbolFound(value)
+      match value
+        TypeVariantsSymbol(signatures)
+          if len(signatures) == 1 and head(signatures) == signature
+            ContextOk(context)
+          else
+            ContextError(Diagnostic("conflicting C FFI signatures for symbol '" + symbol + "'", value_span))
+        GlobalSymbol(value_type)
+          abort("internal: C FFI signature namespace mismatch")
+        InitializedSymbol()
+          abort("internal: C FFI signature namespace mismatch")
+        NominalSymbol(value_type)
+          abort("internal: C FFI signature namespace mismatch")
+        VariantSymbol(entry)
+          abort("internal: C FFI signature namespace mismatch")
+        IndexSymbol(index)
+          abort("internal: C FFI signature namespace mismatch")
+
+// ============================================================================
+// Wave 2: Traits, Impls, Generic Bounds, and Collection Helpers
+// ============================================================================
+
+is_hashmap_owner(owner: String) -> Bool
+  owner == "@module:collections.maps:HashMap" or owner == "HashMap"
+
+is_hashset_owner(owner: String) -> Bool
+  owner == "@module:collections.sets:HashSet" or owner == "HashSet"
+
+is_builtin_trait_name(name: String) -> Bool
+  name == "Eq" or name == "Ord" or name == "Hash" or name == "Display"
+
+builtin_trait_span() -> Span = Span("<builtin-trait>", 1, 1, 1, 1)
+
+builtin_self_param(s: Span) -> ParameterNode = ParameterNode("self", NoTypeRef(), NoExpr(), s)
+
+builtin_other_self_param(s: Span) -> ParameterNode
+  ParameterNode("other", SomeTypeRef(NamedTypeRefNode("Self", [], [], s)), NoExpr(), s)
+
+builtin_trait_defs() -> List[TraitDef]
+  s = builtin_trait_span()
+  bool_t = SomeTypeRef(NamedTypeRefNode("Bool", [], [], s))
+  int_t = SomeTypeRef(NamedTypeRefNode("Int", [], [], s))
+  str_t = SomeTypeRef(NamedTypeRefNode("String", [], [], s))
+  self_expr = NameExpr("self", s)
+  other_expr = NameExpr("other", s)
+  eq_call = CallExpr(MemberExpr(NameExpr("Eq", s), "eq", s), [PositionalArg(self_expr, s), PositionalArg(other_expr, s)], s)
+  cmp_call = CallExpr(MemberExpr(NameExpr("Ord", s), "cmp", s), [PositionalArg(self_expr, s), PositionalArg(other_expr, s)], s)
+  zero_expr = NumberExpr(0, s)
+  m_eq = TraitMethodSig("eq", [builtin_self_param(s), builtin_other_self_param(s)], bool_t, [], false, s)
+  m_ne = TraitMethodSig("ne", [builtin_self_param(s), builtin_other_self_param(s)], bool_t, [ExprStmt(UnaryExpr(TOKEN_NOT, eq_call, s), s)], true, s)
+  eq_def = TraitDef("Eq", "Eq", [m_eq, m_ne], true, s)
+  m_cmp = TraitMethodSig("cmp", [builtin_self_param(s), builtin_other_self_param(s)], int_t, [], false, s)
+  m_lt = TraitMethodSig("lt", [builtin_self_param(s), builtin_other_self_param(s)], bool_t, [ExprStmt(BinaryExpr(TOKEN_LESS, cmp_call, zero_expr, s), s)], true, s)
+  m_le = TraitMethodSig("le", [builtin_self_param(s), builtin_other_self_param(s)], bool_t, [ExprStmt(BinaryExpr(TOKEN_LESS_EQUAL, cmp_call, zero_expr, s), s)], true, s)
+  m_gt = TraitMethodSig("gt", [builtin_self_param(s), builtin_other_self_param(s)], bool_t, [ExprStmt(BinaryExpr(TOKEN_GREATER, cmp_call, zero_expr, s), s)], true, s)
+  m_ge = TraitMethodSig("ge", [builtin_self_param(s), builtin_other_self_param(s)], bool_t, [ExprStmt(BinaryExpr(TOKEN_GREATER_EQUAL, cmp_call, zero_expr, s), s)], true, s)
+  ord_def = TraitDef("Ord", "Ord", [m_cmp, m_lt, m_le, m_gt, m_ge], true, s)
+  m_hash = TraitMethodSig("hash", [builtin_self_param(s)], int_t, [], false, s)
+  hash_def = TraitDef("Hash", "Hash", [m_hash], true, s)
+  m_display = TraitMethodSig("display", [builtin_self_param(s)], str_t, [], false, s)
+  display_def = TraitDef("Display", "Display", [m_display], true, s)
+  self_t = SomeTypeRef(NamedTypeRefNode("Self", [], [], s))
+  rhs_p = ParameterNode("other", NoTypeRef(), NoExpr(), s)
+  add_def = TraitDef("Add", "Add", [TraitMethodSig("add", [builtin_self_param(s), rhs_p], NoTypeRef(), [], false, s)], true, s)
+  sub_def = TraitDef("Sub", "Sub", [TraitMethodSig("sub", [builtin_self_param(s), rhs_p], NoTypeRef(), [], false, s)], true, s)
+  mul_def = TraitDef("Mul", "Mul", [TraitMethodSig("mul", [builtin_self_param(s), rhs_p], NoTypeRef(), [], false, s)], true, s)
+  div_def = TraitDef("Div", "Div", [TraitMethodSig("div", [builtin_self_param(s), rhs_p], NoTypeRef(), [], false, s)], true, s)
+  rem_def = TraitDef("Rem", "Rem", [TraitMethodSig("rem", [builtin_self_param(s), rhs_p], NoTypeRef(), [], false, s)], true, s)
+  mod_def = TraitDef("Mod", "Mod", [TraitMethodSig("mod", [builtin_self_param(s), rhs_p], NoTypeRef(), [], false, s)], true, s)
+  neg_def = TraitDef("Neg", "Neg", [TraitMethodSig("neg", [builtin_self_param(s)], NoTypeRef(), [], false, s)], true, s)
+  key_p = ParameterNode("key", NoTypeRef(), NoExpr(), s)
+  val_p = ParameterNode("value", NoTypeRef(), NoExpr(), s)
+  index_def = TraitDef("Index", "Index", [TraitMethodSig("index", [builtin_self_param(s), key_p], NoTypeRef(), [], false, s)], true, s)
+  index_mut_def = TraitDef("IndexMut", "IndexMut", [TraitMethodSig("index_set", [builtin_self_param(s), key_p, val_p], NoTypeRef(), [], false, s)], true, s)
+  [eq_def, ord_def, hash_def, display_def, add_def, sub_def, mul_def, div_def, rem_def, mod_def, neg_def, index_def, index_mut_def]
+
+trait_display_name_at(name: String, index: Int, last_colon: Int) -> String
+  if index >= len(name)
+    if last_colon >= 0 then name[last_colon + 1:] else name
+  elif name[index] == ":"
+    trait_display_name_at(name, index + 1, index)
+  else
+    trait_display_name_at(name, index + 1, last_colon)
+
+trait_display_name(name: String) -> String
+  if len(name) > 8 and name[:8] == "@module:"
+    trait_display_name_at(name, 8, -1)
+  else
+    name
+
+type TraitDefLookup
+  TraitDefMissing()
+  TraitDefFound(value: TraitDef)
+
+type TraitMethodLookup
+  TraitMethodSigMissing()
+  TraitMethodSigFound(value: TraitMethodSig)
+
+find_trait_def(name: String, defs: List[TraitDef]) -> TraitDefLookup
+  if len(defs) == 0
+    TraitDefMissing()
+  elif head(defs).name == name
+    TraitDefFound(head(defs))
+  else
+    find_trait_def(name, tail(defs))
+
+context_has_trait(name: String, context: CheckContext) -> Bool
+  match find_trait_def(name, context_traits(context).defs)
+    TraitDefFound(d)
+      true
+    TraitDefMissing()
+      false
+
+find_trait_method_sig(name: String, methods: List[TraitMethodSig]) -> TraitMethodLookup
+  if len(methods) == 0
+    TraitMethodSigMissing()
+  elif head(methods).name == name
+    TraitMethodSigFound(head(methods))
+  else
+    find_trait_method_sig(name, tail(methods))
+
+find_impl_def_by_id(impl_id: Int, impls: List[ImplDef]) -> ImplDef
+  if len(impls) == 0
+    abort("internal: missing impl definition " + number_text(impl_id))
+  elif head(impls).id == impl_id
+    head(impls)
+  else
+    find_impl_def_by_id(impl_id, tail(impls))
+
+context_add_generic_bounds(context: CheckContext, spec: GenericBoundSpec) -> CheckContext
+  t = context_traits(context)
+  context_with_traits(context, t.with(generic_bounds = [spec] + t.generic_bounds))
+
+context_add_pending_bound(context: CheckContext, value_type: TypeNode, trait_name: String, value_span: Span) -> CheckContext
+  t = context_traits(context)
+  context_with_traits(context, t.with(pending_checks = [PendingBoundCheck(value_type, trait_name, value_span)] + t.pending_checks))
+
+context_add_var_bound(context: CheckContext, var_id: Int, trait_name: String, value_span: Span) -> CheckContext
+  t = context_traits(context)
+  context_with_traits(context, t.with(var_bounds = [TypeVarBound(var_id, trait_name, value_span)] + t.var_bounds))
+
+find_generic_bound_spec(owner: String, specs: List[GenericBoundSpec]) -> List[TypeBoundNode]
+  if len(specs) == 0
+    []
+  elif head(specs).owner == owner
+    head(specs).bounds
+  else
+    find_generic_bound_spec(owner, tail(specs))
+
+find_generic_bound_params(owner: String, specs: List[GenericBoundSpec]) -> List[String]
+  if len(specs) == 0
+    []
+  elif head(specs).owner == owner
+    head(specs).type_params
+  else
+    find_generic_bound_params(owner, tail(specs))
+
+trait_methods_to_sigs(methods: List[TraitMethodNode], seen: List[String], reversed: List[TraitMethodSig]) -> List[TraitMethodSig]
+  if len(methods) == 0
+    list_reverse(reversed)
+  else
+    m = head(methods)
+    sig = TraitMethodSig(m.name, m.params, m.result, m.body, m.has_default, m.span)
+    trait_methods_to_sigs(tail(methods), [m.name] + seen, [sig] + reversed)
+
+validate_trait_methods_decl(trait_display: String, methods: List[TraitMethodNode], seen: List[String]) -> ContextResult
+  if len(methods) == 0
+    ContextOk(empty_check_context())
+  else
+    m = head(methods)
+    if m.name == "with"
+      ContextError(Diagnostic("trait method " + trait_display + ".with conflicts with immutable class update", m.span))
+    elif string_member(m.name, seen)
+      ContextError(Diagnostic("duplicate method '" + m.name + "' in trait '" + trait_display + "'", m.span))
+    elif len(m.params) == 0 or head(m.params).name != "self"
+      ContextError(Diagnostic("trait method " + trait_display + "." + m.name + " must declare self first", m.span))
+    else
+      validate_trait_methods_decl(trait_display, tail(methods), [m.name] + seen)
+
+predeclare_trait_statement(name: String, methods: List[TraitMethodNode], value_span: Span, context: CheckContext) -> ContextResult
+  if builtin_type_name(name) or context_has_nominal(name, context) or context_has_trait(name, context) or reserved_name(name)
+    ContextError(Diagnostic("trait " + trait_display_name(name) + " is already defined", value_span))
+  else
+    display = trait_display_name(name)
+    match validate_trait_methods_decl(display, methods, [])
+      ContextError(error)
+        ContextError(error)
+      ContextOk(ok)
+        sigs = trait_methods_to_sigs(methods, [], [])
+        t = context_traits(context)
+        def = TraitDef(name, display, sigs, false, value_span)
+        ContextOk(context_with_traits(context, t.with(defs = [def] + t.defs)))
+
+validate_bound_trait_list(traits: List[String], value_span: Span, context: CheckContext) -> ContextResult
+  if len(traits) == 0
+    ContextOk(context)
+  else
+    tname = head(traits)
+    if context_has_trait(tname, context) == false
+      ContextError(Diagnostic("unknown trait '" + trait_display_name(tname) + "'", value_span))
+    else
+      validate_bound_trait_list(tail(traits), value_span, context)
+
+validate_bounds_exist(type_params: List[String], bounds: List[TypeBoundNode], context: CheckContext) -> ContextResult
+  if len(bounds) == 0
+    ContextOk(context)
+  else
+    b = head(bounds)
+    if string_member(b.param, type_params) == false
+      ContextError(Diagnostic("unknown type parameter in bound", b.span))
+    else
+      match validate_bound_trait_list(b.traits, b.span, context)
+        ContextError(error)
+          ContextError(error)
+        ContextOk(ok)
+          validate_bounds_exist(type_params, tail(bounds), context)
+
+validate_all_generic_bound_specs(specs: List[GenericBoundSpec], context: CheckContext) -> ContextResult
+  if len(specs) == 0
+    ContextOk(context)
+  else
+    spec = head(specs)
+    match validate_bounds_exist(spec.type_params, spec.bounds, context)
+      ContextError(error)
+        ContextError(error)
+      ContextOk(ok)
+        validate_all_generic_bound_specs(tail(specs), context)
+
+ctx_is_unused_generic_name(name: String) -> Bool
+  len(name) > 16 and name[:16] == "@generic-unused:"
+
+ctx_is_generic_instance_name(name: String) -> Bool
+  (len(name) > 9 and name[:9] == "@generic:") or ctx_is_unused_generic_name(name)
+
+record_param_trait_list(param_type: TypeNode, traits: List[String], value_span: Span, as_var_bound: Bool, context: CheckContext) -> CheckContext
+  if len(traits) == 0
+    context
+  else
+    tname = head(traits)
+    next = if as_var_bound then context_add_var_bound(context, type_variable_id(param_type), tname, value_span) else context_add_pending_bound(context, param_type, tname, value_span)
+    record_param_trait_list(param_type, tail(traits), value_span, as_var_bound, next)
+
+record_bounds_for_current_params(bounds: List[TypeBoundNode], as_var_bound: Bool, context: CheckContext) -> CheckContext
+  if len(bounds) == 0
+    context
+  else
+    b = head(bounds)
+    param_type = context_nominal_type(b.param, context)
+    next = record_param_trait_list(param_type, b.traits, b.span, as_var_bound, context)
+    record_bounds_for_current_params(tail(bounds), as_var_bound, next)
+
+context_record_generic_fn_bounds(name: String, type_params: List[String], bounds: List[TypeBoundNode], bound_context: CheckContext) -> CheckContext
+  if len(bounds) == 0
+    bound_context
+  elif ctx_is_unused_generic_name(name) or context_traits(bound_context).checking_unused
+    record_bounds_for_current_params(bounds, true, bound_context)
+  elif ctx_is_generic_instance_name(name)
+    record_bounds_for_current_params(bounds, false, bound_context)
+  else
+    bound_context
+
+context_add_bounds_for_values(type_params: List[String], type_values: List[TypeNode], bounds: List[TypeBoundNode], call_span: Span, as_var_bound: Bool, context: CheckContext) -> CheckContext
+  if len(bounds) == 0
+    context
+  else
+    b = head(bounds)
+    idx = alias_parameter_index(b.param, type_params, 0)
+    if idx < 0 or idx >= len(type_values)
+      context_add_bounds_for_values(type_params, type_values, tail(bounds), call_span, as_var_bound, context)
+    else
+      target_span = if call_span.path == "" then b.span else call_span
+      next = record_param_trait_list(type_values[idx], b.traits, target_span, as_var_bound, context)
+      context_add_bounds_for_values(type_params, type_values, tail(bounds), call_span, as_var_bound, next)
+
+trait_target_head(value_type: TypeNode, state: TypeState) -> String
+  match prune_type(value_type, state)
+    VariableType(id)
+      ""
+    NumberType()
+      "Int"
+    FloatType()
+      "Float"
+    F32Type()
+      "F32"
+    SimdType(sk)
+      simd_name(sk)
+    BoolType()
+      "Bool"
+    StringType()
+      "String"
+    FixedIntType(kind)
+      exact_width_name(kind)
+    ListType(element)
+      "List"
+    ArrayType(element)
+      "Array"
+    FixedArrayType(element, length)
+      "FixedArray"
+    FunctionType(params, result)
+      "<fn>"
+    NominalType(name)
+      name
+    AppliedNominalType(name, args)
+      name
+
+// Pure structural type pattern matching for impl dispatch (zero TypeState mutation).
+class VarBinding
+  var_id: Int
+  value: TypeNode
+
+type StructuralMatchResult
+  StructuralMatchFail()
+  StructuralMatchOk(bindings: List[VarBinding])
+
+type ImplMatchResult
+  ImplMatchNone()
+  ImplMatchFound(args: List[TypeNode])
+
+find_var_binding(var_id: Int, bindings: List[VarBinding]) -> OptionalTypeNode
+  if len(bindings) == 0
+    NoExpectedType()
+  elif head(bindings).var_id == var_id
+    SomeExpectedType(head(bindings).value)
+  else
+    find_var_binding(var_id, tail(bindings))
+
+structural_match_list(patterns: List[TypeNode], actuals: List[TypeNode], template_vars: List[TypeNode], bindings: List[VarBinding], state: TypeState) -> StructuralMatchResult
+  if len(patterns) == 0 and len(actuals) == 0
+    StructuralMatchOk(bindings)
+  elif len(patterns) != len(actuals)
+    StructuralMatchFail()
+  else
+    match structural_match_type(head(patterns), head(actuals), template_vars, bindings, state)
+      StructuralMatchFail()
+        StructuralMatchFail()
+      StructuralMatchOk(next_bindings)
+        structural_match_list(tail(patterns), tail(actuals), template_vars, next_bindings, state)
+
+structural_match_type(pattern: TypeNode, actual: TypeNode, template_vars: List[TypeNode], bindings: List[VarBinding], state: TypeState) -> StructuralMatchResult
+  p = prune_type(pattern, state)
+  a = prune_type(actual, state)
+  match p
+    VariableType(pid)
+      if nominal_parameter_index(pid, template_vars, 0) >= 0
+        match find_var_binding(pid, bindings)
+          NoExpectedType()
+            StructuralMatchOk([VarBinding(pid, a)] + bindings)
+          SomeExpectedType(prev)
+            if type_identity_key(prev, state) == type_identity_key(a, state)
+              StructuralMatchOk(bindings)
+            else
+              StructuralMatchFail()
+      else
+        if type_identity_key(p, state) == type_identity_key(a, state)
+          StructuralMatchOk(bindings)
+        else
+          StructuralMatchFail()
+    NumberType()
+      match a
+        NumberType()
+          StructuralMatchOk(bindings)
+        VariableType(id)
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    FloatType()
+      match a
+        FloatType()
+          StructuralMatchOk(bindings)
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    F32Type()
+      match a
+        F32Type()
+          StructuralMatchOk(bindings)
+        _
+          StructuralMatchFail()
+    SimdType(psk)
+      match a
+        SimdType(ask)
+          if psk == ask then StructuralMatchOk(bindings) else StructuralMatchFail()
+        _
+          StructuralMatchFail()
+    BoolType()
+      match a
+        BoolType()
+          StructuralMatchOk(bindings)
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    StringType()
+      match a
+        StringType()
+          StructuralMatchOk(bindings)
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    FixedIntType(pk)
+      match a
+        FixedIntType(ak)
+          if pk == ak then StructuralMatchOk(bindings) else StructuralMatchFail()
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    ListType(pe)
+      match a
+        ListType(ae)
+          structural_match_type(pe, ae, template_vars, bindings, state)
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    ArrayType(pe)
+      match a
+        ArrayType(ae)
+          structural_match_type(pe, ae, template_vars, bindings, state)
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    FixedArrayType(pe, pl)
+      match a
+        FixedArrayType(ae, al)
+          if pl == al then structural_match_type(pe, ae, template_vars, bindings, state) else StructuralMatchFail()
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    NominalType(pn)
+      match a
+        NominalType(an)
+          if pn == an then StructuralMatchOk(bindings) else StructuralMatchFail()
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        AppliedNominalType(n, targs)
+          StructuralMatchFail()
+    AppliedNominalType(pn, pargs)
+      match a
+        AppliedNominalType(an, aargs)
+          if pn == an then structural_match_list(pargs, aargs, template_vars, bindings, state) else StructuralMatchFail()
+        VariableType(id)
+          StructuralMatchFail()
+        NumberType()
+          StructuralMatchFail()
+        FixedIntType(k)
+          StructuralMatchFail()
+        FloatType()
+          StructuralMatchFail()
+        F32Type()
+          StructuralMatchFail()
+        SimdType(sk)
+          StructuralMatchFail()
+        BoolType()
+          StructuralMatchFail()
+        StringType()
+          StructuralMatchFail()
+        ListType(e)
+          StructuralMatchFail()
+        ArrayType(e)
+          StructuralMatchFail()
+        FixedArrayType(e, l)
+          StructuralMatchFail()
+        FunctionType(ps, r)
+          StructuralMatchFail()
+        NominalType(n)
+          StructuralMatchFail()
+    FunctionType(pps, pr)
+      StructuralMatchFail()
+
+extract_matched_args(template_vars: List[TypeNode], bindings: List[VarBinding], reversed: List[TypeNode]) -> ImplMatchResult
+  if len(template_vars) == 0
+    ImplMatchFound(reverse_types(reversed, []))
+  else
+    vid = type_variable_id(head(template_vars))
+    match find_var_binding(vid, bindings)
+      NoExpectedType()
+        ImplMatchNone()
+      SomeExpectedType(val)
+        extract_matched_args(tail(template_vars), bindings, [val] + reversed)
+
+match_impl_for_type(impl_def: ImplDef, receiver_type: TypeNode, state: TypeState) -> ImplMatchResult
+  head_name = trait_target_head(receiver_type, state)
+  if head_name == "" or head_name != impl_def.target_head
+    ImplMatchNone()
+  elif len(impl_def.type_params) == 0
+    if type_identity_key(impl_def.target_type, state) == type_identity_key(receiver_type, state)
+      ImplMatchFound([])
+    else
+      ImplMatchNone()
+  else
+    match structural_match_type(impl_def.target_type, receiver_type, impl_def.type_param_values, [], state)
+      StructuralMatchFail()
+        ImplMatchNone()
+      StructuralMatchOk(bindings)
+        extract_matched_args(impl_def.type_param_values, bindings, [])
+
+impl_targets_overlap(a_vars: List[TypeNode], a_target: TypeNode, b_vars: List[TypeNode], b_target: TypeNode, state: TypeState, value_span: Span) -> Bool
+  match fresh_type_list(len(a_vars), state, [])
+    FreshTypeList(a_fresh, s1)
+      a_inst = substitute_nominal_type(a_target, a_vars, a_fresh, s1)
+      match fresh_type_list(len(b_vars), s1, [])
+        FreshTypeList(b_fresh, s2)
+          b_inst = substitute_nominal_type(b_target, b_vars, b_fresh, s2)
+          match unify_equal_types(a_inst, b_inst, s2, value_span)
+            TypeStateOk(ok)
+              true
+            TypeStateError(err)
+              false
+
+impl_overlaps_existing(trait_name: String, target_head: String, type_vars: List[TypeNode], target_type: TypeNode, existing: List[ImplDef], state: TypeState, value_span: Span) -> Bool
+  if len(existing) == 0
+    false
+  else
+    item = head(existing)
+    if item.trait_name == trait_name and item.target_head == target_head and impl_targets_overlap(item.type_param_values, item.target_type, type_vars, target_type, state, value_span)
+      true
+    else
+      impl_overlaps_existing(trait_name, target_head, type_vars, target_type, tail(existing), state, value_span)
+
+builtin_trait_covers_head(trait_name: String, target_head: String) -> Bool
+  if not is_builtin_trait_name(trait_name)
+    false
+  elif target_head == "Int" or target_head == "Float" or target_head == "F32" or target_head == "Bool" or target_head == "String" or target_head == "Unit" or exact_width_kind(target_head) >= 0
+    true
+  elif target_head == "List" or is_tuple_type_name(target_head)
+    true
+  elif target_head == "Array" or target_head == "FixedArray" or target_head == "StaticBytes"
+    trait_name != "Ord"
+  else
+    false
+
+context_var_has_trait(var_id: Int, trait_name: String, bounds: List[TypeVarBound], state: TypeState) -> Bool
+  if len(bounds) == 0
+    false
+  else
+    entry = head(bounds)
+    entry_id = type_variable_id(prune_type(VariableType(entry.var_id), state))
+    if (entry.var_id == var_id or entry_id == var_id) and entry.trait_name == trait_name
+      true
+    else
+      context_var_has_trait(var_id, trait_name, tail(bounds), state)
+
+context_var_has_any_bound(var_id: Int, bounds: List[TypeVarBound], state: TypeState) -> Bool
+  if len(bounds) == 0
+    false
+  else
+    entry = head(bounds)
+    entry_id = type_variable_id(prune_type(VariableType(entry.var_id), state))
+    if entry.var_id == var_id or entry_id == var_id
+      true
+    else
+      context_var_has_any_bound(var_id, tail(bounds), state)
+
+all_satisfy_trait(values: List[TypeNode], trait_name: String, context: CheckContext, seen: List[String]) -> Bool
+  if len(values) == 0
+    true
+  else
+    context_satisfies_trait(head(values), trait_name, context, seen) and all_satisfy_trait(tail(values), trait_name, context, seen)
+
+check_impl_bounds_satisfied(type_params: List[String], actual_args: List[TypeNode], bounds: List[TypeBoundNode], context: CheckContext, seen: List[String]) -> Bool
+  if len(bounds) == 0
+    true
+  else
+    b = head(bounds)
+    idx = alias_parameter_index(b.param, type_params, 0)
+    if idx < 0 or idx >= len(actual_args)
+      false
+    else
+      check_single_param_bounds(actual_args[idx], b.traits, context, seen) and check_impl_bounds_satisfied(type_params, actual_args, tail(bounds), context, seen)
+
+check_single_param_bounds(value_type: TypeNode, traits: List[String], context: CheckContext, seen: List[String]) -> Bool
+  if len(traits) == 0
+    true
+  else
+    context_satisfies_trait(value_type, head(traits), context, seen) and check_single_param_bounds(value_type, tail(traits), context, seen)
+
+user_impls_satisfy_trait(value_type: TypeNode, trait_name: String, impls: List[ImplDef], context: CheckContext, seen: List[String]) -> Bool
+  if len(impls) == 0
+    false
+  else
+    item = head(impls)
+    if item.trait_name == trait_name
+      match match_impl_for_type(item, value_type, context_state(context))
+        ImplMatchNone()
+          user_impls_satisfy_trait(value_type, trait_name, tail(impls), context, seen)
+        ImplMatchFound(actual_args)
+          check_impl_bounds_satisfied(item.type_params, actual_args, item.bounds, context, seen)
+    else
+      user_impls_satisfy_trait(value_type, trait_name, tail(impls), context, seen)
+
+context_builtin_has_trait(value_type: TypeNode, trait_name: String, context: CheckContext, seen: List[String]) -> Bool
+  if not is_builtin_trait_name(trait_name)
+    false
+  else
+    resolved = prune_type(value_type, context_state(context))
+    match resolved
+      NumberType()
+        true
+      FloatType()
+        true
+      F32Type()
+        true
+      SimdType(sk)
+        trait_name == "Eq"
+      BoolType()
+        true
+      StringType()
+        true
+      FixedIntType(kind)
+        true
+      NominalType(name)
+        name == "Unit" or (name == "StaticBytes" and trait_name != "Ord")
+      ArrayType(element)
+        trait_name != "Ord" and context_satisfies_trait(element, trait_name, context, seen)
+      FixedArrayType(element, length)
+        trait_name != "Ord" and context_satisfies_trait(element, trait_name, context, seen)
+      ListType(element)
+        context_satisfies_trait(element, trait_name, context, seen)
+      AppliedNominalType(name, args)
+        is_tuple_type_name(name) and all_satisfy_trait(args, trait_name, context, seen)
+      VariableType(id)
+        false
+      FunctionType(params, result)
+        false
+
+context_satisfies_trait(value_type: TypeNode, trait_name: String, context: CheckContext, seen: List[String]) -> Bool
+  state = context_state(context)
+  if type_structure_is_bounded(value_type, state) == false or len(seen) >= 128
+    false
+  else
+    resolved = prune_type(value_type, state)
+    key = trait_name + ":" + type_identity_key(resolved, state)
+    if string_member(key, seen)
+      true
+    else
+      next_seen = [key] + seen
+      match resolved
+        VariableType(id)
+          context_var_has_trait(id, trait_name, context_traits(context).var_bounds, state)
+        NumberType()
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        FloatType()
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        F32Type()
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        SimdType(sk)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        BoolType()
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        StringType()
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        FixedIntType(kind)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        ListType(element)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        ArrayType(element)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        FixedArrayType(element, length)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        NominalType(name)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        AppliedNominalType(name, args)
+          user_impls_satisfy_trait(resolved, trait_name, context_traits(context).impls, context, next_seen) or context_builtin_has_trait(resolved, trait_name, context, next_seen)
+        FunctionType(params, result)
+          false
+
+// Expand default methods from traits onto every ImplStmt before lambda lifting & predeclaration.
+class TraitDefaultEntry
+  name: String
+  methods: List[TraitMethodSig]
+
+collect_trait_default_entries(statements: List[Stmt], reversed: List[TraitDefaultEntry]) -> List[TraitDefaultEntry]
+  if len(statements) == 0
+    list_reverse(reversed)
+  else
+    match head(statements)
+      TraitStmt(name, methods, value_span)
+        entry = TraitDefaultEntry(name, trait_methods_to_sigs(methods, [], []))
+        collect_trait_default_entries(tail(statements), [entry] + reversed)
+      BindStmt(n, v, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      FunctionStmt(n, p, r, b, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      ExprStmt(v, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      IfStmt(c, b, a, e, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      TypeStmt(n, v, l, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      ClassStmt(n, f, m, l, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      MethodStmt(o, n, p, r, b, ip, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      MatchStmt(t, a, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      MutBindStmt(n, v, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      AssignStmt(n, v, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      ForStmt(n, sq, b, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      WhileStmt(c, b, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      TypeAliasStmt(n, tp, tr, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      GenericClassStmt(n, tp, bd, f, m, l, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      TupleBindStmt(ns, v, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      ReturnStmt(v, s)
+        collect_trait_default_entries(tail(statements), reversed)
+      BreakStmt(s)
+        collect_trait_default_entries(tail(statements), reversed)
+      ContinueStmt(s)
+        collect_trait_default_entries(tail(statements), reversed)
+      ImplStmt(tp, bd, tn, tg, m, s)
+        collect_trait_default_entries(tail(statements), reversed)
+
+builtin_default_entries(defs: List[TraitDef], reversed: List[TraitDefaultEntry]) -> List[TraitDefaultEntry]
+  if len(defs) == 0
+    list_reverse(reversed)
+  else
+    d = head(defs)
+    builtin_default_entries(tail(defs), [TraitDefaultEntry(d.name, d.methods)] + reversed)
+
+find_trait_default_methods(trait_name: String, entries: List[TraitDefaultEntry]) -> List[TraitMethodSig]
+  if len(entries) == 0
+    []
+  elif head(entries).name == trait_name
+    head(entries).methods
+  else
+    find_trait_default_methods(trait_name, tail(entries))
+
+class_methods_has_name(name: String, methods: List[ClassMethodNode]) -> Bool
+  if len(methods) == 0
+    false
+  elif head(methods).name == name
+    true
+  else
+    class_methods_has_name(name, tail(methods))
+
+missing_default_impl_methods(trait_sigs: List[TraitMethodSig], impl_methods: List[ClassMethodNode], impl_span: Span, reversed: List[ClassMethodNode]) -> List[ClassMethodNode]
+  if len(trait_sigs) == 0
+    list_reverse(reversed)
+  else
+    sig = head(trait_sigs)
+    if sig.has_default and class_methods_has_name(sig.name, impl_methods) == false
+      synth = ClassMethodNode(sig.name, sig.params, sig.result, sig.body, false, impl_span)
+      missing_default_impl_methods(tail(trait_sigs), impl_methods, impl_span, [synth] + reversed)
+    else
+      missing_default_impl_methods(tail(trait_sigs), impl_methods, impl_span, reversed)
+
+expand_impl_defaults_loop(statements: List[Stmt], entries: List[TraitDefaultEntry], reversed: List[Stmt]) -> List[Stmt]
+  if len(statements) == 0
+    list_reverse(reversed)
+  else
+    stmt = head(statements)
+    match stmt
+      ImplStmt(type_params, bounds, trait_name, target, methods, impl_span)
+        sigs = find_trait_default_methods(trait_name, entries)
+        added = missing_default_impl_methods(sigs, methods, impl_span, [])
+        updated = if len(added) == 0 then stmt else ImplStmt(type_params, bounds, trait_name, target, methods + added, impl_span)
+        expand_impl_defaults_loop(tail(statements), entries, [updated] + reversed)
+      BindStmt(n, v, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      FunctionStmt(n, p, r, b, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      ExprStmt(v, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      IfStmt(c, b, a, e, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      TypeStmt(n, v, l, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      ClassStmt(n, f, m, l, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      MethodStmt(o, n, p, r, b, ip, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      MatchStmt(t, a, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      MutBindStmt(n, v, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      AssignStmt(n, v, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      ForStmt(n, sq, b, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      WhileStmt(c, b, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      TypeAliasStmt(n, tp, tr, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      GenericClassStmt(n, tp, bd, f, m, l, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      TupleBindStmt(ns, v, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      ReturnStmt(v, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      BreakStmt(s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      ContinueStmt(s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+      TraitStmt(n, m, s)
+        expand_impl_defaults_loop(tail(statements), entries, [stmt] + reversed)
+
+expand_trait_defaults_in_impls(statements: List[Stmt]) -> List[Stmt]
+  flat = list_compact(statements)
+  n = len(flat)
+  mut has_impl = false
+  mut i = 0
+  while i < n
+    match flat[i]
+      ImplStmt(tp, bd, tn, tg, ms, sp)
+        has_impl = true
+        break
+      _
+        unit
+    i = i + 1
+  if not has_impl
+    return flat
+  entries = builtin_default_entries(builtin_trait_defs(), []) + collect_trait_default_entries(flat, [])
+  expand_impl_defaults_loop(flat, entries, [])
+
+// Impl validation and method predeclaration.
+type ImplMethodsPredeclareResult
+  ImplMethodsOk(refs: List[ImplMethodRef], context: CheckContext)
+  ImplMethodsError(error: Diagnostic)
+
+validate_impl_required_methods(trait_def: TraitDef, required: List[TraitMethodSig], impl_methods: List[ClassMethodNode], target_text: String, impl_span: Span) -> ContextResult
+  if len(required) == 0
+    ContextOk(empty_check_context())
+  else
+    sig = head(required)
+    if sig.has_default == false and class_methods_has_name(sig.name, impl_methods) == false
+      ContextError(Diagnostic("impl of trait '" + trait_def.display_name + "' for " + target_text + " is missing required method '" + sig.name + "'", impl_span))
+    else
+      validate_impl_required_methods(trait_def, tail(required), impl_methods, target_text, impl_span)
+
+validate_impl_method_names(trait_def: TraitDef, impl_methods: List[ClassMethodNode], seen: List[String]) -> ContextResult
+  if len(impl_methods) == 0
+    ContextOk(empty_check_context())
+  else
+    m = head(impl_methods)
+    if string_member(m.name, seen)
+      ContextError(Diagnostic("duplicate method '" + m.name + "' in impl of trait '" + trait_def.display_name + "'", m.span))
+    else
+      match find_trait_method_sig(m.name, trait_def.methods)
+        TraitMethodSigMissing()
+          ContextError(Diagnostic("method '" + m.name + "' is not a member of trait '" + trait_def.display_name + "'", m.span))
+        TraitMethodSigFound(sig)
+          if len(m.params) == 0 or head(m.params).name != "self"
+            ContextError(Diagnostic("impl method '" + m.name + "' must declare self first", m.span))
+          elif len(m.params) != len(sig.params)
+            ContextError(Diagnostic("impl method '" + m.name + "' expects " + number_text(len(sig.params)) + " parameters, got " + number_text(len(m.params)), m.span))
+          else
+            validate_impl_method_names(trait_def, tail(impl_methods), [m.name] + seen)
+
+vars_remain_distinct_generic(vars: List[TypeNode], state: TypeState, seen_ids: List[Int]) -> Bool
+  if len(vars) == 0
+    true
+  else
+    orig_id = type_variable_id(head(vars))
+    pruned = prune_type(head(vars), state)
+    pruned_id = type_variable_id(pruned)
+    if pruned_id != orig_id or syntax_int_member(pruned_id, seen_ids)
+      false
+    else
+      vars_remain_distinct_generic(tail(vars), state, [pruned_id] + seen_ids)
+
+predeclare_impl_method_list(impl_id: Int, trait_def: TraitDef, type_params: List[String], target_type: TypeNode, impl_methods: List[ClassMethodNode], outer_context: CheckContext, context: CheckContext, reversed_refs: List[ImplMethodRef]) -> ImplMethodsPredeclareResult
+  if len(impl_methods) == 0
+    ImplMethodsOk(list_reverse(reversed_refs), context)
+  else
+    m = head(impl_methods)
+    symbol = impl_method_symbol(impl_id, trait_def.name, m.name)
+    is_generic = len(type_params) > 0
+    match find_trait_method_sig(m.name, trait_def.methods)
+      TraitMethodSigMissing()
+        ImplMethodsError(Diagnostic("method '" + m.name + "' is not a member of trait '" + trait_def.display_name + "'", m.span))
+      TraitMethodSigFound(trait_sig)
+        if is_generic
+          match bind_type_params(type_params, context)
+            ContextError(error)
+              ImplMethodsError(error)
+            ContextOk(bound)
+              method_vals = type_param_values(type_params, bound, [])
+              impl_target = substitute_nominal_type(target_type, type_param_values(type_params, context, []), method_vals, context_state(bound))
+              method_key = generic_function_key(symbol)
+              marked = context_mark_type_params(bound, method_key, type_params)
+              with_self = context_with_symbol(marked, SYMBOL_NOMINAL, "Self", NominalSymbol(impl_target))
+              match predeclare_one_impl_method(symbol, trait_def, trait_sig, m, impl_target, method_vals, with_self)
+                ContextError(error)
+                  ImplMethodsError(error)
+                ContextOk(after_method)
+                  restored_self = restore_type_param_names(["Self"], context, after_method)
+                  restored = restore_type_param_names(type_params, context, restored_self)
+                  ref = ImplMethodRef(m.name, symbol, true)
+                  predeclare_impl_method_list(impl_id, trait_def, type_params, target_type, tail(impl_methods), outer_context, restored, [ref] + reversed_refs)
+        else
+          with_self = context_with_symbol(context, SYMBOL_NOMINAL, "Self", NominalSymbol(target_type))
+          match predeclare_one_impl_method(symbol, trait_def, trait_sig, m, target_type, [], with_self)
+            ContextError(error)
+              ImplMethodsError(error)
+            ContextOk(after_method)
+              restored_self = restore_type_param_names(["Self"], context, after_method)
+              ref = ImplMethodRef(m.name, symbol, false)
+              predeclare_impl_method_list(impl_id, trait_def, type_params, target_type, tail(impl_methods), outer_context, restored_self, [ref] + reversed_refs)
+
+predeclare_one_impl_method(symbol: String, trait_def: TraitDef, trait_sig: TraitMethodSig, m: ClassMethodNode, self_target: TypeNode, generic_vars: List[TypeNode], context: CheckContext) -> ContextResult
+  match resolve_parameter_types(trait_sig.params, context, [])
+    ParameterTypesError(error)
+      ContextError(error)
+    ParameterTypesOk(trait_param_types, ctx1)
+      match context_unify(head(trait_param_types), self_target, ctx1, m.span)
+        ContextError(error)
+          ContextError(error)
+        ContextOk(ctx2)
+          match resolve_optional_type_ref(trait_sig.result, ctx2)
+            OptionalTypeRefError(error)
+              ContextError(error)
+            OptionalTypeRefOk(trait_result_type, ctx3)
+              match resolve_parameter_types(m.params, ctx3, [])
+                ParameterTypesError(error)
+                  ContextError(error)
+                ParameterTypesOk(impl_param_types, ctx4)
+                  match context_unify(head(impl_param_types), self_target, ctx4, m.span)
+                    ContextError(error)
+                      ContextError(error)
+                    ContextOk(ctx5)
+                      match resolve_optional_type_ref(m.result, ctx5)
+                        OptionalTypeRefError(error)
+                          ContextError(error)
+                        OptionalTypeRefOk(impl_result_type, ctx6)
+                          trait_fn = FunctionType(trait_param_types, trait_result_type)
+                          impl_fn = FunctionType(impl_param_types, impl_result_type)
+                          match context_unify(trait_fn, impl_fn, ctx6, m.span)
+                            ContextError(error)
+                              ContextError(error)
+                            ContextOk(ctx7)
+                              if len(generic_vars) > 0 and vars_remain_distinct_generic(generic_vars, context_state(ctx7), []) == false
+                                ContextError(Diagnostic("impl method '" + m.name + "' signature is more specific than trait '" + trait_def.display_name + "'", m.span))
+                              else
+                                is_mut = stmts_have_mut_self(m.body)
+                                trait_mut = stmts_have_mut_self(trait_sig.body)
+                                if trait_mut and not is_mut
+                                  ContextError(Diagnostic("impl method '" + m.name + "' must declare 'mut self' to match trait '" + trait_def.display_name + "'", m.span))
+                                elif is_mut and not trait_mut and trait_def.name != "IndexMut"
+                                  ContextError(Diagnostic("impl method '" + m.name + "' cannot declare 'mut self' because trait '" + trait_def.display_name + "' uses immutable self", m.span))
+                                else
+                                  mut_kind = if not is_mut then 0 elif opt_type_ref_is_missing(m.result) or context_is_unit_type(prune_type(impl_result_type, context_state(ctx7))) then 1 else 2
+                                  lowered_fn = if mut_kind == 1 then FunctionType(impl_param_types, self_target) elif mut_kind == 2 then FunctionType(impl_param_types, AppliedNominalType(tuple_type_name(2), [self_target, impl_result_type])) else impl_fn
+                                  with_global = context_add_global(ctx7, symbol, lowered_fn)
+                                  with_params = context_add_function_params(with_global, symbol, parameter_names(m.params))
+                                  with_mut = if mut_kind > 0 then context_add_mut_self(with_params, symbol, mut_kind) else with_params
+                                  final_ctx = if parameter_has_defaults(m.params) then context_add_function_defaults(with_mut, symbol, parameter_defaults(m.params)) else with_mut
+                                  ContextOk(final_ctx)
+
+predeclare_one_impl(type_params: List[String], bounds: List[TypeBoundNode], trait_name: String, target_ref: TypeRefNode, methods: List[ClassMethodNode], impl_span: Span, context: CheckContext) -> ContextResult
+  match find_trait_def(trait_name, context_traits(context).defs)
+    TraitDefMissing()
+      ContextError(Diagnostic("unknown trait '" + trait_display_name(trait_name) + "'", impl_span))
+    TraitDefFound(trait_def)
+      match validate_bounds_exist(type_params, bounds, context)
+        ContextError(error)
+          ContextError(error)
+        ContextOk(valid_ctx)
+          match bind_type_params(type_params, valid_ctx)
+            ContextError(error)
+              ContextError(error)
+            ContextOk(bound)
+              param_vals = type_param_values(type_params, bound, [])
+              match resolve_type_ref_node(target_ref, bound)
+                TypeRefError(error)
+                  ContextError(error)
+                TypeRefOk(target_type)
+                  pruned_target = prune_type(target_type, context_state(bound))
+                  target_head = trait_target_head(pruned_target, context_state(bound))
+                  if target_head == ""
+                    ContextError(Diagnostic("cannot implement trait for bare type parameter", impl_span))
+                  elif target_head == "<fn>"
+                    ContextError(Diagnostic("cannot implement trait for function type", impl_span))
+                  elif builtin_trait_covers_head(trait_def.name, target_head)
+                    ContextError(Diagnostic("duplicate impl of trait '" + trait_def.display_name + "' for " + type_text(pruned_target, context_state(bound)), impl_span))
+                  elif impl_overlaps_existing(trait_def.name, target_head, param_vals, pruned_target, context_traits(bound).impls, context_state(bound), impl_span)
+                    ContextError(Diagnostic("duplicate impl of trait '" + trait_def.display_name + "' for " + type_text(pruned_target, context_state(bound)), impl_span))
+                  else
+                    target_text = type_text(pruned_target, context_state(bound))
+                    match validate_impl_method_names(trait_def, methods, [])
+                      ContextError(error)
+                        ContextError(error)
+                      ContextOk(ok1)
+                        match validate_impl_required_methods(trait_def, trait_def.methods, methods, target_text, impl_span)
+                          ContextError(error)
+                            ContextError(error)
+                          ContextOk(ok2)
+                            impl_id = context_traits(bound).next_impl_id
+                            match predeclare_impl_method_list(impl_id, trait_def, type_params, pruned_target, methods, valid_ctx, bound, [])
+                              ImplMethodsError(error)
+                                ContextError(error)
+                              ImplMethodsOk(method_refs, after_methods)
+                                restored = restore_type_param_names(type_params, valid_ctx, after_methods)
+                                t = context_traits(restored)
+                                impl_def = ImplDef(impl_id, trait_def.name, type_params, param_vals, bounds, pruned_target, target_head, method_refs, impl_span)
+                                ContextOk(context_with_traits(restored, t.with(impls = [impl_def] + t.impls, next_impl_id = impl_id + 1)))
+
+predeclare_impl_loop(statements: List[Stmt], context: CheckContext) -> ContextResult
+  if len(statements) == 0
+    ContextOk(context)
+  else
+    match head(statements)
+      ImplStmt(type_params, bounds, trait_name, target, methods, impl_span)
+        match predeclare_one_impl(type_params, bounds, trait_name, target, methods, impl_span, context)
+          ContextError(error)
+            ContextError(error)
+          ContextOk(next)
+            predeclare_impl_loop(tail(statements), next)
+      BindStmt(n, v, s)
+        predeclare_impl_loop(tail(statements), context)
+      FunctionStmt(n, p, r, b, s)
+        predeclare_impl_loop(tail(statements), context)
+      ExprStmt(v, s)
+        predeclare_impl_loop(tail(statements), context)
+      IfStmt(c, b, a, e, s)
+        predeclare_impl_loop(tail(statements), context)
+      TypeStmt(n, v, l, s)
+        predeclare_impl_loop(tail(statements), context)
+      ClassStmt(n, f, m, l, s)
+        predeclare_impl_loop(tail(statements), context)
+      MethodStmt(o, n, p, r, b, ip, s)
+        predeclare_impl_loop(tail(statements), context)
+      MatchStmt(t, a, s)
+        predeclare_impl_loop(tail(statements), context)
+      MutBindStmt(n, v, s)
+        predeclare_impl_loop(tail(statements), context)
+      AssignStmt(n, v, s)
+        predeclare_impl_loop(tail(statements), context)
+      ForStmt(n, sq, b, s)
+        predeclare_impl_loop(tail(statements), context)
+      WhileStmt(c, b, s)
+        predeclare_impl_loop(tail(statements), context)
+      TypeAliasStmt(n, tp, tr, s)
+        predeclare_impl_loop(tail(statements), context)
+      GenericTypeStmt(n, tp, bd, v, l, s)
+        predeclare_impl_loop(tail(statements), context)
+      GenericFunctionStmt(n, tp, bd, p, r, b, s)
+        predeclare_impl_loop(tail(statements), context)
+      GenericClassStmt(n, tp, bd, f, m, l, s)
+        predeclare_impl_loop(tail(statements), context)
+      TupleBindStmt(ns, v, s)
+        predeclare_impl_loop(tail(statements), context)
+      ReturnStmt(v, s)
+        predeclare_impl_loop(tail(statements), context)
+      BreakStmt(s)
+        predeclare_impl_loop(tail(statements), context)
+      ContinueStmt(s)
+        predeclare_impl_loop(tail(statements), context)
+      TraitStmt(n, m, s)
+        predeclare_impl_loop(tail(statements), context)
+
+predeclare_impls(statements: List[Stmt], context: CheckContext) -> ContextResult
+  match validate_all_generic_bound_specs(context_traits(context).generic_bounds, context)
+    ContextError(error)
+      ContextError(error)
+    ContextOk(valid)
+      predeclare_impl_loop(statements, valid)
+
+// ============================================================================
+// Diagnostic suggestions ("did you mean ...?") — error-path only
+// ============================================================================
+
+diag_abs_int(x: Int) -> Int = if x < 0 then 0 - x else x
+
+diag_ascii_lower(b: Int) -> Int = if b >= 65 and b <= 90 then b + 32 else b
+
+diag_min2(a: Int, b: Int) -> Int = if a < b then a else b
+
+diag_min3(a: Int, b: Int, c: Int) -> Int = diag_min2(diag_min2(a, b), c)
+
+levenshtein_bounded_at(a: String, b: String, i: Int, j: Int, rem: Int) -> Int
+  la = len(a)
+  lb = len(b)
+  da = la - i
+  db = lb - j
+  if diag_abs_int(da - db) > rem
+    rem + 1
+  elif i == la
+    db
+  elif j == lb
+    da
+  elif diag_ascii_lower(byte_at(a, i)) == diag_ascii_lower(byte_at(b, j))
+    levenshtein_bounded_at(a, b, i + 1, j + 1, rem)
+  elif rem <= 0
+    1
+  else
+    sub_cost = 1 + levenshtein_bounded_at(a, b, i + 1, j + 1, rem - 1)
+    ins_cost = 1 + levenshtein_bounded_at(a, b, i, j + 1, rem - 1)
+    del_cost = 1 + levenshtein_bounded_at(a, b, i + 1, j, rem - 1)
+    best = diag_min3(sub_cost, ins_cost, del_cost)
+    // Allow single adjacent transposition at cost 1.
+    if i + 1 < la and j + 1 < lb and diag_ascii_lower(byte_at(a, i)) == diag_ascii_lower(byte_at(b, j + 1)) and diag_ascii_lower(byte_at(a, i + 1)) == diag_ascii_lower(byte_at(b, j))
+      diag_min2(best, 1 + levenshtein_bounded_at(a, b, i + 2, j + 2, rem - 1))
+    else
+      best
+
+levenshtein_bounded(a: String, b: String, limit: Int) -> Int
+  if diag_abs_int(len(a) - len(b)) > limit
+    limit + 1
+  else
+    levenshtein_bounded_at(a, b, 0, 0, limit)
+
+suggest_closest_name(target: String, candidates: List[String], require_unique: Bool) -> String
+  if len(target) < 2
+    return ""
+  max_dist = if len(target) <= 4 then 1 else 2
+  mut best = ""
+  mut best_dist = max_dist + 1
+  mut tied = false
+  for cand in candidates
+    if len(cand) > 0 and cand != target and byte_at(cand, 0) != 64 and byte_at(cand, 0) != 60
+      // To reject ambiguous corrections, measure ties as well as improvements.
+      limit = if require_unique then diag_min2(max_dist, best_dist) else best_dist - 1
+      d = levenshtein_bounded(target, cand, limit)
+      if d < best_dist
+        best_dist = d
+        best = cand
+        tied = false
+      elif require_unique and d == best_dist and cand != best
+        tied = true
+  if tied then "" else best
+
+symbol_map_collect_names(space: Int, symbols: SymbolMap, out: List[String]) -> List[String]
+  match symbols
+    EmptySymbolMap()
+      out
+    SymbolMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      mut cur = out
+      for e in entries
+        if e.space == space
+          cur = [e.name] + cur
+      cur = symbol_map_collect_names(space, c0, cur)
+      cur = symbol_map_collect_names(space, c1, cur)
+      cur = symbol_map_collect_names(space, c2, cur)
+      cur = symbol_map_collect_names(space, c3, cur)
+      cur = symbol_map_collect_names(space, c4, cur)
+      cur = symbol_map_collect_names(space, c5, cur)
+      cur = symbol_map_collect_names(space, c6, cur)
+      symbol_map_collect_names(space, c7, cur)
+    SymbolMapNode(entries, zero, one)
+      mut cur = out
+      for e in entries
+        if e.space == space
+          cur = [e.name] + cur
+      after_zero = symbol_map_collect_names(space, zero, cur)
+      symbol_map_collect_names(space, one, after_zero)
+    LayeredSymbolMap(primary, fallback)
+      after_primary = symbol_map_collect_names(space, primary, out)
+      symbol_map_collect_names(space, fallback, after_primary)
+
+context_collect_visible_globals(context: CheckContext) -> List[String]
+  raw = symbol_map_collect_names(SYMBOL_GLOBAL, context_symbols(context), [])
+  mut out: List[String] = []
+  for name in raw
+    if len(name) > 0 and byte_at(name, 0) != 64 and byte_at(name, 0) != 60
+      out = [name] + out
+  out
+
+context_collect_visible_nominals(context: CheckContext) -> List[String]
+  raw = symbol_map_collect_names(SYMBOL_NOMINAL, context_symbols(context), [])
+  mut out: List[String] = []
+  for name in raw
+    if len(name) > 0 and byte_at(name, 0) != 64 and byte_at(name, 0) != 60
+      out = [name] + out
+  out
+
+context_collect_class_members(owner: String, context: CheckContext) -> List[String]
+  mut out: List[String] = []
+  if context_has_variant(owner, context)
+    match context_variant_entry(owner, context)
+      VariantEntry(eo, en, rt, field_names, field_types, lay)
+        out = field_names
+  prefix = "@class:" + owner + "."
+  plen = len(prefix)
+  raw = symbol_map_collect_names(SYMBOL_GLOBAL, context_symbols(context), [])
+  for name in raw
+    if len(name) > plen and name[:plen] == prefix
+      out = [name[plen:]] + out
+  out
+
+diagnostic_with_suggestion(base: String, target: String, candidates: List[String], sp: Span, require_unique: Bool) -> Diagnostic
+  suggestion = suggest_closest_name(target, candidates, require_unique)
+  if suggestion == ""
+    Diagnostic(base, sp)
+  else
+    Diagnostic(base + "; did you mean '" + suggestion + "'?", sp)

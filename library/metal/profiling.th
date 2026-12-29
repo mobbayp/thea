@@ -1,0 +1,82 @@
+// Command-buffer timing export for Chrome Trace / Perfetto, written in Thea.
+// Call after explicitly waiting; collection never submits or waits for work.
+import metal
+from json import *
+from option import Some, None, Ok, Err
+
+private
+field(value: JsonValue, name: String) -> JsonValue
+  match get(value, name)
+    Some(found)
+      found
+    None()
+      abort("Metal profile is missing " + name)
+
+integer(value: JsonValue, name: String) -> Int
+  match field(value, name)
+    JsonNumber(text)
+      parse_number(text)
+    JsonNull()
+      abort("Metal profile timestamp is not an integer")
+    JsonBool(flag)
+      abort("Metal profile timestamp is not an integer")
+    JsonString(text)
+      abort("Metal profile timestamp is not an integer")
+    JsonArray(values)
+      abort("Metal profile timestamp is not an integer")
+    JsonObject(fields)
+      abort("Metal profile timestamp is not an integer")
+
+// Trace timestamps use decimal microseconds. Subtract the common origin
+// before conversion and preserve all three fractional digits without Float.
+micros(nanoseconds: Int) -> JsonValue
+  whole = number_text(nanoseconds / 1000)
+  fractional_ns = nanoseconds % 1000
+  fraction = if fractional_ns < 10 then "00" + number_text(fractional_ns) elif fractional_ns < 100 then "0" + number_text(fractional_ns) else number_text(fractional_ns)
+  JsonNumber(whole + "." + fraction)
+
+event(profile: JsonValue, origin: Int, start: Int, end: Int, driver: Bool) -> JsonValue
+  JsonObject([JsonField("name", field(profile, "label")), JsonField("cat", JsonString(if driver then "Metal driver scheduling" else "Metal GPU")), JsonField("ph", JsonString("X")), JsonField("pid", field(profile, "queue")), JsonField("tid", from_int(if driver then 1 else 0)), JsonField("ts", micros(start - origin)), JsonField("dur", micros(end - start)), JsonField("args", profile)])
+
+read_profile(command: metal.Command, index: Int, start_ns: Int) -> JsonValue
+  ms = metal.elapsed_ms(command)
+  complete = ms == ms and ms >= 0.0
+  dur_ns = if complete then round_to_int(ms * 1000000.0) else 0
+  end_ns = start_ns + (if dur_ns > 0 then dur_ns else 0)
+  JsonObject([JsonField("label", JsonString("metal_cmd_" + number_text(index))), JsonField("queue", from_int(0)), JsonField("complete", JsonBool(complete)), JsonField("gpu_start_ns", from_int(start_ns)), JsonField("gpu_end_ns", from_int(end_ns)), JsonField("driver_start_ns", from_int(start_ns)), JsonField("driver_end_ns", from_int(end_ns)), JsonField("elapsed_ms", JsonNumber(float_text(if complete then ms else 0.0)))])
+
+public
+trace_json(commands: List[metal.Command]) -> String
+  trace_json_with_limits(commands, default_limits())
+
+trace_json_with_limits(commands: List[metal.Command], limits: JsonLimits) -> String
+  mut profile_buffer = buffer()
+  mut origin = 9223372036854775807
+  mut cursor_ns = 1000
+  mut idx = 0
+  for command in commands
+    profile = read_profile(command, idx, cursor_ns)
+    if field(profile, "complete") != JsonBool(true)
+      abort("Metal trace needs completed commands; wait before collecting")
+    for key in ["gpu_start_ns", "driver_start_ns"]
+      start = integer(profile, key)
+      if start > 0 and start < origin
+        origin = start
+    end_ns = integer(profile, "gpu_end_ns")
+    cursor_ns = if end_ns > cursor_ns then end_ns else cursor_ns + 1
+    idx = idx + 1
+    profile_buffer = buffer_push(profile_buffer, profile)
+  profiles = freeze(profile_buffer)
+  mut event_buffer = buffer()
+  for profile in profiles
+    for driver in [false, true]
+      start = integer(profile, if driver then "driver_start_ns" else "gpu_start_ns")
+      end = integer(profile, if driver then "driver_end_ns" else "gpu_end_ns")
+      if start > 0 and end >= start
+        event_buffer = buffer_push(event_buffer, event(profile, origin, start, end, driver))
+  result = JsonObject([JsonField("displayTimeUnit", JsonString("ms")), JsonField("traceEvents", JsonArray(freeze(event_buffer))), JsonField("profiles", JsonArray(profiles)), JsonField("origin_ns", from_int(if len(profiles) == 0 or origin == 9223372036854775807 then 0 else origin))])
+  match stringify_with_limits(result, limits)
+    Ok(text)
+      text
+    Err(error)
+      abort("Metal trace exceeds JSON limits: " + error.message)

@@ -1,0 +1,71 @@
+// Radix-2 complex Fourier transforms. Forward uses the negative exponent;
+// inverse uses the positive exponent and divides by N. Output is in ordinary
+// frequency order. Inputs are immutable and lengths must be powers of two.
+import math
+from math import complex, TAU
+from complex import Complex
+
+private
+require_length(count: Int) -> Int
+  if count <= 0 or (count & (count - 1)) != 0
+    abort("FFT length must be a positive power of two")
+  else
+    count
+
+// Balanced construction bounds stack depth. Each complete level is compacted
+// once, so butterflies index flat storage rather than persistent tree history.
+combine(even: List[Complex], odd: List[Complex], direction: Float, start: Int, count: Int) -> List[Complex]
+  if count == 1
+    half = len(even)
+    index = start % half
+    angle = direction * TAU * Float(index) / Float(half * 2)
+    rotated = odd[index].multiply(Complex(cos(angle), sin(angle)))
+    if start < half
+      [even[index].add(rotated)]
+    else
+      [even[index].subtract(rotated)]
+  else
+    left = count / 2
+    combine(even, odd, direction, start, left) + combine(even, odd, direction, start + left, count - left)
+
+transform_range(values: List[Complex], start: Int, stride: Int, count: Int, direction: Float) -> List[Complex]
+  if count == 1
+    [values[start]]
+  else
+    half = count / 2
+    even = transform_range(values, start, stride * 2, half, direction)
+    odd = transform_range(values, start + stride, stride * 2, half, direction)
+    list_compact(combine(even, odd, direction, 0, count))
+
+public
+transform(values: List[Complex]) -> List[Complex]
+  count = require_length(len(values))
+  transform_range(list_compact(values), 0, 1, count, -1.0)
+
+private
+real_values(values: List[Float], start: Int, count: Int) -> List[Complex]
+  if count == 1
+    [Complex(values[start], 0.0)]
+  else
+    left = count / 2
+    real_values(values, start, left) + real_values(values, start + left, count - left)
+
+public
+real_transform(values: List[Float]) -> List[Complex]
+  count = require_length(len(values))
+  transform(real_values(list_compact(values), 0, count))
+
+private
+normalize(values: List[Complex], scale: Float, start: Int, count: Int) -> List[Complex]
+  if count == 1
+    value = values[start]
+    [Complex(value.real / scale, value.imaginary / scale)]
+  else
+    left = count / 2
+    normalize(values, scale, start, left) + normalize(values, scale, start + left, count - left)
+
+public
+inverse(values: List[Complex]) -> List[Complex]
+  count = require_length(len(values))
+  result = transform_range(list_compact(values), 0, 1, count, 1.0)
+  list_compact(normalize(result, Float(count), 0, count))

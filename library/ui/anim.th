@@ -1,0 +1,133 @@
+// Exact RK4 spring physics (true critically-damped & custom damping ratios) and easing curves.
+
+public
+class Spring
+  value: Float
+  velocity: Float
+  target: Float
+  stiffness: Float
+  damping: Float
+
+spring_new(initial: Float, stiffness: Float = 320.0, damping: Float = 35.7770876) -> Spring
+  Spring(initial, 0.0, initial, stiffness, damping)
+
+// Exact critically-damped spring (zeta = 1.0 -> mathematically ZERO overshoot!).
+// Natural frequency omega (rad/s): stiffness k = omega^2, damping c = 2 * omega.
+spring_critically_damped(initial: Float, omega: Float = 20.0) -> Spring
+  w = if omega > 0.1 then omega else 0.1
+  Spring(initial, 0.0, initial, w * w, 2.0 * w)
+
+// Spring parameterized by stiffness k and exact damping ratio zeta (1.0 = critical, <1 = bouncy).
+spring_with_damping_ratio(initial: Float, stiffness: Float, damping_ratio: Float = 1.0) -> Spring
+  k = if stiffness > 0.1 then stiffness else 0.1
+  z = if damping_ratio > 0.01 then damping_ratio else 0.01
+  Spring(initial, 0.0, initial, k, 2.0 * z * sqrt(k))
+
+// Apple UIKit / SwiftUI spring presets.
+// Snappy & Gentle are exact critically-damped (zeta = 1.0, zero overshoot).
+spring_snappy(initial: Float) -> Spring
+  Spring(initial, 0.0, initial, 400.0, 40.0)
+
+spring_bouncy(initial: Float) -> Spring
+  Spring(initial, 0.0, initial, 300.0, 18.0)
+
+spring_gentle(initial: Float) -> Spring
+  Spring(initial, 0.0, initial, 196.0, 28.0)
+
+// Lively subtly underdamped fluid preset (zeta ~= 0.77).
+spring_liquid(initial: Float) -> Spring
+  Spring(initial, 0.0, initial, 256.0, 24.64)
+
+spring_set_target(s: Spring, target: Float) -> Spring
+  Spring(s.value, s.velocity, target, s.stiffness, s.damping)
+
+spring_impulse(s: Spring, dv: Float) -> Spring
+  Spring(s.value, s.velocity + dv, s.target, s.stiffness, s.damping)
+
+// Sub-stepped 4th-order Runge-Kutta (RK4) integration: O(h^4) accuracy,
+// preserves exact zero-overshoot critical damping even across variable 60-120Hz frame times.
+spring_step(s: Spring, dt: Float) -> Spring
+  clamped_dt = if dt <= 0.0 then 0.0 else if dt > 0.05 then 0.05 else dt
+  if clamped_dt <= 0.0
+    return s
+  steps = 4
+  h = clamped_dt / Float(steps)
+  k = s.stiffness
+  c = s.damping
+  tgt = s.target
+  mut x = s.value
+  mut v = s.velocity
+  mut i = 0
+  while i < steps
+    k1x = v
+    k1v = -k * (x - tgt) - c * v
+
+    x2 = x + 0.5 * h * k1x
+    v2 = v + 0.5 * h * k1v
+    k2x = v2
+    k2v = -k * (x2 - tgt) - c * v2
+
+    x3 = x + 0.5 * h * k2x
+    v3 = v + 0.5 * h * k2v
+    k3x = v3
+    k3v = -k * (x3 - tgt) - c * v3
+
+    x4 = x + h * k3x
+    v4 = v + h * k3v
+    k4x = v4
+    k4v = -k * (x4 - tgt) - c * v4
+
+    x = x + (h / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+    v = v + (h / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
+    i = i + 1
+  if abs_float(x - tgt) < 0.0002 and abs_float(v) < 0.0005
+    Spring(tgt, 0.0, tgt, k, c)
+  else
+    Spring(x, v, tgt, k, c)
+
+spring_at_rest(s: Spring, eps: Float = 0.001) -> Bool
+  abs_float(s.value - s.target) <= eps and abs_float(s.velocity) <= eps
+
+class Spring2D
+  x: Spring
+  y: Spring
+
+spring2_new(ix: Float, iy: Float, stiffness: Float = 320.0, damping: Float = 35.7770876) -> Spring2D
+  Spring2D(spring_new(ix, stiffness, damping), spring_new(iy, stiffness, damping))
+
+spring2_set_target(s: Spring2D, tx: Float, ty: Float) -> Spring2D
+  Spring2D(spring_set_target(s.x, tx), spring_set_target(s.y, ty))
+
+spring2_step(s: Spring2D, dt: Float) -> Spring2D
+  Spring2D(spring_step(s.x, dt), spring_step(s.y, dt))
+
+private
+clamp01(t: Float) -> Float
+  if t < 0.0 then 0.0 else if t > 1.0 then 1.0 else t
+
+public
+ease_out_cubic(t: Float) -> Float
+  u = 1.0 - clamp01(t)
+  1.0 - u * u * u
+
+ease_in_out_quint(t: Float) -> Float
+  u = clamp01(t)
+  if u < 0.5
+    16.0 * u * u * u * u * u
+  else
+    v = -2.0 * u + 2.0
+    1.0 - (v * v * v * v * v) * 0.5
+
+ease_out_expo(t: Float) -> Float
+  u = clamp01(t)
+  if u >= 1.0 then 1.0 else 1.0 - pow(2.0, -10.0 * u)
+
+ease_out_back(t: Float) -> Float
+  u = clamp01(t) - 1.0
+  c1 = 1.70158
+  c3 = c1 + 1.0
+  1.0 + c3 * u * u * u + c1 * u * u
+
+smooth_damp(cur: Float, target: Float, rate: Float, dt: Float) -> Float
+  k = 1.0 - exp(-rate * (if dt > 0.0 then dt else 0.0))
+  cur + (target - cur) * k

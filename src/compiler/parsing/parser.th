@@ -1,0 +1,3679 @@
+from thea.compiler.parsing.lexer import *
+from thea.compiler.parsing.expression_parser import *
+from thea.compiler.parsing.parse_results import *
+from thea.language.program.syntax import *
+from thea.language.program.tokens import *
+from thea.language.program.exact_width import exact_width_kind
+from thea.language.source_location import Diagnostic, Span
+
+// Produces the language-owned AST consumed by static analysis.
+
+import_local_member(name, values)
+  if len(values) == 0
+    false
+  else
+    match head(values)
+      ImportName(source, local, import_span)
+        if local == name
+          true
+        else
+          import_local_member(name, tail(values))
+
+reverse_exports(input, output)
+  if len(output) == 0 then list_reverse(input) else list_reverse(input) + output
+
+parse_string_list(tokens, terminator, reversed)
+  if first_kind(tokens) == terminator
+    StringListParsed(list_reverse(reversed), tokens)
+  else
+    if first_kind(tokens) == TOKEN_NAME
+      next_reversed = [first_text(tokens)] + reversed
+      rest = tail(tokens)
+      if first_kind(rest) == TOKEN_COMMA
+        parse_string_list(tail(rest), terminator, next_reversed)
+      else
+        StringListParsed(list_reverse(next_reversed), rest)
+    else
+      StringListParseError(error_at(tokens, "expected a name"))
+
+function_after_result(tokens)
+  if first_kind(tokens) == TOKEN_EQUAL
+    true
+  else
+    if first_kind(tokens) == TOKEN_NEWLINE
+      if first_kind(tail(tokens)) == TOKEN_INDENT
+        true
+      else
+        false
+    else
+      false
+
+function_after_params(tokens)
+  if first_kind(tokens) != TOKEN_RIGHT_PAREN
+    false
+  else
+    after = tail(tokens)
+    if first_kind(after) == TOKEN_ARROW
+      match parse_type_ref(tail(after))
+        TypeRefParsed(result, rest)
+          function_after_result(rest)
+        TypeRefParseError(error)
+          true
+    else
+      function_after_result(after)
+
+skip_default_param_expr(tokens, depth)
+  kind = first_kind(tokens)
+  if kind == TOKEN_END or kind == TOKEN_NEWLINE
+    tokens
+  elif depth == 0 and (kind == TOKEN_COMMA or kind == TOKEN_RIGHT_PAREN)
+    tokens
+  elif kind == TOKEN_LEFT_PAREN or kind == TOKEN_LEFT_BRACKET or kind == TOKEN_LEFT_BRACE
+    skip_default_param_expr(tail(tokens), depth + 1)
+  elif kind == TOKEN_RIGHT_PAREN or kind == TOKEN_RIGHT_BRACKET or kind == TOKEN_RIGHT_BRACE
+    skip_default_param_expr(tail(tokens), depth - 1)
+  else
+    skip_default_param_expr(tail(tokens), depth)
+
+function_param_after_type(tokens)
+  if first_kind(tokens) == TOKEN_EQUAL
+    function_param_rest(skip_default_param_expr(tail(tokens), 0))
+  else
+    function_param_rest(tokens)
+
+function_param_rest(tokens)
+  if first_kind(tokens) == TOKEN_COMMA
+    function_param_shape(tail(tokens))
+  else
+    function_after_params(tokens)
+
+function_param_shape(tokens)
+  if first_kind(tokens) == TOKEN_RIGHT_PAREN
+    function_after_params(tokens)
+  else
+    cur = if first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "mut" and first_kind(tail(tokens)) == TOKEN_NAME then tail(tokens) else tokens
+    if first_kind(cur) == TOKEN_NAME
+      after = tail(cur)
+      if first_kind(after) == TOKEN_COLON
+        match parse_type_ref(tail(after))
+          TypeRefParsed(value_type, rest)
+            function_param_after_type(rest)
+          TypeRefParseError(error)
+            true
+      else
+        function_param_after_type(after)
+    else
+      false
+
+skip_generic_trait_path(tokens)
+  if path_name_kind(first_kind(tokens)) == false
+    tokens
+  else
+    rest = tail(tokens)
+    if first_kind(rest) == TOKEN_DOT
+      skip_generic_trait_path(tail(rest))
+    else
+      rest
+
+looks_like_generic_bound_tail(tokens)
+  if path_name_kind(first_kind(tokens)) == false
+    false
+  else
+    after = skip_generic_trait_path(tokens)
+    if first_kind(after) == TOKEN_PLUS
+      looks_like_generic_bound_tail(tail(after))
+    elif first_kind(after) == TOKEN_COMMA
+      looks_like_generic_function(tail(after))
+    elif first_kind(after) == TOKEN_RIGHT_BRACKET
+      looks_like_generic_function(after)
+    else
+      false
+
+looks_like_generic_function(tokens)
+  if first_kind(tokens) == TOKEN_RIGHT_BRACKET
+    after = tail(tokens)
+    if first_kind(after) == TOKEN_LEFT_PAREN
+      function_param_shape(tail(after))
+    else
+      false
+  else
+    if first_kind(tokens) != TOKEN_NAME
+      false
+    else
+      rest = tail(tokens)
+      if first_kind(rest) == TOKEN_COLON
+        looks_like_generic_bound_tail(tail(rest))
+      elif first_kind(rest) == TOKEN_COMMA
+        looks_like_generic_function(tail(rest))
+      elif first_kind(rest) == TOKEN_RIGHT_BRACKET
+        looks_like_generic_function(rest)
+      else
+        false
+
+looks_like_function(tokens)
+  if first_kind(tokens) == TOKEN_NAME
+    after_name = tail(tokens)
+    if first_kind(after_name) == TOKEN_LEFT_PAREN
+      function_param_shape(tail(after_name))
+    else
+      if first_kind(after_name) == TOKEN_LEFT_BRACKET
+        looks_like_generic_function(tail(after_name))
+      else
+        false
+  else
+    false
+
+parse_type_ref_list_depth(tokens, reversed, depth: Int)
+  if first_kind(tokens) == TOKEN_RIGHT_BRACKET or first_kind(tokens) == TOKEN_SEMICOLON
+    TypeRefListParsed(list_reverse(reversed), tokens)
+  else
+    match parse_type_ref_depth(tokens, depth)
+      TypeRefParsed(value, rest)
+        next_reversed = [value] + reversed
+        if first_kind(rest) == TOKEN_COMMA
+          parse_type_ref_list_depth(tail(rest), next_reversed, depth)
+        else
+          TypeRefListParsed(list_reverse(next_reversed), rest)
+      TypeRefParseError(error)
+        TypeRefListParseError(error)
+
+parse_const_arg_list(tokens, reversed)
+  if first_kind(tokens) != TOKEN_NUMBER
+    ConstArgListParseError(error_at(tokens, "expected a nonnegative integer constant"))
+  else
+    next_reversed = [first_number(tokens)] + reversed
+    rest = tail(tokens)
+    if first_kind(rest) == TOKEN_COMMA
+      parse_const_arg_list(tail(rest), next_reversed)
+    else
+      ConstArgListParsed(list_reverse(next_reversed), rest)
+
+finish_type_ref(name, args, after_args, type_span)
+  if first_kind(after_args) == TOKEN_SEMICOLON
+    match parse_const_arg_list(tail(after_args), [])
+      ConstArgListParsed(const_args, after_constants)
+        match expect_token(after_constants, TOKEN_RIGHT_BRACKET, "]")
+          TokenParsed(close, after)
+            TypeRefParsed(NamedTypeRefNode(name, args, const_args, type_span), after)
+          TokenParseError(error)
+            TypeRefParseError(error)
+      ConstArgListParseError(error)
+        TypeRefParseError(error)
+  else
+    match expect_token(after_args, TOKEN_RIGHT_BRACKET, "]")
+      TokenParsed(close, after)
+        TypeRefParsed(NamedTypeRefNode(name, args, [], type_span), after)
+      TokenParseError(error)
+        TypeRefParseError(error)
+
+// Parenthesized parameter types make the arrow unambiguous with a function's
+// result annotation. Recursive result parsing makes arrows right-associative.
+parse_function_type_params_depth(tokens, reversed, depth: Int)
+  if first_kind(tokens) == TOKEN_RIGHT_PAREN
+    TypeRefListParsed(list_reverse(reversed), tokens)
+  else
+    match parse_type_ref_depth(tokens, depth)
+      TypeRefParsed(value, rest)
+        if first_kind(rest) == TOKEN_COMMA
+          parse_function_type_params_depth(tail(rest), [value] + reversed, depth)
+        else
+          TypeRefListParsed(list_reverse([value] + reversed), rest)
+      TypeRefParseError(error)
+        TypeRefListParseError(error)
+
+parse_parenthesized_type_depth(tokens, depth: Int)
+  type_span = first_span(tokens)
+  match parse_function_type_params_depth(tail(tokens), [], depth + 1)
+    TypeRefListParsed(params, rest)
+      match expect_token(rest, TOKEN_RIGHT_PAREN, ")")
+        TokenParsed(close, after)
+          if first_kind(after) == TOKEN_ARROW
+            match parse_type_ref_depth(tail(after), depth + 1)
+              TypeRefParsed(result, remaining)
+                TypeRefParsed(FunctionTypeRefNode(params, result, type_span), remaining)
+              TypeRefParseError(error)
+                TypeRefParseError(error)
+          else
+            if len(params) == 1
+              TypeRefParsed(head(params), after)
+            elif len(params) >= 2 and len(params) <= 16
+              TypeRefParsed(NamedTypeRefNode(tuple_type_name(len(params)), params, [], type_span), after)
+            else
+              TypeRefParseError(error_at(after, "expected -> and a function result type"))
+        TokenParseError(error)
+          TypeRefParseError(error)
+    TypeRefListParseError(error)
+      TypeRefParseError(error)
+
+parse_type_ref(tokens) = parse_type_ref_depth(tokens, 0)
+
+parse_type_ref_depth(tokens, depth: Int)
+  if depth > SOURCE_NESTING_LIMIT
+    TypeRefParseError(error_at(tokens, "source nesting exceeds " + number_text(SOURCE_NESTING_LIMIT) + " levels"))
+  elif first_kind(tokens) == TOKEN_LEFT_PAREN
+    parse_parenthesized_type_depth(tokens, depth)
+  else
+    parse_named_type_ref_depth(tokens, depth)
+
+parse_named_type_ref_depth(tokens, depth: Int)
+  tok = head(tokens)
+  if tok.kind != 2
+    TypeRefParseError(error_at(tokens, "expected a type name"))
+  else
+    after = tail(tokens)
+    k2 = head(after).kind
+    if k2 != 32 and k2 != 25
+      TypeRefParsed(NamedTypeRefNode(tok.text, [], [], tok.span), after)
+    elif k2 == 25
+      match parse_type_ref_list_depth(tail(after), [], depth + 1)
+        TypeRefListParsed(args, after_args)
+          finish_type_ref(tok.text, args, after_args, tok.span)
+        TypeRefListParseError(error)
+          TypeRefParseError(error)
+    else
+      match parse_module_path(tokens)
+        ModulePathParsed(name, rest)
+          if head(rest).kind == 25
+            match parse_type_ref_list_depth(tail(rest), [], depth + 1)
+              TypeRefListParsed(args, after_args)
+                finish_type_ref(name, args, after_args, tok.span)
+              TypeRefListParseError(error)
+                TypeRefParseError(error)
+          else
+            TypeRefParsed(NamedTypeRefNode(name, [], [], tok.span), rest)
+        ModulePathParseError(error)
+          TypeRefParseError(error)
+
+parse_parameter_rest(parameter, rest, reversed, saw_default, terminator)
+  next_reversed = [parameter] + reversed
+  if first_kind(rest) == TOKEN_COMMA
+    parse_parameter_list_until(tail(rest), next_reversed, saw_default, terminator)
+  else
+    ParameterListParsed(list_reverse(next_reversed), rest)
+
+parse_parameter_default(name, type_ref, parameter_span, rest, reversed, saw_default, terminator)
+  if first_kind(rest) == TOKEN_EQUAL
+    match parse_expression(tail(rest))
+      ExprParsed(default_expr, after_default)
+        parse_parameter_rest(ParameterNode(name, type_ref, SomeExpr(default_expr), parameter_span), after_default, reversed, true, terminator)
+      ExprParseError(error)
+        ParameterListParseError(error)
+  elif saw_default
+    ParameterListParseError(Diagnostic("parameter '" + name + "' without default cannot follow parameter with default", parameter_span))
+  else
+    parse_parameter_rest(ParameterNode(name, type_ref, NoExpr(), parameter_span), rest, reversed, false, terminator)
+
+parse_parameter_list_until(tokens, reversed, saw_default, terminator)
+  if first_kind(tokens) == terminator
+    ParameterListParsed(list_reverse(reversed), tokens)
+  else
+    if first_kind(tokens) != TOKEN_NAME
+      ParameterListParseError(error_at(tokens, "expected a parameter name"))
+    else
+      name = first_text(tokens)
+      parameter_span = first_span(tokens)
+      after_name = tail(tokens)
+      if first_kind(after_name) == TOKEN_COLON
+        match parse_type_ref(tail(after_name))
+          TypeRefParsed(value_type, rest)
+            parse_parameter_default(name, SomeTypeRef(value_type), parameter_span, rest, reversed, saw_default, terminator)
+          TypeRefParseError(error)
+            ParameterListParseError(error)
+      else
+        parse_parameter_default(name, NoTypeRef(), parameter_span, after_name, reversed, saw_default, terminator)
+
+type MethodParamsResult
+  MethodParamsParsed(params: List[ParameterNode], mut_self: Bool, rest: List[Token])
+  MethodParamsError(error: Diagnostic)
+
+parse_method_parameter_list(tokens) -> MethodParamsResult
+  if first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "mut"
+    after_mut = tail(tokens)
+    if first_kind(after_mut) != TOKEN_NAME or first_text(after_mut) != "self"
+      MethodParamsError(error_at(after_mut, "only 'self' can be declared as 'mut self' in a method parameter list"))
+    else
+      match parse_parameter_list_until(after_mut, [], false, TOKEN_RIGHT_PAREN)
+        ParameterListParsed(params, rest)
+          MethodParamsParsed(params, true, rest)
+        ParameterListParseError(error)
+          MethodParamsError(error)
+  else
+    match parse_parameter_list_until(tokens, [], false, TOKEN_RIGHT_PAREN)
+      ParameterListParsed(params, rest)
+        MethodParamsParsed(params, false, rest)
+      ParameterListParseError(error)
+        MethodParamsError(error)
+
+parse_parameter_list(tokens, reversed)
+  parse_parameter_list_until(tokens, reversed, false, TOKEN_RIGHT_PAREN)
+
+parse_function_result(tokens)
+  if first_kind(tokens) == TOKEN_ARROW
+    match parse_type_ref(tail(tokens))
+      TypeRefParsed(value_type, rest)
+        FunctionResultParsed(SomeTypeRef(value_type), rest)
+      TypeRefParseError(error)
+        FunctionResultParseError(error)
+  else
+    FunctionResultParsed(NoTypeRef(), tokens)
+
+parse_field_list(tokens, reversed)
+  if first_kind(tokens) == TOKEN_RIGHT_PAREN
+    FieldListParsed(list_reverse(reversed), tokens)
+  else
+    if first_kind(tokens) != TOKEN_NAME
+      FieldListParseError(error_at(tokens, "expected a field name"))
+    else
+      name = first_text(tokens)
+      field_span = first_span(tokens)
+      after_name = tail(tokens)
+      match expect_token(after_name, TOKEN_COLON, ":")
+        TokenParsed(colon, after_colon)
+          match parse_type_ref(after_colon)
+            TypeRefParsed(type_ref, rest)
+              next_reversed = [FieldNode(name, type_ref, false, NoExpr(), field_span)] + reversed
+              if first_kind(rest) == TOKEN_COMMA
+                parse_field_list(tail(rest), next_reversed)
+              else
+                FieldListParsed(list_reverse(next_reversed), rest)
+            TypeRefParseError(error)
+              FieldListParseError(error)
+        TokenParseError(error)
+          FieldListParseError(error)
+
+parse_variant_list(tokens, reversed)
+  if first_kind(tokens) == TOKEN_DEDENT
+    VariantListParsed(list_reverse(reversed), tokens)
+  else
+    if first_kind(tokens) != TOKEN_NAME
+      VariantListParseError(error_at(tokens, "expected a variant name"))
+    else
+      name = first_text(tokens)
+      variant_span = first_span(tokens)
+      match expect_token(tail(tokens), TOKEN_LEFT_PAREN, "(")
+        TokenParsed(open, after_open)
+          match parse_field_list(after_open, [])
+            FieldListParsed(fields, after_fields)
+              match expect_token(after_fields, TOKEN_RIGHT_PAREN, ")")
+                TokenParsed(close, after_close)
+                  match expect_token(after_close, TOKEN_NEWLINE, "newline")
+                    TokenParsed(newline, rest)
+                      parse_variant_list(rest, [VariantNode(name, fields, variant_span)] + reversed)
+                    TokenParseError(error)
+                      VariantListParseError(error)
+                TokenParseError(error)
+                  VariantListParseError(error)
+            FieldListParseError(error)
+              VariantListParseError(error)
+        TokenParseError(error)
+          VariantListParseError(error)
+
+parse_statements_until(tokens, terminator, in_function, reversed)
+  mut cur = tokens
+  mut rev = reversed
+  while head(cur).kind != terminator
+    match parse_statement(cur, in_function, false)
+      StmtParsed(value, rest)
+        rev = [value] + rev
+        cur = rest
+      StmtParseError(error)
+        return StmtListParseError(error)
+  StmtListParsed(list_reverse(rev), cur)
+
+parse_block(tokens, in_function)
+  if head(tokens).kind != 28
+    return StmtListParseError(error_at(tokens, "expected an indented block, got " + head(tokens).text))
+  match parse_statements_until(tail(tokens), 29, in_function, [])
+    StmtListParsed(values, rest)
+      if len(values) == 0
+        StmtListParseError(error_at(rest, "empty block"))
+      elif head(rest).kind == 29
+        StmtListParsed(values, tail(rest))
+      else
+        StmtListParseError(error_at(rest, "expected dedent, got " + head(rest).text))
+    StmtListParseError(error)
+      StmtListParseError(error)
+
+stmt_start_line(statement: Stmt) -> Int
+  match statement
+    BindStmt(n, v, s)
+      s.start_line
+    FunctionStmt(n, p, r, b, s)
+      s.start_line
+    ExprStmt(v, s)
+      s.start_line
+    IfStmt(c, b, a, e, s)
+      s.start_line
+    TypeStmt(n, v, l, s)
+      s.start_line
+    ClassStmt(n, f, m, l, s)
+      s.start_line
+    MethodStmt(o, n, p, r, b, ip, s)
+      s.start_line
+    MatchStmt(t, a, s)
+      s.start_line
+    MutBindStmt(n, v, s)
+      s.start_line
+    AssignStmt(n, v, s)
+      s.start_line
+    ForStmt(n, sq, b, s)
+      s.start_line
+    WhileStmt(c, b, s)
+      s.start_line
+    TypeAliasStmt(n, tp, tr, s)
+      s.start_line
+    GenericTypeStmt(n, tp, bd, v, l, s)
+      s.start_line
+    GenericFunctionStmt(n, tp, bd, p, r, b, s)
+      s.start_line
+    GenericClassStmt(n, tp, bd, f, m, l, s)
+      s.start_line
+    TupleBindStmt(ns, v, s)
+      s.start_line
+    ReturnStmt(v, s)
+      s.start_line
+    BreakStmt(s)
+      s.start_line
+    ContinueStmt(s)
+      s.start_line
+    TraitStmt(n, m, s)
+      s.start_line
+    ImplStmt(tp, bd, tn, tg, m, s)
+      s.start_line
+
+expr_is_multiline_lambda(value: Expr) -> Bool
+  match value
+    LambdaExpr(params, result, body, value_span)
+      len(body) > 0 and stmt_start_line(head(body)) > value_span.start_line
+    TypeAssertExpr(inner, type_ref, value_span)
+      expr_is_multiline_lambda(inner)
+    BinaryExpr(_, _, right, _)
+      expr_is_multiline_lambda(right)
+    UnaryExpr(_, right, _)
+      expr_is_multiline_lambda(right)
+    ConditionalExpr(_, _, alt, _)
+      expr_is_multiline_lambda(alt)
+    CallExpr(callee, args, value_span)
+      match callee
+        NameExpr(cname, cspan)
+          cname == "__block_eval"
+        _
+          false
+    _
+      false
+
+parse_simple_statement_end(tokens)
+  if first_kind(tokens) == TOKEN_SEMICOLON
+    separator = head(tokens)
+    after = tail(tokens)
+    if first_kind(after) == TOKEN_NEWLINE
+      TokenParsed(separator, tail(after))
+    else
+      TokenParsed(separator, after)
+  else
+    expect_token(tokens, TOKEN_NEWLINE, "newline or ;")
+
+parse_expr_statement_end(value, tokens)
+  if first_kind(tokens) == TOKEN_NEWLINE or first_kind(tokens) == TOKEN_SEMICOLON
+    parse_simple_statement_end(tokens)
+  elif expr_is_multiline_lambda(value)
+    TokenParsed(head(tokens), tokens)
+  else
+    parse_simple_statement_end(tokens)
+
+wrap_binding_type_assert(value, type_ref, statement_span)
+  match type_ref
+    NoTypeRef()
+      value
+    SomeTypeRef(tr)
+      TypeAssertExpr(value, tr, statement_span)
+
+parse_named_binding(name, type_ref, tokens, statement_span, mutable)
+  match parse_expression(tokens)
+    ExprParsed(value, rest)
+      wrapped = wrap_binding_type_assert(value, type_ref, statement_span)
+      if head(rest).kind == 27
+        after = tail(rest)
+        if mutable
+          StmtParsed(MutBindStmt(name, wrapped, statement_span), after)
+        else
+          StmtParsed(BindStmt(name, wrapped, statement_span), after)
+      else
+        match parse_expr_statement_end(wrapped, rest)
+          TokenParsed(newline, after)
+            if mutable
+              StmtParsed(MutBindStmt(name, wrapped, statement_span), after)
+            else
+              StmtParsed(BindStmt(name, wrapped, statement_span), after)
+          TokenParseError(error)
+            StmtParseError(error)
+    ExprParseError(error)
+      StmtParseError(error)
+
+parse_binding(tokens)
+  name = first_text(tokens)
+  statement_span = first_span(tokens)
+  after_name = tail(tokens)
+  if first_kind(after_name) == TOKEN_COLON
+    match parse_type_ref(tail(after_name))
+      TypeRefParsed(type_ref, at_eq)
+        match expect_token(at_eq, TOKEN_EQUAL, "=")
+          TokenParsed(eq, rhs_tokens)
+            parse_named_binding(name, SomeTypeRef(type_ref), rhs_tokens, statement_span, false)
+          TokenParseError(error)
+            StmtParseError(error)
+      TypeRefParseError(error)
+        StmtParseError(error)
+  else
+    parse_named_binding(name, NoTypeRef(), tail(after_name), statement_span, false)
+
+parse_mut_binding(tokens)
+  statement_span = first_span(tokens)
+  after_mut = tail(tokens)
+  if first_kind(after_mut) != TOKEN_NAME
+    StmtParseError(error_at(after_mut, "expected a name after mut"))
+  else
+    name = first_text(after_mut)
+    after_name = tail(after_mut)
+    if first_kind(after_name) == TOKEN_COLON
+      match parse_type_ref(tail(after_name))
+        TypeRefParsed(type_ref, at_eq)
+          match expect_token(at_eq, TOKEN_EQUAL, "=")
+            TokenParsed(eq, rhs_tokens)
+              parse_named_binding(name, SomeTypeRef(type_ref), rhs_tokens, statement_span, true)
+            TokenParseError(error)
+              StmtParseError(error)
+        TypeRefParseError(error)
+          StmtParseError(error)
+    elif first_kind(after_name) != TOKEN_EQUAL
+      StmtParseError(error_at(after_name, "expected = after mut binding name"))
+    else
+      parse_named_binding(name, NoTypeRef(), tail(after_name), statement_span, true)
+
+looks_like_tuple_bind_names(tokens, count, paren)
+  if first_kind(tokens) != TOKEN_NAME
+    false
+  else
+    rest = tail(tokens)
+    if first_kind(rest) == TOKEN_COMMA
+      looks_like_tuple_bind_names(tail(rest), count + 1, paren)
+    elif paren
+      count >= 1 and first_kind(rest) == TOKEN_RIGHT_PAREN and first_kind(tail(rest)) == TOKEN_EQUAL
+    else
+      count >= 1 and first_kind(rest) == TOKEN_EQUAL
+
+looks_like_tuple_bind(tokens)
+  if first_kind(tokens) == TOKEN_LEFT_PAREN
+    looks_like_tuple_bind_names(tail(tokens), 0, true)
+  elif first_kind(tokens) == TOKEN_NAME and first_kind(tail(tokens)) == TOKEN_COMMA
+    looks_like_tuple_bind_names(tokens, 0, false)
+  else
+    false
+
+parse_tuple_binding(tokens)
+  statement_span = first_span(tokens)
+  paren = first_kind(tokens) == TOKEN_LEFT_PAREN
+  name_tokens = if paren then tail(tokens) else tokens
+  terminator = if paren then TOKEN_RIGHT_PAREN else TOKEN_EQUAL
+  match parse_string_list(name_tokens, terminator, [])
+    StringListParsed(names, after_names)
+      after_eq = if paren then tail(tail(after_names)) else tail(after_names)
+      if len(names) < 2 or len(names) > 16
+        StmtParseError(Diagnostic("tuple destructuring supports 2 through 16 names", statement_span))
+      else
+        match parse_expression(after_eq)
+          ExprParsed(value, rest)
+            match parse_expr_statement_end(value, rest)
+              TokenParsed(newline, after)
+                StmtParsed(TupleBindStmt(names, value, statement_span), after)
+              TokenParseError(error)
+                StmtParseError(error)
+          ExprParseError(error)
+            StmtParseError(error)
+    StringListParseError(error)
+      StmtParseError(error)
+
+parse_for_tuple_names(tokens, paren: Bool, reversed: List[String])
+  if first_kind(tokens) != TOKEN_NAME
+    StringListParseError(error_at(tokens, "expected a name in for tuple binding"))
+  else
+    next_rev = [first_text(tokens)] + reversed
+    rest = tail(tokens)
+    if first_kind(rest) == TOKEN_COMMA
+      parse_for_tuple_names(tail(rest), paren, next_rev)
+    elif paren
+      if first_kind(rest) == TOKEN_RIGHT_PAREN
+        StringListParsed(list_reverse(next_rev), tail(rest))
+      else
+        StringListParseError(error_at(rest, "expected ')' after for tuple binding"))
+    else
+      StringListParsed(list_reverse(next_rev), rest)
+
+parse_for_after_in(binding_names: List[String], tokens, statement_span, in_function)
+  if first_kind(tokens) != TOKEN_NAME or first_text(tokens) != "in"
+    StmtParseError(error_at(tokens, "expected 'in' after for binding"))
+  else
+    match parse_expression(tail(tokens))
+      ExprParsed(sequence, rest)
+        match expect_token(rest, TOKEN_NEWLINE, "newline")
+          TokenParsed(newline, after_newline)
+            match parse_block(after_newline, in_function)
+              StmtListParsed(body, after)
+                if len(binding_names) == 1
+                  StmtParsed(ForStmt(head(binding_names), sequence, body, statement_span), after)
+                else
+                  tmp_name = "@for_item:" + number_text(statement_span.start_line) + ":" + number_text(statement_span.start_col)
+                  unpack = TupleBindStmt(binding_names, NameExpr(tmp_name, statement_span), statement_span)
+                  StmtParsed(ForStmt(tmp_name, sequence, [unpack] + body, statement_span), after)
+              StmtListParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+      ExprParseError(error)
+        StmtParseError(error)
+
+for_pattern_flat_bind_names(pats: List[PatternNode], rev: List[String]) -> List[String]
+  if len(pats) == 0
+    list_reverse(rev)
+  else
+    match head(pats)
+      BindPattern(n, _)
+        for_pattern_flat_bind_names(tail(pats), [n] + rev)
+      _
+        []
+
+parse_for_comma_patterns(tokens, reversed: List[PatternNode])
+  match parse_pattern(tokens)
+    PatternParsed(pat, rest)
+      next_rev = [pat] + reversed
+      if first_kind(rest) == TOKEN_COMMA
+        parse_for_comma_patterns(tail(rest), next_rev)
+      else
+        PatternListParsed(list_reverse(next_rev), rest)
+    PatternParseError(error)
+      PatternListParseError(error)
+
+parse_for_pattern_after_in(pat: PatternNode, tokens, statement_span, in_function)
+  if first_kind(tokens) != TOKEN_NAME or first_text(tokens) != "in"
+    StmtParseError(error_at(tokens, "expected 'in' after for binding"))
+  else
+    match parse_expression(tail(tokens))
+      ExprParsed(sequence, rest)
+        match expect_token(rest, TOKEN_NEWLINE, "newline")
+          TokenParsed(newline, after_newline)
+            match parse_block(after_newline, in_function)
+              StmtListParsed(body, after)
+                match pat
+                  BindPattern(bname, _)
+                    StmtParsed(ForStmt(bname, sequence, body, statement_span), after)
+                  WildcardPattern(_)
+                    StmtParsed(ForStmt("_", sequence, body, statement_span), after)
+                  TuplePattern(elems, _)
+                    flat = for_pattern_flat_bind_names(elems, [])
+                    tmp_name = "@for_item:" + number_text(statement_span.start_line) + ":" + number_text(statement_span.start_col)
+                    if len(flat) == len(elems) and len(flat) >= 2 and len(flat) <= 16
+                      unpack = TupleBindStmt(flat, NameExpr(tmp_name, statement_span), statement_span)
+                      StmtParsed(ForStmt(tmp_name, sequence, [unpack] + body, statement_span), after)
+                    else
+                      arm = MatchArmNode(pat, NoExpr(), body, statement_span)
+                      StmtParsed(ForStmt(tmp_name, sequence, [MatchStmt(NameExpr(tmp_name, statement_span), [arm], statement_span)], statement_span), after)
+                  _
+                    tmp_name = "@for_item:" + number_text(statement_span.start_line) + ":" + number_text(statement_span.start_col)
+                    arm = MatchArmNode(pat, NoExpr(), body, statement_span)
+                    StmtParsed(ForStmt(tmp_name, sequence, [MatchStmt(NameExpr(tmp_name, statement_span), [arm], statement_span)], statement_span), after)
+              StmtListParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+      ExprParseError(error)
+        StmtParseError(error)
+
+parse_for_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  after_for = tail(tokens)
+  if first_kind(after_for) == TOKEN_NAME and first_kind(tail(after_for)) == TOKEN_NAME and first_text(tail(after_for)) == "in"
+    parse_for_after_in([first_text(after_for)], tail(after_for), statement_span, in_function)
+  else
+    match parse_pattern(after_for)
+      PatternParsed(first_pat, after_pat)
+        if first_kind(after_pat) == TOKEN_COMMA
+          match parse_for_comma_patterns(tail(after_pat), [first_pat])
+            PatternListParsed(pats, after_list)
+              if len(pats) < 2 or len(pats) > 16
+                StmtParseError(Diagnostic("for tuple destructuring supports 2 through 16 patterns", statement_span))
+              else
+                parse_for_pattern_after_in(TuplePattern(pats, statement_span), after_list, statement_span, in_function)
+            PatternListParseError(error)
+              StmtParseError(error)
+        else
+          parse_for_pattern_after_in(first_pat, after_pat, statement_span, in_function)
+      PatternParseError(error)
+        StmtParseError(error)
+
+parse_while_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  after_while = tail(tokens)
+  if first_kind(after_while) == TOKEN_NAME and first_text(after_while) == "let"
+    match parse_pattern(tail(after_while))
+      PatternParsed(pat, at_eq)
+        match expect_token(at_eq, TOKEN_EQUAL, "=")
+          TokenParsed(eq_tok, after_eq)
+            match parse_expression(after_eq)
+              ExprParsed(target, rest)
+                match expect_token(rest, TOKEN_NEWLINE, "newline")
+                  TokenParsed(newline, after_newline)
+                    match parse_block(after_newline, in_function)
+                      StmtListParsed(body, after)
+                        arms = [MatchArmNode(pat, NoExpr(), body, statement_span), MatchArmNode(WildcardPattern(statement_span), NoExpr(), [BreakStmt(statement_span)], statement_span)]
+                        StmtParsed(WhileStmt(BoolExpr(1, statement_span), [MatchStmt(target, arms, statement_span)], statement_span), after)
+                      StmtListParseError(error)
+                        StmtParseError(error)
+                  TokenParseError(error)
+                    StmtParseError(error)
+              ExprParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+      PatternParseError(error)
+        StmtParseError(error)
+  else
+    match parse_expression(after_while)
+      ExprParsed(condition, rest)
+        match expect_token(rest, TOKEN_NEWLINE, "newline")
+          TokenParsed(newline, after_newline)
+            match parse_block(after_newline, in_function)
+              StmtListParsed(body, after)
+                StmtParsed(WhileStmt(condition, body, statement_span), after)
+              StmtListParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+      ExprParseError(error)
+        StmtParseError(error)
+
+parse_bound_traits(tokens, reversed)
+  if path_name_kind(first_kind(tokens)) == false
+    StringListParseError(error_at(tokens, "expected a trait name in type bound"))
+  else
+    match parse_module_path(tokens)
+      ModulePathParsed(trait_name, rest)
+        next_reversed = [trait_name] + reversed
+        if first_kind(rest) == TOKEN_PLUS
+          parse_bound_traits(tail(rest), next_reversed)
+        else
+          StringListParsed(list_reverse(next_reversed), rest)
+      ModulePathParseError(error)
+        StringListParseError(error)
+
+parse_type_param_list_bounded(tokens, reversed_params, reversed_bounds)
+  if first_kind(tokens) == TOKEN_RIGHT_BRACKET
+    TypeParamListParsed(list_reverse(reversed_params), list_reverse(reversed_bounds), tokens)
+  else
+    if first_kind(tokens) != TOKEN_NAME
+      TypeParamListParseError(error_at(tokens, "expected a type parameter name"))
+    else
+      param_name = first_text(tokens)
+      param_span = first_span(tokens)
+      if parser_builtin_type_name(param_name) or param_name == "Self"
+        TypeParamListParseError(error_at(tokens, "type parameter cannot shadow builtin type " + param_name))
+      elif parser_has_type_param(param_name, reversed_params)
+        TypeParamListParseError(error_at(tokens, "duplicate type parameter " + param_name))
+      else
+        next_params = [param_name] + reversed_params
+        rest = tail(tokens)
+        if first_kind(rest) == TOKEN_COLON
+          match parse_bound_traits(tail(rest), [])
+            StringListParsed(traits, after_traits)
+              next_bounds = [TypeBoundNode(param_name, traits, param_span)] + reversed_bounds
+              if first_kind(after_traits) == TOKEN_COMMA
+                parse_type_param_list_bounded(tail(after_traits), next_params, next_bounds)
+              else
+                TypeParamListParsed(list_reverse(next_params), list_reverse(next_bounds), after_traits)
+            StringListParseError(error)
+              TypeParamListParseError(error)
+        else
+          if first_kind(rest) == TOKEN_COMMA
+            parse_type_param_list_bounded(tail(rest), next_params, reversed_bounds)
+          else
+            TypeParamListParsed(list_reverse(next_params), list_reverse(reversed_bounds), rest)
+
+parser_builtin_type_name(name)
+  name == "Int" or name == "Float" or name == "F32" or name == "F32x4" or name == "F32x8" or name == "F64x4" or name == "I32x4" or name == "ThreadPool" or name == "AtomicI64" or name == "AtomicU64" or name == "Bool" or name == "String" or name == "List" or name == "Array" or name == "FixedArray" or name == "Unit" or name == "Never" or name == "Number" or exact_width_kind(name) >= 0
+
+parser_has_type_param(name, names)
+  if len(names) == 0
+    false
+  else
+    name == head(names) or parser_has_type_param(name, tail(names))
+
+finish_function(name, type_params, bounds, params, result, after_result, statement_span)
+  if first_kind(after_result) == TOKEN_EQUAL
+    match parse_expression(tail(after_result))
+      ExprParsed(value, rest)
+        match parse_expr_statement_end(value, rest)
+          TokenParsed(newline, after)
+            body = [ExprStmt(value, expr_span(value))]
+            if len(type_params) == 0
+              StmtParsed(FunctionStmt(name, params, result, body, statement_span), after)
+            else
+              StmtParsed(GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span), after)
+          TokenParseError(error)
+            StmtParseError(error)
+      ExprParseError(error)
+        StmtParseError(error)
+  else
+    match expect_token(after_result, TOKEN_NEWLINE, "newline")
+      TokenParsed(newline, after_newline)
+        match parse_block(after_newline, true)
+          StmtListParsed(body, after)
+            if len(type_params) == 0
+              StmtParsed(FunctionStmt(name, params, result, body, statement_span), after)
+            else
+              StmtParsed(GenericFunctionStmt(name, type_params, bounds, params, result, body, statement_span), after)
+          StmtListParseError(error)
+            StmtParseError(error)
+      TokenParseError(error)
+        StmtParseError(error)
+
+parse_function_after_name(name, type_params, bounds, tokens, statement_span)
+  match expect_token(tokens, TOKEN_LEFT_PAREN, "(")
+    TokenParsed(open, after_open)
+      match parse_parameter_list(after_open, [])
+        ParameterListParsed(params, at_close)
+          match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+            TokenParsed(close, after_close)
+              match parse_function_result(after_close)
+                FunctionResultParsed(result, after_result)
+                  finish_function(name, type_params, bounds, params, result, after_result, statement_span)
+                FunctionResultParseError(error)
+                  StmtParseError(error)
+            TokenParseError(error)
+              StmtParseError(error)
+        ParameterListParseError(error)
+          StmtParseError(error)
+    TokenParseError(error)
+      StmtParseError(error)
+
+// Foreign declarations are typed wrappers, so imports, aliases, first-class
+// calls, and dead stripping keep using the ordinary language machinery.
+foreign_parameter_code(value_type)
+  match value_type
+    NamedTypeRefNode(name, args, const_args, type_span)
+      if len(const_args) != 0
+        ""
+      else
+        if len(args) == 0
+          if name == "Int"
+            "i"
+          else
+            if name == "I32"
+              "I"
+            else
+              if name == "U64"
+                "u"
+              else
+                if name == "U32"
+                  "U"
+                else
+                  if name == "Float"
+                    "d"
+                  elif name == "F32"
+                    "F"
+                  else
+                    if name == "String"
+                      "s"
+                    else
+                      ""
+        else
+          if name == "Array" and len(args) == 1
+            match head(args)
+              NamedTypeRefNode(element, element_args, element_consts, element_span)
+                if len(element_args) == 0 and len(element_consts) == 0
+                  if element == "U8" or element == "Byte"
+                    "b"
+                  else
+                    if element == "Float"
+                      "f"
+                    else
+                      ""
+                else
+                  ""
+              FunctionTypeRefNode(params, result, function_span)
+                ""
+          else
+            ""
+    FunctionTypeRefNode(params, result, type_span)
+      ""
+
+foreign_result_intrinsic(value_type)
+  match value_type
+    NamedTypeRefNode(name, args, const_args, type_span)
+      if len(args) != 0 or len(const_args) != 0
+        ""
+      else
+        if name == "Int"
+          "c_call_i64"
+        else
+          if name == "I32"
+            "c_call_i32"
+          else
+            if name == "U64"
+              "c_call_u64"
+            else
+              if name == "Float"
+                "c_call_f64"
+              elif name == "F32"
+                "c_call_f32"
+              else
+                if name == "Unit"
+                  "c_call_void"
+                else
+                  ""
+    FunctionTypeRefNode(params, result, type_span)
+      ""
+
+foreign_parameter_problem(params)
+  if len(params) == 0
+    ""
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        match default_value
+          SomeExpr(expr)
+            "extern C parameter '" + name + "' cannot have a default value"
+          NoExpr()
+            match type_ref
+              NoTypeRef()
+                "extern C parameter '" + name + "' needs an explicit type"
+              SomeTypeRef(value_type)
+                if foreign_parameter_code(value_type) == ""
+                  "unsupported extern C parameter type for '" + name + "'"
+                else
+                  foreign_parameter_problem(tail(params))
+
+foreign_parameter_signature(params)
+  if len(params) == 0
+    ""
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        match type_ref
+          NoTypeRef()
+            ""
+          SomeTypeRef(value_type)
+            foreign_parameter_code(value_type) + foreign_parameter_signature(tail(params))
+
+foreign_parameter_arguments(params)
+  if len(params) == 0
+    []
+  else
+    match head(params)
+      ParameterNode(name, type_ref, default_value, parameter_span)
+        [PositionalArg(NameExpr(name, parameter_span), parameter_span)] + foreign_parameter_arguments(tail(params))
+
+finish_foreign_declaration(name, symbol, params, result, tokens, statement_span)
+  problem = foreign_parameter_problem(params)
+  if problem != ""
+    StmtParseError(Diagnostic(problem, statement_span))
+  else
+    match result
+      NoTypeRef()
+        StmtParseError(Diagnostic("extern C declaration needs an explicit return type", statement_span))
+      SomeTypeRef(value_type)
+        intrinsic = foreign_result_intrinsic(value_type)
+        if intrinsic == ""
+          StmtParseError(Diagnostic("extern C result must be Int, I32, U64, Float, or Unit", statement_span))
+        else
+          match parse_simple_statement_end(tokens)
+            TokenParsed(newline, after)
+              metadata = [PositionalArg(StringExpr(symbol, statement_span), statement_span), PositionalArg(StringExpr(foreign_parameter_signature(params), statement_span), statement_span)]
+              call = CallExpr(NameExpr(intrinsic, statement_span), metadata + foreign_parameter_arguments(params), statement_span)
+              StmtParsed(FunctionStmt(name, params, result, [ExprStmt(call, statement_span)], statement_span), after)
+            TokenParseError(error)
+              StmtParseError(error)
+
+parse_foreign_declaration(tokens, in_function)
+  statement_span = first_span(tokens)
+  after_abi = tail(tail(tokens))
+  if in_function
+    StmtParseError(error_at(tokens, "extern C declarations must be at module scope"))
+  else
+    if first_text(tail(tokens)) != "C"
+      StmtParseError(error_at(tail(tokens), "extern supports only the C ABI"))
+    else
+      if first_kind(after_abi) != TOKEN_NAME
+        StmtParseError(error_at(after_abi, "expected an extern C function name"))
+      else
+        name = first_text(after_abi)
+        match expect_token(tail(after_abi), TOKEN_LEFT_PAREN, "(")
+          TokenParsed(open, after_open)
+            match parse_parameter_list(after_open, [])
+              ParameterListParsed(params, at_close)
+                match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+                  TokenParsed(close, after_close)
+                    match parse_function_result(after_close)
+                      FunctionResultParsed(result, after_result)
+                        if first_kind(after_result) == TOKEN_EQUAL
+                          at_symbol = tail(after_result)
+                          if first_kind(at_symbol) != TOKEN_STRING
+                            StmtParseError(error_at(at_symbol, "extern C symbol must be a literal String"))
+                          else
+                            finish_foreign_declaration(name, first_text(at_symbol), params, result, tail(at_symbol), statement_span)
+                        else
+                          finish_foreign_declaration(name, name, params, result, after_result, statement_span)
+                      FunctionResultParseError(error)
+                        StmtParseError(error)
+                  TokenParseError(error)
+                    StmtParseError(error)
+              ParameterListParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+
+parse_function(tokens)
+  name = first_text(tokens)
+  statement_span = first_span(tokens)
+  after_name = tail(tokens)
+  if first_kind(after_name) == TOKEN_LEFT_BRACKET
+    match parse_type_param_list_bounded(tail(after_name), [], [])
+      TypeParamListParsed(type_params, bounds, at_close)
+        match expect_token(at_close, TOKEN_RIGHT_BRACKET, "]")
+          TokenParsed(close, after)
+            if len(type_params) == 0
+              StmtParseError(error_at(after_name, "generic function needs at least one type parameter"))
+            else
+              parse_function_after_name(name, type_params, bounds, after, statement_span)
+          TokenParseError(error)
+            StmtParseError(error)
+      TypeParamListParseError(error)
+        StmtParseError(error)
+  else
+    parse_function_after_name(name, [], [], after_name, statement_span)
+
+parse_class_method(tokens, is_private)
+  name = first_text(tokens)
+  method_span = first_span(tokens)
+  after_open = tail(tail(tokens))
+  match parse_method_parameter_list(after_open)
+    MethodParamsParsed(params, mut_self, at_close)
+      match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+        TokenParsed(close, after_close)
+          match parse_function_result(after_close)
+            FunctionResultParsed(result, after_result)
+              if first_kind(after_result) == TOKEN_EQUAL
+                match parse_expression(tail(after_result))
+                  ExprParsed(value, rest)
+                    match parse_expr_statement_end(value, rest)
+                      TokenParsed(newline, after)
+                        raw_body = [ExprStmt(value, expr_span(value))]
+                        body = if mut_self then wrap_mut_self_body(raw_body, method_span) else raw_body
+                        ClassMethodParsed(ClassMethodNode(name, params, result, body, is_private, method_span), after)
+                      TokenParseError(error)
+                        ClassMethodParseError(error)
+                  ExprParseError(error)
+                    ClassMethodParseError(error)
+              else
+                match expect_token(after_result, TOKEN_NEWLINE, "newline")
+                  TokenParsed(newline, after_newline)
+                    match parse_block(after_newline, true)
+                      StmtListParsed(raw_body, after)
+                        body = if mut_self then wrap_mut_self_body(raw_body, method_span) else raw_body
+                        ClassMethodParsed(ClassMethodNode(name, params, result, body, is_private, method_span), after)
+                      StmtListParseError(error)
+                        ClassMethodParseError(error)
+                  TokenParseError(error)
+                    ClassMethodParseError(error)
+            FunctionResultParseError(error)
+              ClassMethodParseError(error)
+        TokenParseError(error)
+          ClassMethodParseError(error)
+    MethodParamsError(error)
+      ClassMethodParseError(error)
+
+parse_class_body(tokens, reversed_fields, reversed_methods, methods_started)
+  if first_kind(tokens) == TOKEN_DEDENT
+    fields = list_reverse(reversed_fields)
+    methods = list_reverse(reversed_methods)
+    ClassBodyParsed(fields, methods, tokens)
+  else
+    mut member_tokens = tokens
+    mut has_private = false
+    mut has_must_use = false
+    mut must_use_span = first_span(tokens)
+    mut has_inline = false
+    mut has_noinline = false
+    mut has_cold = false
+    mut fn_attr_span = first_span(tokens)
+    mut mod_loop = true
+    while mod_loop
+      if first_kind(member_tokens) == token_at()
+        attr_tok = tail(member_tokens)
+        if first_kind(attr_tok) != TOKEN_NAME
+          return ClassBodyParseError(error_at(attr_tok, "expected attribute name after '@'"))
+        aname = first_text(attr_tok)
+        if aname == "must_use"
+          if has_must_use
+            return ClassBodyParseError(error_at(member_tokens, "duplicate must_use attribute"))
+          has_must_use = true
+          must_use_span = first_span(member_tokens)
+          member_tokens = skip_newlines(tail(attr_tok))
+        elif aname == "inline"
+          if has_inline or has_noinline
+            return ClassBodyParseError(error_at(member_tokens, "conflicting or duplicate @inline attribute"))
+          has_inline = true
+          fn_attr_span = first_span(member_tokens)
+          member_tokens = skip_newlines(tail(attr_tok))
+        elif aname == "noinline"
+          if has_noinline or has_inline
+            return ClassBodyParseError(error_at(member_tokens, "conflicting or duplicate @noinline attribute"))
+          has_noinline = true
+          fn_attr_span = first_span(member_tokens)
+          member_tokens = skip_newlines(tail(attr_tok))
+        elif aname == "cold"
+          if has_cold
+            return ClassBodyParseError(error_at(member_tokens, "duplicate @cold attribute"))
+          has_cold = true
+          fn_attr_span = first_span(member_tokens)
+          member_tokens = skip_newlines(tail(attr_tok))
+        else
+          return ClassBodyParseError(error_at(attr_tok, unknown_attr_message(aname, ["must_use", "inline", "noinline", "cold"])))
+      elif first_kind(member_tokens) == TOKEN_NAME and first_text(member_tokens) == "private" and (first_kind(tail(member_tokens)) == TOKEN_NAME or first_kind(tail(member_tokens)) == token_at())
+        if has_private
+          return ClassBodyParseError(error_at(member_tokens, "duplicate private modifier"))
+        has_private = true
+        member_tokens = tail(member_tokens)
+      elif first_kind(member_tokens) == TOKEN_NAME and first_text(member_tokens) == "must_use" and (looks_like_function(tail(member_tokens)) or is_no_alloc_function_start(tail(member_tokens)) or (first_kind(tail(member_tokens)) == TOKEN_NAME and (first_text(tail(member_tokens)) == "private" or first_text(tail(member_tokens)) == "async")))
+        if has_must_use
+          return ClassBodyParseError(error_at(member_tokens, "duplicate must_use modifier"))
+        has_must_use = true
+        must_use_span = first_span(member_tokens)
+        member_tokens = tail(member_tokens)
+      else
+        mod_loop = false
+    if first_kind(member_tokens) == TOKEN_NAME and first_text(member_tokens) == "async" and (looks_like_function(tail(member_tokens)) or is_no_alloc_function_start(tail(member_tokens)))
+      async_span = first_span(member_tokens)
+      if is_no_alloc_function_start(tail(member_tokens))
+        ClassBodyParseError(Diagnostic("no_alloc functions cannot be async", async_span))
+      else
+        match parse_class_method(tail(member_tokens), has_private)
+          ClassMethodParsed(method, rest)
+            raw_body = wrap_async_body(method.body, async_span)
+            b1 = if has_must_use then wrap_must_use_body(raw_body, must_use_span) else raw_body
+            final_body = wrap_fn_attr_body(b1, has_inline, has_noinline, has_cold, fn_attr_span)
+            async_method = ClassMethodNode(method.name, method.params, wrap_async_result(method.result, async_span), final_body, method.is_private, method.span)
+            parse_class_body(rest, reversed_fields, [async_method] + reversed_methods, true)
+          ClassMethodParseError(error)
+            ClassBodyParseError(error)
+    elif first_kind(member_tokens) == TOKEN_NAME and first_text(member_tokens) == "no_alloc" and first_kind(tail(member_tokens)) == TOKEN_NAME and first_text(tail(member_tokens)) == "async" and looks_like_function(tail(tail(member_tokens)))
+      ClassBodyParseError(Diagnostic("no_alloc functions cannot be async", first_span(member_tokens)))
+    elif is_no_alloc_function_start(member_tokens)
+      na_span = first_span(member_tokens)
+      match parse_class_method(tail(member_tokens), has_private)
+        ClassMethodParsed(method, rest)
+          raw_body = wrap_no_alloc_body(method.body, na_span)
+          b1 = if has_must_use then wrap_must_use_body(raw_body, must_use_span) else raw_body
+          final_body = wrap_fn_attr_body(b1, has_inline, has_noinline, has_cold, fn_attr_span)
+          na_method = ClassMethodNode(method.name, method.params, method.result, final_body, method.is_private, method.span)
+          parse_class_body(rest, reversed_fields, [na_method] + reversed_methods, true)
+        ClassMethodParseError(error)
+          ClassBodyParseError(error)
+    elif looks_like_function(member_tokens)
+      match parse_class_method(member_tokens, has_private)
+        ClassMethodParsed(method, rest)
+          b1 = if has_must_use then wrap_must_use_body(method.body, must_use_span) else method.body
+          b2 = wrap_fn_attr_body(b1, has_inline, has_noinline, has_cold, fn_attr_span)
+          final_method = ClassMethodNode(method.name, method.params, method.result, b2, method.is_private, method.span)
+          parse_class_body(rest, reversed_fields, [final_method] + reversed_methods, true)
+        ClassMethodParseError(error)
+          ClassBodyParseError(error)
+    elif has_must_use or has_inline or has_noinline or has_cold
+      ClassBodyParseError(Diagnostic("method attributes inside a class apply only to methods", if has_must_use then must_use_span else fn_attr_span))
+    else
+      if first_kind(member_tokens) == TOKEN_NAME
+        if first_kind(tail(member_tokens)) == TOKEN_COLON
+          if methods_started
+            ClassBodyParseError(error_at(tokens, "class fields must appear before methods"))
+          else
+            name = first_text(member_tokens)
+            field_span = first_span(member_tokens)
+            match parse_type_ref(tail(tail(member_tokens)))
+              TypeRefParsed(type_ref, rest)
+                if first_kind(rest) == TOKEN_EQUAL
+                  match parse_expression(tail(rest))
+                    ExprParsed(default_expr, after_default)
+                      match expect_token(after_default, TOKEN_NEWLINE, "newline")
+                        TokenParsed(newline, after)
+                          field = FieldNode(name, type_ref, has_private, SomeExpr(default_expr), field_span)
+                          parse_class_body(after, [field] + reversed_fields, reversed_methods, false)
+                        TokenParseError(error)
+                          ClassBodyParseError(error)
+                    ExprParseError(error)
+                      ClassBodyParseError(error)
+                else
+                  match expect_token(rest, TOKEN_NEWLINE, "newline")
+                    TokenParsed(newline, after)
+                      field = FieldNode(name, type_ref, has_private, NoExpr(), field_span)
+                      parse_class_body(after, [field] + reversed_fields, reversed_methods, false)
+                    TokenParseError(error)
+                      ClassBodyParseError(error)
+              TypeRefParseError(error)
+                ClassBodyParseError(error)
+        else
+          ClassBodyParseError(error_at(tokens, "expected a class field or method"))
+      else
+        ClassBodyParseError(error_at(tokens, "expected a class field or method"))
+
+class_declaration_name_tokens(tokens, layout)
+  if layout
+    tail(tail(tokens))
+  else
+    tail(tokens)
+
+finish_class_body(name, type_params, bounds, tokens, layout, statement_span)
+  match expect_token(tokens, TOKEN_NEWLINE, "newline")
+    TokenParsed(newline, after_newline)
+      match expect_token(after_newline, TOKEN_INDENT, "an indented class body")
+        TokenParsed(indent, after_indent)
+          match parse_class_body(after_indent, [], [], false)
+            ClassBodyParsed(fields, methods, at_dedent)
+              if len(fields) + len(methods) == 0
+                StmtParseError(error_at(at_dedent, "class must declare at least one field or method"))
+              else
+                match expect_token(at_dedent, TOKEN_DEDENT, "dedent")
+                  TokenParsed(dedent, after)
+                    if len(type_params) == 0
+                      StmtParsed(ClassStmt(name, fields, methods, layout, statement_span), after)
+                    else
+                      StmtParsed(GenericClassStmt(name, type_params, bounds, fields, methods, layout, statement_span), after)
+                  TokenParseError(error)
+                    StmtParseError(error)
+            ClassBodyParseError(error)
+              StmtParseError(error)
+        TokenParseError(error)
+          StmtParseError(error)
+    TokenParseError(error)
+      StmtParseError(error)
+
+parse_class_statement(tokens, in_function, layout)
+  statement_span = first_span(tokens)
+  if in_function
+    StmtParseError(error_at(tokens, "class declaration inside function is not allowed"))
+  else
+    after_class = class_declaration_name_tokens(tokens, layout)
+    if first_kind(after_class) != TOKEN_NAME
+      StmtParseError(error_at(after_class, "expected a class name"))
+    else
+      name = first_text(after_class)
+      after_name = tail(after_class)
+      if first_kind(after_name) == TOKEN_LEFT_BRACKET
+        match parse_type_param_list_bounded(tail(after_name), [], [])
+          TypeParamListParsed(type_params, bounds, at_close)
+            match expect_token(at_close, TOKEN_RIGHT_BRACKET, "]")
+              TokenParsed(close, after)
+                finish_class_body(name, type_params, bounds, after, layout, statement_span)
+              TokenParseError(error)
+                StmtParseError(error)
+          TypeParamListParseError(error)
+            StmtParseError(error)
+      else
+        finish_class_body(name, [], [], after_name, layout, statement_span)
+
+// "elif" is contextual here, so existing variables and members named elif work.
+block_elif(tokens)
+  first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "elif"
+
+parse_if_tail(after_body, in_function, statement_span)
+  if first_kind(after_body) == TOKEN_ELSE
+    match expect_token(tail(after_body), TOKEN_NEWLINE, "newline")
+      TokenParsed(else_newline, after_else_newline)
+        parse_block(after_else_newline, in_function)
+      TokenParseError(error)
+        StmtListParseError(error)
+  elif block_elif(after_body)
+    match parse_if_statement(after_body, in_function)
+      StmtParsed(inner, after)
+        StmtListParsed([inner], after)
+      StmtParseError(error)
+        StmtListParseError(error)
+  else
+    StmtListParsed([], after_body)
+
+stmt_list_ends_with_terminator(stmts: List[Stmt]) -> Bool
+  n = len(stmts)
+  if n == 0
+    false
+  else
+    match stmts[n - 1]
+      ReturnStmt(_, _)
+        true
+      BreakStmt(_)
+        true
+      ContinueStmt(_)
+        true
+      _
+        false
+
+if_let_alt_is_open(alt: List[Stmt]) -> Bool
+  if len(alt) == 0
+    true
+  elif len(alt) == 1
+    match head(alt)
+      IfStmt(_, _, next_alt, _, _)
+        if_let_alt_is_open(next_alt)
+      MatchStmt(_, arms, _)
+        if len(arms) == 2
+          arm1 = arms[1]
+          match arm1.pattern
+            WildcardPattern(_)
+              if len(arm1.body) == 1
+                match head(arm1.body)
+                  ExprStmt(e, _)
+                    match e
+                      NameExpr(nm, _)
+                        nm == "unit"
+                      _
+                        false
+                  _
+                    if_let_alt_is_open(arm1.body)
+              else
+                false
+            _
+              false
+        else
+          false
+      _
+        false
+  else
+    false
+
+alt_has_if_let_match(alt: List[Stmt]) -> Bool
+  if len(alt) == 1
+    match head(alt)
+      MatchStmt(_, _, _)
+        true
+      IfStmt(_, _, next_alt, _, _)
+        alt_has_if_let_match(next_alt)
+      _
+        false
+  else
+    false
+
+parse_if_let_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  match parse_pattern(tail(tail(tokens)))
+    PatternParsed(pat, at_eq)
+      match expect_token(at_eq, TOKEN_EQUAL, "=")
+        TokenParsed(eq_tok, after_eq)
+          match parse_expression(after_eq)
+            ExprParsed(target, rest)
+              match expect_token(rest, TOKEN_NEWLINE, "newline")
+                TokenParsed(newline, after_newline)
+                  match parse_block(after_newline, in_function)
+                    StmtListParsed(body, after_body)
+                      match parse_if_tail(after_body, in_function, statement_span)
+                        StmtListParsed(alt, after)
+                          is_open = if_let_alt_is_open(alt)
+                          then_body = if is_open and not stmt_list_ends_with_terminator(body) then body + [ExprStmt(NameExpr("unit", statement_span), statement_span)] else body
+                          else_body = if len(alt) == 0 then [ExprStmt(NameExpr("unit", statement_span), statement_span)] else alt
+                          arms = [MatchArmNode(pat, NoExpr(), then_body, statement_span), MatchArmNode(WildcardPattern(statement_span), NoExpr(), else_body, statement_span)]
+                          StmtParsed(MatchStmt(target, arms, statement_span), after)
+                        StmtListParseError(error)
+                          StmtParseError(error)
+                    StmtListParseError(error)
+                      StmtParseError(error)
+                TokenParseError(error)
+                  StmtParseError(error)
+            ExprParseError(error)
+              StmtParseError(error)
+        TokenParseError(error)
+          StmtParseError(error)
+    PatternParseError(error)
+      StmtParseError(error)
+
+parse_if_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  elif_branch = block_elif(tokens)
+  after_if = tail(tokens)
+  if first_kind(after_if) == TOKEN_NAME and first_text(after_if) == "let"
+    return parse_if_let_statement(tokens, in_function)
+  match parse_expression(after_if)
+    ExprParsed(condition, rest)
+      if inline_then(rest)
+        match parse_inline_if_after_condition(condition, rest, statement_span, 1)
+          ExprParsed(value, inline_rest)
+            match parse_simple_statement_end(inline_rest)
+              TokenParsed(separator, after)
+                StmtParsed(ExprStmt(value, statement_span), after)
+              TokenParseError(error)
+                StmtParseError(error)
+          ExprParseError(error)
+            StmtParseError(error)
+      else
+        match expect_token(rest, TOKEN_NEWLINE, "newline")
+          TokenParsed(newline, after_newline)
+            match parse_block(after_newline, in_function)
+              StmtListParsed(body, after_body)
+                match parse_if_tail(after_body, in_function, statement_span)
+                  StmtListParsed(alternative, after)
+                    final_body = if alt_has_if_let_match(alternative) and if_let_alt_is_open(alternative) and not stmt_list_ends_with_terminator(body) then body + [ExprStmt(NameExpr("unit", statement_span), statement_span)] else body
+                    StmtParsed(IfStmt(condition, final_body, alternative, elif_branch, statement_span), after)
+                  StmtListParseError(error)
+                    StmtParseError(error)
+              StmtListParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+    ExprParseError(error)
+      StmtParseError(error)
+
+parse_type_variants(name, type_params, bounds, tokens, statement_span)
+  match expect_token(tokens, TOKEN_NEWLINE, "newline")
+    TokenParsed(newline, after_newline)
+      match expect_token(after_newline, TOKEN_INDENT, "an indented variant list")
+        TokenParsed(indent, after_indent)
+          match parse_variant_list(after_indent, [])
+            VariantListParsed(variants, rest)
+              if len(variants) == 0
+                StmtParseError(error_at(rest, "type must declare at least one variant"))
+              else
+                match expect_token(rest, TOKEN_DEDENT, "dedent")
+                  TokenParsed(dedent, after)
+                    if len(type_params) == 0
+                      StmtParsed(TypeStmt(name, variants, false, statement_span), after)
+                    else
+                      StmtParsed(GenericTypeStmt(name, type_params, bounds, variants, false, statement_span), after)
+                  TokenParseError(error)
+                    StmtParseError(error)
+            VariantListParseError(error)
+              StmtParseError(error)
+        TokenParseError(error)
+          StmtParseError(error)
+    TokenParseError(error)
+      StmtParseError(error)
+
+// Reject builtin aliases while the source name is still available. Imported
+// declarations are namespaced later, which must not hide a reserved type name.
+parse_type_alias(name_tokens, type_params, tokens, statement_span)
+  name = first_text(name_tokens)
+  if parser_builtin_type_name(name)
+    StmtParseError(error_at(name_tokens, "type " + name + " is already defined"))
+  else
+    match parse_type_ref(tokens)
+      TypeRefParsed(type_ref, rest)
+        match parse_simple_statement_end(rest)
+          TokenParsed(newline, done)
+            StmtParsed(TypeAliasStmt(name, type_params, type_ref, statement_span), done)
+          TokenParseError(error)
+            StmtParseError(error)
+      TypeRefParseError(error)
+        StmtParseError(error)
+
+parse_type_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  if in_function
+    StmtParseError(error_at(tokens, "type declaration inside function is not allowed"))
+  else
+    after_type = tail(tokens)
+    if first_kind(after_type) != TOKEN_NAME
+      StmtParseError(error_at(after_type, "expected a type name"))
+    else
+      name = first_text(after_type)
+      after_name = tail(after_type)
+      if first_kind(after_name) == TOKEN_LEFT_BRACKET
+        match parse_type_param_list_bounded(tail(after_name), [], [])
+          TypeParamListParsed(type_params, bounds, at_close)
+            match expect_token(at_close, TOKEN_RIGHT_BRACKET, "]")
+              TokenParsed(close, after)
+                if first_kind(after) == TOKEN_EQUAL
+                  if len(bounds) > 0
+                    StmtParseError(Diagnostic("type aliases do not support trait bounds", statement_span))
+                  else
+                    parse_type_alias(after_type, type_params, tail(after), statement_span)
+                else
+                  parse_type_variants(name, type_params, bounds, after, statement_span)
+              TokenParseError(error)
+                StmtParseError(error)
+          TypeParamListParseError(error)
+            StmtParseError(error)
+      else
+        if first_kind(after_name) == TOKEN_EQUAL
+          parse_type_alias(after_type, [], tail(after_name), statement_span)
+        else
+          parse_type_variants(name, [], [], after_name, statement_span)
+
+pattern_contains_dot(text: String, index: Int) -> Bool
+  if index >= len(text)
+    false
+  elif text[index] == "."
+    true
+  else
+    pattern_contains_dot(text, index + 1)
+
+parse_pattern_list(tokens, reversed)
+  if first_kind(tokens) == TOKEN_RIGHT_PAREN
+    PatternListParsed(list_reverse(reversed), tokens)
+  else
+    match parse_pattern(tokens)
+      PatternParsed(value, rest)
+        next_reversed = [value] + reversed
+        if first_kind(rest) == TOKEN_COMMA
+          parse_pattern_list(tail(rest), next_reversed)
+        else
+          PatternListParsed(list_reverse(next_reversed), rest)
+      PatternParseError(error)
+        PatternListParseError(error)
+
+parse_atom_pattern(tokens)
+  kind = first_kind(tokens)
+  pat_span = first_span(tokens)
+  if kind == TOKEN_NUMBER
+    PatternParsed(LiteralPattern(NumberExpr(first_number(tokens), pat_span), pat_span), tail(tokens))
+  elif kind == TOKEN_MINUS and first_kind(tail(tokens)) == TOKEN_NUMBER
+    num_tokens = tail(tokens)
+    num_expr = NumberExpr(first_number(num_tokens), first_span(num_tokens))
+    PatternParsed(LiteralPattern(normalized_unary_minus(num_expr, num_tokens, pat_span), pat_span), tail(num_tokens))
+  elif kind == TOKEN_TILDE
+    after_tilde = tail(tokens)
+    tkind = first_kind(after_tilde)
+    if tkind == TOKEN_NUMBER
+      num_expr = NumberExpr(first_number(after_tilde), first_span(after_tilde))
+      PatternParsed(LiteralPattern(UnaryExpr(TOKEN_TILDE, num_expr, pat_span), pat_span), tail(after_tilde))
+    elif tkind == TOKEN_NAME and exact_width_kind(first_text(after_tilde)) >= 0 and first_kind(tail(after_tilde)) == TOKEN_LEFT_PAREN
+      ew_name = first_text(after_tilde)
+      ew_span = first_span(after_tilde)
+      match parse_expression(tail(tail(after_tilde)))
+        ExprParsed(arg_expr, at_close)
+          match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+            TokenParsed(close, after)
+              call = CallExpr(NameExpr(ew_name, ew_span), [PositionalArg(arg_expr, expr_span(arg_expr))], ew_span)
+              PatternParsed(LiteralPattern(UnaryExpr(TOKEN_TILDE, call, pat_span), pat_span), after)
+            TokenParseError(error)
+              PatternParseError(error)
+        ExprParseError(error)
+          PatternParseError(error)
+    else
+      PatternParseError(error_at(after_tilde, "expected integer or exact-width integer literal after '~' in pattern"))
+  elif kind == TOKEN_TRUE
+    PatternParsed(LiteralPattern(BoolExpr(1, pat_span), pat_span), tail(tokens))
+  elif kind == TOKEN_FALSE
+    PatternParsed(LiteralPattern(BoolExpr(0, pat_span), pat_span), tail(tokens))
+  elif kind == TOKEN_STRING
+    PatternParsed(LiteralPattern(StringExpr(first_text(tokens), pat_span), pat_span), tail(tokens))
+  elif kind == TOKEN_LEFT_PAREN
+    match parse_pattern_list(tail(tokens), [])
+      PatternListParsed(items, at_close)
+        match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+          TokenParsed(close, after)
+            if len(items) == 0
+              PatternParseError(Diagnostic("empty tuple pattern is not allowed; use _", pat_span))
+            elif len(items) == 1
+              PatternParsed(head(items), after)
+            elif len(items) <= 16
+              PatternParsed(TuplePattern(items, pat_span), after)
+            else
+              PatternParseError(Diagnostic("tuple pattern supports at most 16 elements", pat_span))
+          TokenParseError(error)
+            PatternParseError(error)
+      PatternListParseError(error)
+        PatternParseError(error)
+  elif kind == TOKEN_NAME and first_text(tokens) == "_" and first_kind(tail(tokens)) != TOKEN_DOT and first_kind(tail(tokens)) != TOKEN_LEFT_PAREN
+    PatternParsed(WildcardPattern(pat_span), tail(tokens))
+  elif path_name_kind(kind)
+    match parse_module_path(tokens)
+      ModulePathParsed(name, after_name)
+        if first_kind(after_name) == TOKEN_LEFT_PAREN
+          if exact_width_kind(name) >= 0
+            match parse_expression(tail(after_name))
+              ExprParsed(arg_expr, at_close)
+                match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+                  TokenParsed(close, after)
+                    call = CallExpr(NameExpr(name, pat_span), [PositionalArg(arg_expr, expr_span(arg_expr))], pat_span)
+                    PatternParsed(LiteralPattern(call, pat_span), after)
+                  TokenParseError(error)
+                    PatternParseError(error)
+              ExprParseError(error)
+                PatternParseError(error)
+          else
+            match parse_pattern_list(tail(after_name), [])
+              PatternListParsed(args, at_close)
+                match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+                  TokenParsed(close, after)
+                    PatternParsed(VariantPattern(name, args, pat_span), after)
+                  TokenParseError(error)
+                    PatternParseError(error)
+              PatternListParseError(error)
+                PatternParseError(error)
+        elif pattern_contains_dot(name, 0)
+          PatternParseError(Diagnostic("qualified constructor pattern '" + name + "' requires (...)", pat_span))
+        else
+          PatternParsed(BindPattern(name, pat_span), after_name)
+      ModulePathParseError(error)
+        PatternParseError(error)
+  else
+    PatternParseError(error_at(tokens, "expected a match pattern"))
+
+parse_range_pattern(tokens)
+  pat_span = first_span(tokens)
+  match parse_atom_pattern(tokens)
+    PatternParsed(left, rest)
+      rk = first_kind(rest)
+      if rk == TOKEN_DOT_DOT or rk == TOKEN_DOT_DOT_EQUAL
+        inclusive = rk == TOKEN_DOT_DOT_EQUAL
+        op_span = first_span(rest)
+        match left
+          LiteralPattern(lo_expr, lo_span)
+            match parse_atom_pattern(tail(rest))
+              PatternParsed(right, after)
+                match right
+                  LiteralPattern(hi_expr, hi_span)
+                    if first_kind(after) == TOKEN_DOT_DOT or first_kind(after) == TOKEN_DOT_DOT_EQUAL
+                      PatternParseError(error_at(after, "chained range patterns are not allowed"))
+                    else
+                      PatternParsed(RangePattern(lo_expr, hi_expr, inclusive, pat_span), after)
+                  _
+                    PatternParseError(Diagnostic("range pattern bounds must be integer or exact-width integer literals", op_span))
+              PatternParseError(error)
+                PatternParseError(error)
+          BindPattern(bname, bspan)
+            if not inclusive and first_kind(tail(rest)) == TOKEN_NAME and first_kind(tail(tail(rest))) == TOKEN_LEFT_PAREN
+              PatternParseError(Diagnostic("expected a module name after .", op_span))
+            else
+              PatternParseError(Diagnostic("range pattern bounds must be integer or exact-width integer literals", op_span))
+          _
+            PatternParseError(Diagnostic("range pattern bounds must be integer or exact-width integer literals", op_span))
+      else
+        PatternParsed(left, rest)
+    PatternParseError(error)
+      PatternParseError(error)
+
+parse_or_pattern_tail(tokens, reversed, pat_span)
+  if first_kind(tokens) == TOKEN_PIPE
+    match parse_range_pattern(tail(tokens))
+      PatternParsed(next_pat, rest)
+        parse_or_pattern_tail(rest, [next_pat] + reversed, pat_span)
+      PatternParseError(error)
+        PatternParseError(error)
+  else
+    alts = list_reverse(reversed)
+    if len(alts) == 1
+      PatternParsed(head(alts), tokens)
+    else
+      PatternParsed(OrPattern(alts, pat_span), tokens)
+
+parse_pattern(tokens)
+  pat_span = head(tokens).span
+  match parse_atom_pattern(tokens)
+    PatternParseError(error)
+      PatternParseError(error)
+    PatternParsed(first_atom, rest0)
+      rk = head(rest0).kind
+      if rk != 65 and rk != 66 and rk != 43
+        return PatternParsed(first_atom, rest0)
+      match parse_range_pattern(tokens)
+        PatternParsed(first_pat, rest)
+          if head(rest).kind != 43
+            PatternParsed(first_pat, rest)
+          else
+            parse_or_pattern_tail(rest, [first_pat], pat_span)
+        PatternParseError(error)
+          PatternParseError(error)
+
+is_fat_arrow(tokens) -> Bool
+  first_kind(tokens) == TOKEN_EQUAL and first_kind(tail(tokens)) == TOKEN_GREATER
+
+parse_arm_list(tokens, in_function, reversed)
+  mut cur = tokens
+  mut rev = reversed
+  while head(cur).kind != 29
+    arm_span = head(cur).span
+    match parse_pattern(cur)
+      PatternParseError(error)
+        return ArmListParseError(error)
+      PatternParsed(pattern, after_pattern)
+        mut guard: OptionalExpr = NoExpr()
+        mut after_guard = after_pattern
+        if head(after_pattern).kind == 3
+          match parse_expression(tail(after_pattern))
+            ExprParsed(g, ag)
+              guard = SomeExpr(g)
+              after_guard = ag
+            ExprParseError(error)
+              return ArmListParseError(error)
+        if is_fat_arrow(after_guard)
+          match parse_expression(tail(tail(after_guard)))
+            ExprParsed(arm_val, after_val)
+              match parse_expr_statement_end(arm_val, after_val)
+                TokenParsed(_, rest)
+                  rev = [MatchArmNode(pattern, guard, [ExprStmt(arm_val, expr_span(arm_val))], arm_span)] + rev
+                  cur = rest
+                TokenParseError(error)
+                  return ArmListParseError(error)
+            ExprParseError(error)
+              return ArmListParseError(error)
+        else
+          if head(after_guard).kind != 27
+            return ArmListParseError(error_at(after_guard, "expected newline or '=>', got " + head(after_guard).text))
+          match parse_block(tail(after_guard), in_function)
+            StmtListParsed(body, rest)
+              rev = [MatchArmNode(pattern, guard, body, arm_span)] + rev
+              cur = rest
+            StmtListParseError(error)
+              return ArmListParseError(error)
+  ArmListParsed(list_reverse(rev), cur)
+
+parse_braced_arm_list(tokens)
+  mut cur = tokens
+  mut rev: List[MatchArmNode] = []
+  while first_kind(cur) != TOKEN_RIGHT_BRACE and first_kind(cur) != TOKEN_END
+    arm_span = first_span(cur)
+    match parse_pattern(cur)
+      PatternParseError(error)
+        return ArmListParseError(error)
+      PatternParsed(pattern, after_pattern)
+        mut guard: OptionalExpr = NoExpr()
+        mut after_guard = after_pattern
+        if first_kind(after_pattern) == TOKEN_IF
+          match parse_expression(tail(after_pattern))
+            ExprParsed(g, ag)
+              guard = SomeExpr(g)
+              after_guard = ag
+            ExprParseError(error)
+              return ArmListParseError(error)
+        if not is_fat_arrow(after_guard)
+          return ArmListParseError(error_at(after_guard, "expected '=>' in inline match arm"))
+        match parse_expression(tail(tail(after_guard)))
+          ExprParsed(arm_val, after_val)
+            rev = [MatchArmNode(pattern, guard, [ExprStmt(arm_val, expr_span(arm_val))], arm_span)] + rev
+            if first_kind(after_val) == TOKEN_COMMA or first_kind(after_val) == TOKEN_SEMICOLON
+              cur = tail(after_val)
+            else
+              cur = after_val
+          ExprParseError(error)
+            return ArmListParseError(error)
+  ArmListParsed(list_reverse(rev), cur)
+
+parse_match_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  match parse_expression(tail(tokens))
+    ExprParsed(target, rest)
+      if first_kind(rest) == TOKEN_LEFT_BRACE
+        match parse_braced_arm_list(tail(rest))
+          ArmListParsed(arms, at_close)
+            if len(arms) == 0
+              StmtParseError(error_at(at_close, "match must have at least one arm"))
+            else
+              match expect_token(at_close, TOKEN_RIGHT_BRACE, "}")
+                TokenParsed(_, after_brace)
+                  StmtParsed(MatchStmt(target, arms, statement_span), after_brace)
+                TokenParseError(error)
+                  StmtParseError(error)
+          ArmListParseError(error)
+            StmtParseError(error)
+      else
+        match expect_token(rest, TOKEN_NEWLINE, "newline")
+          TokenParsed(newline, after_newline)
+            match expect_token(after_newline, TOKEN_INDENT, "an indented match arm list")
+              TokenParsed(indent, after_indent)
+                match parse_arm_list(after_indent, in_function, [])
+                  ArmListParsed(arms, at_dedent)
+                    if len(arms) == 0
+                      StmtParseError(error_at(at_dedent, "match must have at least one arm"))
+                    else
+                      match expect_token(at_dedent, TOKEN_DEDENT, "dedent")
+                        TokenParsed(dedent, after)
+                          StmtParsed(MatchStmt(target, arms, statement_span), after)
+                        TokenParseError(error)
+                          StmtParseError(error)
+                  ArmListParseError(error)
+                    StmtParseError(error)
+              TokenParseError(error)
+                StmtParseError(error)
+          TokenParseError(error)
+            StmtParseError(error)
+    ExprParseError(error)
+      StmtParseError(error)
+
+compound_op_binary_kind(kind: Int) -> Int
+  if kind == TOKEN_PLUS_EQUAL
+    TOKEN_PLUS
+  elif kind == TOKEN_MINUS_EQUAL
+    TOKEN_MINUS
+  elif kind == TOKEN_STAR_EQUAL
+    TOKEN_STAR
+  elif kind == TOKEN_SLASH_EQUAL
+    TOKEN_SLASH
+  elif kind == TOKEN_PERCENT_EQUAL
+    TOKEN_PERCENT
+  elif kind == TOKEN_AMPERSAND_EQUAL
+    TOKEN_AMPERSAND
+  elif kind == TOKEN_PIPE_EQUAL
+    TOKEN_PIPE
+  elif kind == TOKEN_CARET_EQUAL
+    TOKEN_CARET
+  elif kind == TOKEN_LEFT_SHIFT_EQUAL
+    TOKEN_LEFT_SHIFT
+  elif kind == TOKEN_RIGHT_SHIFT_EQUAL
+    TOKEN_RIGHT_SHIFT
+  else
+    -1
+
+type LvalueStep
+  MemberStep(field: String, span: Span)
+  IndexStep(index: Expr, span: Span)
+
+class LvalueChain
+  ok: Bool
+  root_name: String
+  root_span: Span
+  steps: List[LvalueStep]
+
+decompose_lvalue(target: Expr, rev_steps: List[LvalueStep]) -> LvalueChain
+  match target
+    NameExpr(name, sp)
+      LvalueChain(true, name, sp, rev_steps)
+    MemberExpr(parent, field, sp)
+      decompose_lvalue(parent, [MemberStep(field, sp)] + rev_steps)
+    IndexExpr(parent, idx, sp)
+      decompose_lvalue(parent, [IndexStep(idx, sp)] + rev_steps)
+    _
+      LvalueChain(false, "", expr_span(target), [])
+
+build_lvalue_from_steps(cur_expr: Expr, steps: List[LvalueStep], bin_op: Int, rhs: Expr, op_span: Span) -> Expr
+  if len(steps) == 0
+    if bin_op < 0 then rhs else BinaryExpr(bin_op, cur_expr, rhs, op_span)
+  else
+    step = head(steps)
+    rest = tail(steps)
+    match step
+      MemberStep(field, sp)
+        field_expr = MemberExpr(cur_expr, field, sp)
+        updated = build_lvalue_from_steps(field_expr, rest, bin_op, rhs, op_span)
+        CallExpr(MemberExpr(cur_expr, "with", sp), [NamedArg(field, updated, sp)], sp)
+      IndexStep(idx_expr, sp)
+        if len(rest) == 0 and bin_op < 0
+          CallExpr(NameExpr("__index_set", op_span), [PositionalArg(cur_expr, expr_span(cur_expr)), PositionalArg(idx_expr, expr_span(idx_expr)), PositionalArg(rhs, expr_span(rhs))], op_span)
+        else
+          elem_val = build_lvalue_from_steps(NameExpr("@index:value", sp), rest, bin_op, rhs, op_span)
+          CallExpr(NameExpr("__index_set", op_span), [PositionalArg(cur_expr, expr_span(cur_expr)), PositionalArg(idx_expr, expr_span(idx_expr)), PositionalArg(elem_val, expr_span(elem_val))], op_span)
+
+parse_assign_target_stmt(target, op_kind: Int, op_span, rhs_tokens)
+  match parse_expression(rhs_tokens)
+    ExprParsed(rhs, after_rhs)
+      match parse_expr_statement_end(rhs, after_rhs)
+        TokenParsed(newline, after)
+          bin_op = compound_op_binary_kind(op_kind)
+          chain = decompose_lvalue(target, [])
+          if not chain.ok
+            StmtParseError(Diagnostic("invalid assignment target", op_span))
+          else
+            updated = build_lvalue_from_steps(NameExpr(chain.root_name, chain.root_span), chain.steps, bin_op, rhs, op_span)
+            StmtParsed(AssignStmt(chain.root_name, updated, op_span), after)
+        TokenParseError(error)
+          StmtParseError(error)
+    ExprParseError(error)
+      StmtParseError(error)
+
+parse_expression_statement(tokens)
+  match parse_expression(tokens)
+    ExprParsed(value, rest)
+      rt = head(rest)
+      rk = rt.kind
+      if rk == 27
+        StmtParsed(ExprStmt(value, expr_span(value)), tail(rest))
+      elif rk == 14 or (rk >= 60 and rk <= 72 and compound_op_binary_kind(rk) >= 0)
+        parse_assign_target_stmt(value, rk, rt.span, tail(rest))
+      else
+        match parse_expr_statement_end(value, rest)
+          TokenParsed(newline, after)
+            StmtParsed(ExprStmt(value, expr_span(value)), after)
+          TokenParseError(error)
+            StmtParseError(error)
+    ExprParseError(error)
+      StmtParseError(error)
+
+parse_defer_statement(tokens, in_function)
+  defer_span = first_span(tokens)
+  after_defer = tail(tokens)
+  if first_kind(after_defer) == TOKEN_NEWLINE
+    match parse_block(tail(after_defer), in_function)
+      StmtListParsed(body, after)
+        deferred = CallExpr(NameExpr("__defer", defer_span), [PositionalArg(LambdaExpr([], NoTypeRef(), body, defer_span), defer_span)], defer_span)
+        StmtParsed(ExprStmt(deferred, defer_span), after)
+      StmtListParseError(error)
+        StmtParseError(error)
+  else
+    match parse_statement(after_defer, in_function, false)
+      StmtParsed(inner, after)
+        deferred = CallExpr(NameExpr("__defer", defer_span), [PositionalArg(LambdaExpr([], NoTypeRef(), [inner], defer_span), defer_span)], defer_span)
+        StmtParsed(ExprStmt(deferred, defer_span), after)
+      StmtParseError(error)
+        StmtParseError(error)
+
+is_defer_start(tokens) -> Bool
+  if first_kind(tokens) != TOKEN_NAME or first_text(tokens) != "defer"
+    false
+  else
+    nxt = first_kind(tail(tokens))
+    nxt != TOKEN_EQUAL and nxt != TOKEN_COLON and nxt != TOKEN_LEFT_PAREN and nxt != TOKEN_DOT and nxt != TOKEN_LEFT_BRACKET and nxt != TOKEN_COMMA and compound_op_binary_kind(nxt) < 0
+
+parse_statement(tokens: List[Token], in_function: Bool, top_level: Bool)
+  tok = head(tokens)
+  k = tok.kind
+  if k == 2
+    after = tail(tokens)
+    k2 = head(after).kind
+    if k2 == 14 or k2 == 22
+      return parse_binding(tokens)
+    t = tok.text
+    if k2 == 1 and t == "extern"
+      return parse_foreign_declaration(tokens, in_function)
+    if k2 == 2 and t == "mut"
+      return parse_mut_binding(tokens)
+    if k2 == 23 or k2 == 25
+      if looks_like_function(tokens)
+        return parse_function(tokens)
+      if t == "impl" and k2 == 25
+        return parse_impl_statement(tokens, in_function)
+      return parse_expression_statement(tokens)
+    if k2 == 21
+      if looks_like_tuple_bind(tokens)
+        return parse_tuple_binding(tokens)
+      return parse_expression_statement(tokens)
+    if t == "async" and (looks_like_function(after) or starts_effect_header(after))
+      return parse_async_function(tokens)
+    if (t == "no_alloc" or t == "no_block") and k2 == TOKEN_NAME
+      if head(after).text == "async" and looks_like_function(tail(after))
+        return StmtParseError(Diagnostic(t + " functions cannot be async", tok.span))
+      if looks_like_function(after) or starts_effect_header(after)
+        return parse_effect_function(tokens, top_level)
+    if t == "layout" and k2 == 31
+      return parse_class_statement(tokens, in_function, true)
+    if t == "value" and (k2 == 31 or (k2 == 2 and head(after).text == "struct"))
+      return parse_class_statement(tokens, in_function, true)
+    if t == "trait" and k2 == 2
+      return parse_trait_statement(tokens, in_function)
+    if t == "impl" and (k2 == 25 or k2 == 2)
+      return parse_impl_statement(tokens, in_function)
+    if t == "defer" and is_defer_start(tokens)
+      return parse_defer_statement(tokens, in_function)
+    if t == "unsafe" and k2 == TOKEN_NEWLINE and first_kind(tail(after)) == TOKEN_INDENT
+      match parse_block(tail(after), in_function)
+        StmtListParsed(body, rest)
+          ev = CallExpr(NameExpr("__block_eval", tok.span), [PositionalArg(LambdaExpr([], NoTypeRef(), body, tok.span), tok.span)], tok.span)
+          return StmtParsed(ExprStmt(ev, tok.span), rest)
+        StmtListParseError(error)
+          return StmtParseError(error)
+    return parse_expression_statement(tokens)
+  elif k == 3
+    parse_if_statement(tokens, in_function)
+  elif k == 6
+    match parse_match_statement(tokens, in_function)
+      StmtParsed(mstmt, rest)
+        if first_kind(rest) == TOKEN_NEWLINE or first_kind(rest) == TOKEN_SEMICOLON
+          match parse_simple_statement_end(rest)
+            TokenParsed(_, after)
+              StmtParsed(mstmt, after)
+            TokenParseError(error)
+              StmtParseError(error)
+        else
+          StmtParsed(mstmt, rest)
+      StmtParseError(error)
+        StmtParseError(error)
+  elif k == 57
+    parse_return_statement(tokens)
+  elif k == 51
+    parse_while_statement(tokens, in_function)
+  elif k == 50
+    parse_for_statement(tokens, in_function)
+  elif k == 58
+    parse_break_statement(tokens)
+  elif k == 59
+    parse_continue_statement(tokens)
+  elif k == 5
+    parse_type_statement(tokens, in_function)
+  elif k == 31
+    parse_class_statement(tokens, in_function, false)
+  elif k == 23 and looks_like_tuple_bind(tokens)
+    parse_tuple_binding(tokens)
+  elif k == 7 or k == 47
+    StmtParseError(error_at(tokens, "imports must appear before declarations and expressions"))
+  elif k == 49
+    StmtParseError(error_at(tokens, "exports must appear after imports and before declarations and expressions"))
+  elif k == token_at()
+    StmtParseError(error_at(tokens, "attributes such as @must_use are only allowed on top-level declarations and class methods"))
+  else
+    parse_expression_statement(tokens)
+
+parse_return_statement(tokens)
+  return_span = first_span(tokens)
+  rest = tail(tokens)
+  if first_kind(rest) == TOKEN_NEWLINE or first_kind(rest) == TOKEN_END or first_kind(rest) == TOKEN_DEDENT or first_kind(rest) == TOKEN_SEMICOLON
+    match parse_simple_statement_end(rest)
+      TokenParsed(end_token, after)
+        StmtParsed(ReturnStmt(NoExpr(), return_span), after)
+      TokenParseError(error)
+        StmtParseError(error)
+  else
+    match parse_expression(rest)
+      ExprParsed(value, after_expr)
+        match parse_expr_statement_end(value, after_expr)
+          TokenParsed(end_token, after)
+            StmtParsed(ReturnStmt(SomeExpr(value), return_span), after)
+          TokenParseError(error)
+            StmtParseError(error)
+      ExprParseError(error)
+        StmtParseError(error)
+
+parse_break_statement(tokens)
+  break_span = first_span(tokens)
+  match parse_simple_statement_end(tail(tokens))
+    TokenParsed(end_token, after)
+      StmtParsed(BreakStmt(break_span), after)
+    TokenParseError(error)
+      StmtParseError(error)
+
+parse_continue_statement(tokens)
+  continue_span = first_span(tokens)
+  match parse_simple_statement_end(tail(tokens))
+    TokenParsed(end_token, after)
+      StmtParsed(ContinueStmt(continue_span), after)
+    TokenParseError(error)
+      StmtParseError(error)
+
+parse_trait_method(tokens)
+  if first_kind(tokens) != TOKEN_NAME
+    TraitMethodParseError(error_at(tokens, "expected a trait method name"))
+  else
+    name = first_text(tokens)
+    method_span = first_span(tokens)
+    match expect_token(tail(tokens), TOKEN_LEFT_PAREN, "(")
+      TokenParsed(open, after_open)
+        match parse_method_parameter_list(after_open)
+          MethodParamsParsed(params, mut_self, at_close)
+            match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+              TokenParsed(close, after_close)
+                match parse_function_result(after_close)
+                  FunctionResultParsed(result, after_result)
+                    if first_kind(after_result) == TOKEN_EQUAL
+                      match parse_expression(tail(after_result))
+                        ExprParsed(value, rest)
+                          match parse_expr_statement_end(value, rest)
+                            TokenParsed(newline, after)
+                              raw_body = [ExprStmt(value, expr_span(value))]
+                              body = if mut_self then wrap_mut_self_body(raw_body, method_span) else raw_body
+                              TraitMethodParsed(TraitMethodNode(name, params, result, body, true, method_span), after)
+                            TokenParseError(error)
+                              TraitMethodParseError(error)
+                        ExprParseError(error)
+                          TraitMethodParseError(error)
+                    else
+                      match parse_simple_statement_end(after_result)
+                        TokenParsed(newline, after_newline)
+                          if first_kind(after_newline) == TOKEN_INDENT
+                            match parse_block(after_newline, true)
+                              StmtListParsed(raw_body, after)
+                                body = if mut_self then wrap_mut_self_body(raw_body, method_span) else raw_body
+                                TraitMethodParsed(TraitMethodNode(name, params, result, body, true, method_span), after)
+                              StmtListParseError(error)
+                                TraitMethodParseError(error)
+                          else
+                            body = if mut_self then wrap_mut_self_body([], method_span) else []
+                            TraitMethodParsed(TraitMethodNode(name, params, result, body, false, method_span), after_newline)
+                        TokenParseError(error)
+                          TraitMethodParseError(error)
+                  FunctionResultParseError(error)
+                    TraitMethodParseError(error)
+              TokenParseError(error)
+                TraitMethodParseError(error)
+          MethodParamsError(error)
+            TraitMethodParseError(error)
+      TokenParseError(error)
+        TraitMethodParseError(error)
+
+parse_trait_method_list(tokens, reversed)
+  if first_kind(tokens) == TOKEN_DEDENT
+    TraitMethodListParsed(list_reverse(reversed), tokens)
+  else
+    match parse_trait_method(tokens)
+      TraitMethodParsed(method, rest)
+        parse_trait_method_list(rest, [method] + reversed)
+      TraitMethodParseError(error)
+        TraitMethodListParseError(error)
+
+parse_trait_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  if in_function
+    StmtParseError(error_at(tokens, "trait declaration inside function is not allowed"))
+  else
+    after_trait = tail(tokens)
+    if first_kind(after_trait) != TOKEN_NAME
+      StmtParseError(error_at(after_trait, "expected a trait name"))
+    else
+      name = first_text(after_trait)
+      if parser_builtin_type_name(name) or name == "Self"
+        StmtParseError(error_at(after_trait, "trait name cannot shadow builtin type " + name))
+      else
+        match expect_token(tail(after_trait), TOKEN_NEWLINE, "newline")
+          TokenParsed(newline, after_newline)
+            if first_kind(after_newline) == TOKEN_INDENT
+              match parse_trait_method_list(tail(after_newline), [])
+                TraitMethodListParsed(methods, at_dedent)
+                  match expect_token(at_dedent, TOKEN_DEDENT, "dedent")
+                    TokenParsed(dedent, after)
+                      StmtParsed(TraitStmt(name, methods, statement_span), after)
+                    TokenParseError(error)
+                      StmtParseError(error)
+                TraitMethodListParseError(error)
+                  StmtParseError(error)
+            else
+              StmtParsed(TraitStmt(name, [], statement_span), after_newline)
+          TokenParseError(error)
+            StmtParseError(error)
+
+parse_impl_method_list(tokens, reversed)
+  if first_kind(tokens) == TOKEN_DEDENT
+    ImplMethodListParsed(list_reverse(reversed), tokens)
+  elif first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "private" and first_kind(tail(tokens)) == TOKEN_NAME
+    ImplMethodListParseError(error_at(tokens, "impl methods cannot be private"))
+  else
+    mut cur = tokens
+    mut has_inline = false
+    mut has_noinline = false
+    mut has_cold = false
+    mut attr_span = first_span(tokens)
+    while first_kind(cur) == token_at()
+      at = tail(cur)
+      if first_kind(at) != TOKEN_NAME
+        return ImplMethodListParseError(error_at(at, "expected attribute name after '@'"))
+      an = first_text(at)
+      if an == "inline"
+        has_inline = true
+        attr_span = first_span(cur)
+        cur = skip_newlines(tail(at))
+      elif an == "noinline"
+        has_noinline = true
+        attr_span = first_span(cur)
+        cur = skip_newlines(tail(at))
+      elif an == "cold"
+        has_cold = true
+        attr_span = first_span(cur)
+        cur = skip_newlines(tail(at))
+      else
+        return ImplMethodListParseError(error_at(at, "unknown impl method attribute '@" + an + "'"))
+    no_heap = is_no_alloc_function_start(cur)
+    header = if no_heap then tail(cur) else cur
+    if looks_like_function(header)
+      match parse_class_method(header, false)
+        ClassMethodParsed(method, rest)
+          raw_body = if no_heap then wrap_no_alloc_body(method.body, first_span(cur)) else method.body
+          body = wrap_fn_attr_body(raw_body, has_inline, has_noinline, has_cold, attr_span)
+          m = ClassMethodNode(method.name, method.params, method.result, body, method.is_private, method.span)
+          parse_impl_method_list(rest, [m] + reversed)
+        ClassMethodParseError(error)
+          ImplMethodListParseError(error)
+    else
+      ImplMethodListParseError(error_at(cur, "expected a method implementation inside impl block"))
+
+finish_impl_statement(type_params, bounds, tokens, statement_span)
+  match parse_module_path(tokens)
+    ModulePathParsed(trait_name, after_trait)
+      match expect_token(after_trait, TOKEN_FOR, "for")
+        TokenParsed(for_tok, after_for)
+          match parse_type_ref(after_for)
+            TypeRefParsed(target, after_target)
+              match expect_token(after_target, TOKEN_NEWLINE, "newline")
+                TokenParsed(newline, after_newline)
+                  if first_kind(after_newline) == TOKEN_INDENT
+                    match parse_impl_method_list(tail(after_newline), [])
+                      ImplMethodListParsed(methods, at_dedent)
+                        match expect_token(at_dedent, TOKEN_DEDENT, "dedent")
+                          TokenParsed(dedent, after)
+                            StmtParsed(ImplStmt(type_params, bounds, trait_name, target, methods, statement_span), after)
+                          TokenParseError(error)
+                            StmtParseError(error)
+                      ImplMethodListParseError(error)
+                        StmtParseError(error)
+                  else
+                    StmtParsed(ImplStmt(type_params, bounds, trait_name, target, [], statement_span), after_newline)
+                TokenParseError(error)
+                  StmtParseError(error)
+            TypeRefParseError(error)
+              StmtParseError(error)
+        TokenParseError(error)
+          StmtParseError(error)
+    ModulePathParseError(error)
+      StmtParseError(error)
+
+parse_impl_statement(tokens, in_function)
+  statement_span = first_span(tokens)
+  if in_function
+    StmtParseError(error_at(tokens, "impl declaration inside function is not allowed"))
+  else
+    after_impl = tail(tokens)
+    if first_kind(after_impl) == TOKEN_LEFT_BRACKET
+      match parse_type_param_list_bounded(tail(after_impl), [], [])
+        TypeParamListParsed(type_params, bounds, at_close)
+          match expect_token(at_close, TOKEN_RIGHT_BRACKET, "]")
+            TokenParsed(close, after_bracket)
+              if len(type_params) == 0
+                StmtParseError(error_at(after_impl, "generic impl needs at least one type parameter"))
+              else
+                finish_impl_statement(type_params, bounds, after_bracket, statement_span)
+            TokenParseError(error)
+              StmtParseError(error)
+        TypeParamListParseError(error)
+          StmtParseError(error)
+    else
+      finish_impl_statement([], [], after_impl, statement_span)
+
+wrap_async_result(result, sp)
+  match result
+    NoTypeRef()
+      NoTypeRef()
+    SomeTypeRef(tr)
+      SomeTypeRef(NamedTypeRefNode("__Task", [tr], [], sp))
+
+wrap_async_body(body, sp)
+  [ExprStmt(CallExpr(NameExpr("__async_body", sp), [PositionalArg(LambdaExpr([], NoTypeRef(), body, sp), sp)], sp), sp)]
+
+parse_async_function(tokens)
+  async_span = first_span(tokens)
+  if starts_effect_header(tail(tokens))
+    return StmtParseError(Diagnostic(first_text(tail(tokens)) + " functions cannot be async", async_span))
+  match parse_function(tail(tokens))
+    StmtParsed(stmt, after)
+      match stmt
+        FunctionStmt(n, p, r, b, s)
+          StmtParsed(FunctionStmt(n, p, wrap_async_result(r, async_span), wrap_async_body(b, async_span), s), after)
+        GenericFunctionStmt(n, tp, bd, p, r, b, s)
+          StmtParsed(GenericFunctionStmt(n, tp, bd, p, wrap_async_result(r, async_span), wrap_async_body(b, async_span), s), after)
+        _
+          StmtParsed(stmt, after)
+    StmtParseError(error)
+      StmtParseError(error)
+
+is_no_alloc_function_start(tokens) -> Bool
+  first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "no_alloc" and looks_like_function(tail(tokens))
+
+starts_effect_header(tokens) -> Bool
+  first_kind(tokens) == TOKEN_NAME and (first_text(tokens) == "no_alloc" or first_text(tokens) == "no_block") and looks_like_function(tail(tokens))
+
+parse_effect_function(tokens, top_level: Bool)
+  sp = first_span(tokens)
+  both = starts_effect_header(tail(tokens))
+  no_wait = both or first_text(tokens) == "no_block"
+  no_heap = both or first_text(tokens) == "no_alloc"
+  if both and first_text(tokens) == first_text(tail(tokens))
+    return StmtParseError(Diagnostic("duplicate function modifier " + first_text(tokens), sp))
+  if no_wait and not top_level
+    return StmtParseError(Diagnostic("no_block requires a module-level function", sp))
+  decl = if both then tail(tail(tokens)) else tail(tokens)
+  match parse_function(decl)
+    StmtParsed(stmt, after)
+      match stmt
+        FunctionStmt(n, p, r, b, s)
+          StmtParsed(FunctionStmt(n, p, r, wrap_effect_body(b, no_heap, no_wait, sp), s), after)
+        GenericFunctionStmt(n, tp, bd, p, r, b, s)
+          if no_wait
+            return StmtParseError(Diagnostic("no_block requires a non-generic function", sp))
+          StmtParsed(GenericFunctionStmt(n, tp, bd, p, r, wrap_no_alloc_body(b, sp), s), after)
+        _
+          StmtParsed(stmt, after)
+    StmtParseError(error)
+      StmtParseError(error)
+
+// `match` is a statement keyword, but a module or imported name may still be
+// spelled match, so a matcher lives in match.th.
+path_name_kind(kind)
+  kind == TOKEN_NAME or kind == TOKEN_MATCH
+
+parse_module_path_tail(tokens, path)
+  if first_kind(tokens) != TOKEN_DOT
+    ModulePathParsed(path, tokens)
+  else
+    after_dot = tail(tokens)
+    if path_name_kind(first_kind(after_dot)) == false
+      ModulePathParseError(error_at(after_dot, "expected a module name after ."))
+    else
+      parse_module_path_tail(tail(after_dot), path + "." + first_text(after_dot))
+
+parse_module_path(tokens)
+  if path_name_kind(first_kind(tokens)) == false
+    ModulePathParseError(error_at(tokens, "expected a dotted module name"))
+  else
+    parse_module_path_tail(tail(tokens), first_text(tokens))
+
+parse_import_names(tokens, reversed)
+  if first_kind(tokens) == TOKEN_STAR
+    if len(reversed) == 0
+      after_star = tail(tokens)
+      if first_kind(after_star) == TOKEN_AS
+        ImportNamesParseError(error_at(after_star, "* cannot be aliased"))
+      else
+        ImportNamesParsed([ImportName("*", "*", first_span(tokens))], after_star)
+    else
+      ImportNamesParseError(error_at(tokens, "* cannot be mixed with named imports"))
+  else
+    if path_name_kind(first_kind(tokens)) == false
+      ImportNamesParseError(error_at(tokens, "expected an imported name"))
+    else
+      source = first_text(tokens)
+      name_span = first_span(tokens)
+      after_source = tail(tokens)
+      if first_kind(after_source) == TOKEN_AS
+        at_alias = tail(after_source)
+        if path_name_kind(first_kind(at_alias)) == false
+          ImportNamesParseError(error_at(at_alias, "expected a local name after as"))
+        else
+          local = first_text(at_alias)
+          rest = tail(at_alias)
+          binding = ImportName(source, local, name_span)
+          if import_local_member(local, reversed)
+            ImportNamesParseError(error_at(tokens, "duplicate imported local name '" + local + "'"))
+          else
+            if first_kind(rest) == TOKEN_COMMA
+              parse_import_names(tail(rest), [binding] + reversed)
+            else
+              ImportNamesParsed(list_reverse([binding] + reversed), rest)
+      else
+        rest = after_source
+        binding = ImportName(source, source, name_span)
+        if import_local_member(source, reversed)
+          ImportNamesParseError(error_at(tokens, "duplicate imported local name '" + source + "'"))
+        else
+          if first_kind(rest) == TOKEN_COMMA
+            parse_import_names(tail(rest), [binding] + reversed)
+          else
+            ImportNamesParsed(list_reverse([binding] + reversed), rest)
+
+parse_namespace_import_items(tokens, import_span, reversed, is_public: Bool)
+  if first_kind(tokens) == TOKEN_STRING
+    ImportListParseError(error_at(tokens, "quoted import paths were removed; use a dotted module name without .thea"))
+  else
+    match parse_module_path(tokens)
+      ModulePathParsed(module, at_end)
+        if first_kind(at_end) == TOKEN_AS
+          at_alias = tail(at_end)
+          if path_name_kind(first_kind(at_alias)) == false
+            ImportListParseError(error_at(at_alias, "expected a namespace name after as"))
+          else
+            alias = first_text(at_alias)
+            after_alias = tail(at_alias)
+            next_reversed = [ImportNode(module, ImportNamespace(alias), import_span, is_public)] + reversed
+            if first_kind(after_alias) == TOKEN_COMMA
+              parse_namespace_import_items(tail(after_alias), import_span, next_reversed, is_public)
+            else
+              match parse_simple_statement_end(after_alias)
+                TokenParsed(newline, rest)
+                  parse_import_list(rest, next_reversed)
+                TokenParseError(error)
+                  ImportListParseError(error)
+        else
+          next_reversed = [ImportNode(module, ImportNamespace(""), import_span, is_public)] + reversed
+          if first_kind(at_end) == TOKEN_COMMA
+            parse_namespace_import_items(tail(at_end), import_span, next_reversed, is_public)
+          else
+            match parse_simple_statement_end(at_end)
+              TokenParsed(newline, rest)
+                parse_import_list(rest, next_reversed)
+              TokenParseError(error)
+                ImportListParseError(error)
+      ModulePathParseError(error)
+        ImportListParseError(error)
+
+parse_namespace_import(tokens, reversed)
+  parse_namespace_import_items(tail(tokens), first_span(tokens), reversed, false)
+
+parse_selective_import(tokens, reversed, force_public: Bool)
+  import_span = first_span(tokens)
+  match parse_module_path(tail(tokens))
+    ModulePathParsed(module, at_import)
+      ak = first_kind(at_import)
+      forward = force_public or ak == TOKEN_EXPORT
+      if ak != TOKEN_IMPORT and ak != TOKEN_EXPORT
+        ImportListParseError(error_at(at_import, "expected import after module name or export for a re-export"))
+      else
+        match parse_import_names(tail(at_import), [])
+          ImportNamesParsed(names, at_end)
+            match parse_simple_statement_end(at_end)
+              TokenParsed(newline, rest)
+                parse_import_list(rest, [ImportNode(module, ImportNames(names), import_span, forward)] + reversed)
+              TokenParseError(error)
+                ImportListParseError(error)
+          ImportNamesParseError(error)
+            ImportListParseError(error)
+    ModulePathParseError(error)
+      ImportListParseError(error)
+
+parse_import_list(tokens, reversed)
+  if first_kind(tokens) == TOKEN_IMPORT
+    parse_namespace_import(tokens, reversed)
+  elif first_kind(tokens) == TOKEN_FROM
+    parse_selective_import(tokens, reversed, false)
+  elif first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "public" and first_kind(tail(tokens)) == TOKEN_IMPORT
+    parse_namespace_import_items(tail(tail(tokens)), first_span(tokens), reversed, true)
+  elif first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "public" and first_kind(tail(tokens)) == TOKEN_FROM
+    parse_selective_import(tail(tokens), reversed, true)
+  else
+    ImportListParsed(list_reverse(reversed), tokens)
+
+parse_export_name(tokens, opaque, extern_c, reversed)
+  name_text = first_text(tokens)
+  c_sym = if extern_c == "@auto" then name_text else extern_c
+  value = ExportNode(name_text, opaque, c_sym, first_span(tokens))
+  rest = tail(tokens)
+  if first_kind(rest) == TOKEN_COMMA
+    parse_export_names(tail(rest), extern_c, [value] + reversed)
+  else
+    ExportListParsed(reverse_exports([value] + reversed, []), rest)
+
+parse_export_names(tokens, extern_c, reversed)
+  if first_kind(tokens) == TOKEN_STAR
+    ExportListParseError(error_at(tokens, "export * is not allowed; name the public interface explicitly"))
+  else
+    if first_kind(tokens) != TOKEN_NAME
+      ExportListParseError(error_at(tokens, "expected an exported name"))
+    else
+      if first_text(tokens) == "opaque" and first_kind(tail(tokens)) == TOKEN_STAR
+        ExportListParseError(error_at(tail(tokens), "export * is not allowed; name the public interface explicitly"))
+      else
+        opaque = extern_c == "" and first_text(tokens) == "opaque" and first_kind(tail(tokens)) == TOKEN_NAME
+        if opaque
+          parse_export_name(tail(tokens), true, "", reversed)
+        elif extern_c == "" and first_text(tokens) == "trait" and first_kind(tail(tokens)) == TOKEN_NAME
+          parse_export_name(tail(tokens), false, "", reversed)
+        else
+          parse_export_name(tokens, false, extern_c, reversed)
+
+is_extern_c_export_start(tokens) -> Bool
+  first_kind(tokens) == TOKEN_EXPORT and first_kind(tail(tokens)) == TOKEN_NAME and first_text(tail(tokens)) == "extern"
+
+parse_extern_c_header(tokens) -> List[Token]
+  // Expects tokens right after `export extern`. Must be string "C".
+  if first_kind(tokens) == TOKEN_STRING and first_text(tokens) == "C"
+    tail(tokens)
+  else
+    []
+
+is_inline_extern_c_fn(after_c) -> Bool
+  rest = if first_kind(after_c) == TOKEN_STRING then tail(after_c) else after_c
+  if first_kind(rest) != TOKEN_NAME
+    return false
+  if first_kind(tail(rest)) == TOKEN_LEFT_PAREN or starts_effect_header(rest)
+    return true
+  (first_text(rest) == "no_alloc" or first_text(rest) == "no_block") and starts_effect_header(tail(rest))
+
+parse_export_list(tokens, reversed)
+  if first_kind(tokens) != TOKEN_EXPORT
+    ExportListParsed(reverse_exports(reversed, []), tokens)
+  elif is_extern_c_export_start(tokens)
+    after_c = parse_extern_c_header(tail(tail(tokens)))
+    if len(after_c) == 0
+      ExportListParseError(error_at(tail(tail(tokens)), "export extern requires ABI \"C\""))
+    elif is_inline_extern_c_fn(after_c)
+      // Inline `export extern "C" fn(...)` is parsed alongside top-level statements.
+      ExportListParsed(reverse_exports(reversed, []), tokens)
+    else
+      match parse_export_names(after_c, "@auto", [])
+        ExportListParsed(values, at_end)
+          match parse_simple_statement_end(at_end)
+            TokenParsed(newline, rest)
+              parse_export_list(rest, reverse_exports(values, reversed))
+            TokenParseError(error)
+              ExportListParseError(error)
+        ExportListParseError(error)
+          ExportListParseError(error)
+  else
+    match parse_export_names(tail(tokens), "", [])
+      ExportListParsed(values, at_end)
+        match parse_simple_statement_end(at_end)
+          TokenParsed(newline, rest)
+            parse_export_list(rest, reverse_exports(values, reversed))
+          TokenParseError(error)
+            ExportListParseError(error)
+      ExportListParseError(error)
+        ExportListParseError(error)
+
+// Derive the name from the parsed declaration, never by guessing how many
+// contextual modifiers precede it. Tagged constructors stay opt-in.
+public_declaration_name(stmt: Stmt) -> String
+  match stmt
+    BindStmt(name, _, _)
+      name
+    MutBindStmt(name, _, _)
+      name
+    FunctionStmt(name, _, _, _, _)
+      name
+    GenericFunctionStmt(name, _, _, _, _, _, _)
+      name
+    ClassStmt(name, _, _, _, _)
+      name
+    GenericClassStmt(name, _, _, _, _, _, _)
+      name
+    TypeStmt(name, _, _, _)
+      name
+    GenericTypeStmt(name, _, _, _, _, _)
+      name
+    TypeAliasStmt(name, _, _, _)
+      name
+    TraitStmt(name, _, _)
+      name
+    _
+      ""
+
+// A manifest can already carry a representation or ABI attribute for a
+// public declaration. Keep that entry, including its original source span.
+publish_section_name(name: String, opaque: Bool, location, manifest: List[ExportNode], reversed: List[ExportNode]) -> List[ExportNode]
+  if name == "" or name == "_"
+    return reversed
+  if not opaque
+    for ex in manifest
+      if name == ex.name
+        return reversed
+  [ExportNode(name, opaque, "", location)] + reversed
+
+publish_section_statement(stmt: Stmt, opaque: Bool, location, manifest: List[ExportNode], reversed: List[ExportNode]) -> List[ExportNode]
+  match stmt
+    TupleBindStmt(names, _, _)
+      mut result = reversed
+      for name in names
+        result = publish_section_name(name, false, location, manifest, result)
+      result
+    TypeStmt(name, variants, _, _)
+      mut result = publish_section_name(name, opaque, location, manifest, reversed)
+      if not opaque
+        for v in variants
+          if v.name != name
+            result = publish_section_name(v.name, false, v.span, manifest, result)
+      result
+    GenericTypeStmt(name, _, _, variants, _, _)
+      mut result = publish_section_name(name, opaque, location, manifest, reversed)
+      if not opaque
+        for v in variants
+          if v.name != name
+            result = publish_section_name(v.name, false, v.span, manifest, result)
+      result
+    _
+      publish_section_name(public_declaration_name(stmt), opaque, location, manifest, reversed)
+
+parser_edit_dist_at(a: String, b: String, i: Int, j: Int, lim: Int) -> Int
+  if lim < 0
+    return 99
+  if i == len(a)
+    return len(b) - j
+  if j == len(b)
+    return len(a) - i
+  if byte_at(a, i) == byte_at(b, j)
+    return parser_edit_dist_at(a, b, i + 1, j + 1, lim)
+  d1 = parser_edit_dist_at(a, b, i + 1, j + 1, lim - 1)
+  d2 = parser_edit_dist_at(a, b, i + 1, j, lim - 1)
+  d3 = parser_edit_dist_at(a, b, i, j + 1, lim - 1)
+  m12 = if d1 < d2 then d1 else d2
+  1 + (if m12 < d3 then m12 else d3)
+
+unknown_attr_message(name: String, cands: List[String]) -> String
+  mut best = ""
+  mut best_d = 3
+  for c in cands
+    d = parser_edit_dist_at(name, c, 0, 0, best_d - 1)
+    if d < best_d
+      best_d = d
+      best = c
+  if best != "" then "unknown attribute '@" + name + "'; did you mean '" + best + "'?" else "unknown attribute '@" + name + "'"
+
+skip_newlines(tokens: List[Token]) -> List[Token]
+  mut cur = tokens
+  while first_kind(cur) == TOKEN_NEWLINE
+    cur = tail(cur)
+  cur
+
+is_layout_class_start(tokens: List[Token]) -> Bool
+  if first_kind(tokens) != TOKEN_NAME
+    false
+  else
+    t = first_text(tokens)
+    nk = first_kind(tail(tokens))
+    (t == "layout" and nk == TOKEN_CLASS) or (t == "value" and (nk == TOKEN_CLASS or (nk == TOKEN_NAME and first_text(tail(tokens)) == "struct")))
+
+is_opaque_decl_start(tokens: List[Token]) -> Bool
+  k = first_kind(tokens)
+  if k == TOKEN_CLASS or k == TOKEN_TYPE or is_layout_class_start(tokens)
+    true
+  elif k == token_at()
+    true
+  elif k == TOKEN_NAME and first_text(tokens) == "must_use"
+    nk = first_kind(tail(tokens))
+    nk == TOKEN_CLASS or nk == TOKEN_TYPE or is_layout_class_start(tail(tokens))
+  else
+    false
+
+is_must_use_decl_start(tokens: List[Token]) -> Bool
+  k = first_kind(tokens)
+  if k == TOKEN_CLASS or k == TOKEN_TYPE or is_layout_class_start(tokens)
+    true
+  elif k == TOKEN_NAME
+    t = first_text(tokens)
+    if t == "opaque"
+      is_opaque_decl_start(tail(tokens))
+    elif t == "async"
+      looks_like_function(tail(tokens)) or starts_effect_header(tail(tokens))
+    elif t == "no_alloc" or t == "no_block"
+      looks_like_function(tail(tokens)) or starts_effect_header(tail(tokens))
+    else
+      looks_like_function(tokens)
+  else
+    false
+
+// These words are contextual only in the top-level statement loop. A
+// nested final expression such as a function returning public is a name.
+visibility_word(tokens: List[Token]) -> Bool
+  first_kind(tokens) == TOKEN_NAME and (first_text(tokens) == "public" or first_text(tokens) == "private")
+
+section_line_end(kind: Int) -> Bool = kind == TOKEN_NEWLINE or kind == TOKEN_END
+
+parse_top_level_items(tokens, imports, exports_rev, stmts_rev)
+  mut cur = tokens
+  mut ex_rev = exports_rev
+  mut st_rev = stmts_rev
+  mut sections: List[VisibilitySection] = []
+  mut publishing = false
+  while true
+    k = head(cur).kind
+    if visibility_word(cur)
+      next_toks = tail(cur)
+      next_kind = first_kind(next_toks)
+      if section_line_end(next_kind)
+        if first_span(cur).start_col != 1
+          return ParseError(error_at(cur, "visibility sections must start at column one on their own line"))
+        publishing = first_text(cur) == "public"
+        sections = [VisibilitySection(publishing, first_span(cur), len(st_rev))] + sections
+        cur = next_toks
+        continue
+      if first_text(cur) == "public" and next_kind == TOKEN_NAME and first_text(next_toks) == "extern"
+        after_c = parse_extern_c_header(tail(next_toks))
+        if len(after_c) == 0
+          return ParseError(error_at(tail(next_toks), "public extern requires ABI \"C\""))
+        elif is_inline_extern_c_fn(after_c)
+          custom = first_kind(after_c) == TOKEN_STRING
+          fn_tokens = if custom then tail(after_c) else after_c
+          match parse_statement(fn_tokens, false, true)
+            StmtParsed(stmt, rest)
+              fn_span = match stmt
+                FunctionStmt(_, _, _, _, location)
+                  location
+                GenericFunctionStmt(_, _, _, _, _, _, location)
+                  location
+                _
+                  return ParseError(error_at(fn_tokens, "expected function after public extern C"))
+              fn_name = public_declaration_name(stmt)
+              c_sym = if custom then first_text(after_c) else fn_name
+              if len(sections) > 0 and not publishing
+                syn = Span("", 0, 0, 0, 0)
+                sections = [VisibilitySection(false, syn, len(st_rev) + 1), VisibilitySection(true, syn, len(st_rev))] + sections
+              ex_rev = [ExportNode(fn_name, false, c_sym, fn_span)] + ex_rev
+              st_rev = [stmt] + st_rev
+              cur = rest
+              continue
+            StmtParseError(error)
+              return ParseError(error)
+        else
+          return ParseError(error_at(after_c, "expected function definition after public extern \"C\""))
+      if first_text(cur) == "public" and next_kind == TOKEN_NAME and first_text(next_toks) == "opaque" and is_opaque_decl_start(tail(next_toks))
+        match parse_statement(tail(next_toks), false, true)
+          StmtParsed(stmt, rest)
+            if len(sections) > 0 and not publishing
+              syn = Span("", 0, 0, 0, 0)
+              sections = [VisibilitySection(false, syn, len(st_rev) + 1), VisibilitySection(true, syn, len(st_rev))] + sections
+            ex_rev = publish_section_statement(stmt, true, first_span(cur), exports_rev, ex_rev)
+            st_rev = [stmt] + st_rev
+            cur = rest
+            continue
+          StmtParseError(error)
+            return ParseError(error)
+      if next_kind == TOKEN_SEMICOLON or next_kind == TOKEN_NAME or next_kind == TOKEN_CLASS or next_kind == TOKEN_TYPE
+        return ParseError(error_at(cur, "public and private visibility sections must be on their own line"))
+      if next_kind == TOKEN_COLON and section_line_end(first_kind(tail(tail(cur))))
+        return ParseError(error_at(cur, "visibility sections use public or private on its own line without a colon"))
+    if k == TOKEN_NEWLINE
+      cur = tail(cur)
+    elif k == TOKEN_END
+      return ParseOk(ProgramNode(imports, list_reverse(ex_rev), list_reverse(st_rev), list_reverse(sections)))
+    elif k == 49 and is_extern_c_export_start(cur)
+      after_c = parse_extern_c_header(tail(tail(cur)))
+      if len(after_c) == 0
+        return ParseError(error_at(tail(tail(cur)), "export extern requires ABI \"C\""))
+      elif is_inline_extern_c_fn(after_c)
+        custom = first_kind(after_c) == TOKEN_STRING
+        fn_tokens = if custom then tail(after_c) else after_c
+        match parse_statement(fn_tokens, false, true)
+          StmtParsed(stmt, rest)
+            fn_span = match stmt
+              FunctionStmt(_, _, _, _, location)
+                location
+              GenericFunctionStmt(_, _, _, _, _, _, location)
+                location
+              _
+                return ParseError(error_at(fn_tokens, "expected function after extern C export"))
+            fn_name = public_declaration_name(stmt)
+            c_sym = if custom then first_text(after_c) else fn_name
+            ex_rev = [ExportNode(fn_name, false, c_sym, fn_span)] + ex_rev
+            st_rev = [stmt] + st_rev
+            cur = rest
+          StmtParseError(error)
+            return ParseError(error)
+      else
+        match parse_export_names(after_c, "@auto", [])
+          ExportListParsed(values, at_end)
+            match parse_simple_statement_end(at_end)
+              TokenParsed(newline, rest)
+                ex_rev = reverse_exports(values, ex_rev)
+                cur = rest
+              TokenParseError(error)
+                return ParseError(error)
+          ExportListParseError(error)
+            return ParseError(error)
+    else
+      mut decl_cur = cur
+      mut has_must_use = false
+      mut must_use_span = first_span(cur)
+      mut has_value_attr = false
+      mut value_attr_span = first_span(cur)
+      mut has_inline = false
+      mut has_noinline = false
+      mut has_cold = false
+      mut fn_attr_span = first_span(cur)
+      mut opaque = false
+      mut opaque_span = first_span(cur)
+      mut mod_loop = true
+      while mod_loop
+        mk = first_kind(decl_cur)
+        if mk == token_at()
+          attr_tok = tail(decl_cur)
+          if first_kind(attr_tok) != TOKEN_NAME
+            return ParseError(error_at(attr_tok, "expected attribute name after '@'"))
+          attr_name = first_text(attr_tok)
+          if attr_name == "must_use"
+            if has_must_use
+              return ParseError(error_at(decl_cur, "duplicate must_use attribute"))
+            has_must_use = true
+            must_use_span = first_span(decl_cur)
+            decl_cur = skip_newlines(tail(attr_tok))
+          elif attr_name == "value"
+            if has_value_attr
+              return ParseError(error_at(decl_cur, "duplicate value attribute"))
+            has_value_attr = true
+            value_attr_span = first_span(decl_cur)
+            decl_cur = skip_newlines(tail(attr_tok))
+          elif attr_name == "inline"
+            if has_inline or has_noinline
+              return ParseError(error_at(decl_cur, "conflicting or duplicate @inline attribute"))
+            has_inline = true
+            fn_attr_span = first_span(decl_cur)
+            decl_cur = skip_newlines(tail(attr_tok))
+          elif attr_name == "noinline"
+            if has_noinline or has_inline
+              return ParseError(error_at(decl_cur, "conflicting or duplicate @noinline attribute"))
+            has_noinline = true
+            fn_attr_span = first_span(decl_cur)
+            decl_cur = skip_newlines(tail(attr_tok))
+          elif attr_name == "cold"
+            if has_cold
+              return ParseError(error_at(decl_cur, "duplicate @cold attribute"))
+            has_cold = true
+            fn_attr_span = first_span(decl_cur)
+            decl_cur = skip_newlines(tail(attr_tok))
+          else
+            return ParseError(error_at(attr_tok, unknown_attr_message(attr_name, ["must_use", "value", "inline", "noinline", "cold"])))
+        elif mk == TOKEN_NAME and first_text(decl_cur) == "must_use" and is_must_use_decl_start(tail(decl_cur))
+          if has_must_use
+            return ParseError(error_at(decl_cur, "duplicate must_use modifier"))
+          has_must_use = true
+          must_use_span = first_span(decl_cur)
+          decl_cur = tail(decl_cur)
+        elif mk == TOKEN_NAME and first_text(decl_cur) == "opaque" and is_opaque_decl_start(tail(decl_cur))
+          if opaque
+            return ParseError(error_at(decl_cur, "duplicate opaque modifier"))
+          opaque = true
+          opaque_span = first_span(decl_cur)
+          decl_cur = tail(decl_cur)
+        else
+          mod_loop = false
+      if opaque and not publishing
+        return ParseError(Diagnostic("opaque class or type declarations require a public section", opaque_span))
+      parsed_decl = if has_value_attr and first_kind(decl_cur) == TOKEN_NAME and first_text(decl_cur) == "struct"
+        parse_class_statement(decl_cur, false, false)
+      else
+        parse_statement(decl_cur, false, true)
+      match parsed_decl
+        StmtParsed(raw_stmt, rest)
+          mut stmt = raw_stmt
+          if has_value_attr
+            match raw_stmt
+              ClassStmt(cname, cfields, cmethods, _, cspan)
+                stmt = ClassStmt(cname, cfields, cmethods, true, cspan)
+              GenericClassStmt(cname, ctp, cbd, cfields, cmethods, _, cspan)
+                stmt = GenericClassStmt(cname, ctp, cbd, cfields, cmethods, true, cspan)
+              _
+                return ParseError(Diagnostic("@value applies only to class or struct declarations", value_attr_span))
+          mut type_marker_name = ""
+          if opaque
+            match stmt
+              ClassStmt(_, _, _, _, _)
+                unit
+              GenericClassStmt(_, _, _, _, _, _, _)
+                unit
+              TypeStmt(_, _, _, _)
+                unit
+              GenericTypeStmt(_, _, _, _, _, _)
+                unit
+              _
+                return ParseError(Diagnostic("opaque applies only to class or type declarations", opaque_span))
+          if has_must_use
+            match stmt
+              ClassStmt(cname, _, _, _, _)
+                type_marker_name = cname
+              GenericClassStmt(cname, _, _, _, _, _, _)
+                type_marker_name = cname
+              TypeStmt(tname, _, _, _)
+                type_marker_name = tname
+              GenericTypeStmt(tname, _, _, _, _, _)
+                type_marker_name = tname
+              FunctionStmt(fn_n, fn_p, fn_r, fn_b, fn_s)
+                stmt = FunctionStmt(fn_n, fn_p, fn_r, wrap_must_use_body(fn_b, must_use_span), fn_s)
+              GenericFunctionStmt(fn_n, fn_tp, fn_bd, fn_p, fn_r, fn_b, fn_s)
+                stmt = GenericFunctionStmt(fn_n, fn_tp, fn_bd, fn_p, fn_r, wrap_must_use_body(fn_b, must_use_span), fn_s)
+              _
+                return ParseError(Diagnostic("must_use applies only to class, type, or function declarations", must_use_span))
+          if has_inline or has_noinline or has_cold
+            match stmt
+              FunctionStmt(fn_n, fn_p, fn_r, fn_b, fn_s)
+                stmt = FunctionStmt(fn_n, fn_p, fn_r, wrap_fn_attr_body(fn_b, has_inline, has_noinline, has_cold, fn_attr_span), fn_s)
+              GenericFunctionStmt(fn_n, fn_tp, fn_bd, fn_p, fn_r, fn_b, fn_s)
+                stmt = GenericFunctionStmt(fn_n, fn_tp, fn_bd, fn_p, fn_r, wrap_fn_attr_body(fn_b, has_inline, has_noinline, has_cold, fn_attr_span), fn_s)
+              _
+                return ParseError(Diagnostic("@inline, @noinline, and @cold apply only to function declarations", fn_attr_span))
+          if publishing
+            ex_rev = publish_section_statement(stmt, opaque, first_span(cur), exports_rev, ex_rev)
+          st_rev = [stmt] + st_rev
+          if type_marker_name != ""
+            st_rev = [make_must_use_type_marker(type_marker_name, must_use_span)] + st_rev
+          cur = rest
+        StmtParseError(error)
+          return ParseError(error)
+  ParseOk(ProgramNode(imports, list_reverse(ex_rev), list_reverse(st_rev), list_reverse(sections)))
+
+last_module_segment(module: String) -> String
+  mut last_dot = -1
+  mut i = 0
+  while i < len(module)
+    if byte_at(module, i) == 46
+      last_dot = i
+    i = i + 1
+  if last_dot >= 0 then module[last_dot + 1:] else module
+
+collect_public_import_exports(imports: List[ImportNode], acc: List[ExportNode]) -> List[ExportNode]
+  if len(imports) == 0
+    list_reverse(acc)
+  else
+    imp = head(imports)
+    next = if imp.reexport
+      match imp.mode
+        ImportNamespace(alias)
+          pub_name = if alias != "" then alias else last_module_segment(imp.module)
+          [ExportNode(pub_name, false, "", imp.span)] + acc
+        ImportNames(_)
+          acc
+    else
+      acc
+    collect_public_import_exports(tail(imports), next)
+
+parse_tokens(tokens)
+  match parse_import_list(tokens, [])
+    ImportListParsed(imports, rest)
+      pub_imp_exports = collect_public_import_exports(imports, [])
+      match parse_export_list(rest, [])
+        ExportListParsed(exports, after_exports)
+          all_exports = pub_imp_exports + exports
+          parse_top_level_items(after_exports, imports, reverse_exports(all_exports, []), [])
+        ExportListParseError(error)
+          ParseError(error)
+    ImportListParseError(error)
+      ParseError(error)
+
+parse_source(source, path)
+  match lex(source, path)
+    LexOk(tokens)
+      parse_tokens(tokens)
+    LexError(error)
+      ParseError(error)
+
+// --- Unified expression parser (mutually recursive with blocks, types, and lambdas) ---
+
+tuple_positional_args(values, output)
+  if len(values) == 0
+    output
+  else
+    expr = head(values)
+    tuple_positional_args(tail(values), output + [PositionalArg(expr, expr_span(expr))])
+
+nesting_limit_error(tokens)
+  error_at(tokens, "source nesting exceeds " + number_text(SOURCE_NESTING_LIMIT) + " levels")
+
+parse_expr_list(tokens, terminator, reversed, depth: Int)
+  mut cur = tokens
+  mut rev = reversed
+  // Check for the delimiter again after every comma. Any other token
+  // must begin a real element, so repeated commas still fail.
+  while head(cur).kind != terminator
+    match parse_expr_depth(cur, depth)
+      ExprParsed(value, rest)
+        rev = [value] + rev
+        if head(rest).kind == 21
+          cur = tail(rest)
+        else
+          return ExprListParsed(list_reverse(rev), rest)
+      ExprParseError(error)
+        return ExprListParseError(error)
+  ExprListParsed(list_reverse(rev), cur)
+
+parse_call_arg_list(tokens, reversed, depth: Int)
+  mut cur = tokens
+  mut rev = reversed
+  while head(cur).kind != TOKEN_RIGHT_PAREN
+    tok = head(cur)
+    if tok.kind == 2 and head(tail(cur)).kind == 14
+      match parse_expr_depth(tail(tail(cur)), depth)
+        ExprParsed(value, rest)
+          rev = [NamedArg(tok.text, value, tok.span)] + rev
+          if head(rest).kind == 21
+            cur = tail(rest)
+          else
+            return CallArgListParsed(list_reverse(rev), rest)
+        ExprParseError(error)
+          return CallArgListParseError(error)
+    else
+      match parse_expr_depth(cur, depth)
+        ExprParsed(value, rest)
+          rev = [PositionalArg(value, expr_span(value))] + rev
+          if head(rest).kind == 21
+            cur = tail(rest)
+          else
+            return CallArgListParsed(list_reverse(rev), rest)
+        ExprParseError(error)
+          return CallArgListParseError(error)
+  CallArgListParsed(list_reverse(rev), cur)
+
+parse_fstring_parts(tokens, start_span, reversed, depth: Int)
+  kind = first_kind(tokens)
+  if kind == TOKEN_FSTRING_END
+    parts = list_reverse(reversed)
+    if len(parts) == 0
+      ExprParsed(StringExpr("", start_span), tail(tokens))
+    else
+      ExprParsed(FStringExpr(parts, start_span), tail(tokens))
+  elif kind == TOKEN_STRING
+    part = StringExpr(first_text(tokens), first_span(tokens))
+    parse_fstring_parts(tail(tokens), start_span, [part] + reversed, depth)
+  elif kind == TOKEN_LEFT_BRACE
+    match parse_expr_depth(tail(tokens), depth + 1)
+      ExprParsed(value, rest)
+        if first_kind(rest) == TOKEN_COLON
+          after_colon = tail(rest)
+          if first_kind(after_colon) == TOKEN_STRING
+            spec_str = first_text(after_colon)
+            spec_span = first_span(after_colon)
+            match expect_token(tail(after_colon), TOKEN_RIGHT_BRACE, "}")
+              TokenParsed(close, after)
+                formatted = CallExpr(NameExpr("__format_spec", spec_span), [PositionalArg(value, expr_span(value)), PositionalArg(StringExpr(spec_str, spec_span), spec_span)], spec_span)
+                parse_fstring_parts(after, start_span, [formatted] + reversed, depth)
+              TokenParseError(error)
+                ExprParseError(error)
+          else
+            ExprParseError(error_at(after_colon, "expected format specifier after ':' in f-string"))
+        else
+          match expect_token(rest, TOKEN_RIGHT_BRACE, "}")
+            TokenParsed(close, after)
+              parse_fstring_parts(after, start_span, [value] + reversed, depth)
+            TokenParseError(error)
+              ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+  else
+    ExprParseError(error_at(tokens, "expected interpolated expression or closing quote in f-string"))
+
+parse_lambda_after_params(params, tokens, value_span, depth: Int)
+  match parse_function_result(tokens)
+    FunctionResultParsed(result, after_result)
+      if first_kind(after_result) == TOKEN_NEWLINE and first_kind(tail(after_result)) == TOKEN_INDENT
+        match parse_block(tail(after_result), true)
+          StmtListParsed(body, after)
+            ExprParsed(LambdaExpr(params, result, body, value_span), after)
+          StmtListParseError(error)
+            ExprParseError(error)
+      else
+        match parse_expr_depth(after_result, depth + 1)
+          ExprParsed(body_expr, after)
+            ExprParsed(LambdaExpr(params, result, [ExprStmt(body_expr, expr_span(body_expr))], value_span), after)
+          ExprParseError(error)
+            ExprParseError(error)
+    FunctionResultParseError(error)
+      ExprParseError(error)
+
+parse_lambda_expr(tokens, value_span, depth: Int)
+  after_open = tail(tokens)
+  if first_kind(after_open) == TOKEN_PIPE
+    parse_lambda_after_params([], tail(after_open), value_span, depth)
+  else
+    match parse_parameter_list_until(after_open, [], false, TOKEN_PIPE)
+      ParameterListParsed(params, at_close)
+        match expect_token(at_close, TOKEN_PIPE, "|")
+          TokenParsed(close, after_pipe)
+            parse_lambda_after_params(params, after_pipe, value_span, depth)
+          TokenParseError(error)
+            ExprParseError(error)
+      ParameterListParseError(error)
+        ExprParseError(error)
+
+parse_parenthesized_expr(tokens, value_span, depth: Int)
+  if first_kind(tail(tokens)) == TOKEN_RIGHT_PAREN
+    ExprParsed(NameExpr("unit", value_span), tail(tail(tokens)))
+  else
+    match parse_expr_depth(tail(tokens), depth + 1)
+      ExprParsed(first, rest)
+        if first_kind(rest) == TOKEN_COMMA
+          match parse_expr_list(tail(rest), TOKEN_RIGHT_PAREN, [first], depth + 1)
+            ExprListParsed(values, at_close)
+              match expect_token(at_close, TOKEN_RIGHT_PAREN, ")")
+                TokenParsed(close, after)
+                  if len(values) < 2
+                    ExprParseError(Diagnostic("1-element tuples are not supported; use (expr) for grouping", value_span))
+                  elif len(values) > 16
+                    ExprParseError(Diagnostic("tuples support at most 16 elements", value_span))
+                  else
+                    callee = NameExpr(tuple_type_name(len(values)), value_span)
+                    ExprParsed(CallExpr(callee, tuple_positional_args(values, []), value_span), after)
+                TokenParseError(error)
+                  ExprParseError(error)
+            ExprListParseError(error)
+              ExprParseError(error)
+        else
+          match expect_token(rest, TOKEN_RIGHT_PAREN, ")")
+            TokenParsed(close, after)
+              ExprParsed(first, after)
+            TokenParseError(error)
+              ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+
+parse_map_entries_tail(tokens, reversed, depth: Int)
+  if first_kind(tokens) == TOKEN_RIGHT_BRACE
+    MapEntryListParsed(list_reverse(reversed), tokens)
+  else
+    match parse_expr_depth(tokens, depth)
+      ExprParsed(key_expr, after_key)
+        if first_kind(after_key) != TOKEN_COLON
+          MapEntryListParseError(error_at(after_key, "cannot mix map entries and set elements in brace literal"))
+        else
+          match parse_expr_depth(tail(after_key), depth)
+            ExprParsed(val_expr, after_val)
+              entry = MapEntryNode(key_expr, val_expr, expr_span(key_expr))
+              next_reversed = [entry] + reversed
+              if first_kind(after_val) == TOKEN_COMMA
+                parse_map_entries_tail(tail(after_val), next_reversed, depth)
+              else
+                MapEntryListParsed(list_reverse(next_reversed), after_val)
+            ExprParseError(error)
+              MapEntryListParseError(error)
+      ExprParseError(error)
+        MapEntryListParseError(error)
+
+parse_set_elements_tail(tokens, reversed, depth: Int)
+  if first_kind(tokens) == TOKEN_RIGHT_BRACE
+    ExprListParsed(list_reverse(reversed), tokens)
+  else
+    match parse_expr_depth(tokens, depth)
+      ExprParsed(elem, after_elem)
+        if first_kind(after_elem) == TOKEN_COLON
+          ExprListParseError(error_at(after_elem, "cannot mix map entries and set elements in brace literal"))
+        else
+          next_reversed = [elem] + reversed
+          if first_kind(after_elem) == TOKEN_COMMA
+            parse_set_elements_tail(tail(after_elem), next_reversed, depth)
+          else
+            ExprListParsed(list_reverse(next_reversed), after_elem)
+      ExprParseError(error)
+        ExprListParseError(error)
+
+parse_brace_literal(tokens, value_span, depth: Int)
+  inside = tail(tokens)
+  if first_kind(inside) == TOKEN_RIGHT_BRACE
+    ExprParsed(MapLiteralExpr([], value_span), tail(inside))
+  else
+    match parse_expr_depth(inside, depth + 1)
+      ExprParsed(first, after_first)
+        if first_kind(after_first) == TOKEN_COLON
+          match parse_expr_depth(tail(after_first), depth + 1)
+            ExprParsed(first_val, after_val)
+              entry = MapEntryNode(first, first_val, expr_span(first))
+              if first_kind(after_val) == TOKEN_COMMA
+                match parse_map_entries_tail(tail(after_val), [entry], depth + 1)
+                  MapEntryListParsed(entries, at_close)
+                    match expect_token(at_close, TOKEN_RIGHT_BRACE, "}")
+                      TokenParsed(close, after)
+                        ExprParsed(MapLiteralExpr(entries, value_span), after)
+                      TokenParseError(error)
+                        ExprParseError(error)
+                  MapEntryListParseError(error)
+                    ExprParseError(error)
+              else
+                match expect_token(after_val, TOKEN_RIGHT_BRACE, "}")
+                  TokenParsed(close, after)
+                    ExprParsed(MapLiteralExpr([entry], value_span), after)
+                  TokenParseError(error)
+                    ExprParseError(error)
+            ExprParseError(error)
+              ExprParseError(error)
+        elif first_kind(after_first) == TOKEN_COMMA
+          match parse_set_elements_tail(tail(after_first), [first], depth + 1)
+            ExprListParsed(elements, at_close)
+              match expect_token(at_close, TOKEN_RIGHT_BRACE, "}")
+                TokenParsed(close, after)
+                  ExprParsed(SetLiteralExpr(elements, value_span), after)
+                TokenParseError(error)
+                  ExprParseError(error)
+            ExprListParseError(error)
+              ExprParseError(error)
+        else
+          match expect_token(after_first, TOKEN_RIGHT_BRACE, "}")
+            TokenParsed(close, after)
+              ExprParsed(SetLiteralExpr([first], value_span), after)
+            TokenParseError(error)
+              ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+
+comp_binding_params(names: List[String], value_span, rev: List[ParameterNode]) -> List[ParameterNode]
+  if len(names) == 0
+    list_reverse(rev)
+  else
+    comp_binding_params(tail(names), value_span, [ParameterNode(head(names), NoTypeRef(), NoExpr(), value_span)] + rev)
+
+parse_list_comp_after_in(elem_expr: Expr, binding_names: List[String], tokens, value_span, depth: Int)
+  if first_kind(tokens) != TOKEN_NAME or first_text(tokens) != "in"
+    ExprParseError(error_at(tokens, "expected 'in' after comprehension binding"))
+  else
+    match parse_expr_depth(tail(tokens), depth + 1)
+      ExprParsed(seq_expr, after_seq)
+        params = comp_binding_params(binding_names, value_span, [])
+        elem_lam = LambdaExpr(params, NoTypeRef(), [ExprStmt(elem_expr, expr_span(elem_expr))], value_span)
+        base_args = [PositionalArg(seq_expr, expr_span(seq_expr)), PositionalArg(elem_lam, value_span)]
+        if first_kind(after_seq) == TOKEN_IF
+          match parse_expr_depth(tail(after_seq), depth + 1)
+            ExprParsed(cond_expr, after_cond)
+              match expect_token(after_cond, TOKEN_RIGHT_BRACKET, "]")
+                TokenParsed(close, after)
+                  cond_lam = LambdaExpr(params, NoTypeRef(), [ExprStmt(cond_expr, expr_span(cond_expr))], value_span)
+                  ExprParsed(CallExpr(NameExpr("__list_comp", value_span), base_args + [PositionalArg(cond_lam, value_span)], value_span), after)
+                TokenParseError(error)
+                  ExprParseError(error)
+            ExprParseError(error)
+              ExprParseError(error)
+        else
+          match expect_token(after_seq, TOKEN_RIGHT_BRACKET, "]")
+            TokenParsed(close, after)
+              ExprParsed(CallExpr(NameExpr("__list_comp", value_span), base_args, value_span), after)
+            TokenParseError(error)
+              ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+
+parse_list_comp(elem_expr: Expr, after_for, value_span, depth: Int)
+  if first_kind(after_for) == TOKEN_LEFT_PAREN
+    match parse_for_tuple_names(tail(after_for), true, [])
+      StringListParsed(names, after_names)
+        if len(names) < 2 or len(names) > 16
+          ExprParseError(Diagnostic("comprehension tuple destructuring supports 2 through 16 names", value_span))
+        else
+          parse_list_comp_after_in(elem_expr, names, after_names, value_span, depth)
+      StringListParseError(error)
+        ExprParseError(error)
+  elif first_kind(after_for) != TOKEN_NAME
+    ExprParseError(error_at(after_for, "expected a loop binding after 'for' in list comprehension"))
+  elif first_kind(tail(after_for)) == TOKEN_COMMA
+    match parse_for_tuple_names(after_for, false, [])
+      StringListParsed(names, after_names)
+        if len(names) < 2 or len(names) > 16
+          ExprParseError(Diagnostic("comprehension tuple destructuring supports 2 through 16 names", value_span))
+        else
+          parse_list_comp_after_in(elem_expr, names, after_names, value_span, depth)
+      StringListParseError(error)
+        ExprParseError(error)
+  else
+    parse_list_comp_after_in(elem_expr, [first_text(after_for)], tail(after_for), value_span, depth)
+
+parse_bracket_expr(tokens, value_span, depth: Int)
+  inside = tail(tokens)
+  if first_kind(inside) == TOKEN_RIGHT_BRACKET
+    ExprParsed(ListExpr([], value_span), tail(inside))
+  else
+    match parse_expr_depth(inside, depth + 1)
+      ExprParsed(first, after_first)
+        if first_kind(after_first) == TOKEN_FOR
+          parse_list_comp(first, tail(after_first), value_span, depth)
+        elif first_kind(after_first) == TOKEN_COMMA
+          match parse_expr_list(tail(after_first), TOKEN_RIGHT_BRACKET, [first], depth + 1)
+            ExprListParsed(values, rest)
+              match expect_token(rest, TOKEN_RIGHT_BRACKET, "]")
+                TokenParsed(close, after)
+                  ExprParsed(ListExpr(values, value_span), after)
+                TokenParseError(error)
+                  ExprParseError(error)
+            ExprListParseError(error)
+              ExprParseError(error)
+        else
+          match expect_token(after_first, TOKEN_RIGHT_BRACKET, "]")
+            TokenParsed(close, after)
+              ExprParsed(ListExpr([first], value_span), after)
+            TokenParseError(error)
+              ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+
+parse_nonconditional_primary(tokens, depth: Int)
+  kind = first_kind(tokens)
+  value_span = first_span(tokens)
+  if kind == TOKEN_NUMBER
+    ExprParsed(NumberExpr(first_number(tokens), value_span), tail(tokens))
+  elif kind == TOKEN_FLOAT
+    ExprParsed(FloatExpr(first_text(tokens), value_span), tail(tokens))
+  elif kind == TOKEN_STRING
+    ExprParsed(StringExpr(first_text(tokens), value_span), tail(tokens))
+  elif kind == TOKEN_FSTRING_START
+    parse_fstring_parts(tail(tokens), value_span, [], depth)
+  elif kind == TOKEN_NAME
+    ExprParsed(NameExpr(first_text(tokens), value_span), tail(tokens))
+  elif kind == TOKEN_TRUE
+    ExprParsed(BoolExpr(1, value_span), tail(tokens))
+  elif kind == TOKEN_FALSE
+    ExprParsed(BoolExpr(0, value_span), tail(tokens))
+  elif kind == TOKEN_PIPE
+    parse_lambda_expr(tokens, value_span, depth)
+  elif kind == TOKEN_LEFT_PAREN
+    parse_parenthesized_expr(tokens, value_span, depth)
+  elif kind == TOKEN_LEFT_BRACE
+    parse_brace_literal(tokens, value_span, depth)
+  elif kind == TOKEN_LEFT_BRACKET
+    parse_bracket_expr(tokens, value_span, depth)
+  else
+    ExprParseError(error_at(tokens, "expected an expression"))
+
+finish_slice(target, start, tokens, value_span, depth: Int)
+  if first_kind(tokens) == TOKEN_RIGHT_BRACKET
+    ExprParsed(SliceExpr(target, start, NoExpr(), value_span), tail(tokens))
+  else
+    match parse_expr_depth(tokens, depth + 1)
+      ExprParsed(end_value, rest)
+        match expect_token(rest, TOKEN_RIGHT_BRACKET, "]")
+          TokenParsed(close, after)
+            ExprParsed(SliceExpr(target, start, SomeExpr(end_value), value_span), after)
+          TokenParseError(error)
+            ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+
+parse_bracket_postfix(target, tokens, value_span, depth: Int)
+  inside = tail(tokens)
+  if first_kind(inside) == TOKEN_COLON
+    finish_slice(target, NoExpr(), tail(inside), value_span, depth)
+  else
+    match parse_expr_depth(inside, depth + 1)
+      ExprParsed(first, rest)
+        if first_kind(rest) == TOKEN_COLON
+          finish_slice(target, SomeExpr(first), tail(rest), value_span, depth)
+        else
+          match expect_token(rest, TOKEN_RIGHT_BRACKET, "]")
+            TokenParsed(close, after)
+              ExprParsed(IndexExpr(target, first, value_span), after)
+            TokenParseError(error)
+              ExprParseError(error)
+      ExprParseError(error)
+        ExprParseError(error)
+
+dot_float_split_index(text: String, index: Int) -> Int
+  if index >= len(text)
+    -1
+  elif text[index] == "."
+    index
+  else
+    dot_float_split_index(text, index + 1)
+
+all_ascii_digits(text: String, index: Int) -> Bool
+  if index >= len(text)
+    len(text) > 0
+  else
+    code = byte_at(text, index)
+    code >= 48 and code <= 57 and all_ascii_digits(text, index + 1)
+
+parse_postfix_tail(value, tokens, depth: Int)
+  mut val = value
+  mut cur = tokens
+  mut steps = 0
+  while true
+    tok = head(cur)
+    k = tok.kind
+    if k == 23
+      steps = steps + 1
+      if depth + steps > SOURCE_NESTING_LIMIT
+        return ExprParseError(nesting_limit_error(cur))
+      match parse_call_arg_list(tail(cur), [], depth + steps)
+        CallArgListParsed(args, rest)
+          if head(rest).kind == 24
+            val = CallExpr(val, args, tok.span)
+            cur = tail(rest)
+          else
+            return ExprParseError(error_at(rest, "expected ), got " + head(rest).text))
+        CallArgListParseError(error)
+          return ExprParseError(error)
+    elif k == 32
+      steps = steps + 1
+      if depth + steps > SOURCE_NESTING_LIMIT
+        return ExprParseError(nesting_limit_error(cur))
+      after_dot = tail(cur)
+      dt = head(after_dot)
+      dk = dt.kind
+      if dk == 2
+        val = MemberExpr(val, dt.text, tok.span)
+        cur = tail(after_dot)
+      elif dk == 0 and all_ascii_digits(dt.text, 0)
+        val = MemberExpr(val, "_" + dt.text, tok.span)
+        cur = tail(after_dot)
+      elif dk == 35
+        text = dt.text
+        dot = dot_float_split_index(text, 0)
+        if dot > 0 and dot + 1 < len(text) and all_ascii_digits(text[:dot], 0) and all_ascii_digits(text[dot + 1:], 0)
+          first_member = MemberExpr(val, "_" + text[:dot], tok.span)
+          val = MemberExpr(first_member, "_" + text[dot + 1:], tok.span)
+          cur = tail(after_dot)
+        else
+          return ExprParseError(error_at(after_dot, "expected a member name after ."))
+      else
+        return ExprParseError(error_at(after_dot, "expected a member name after ."))
+    elif k == 25
+      steps = steps + 1
+      if depth + steps > SOURCE_NESTING_LIMIT
+        return ExprParseError(nesting_limit_error(cur))
+      match parse_bracket_postfix(val, cur, tok.span, depth + steps)
+        ExprParsed(next, rest)
+          val = next
+          cur = rest
+        ExprParseError(error)
+          return ExprParseError(error)
+    elif k == 54
+      steps = steps + 1
+      if depth + steps > SOURCE_NESTING_LIMIT
+        return ExprParseError(nesting_limit_error(cur))
+      val = TryExpr(val, tok.span)
+      cur = tail(cur)
+    else
+      return ExprParsed(val, cur)
+  ExprParsed(val, cur)
+
+parse_postfix_and_power(value, tokens, depth: Int)
+  k0 = head(tokens).kind
+  if k0 != 23 and k0 != 32 and k0 != 25 and k0 != 54 and k0 != 40
+    return ExprParsed(value, tokens)
+  match parse_postfix_tail(value, tokens, depth)
+    ExprParsed(left, rest)
+      rt = head(rest)
+      if rt.kind == 40
+        match parse_unary(tail(rest), depth + 1)
+          ExprParsed(right, after)
+            ExprParsed(BinaryExpr(TOKEN_POWER, left, right, rt.span), after)
+          ExprParseError(error)
+            ExprParseError(error)
+      else
+        ExprParsed(left, rest)
+    ExprParseError(error)
+      ExprParseError(error)
+
+parse_postfix(tokens)
+  match parse_primary(tokens, 0)
+    ExprParsed(value, rest)
+      parse_postfix_tail(value, rest, 0)
+    ExprParseError(error)
+      ExprParseError(error)
+
+parse_power(tokens, depth: Int)
+  match parse_primary(tokens, depth)
+    ExprParsed(value, rest)
+      parse_postfix_and_power(value, rest, depth)
+    ExprParseError(error)
+      ExprParseError(error)
+
+is_await_operand_start(tokens) -> Bool
+  k = head(tokens).kind
+  k == 2 or k == 0 or k == 35 or k == 1 or k == 55 or k == 23 or k == 25 or k == 52 or k == 8 or k == 9 or k == 11 or k == 38 or k == 41 or k == 43
+
+parse_unary(tokens, depth: Int)
+  if depth > SOURCE_NESTING_LIMIT
+    return ExprParseError(nesting_limit_error(tokens))
+  tok = head(tokens)
+  k = tok.kind
+  if k == 2
+    after = tail(tokens)
+    if tok.text == "await" and is_await_operand_start(after)
+      match parse_unary(after, depth + 1)
+        ExprParsed(right, rest)
+          ExprParsed(CallExpr(NameExpr("__await", tok.span), [PositionalArg(right, expr_span(right))], tok.span), rest)
+        ExprParseError(error)
+          ExprParseError(error)
+    elif tok.text == "unsafe" and first_kind(after) == TOKEN_NEWLINE and first_kind(tail(after)) == TOKEN_INDENT
+      match parse_block(tail(after), true)
+        StmtListParsed(body, rest)
+          ExprParsed(CallExpr(NameExpr("__block_eval", tok.span), [PositionalArg(LambdaExpr([], NoTypeRef(), body, tok.span), tok.span)], tok.span), rest)
+        StmtListParseError(error)
+          ExprParseError(error)
+    else
+      parse_postfix_and_power(NameExpr(tok.text, tok.span), after, depth)
+  elif k == 0
+    parse_postfix_and_power(NumberExpr(tok.number, tok.span), tail(tokens), depth)
+  elif k == 1
+    parse_postfix_and_power(StringExpr(tok.text, tok.span), tail(tokens), depth)
+  elif k == 35
+    parse_postfix_and_power(FloatExpr(tok.text, tok.span), tail(tokens), depth)
+  elif k == 8
+    parse_postfix_and_power(BoolExpr(1, tok.span), tail(tokens), depth)
+  elif k == 9
+    parse_postfix_and_power(BoolExpr(0, tok.span), tail(tokens), depth)
+  elif k == 11
+    after = tail(tokens)
+    match parse_unary(after, depth + 1)
+      ExprParsed(right, rest)
+        ExprParsed(normalized_unary_minus(right, after, tok.span), rest)
+      ExprParseError(error)
+        ExprParseError(error)
+  elif k == 38
+    match parse_unary(tail(tokens), depth + 1)
+      ExprParsed(right, rest)
+        ExprParsed(UnaryExpr(TOKEN_NOT, right, tok.span), rest)
+      ExprParseError(error)
+        ExprParseError(error)
+  elif k == 41
+    match parse_unary(tail(tokens), depth + 1)
+      ExprParsed(right, rest)
+        ExprParsed(UnaryExpr(TOKEN_TILDE, right, tok.span), rest)
+      ExprParseError(error)
+        ExprParseError(error)
+  else
+    parse_power(tokens, depth)
+
+binary_op_prec(kind: Int) -> Int
+  if kind >= 21 and kind <= 35
+    0
+  elif kind <= 9
+    0
+  elif kind <= 20
+    if kind <= 11
+      12
+    elif kind <= 13
+      13
+    elif kind == 14
+      0
+    elif kind <= 16
+      5
+    else
+      6
+  elif kind <= 46
+    if kind == 36
+      4
+    elif kind == 37
+      3
+    elif kind == 39
+      13
+    elif kind == 42
+      10
+    elif kind == 43
+      8
+    elif kind == 44
+      9
+    elif kind >= 45
+      11
+    else
+      0
+  elif kind == 65 or kind == 66
+    7
+  elif kind == 67
+    1
+  elif kind == 73
+    2
+  else
+    0
+
+parse_binary_prec(tokens, min_prec: Int, depth: Int) -> ExprParse
+  if depth > SOURCE_NESTING_LIMIT
+    return ExprParseError(nesting_limit_error(tokens))
+  match parse_unary(tokens, depth)
+    ExprParseError(error)
+      ExprParseError(error)
+    ExprParsed(init_left, init_rest)
+      mut left = init_left
+      mut rest = init_rest
+      mut max_prec = 100
+      mut chain = 0
+      while true
+        op_tok = head(rest)
+        kind = op_tok.kind
+        prec = binary_op_prec(kind)
+        if prec < min_prec or prec > max_prec
+          return ExprParsed(left, rest)
+        chain = chain + 1
+        if depth + chain > SOURCE_NESTING_LIMIT
+          return ExprParseError(nesting_limit_error(rest))
+        next_min = if prec == 2 then 2 else prec + 1
+        match parse_binary_prec(tail(rest), next_min, depth + chain)
+          ExprParseError(error)
+            return ExprParseError(error)
+          ExprParsed(right, after)
+            if kind == 67
+              arg = PositionalArg(left, expr_span(left))
+              left = match right
+                CallExpr(callee, args, call_span)
+                  CallExpr(callee, [arg] + args, call_span)
+                _
+                  CallExpr(right, [arg], op_tok.span)
+              max_prec = 1
+            elif prec == 7
+              left = BinaryExpr(kind, left, right, op_tok.span)
+              max_prec = 6
+            elif prec == 2
+              left = BinaryExpr(kind, left, right, op_tok.span)
+              max_prec = 1
+            else
+              left = BinaryExpr(kind, left, right, op_tok.span)
+              max_prec = prec
+            rest = after
+      ExprParsed(left, rest)
+
+parse_expr_depth(tokens, depth: Int) = parse_binary_prec(tokens, 1, depth)
+
+parse_expression(tokens) = parse_expr_depth(tokens, 0)
+
+parse_inline_if_after_condition(condition, tokens, value_span, depth: Int)
+  if depth > SOURCE_NESTING_LIMIT
+    return ExprParseError(nesting_limit_error(tokens))
+  if inline_then(tokens) == false
+    ExprParseError(error_at(tokens, "expected 'then' after inline if condition; use if condition then value else value"))
+  else
+    match parse_inline_branch(tail(tokens), "then", depth + 1)
+      ExprParsed(consequent, rest)
+        if first_kind(rest) == TOKEN_ELSE
+          match parse_inline_branch(tail(rest), "else", depth + 1)
+            ExprParsed(alternative, after)
+              ExprParsed(ConditionalExpr(condition, consequent, alternative, value_span), after)
+            ExprParseError(error)
+              ExprParseError(error)
+        else
+          if inline_elif(rest)
+            match parse_expr_depth(tail(rest), depth + 1)
+              ExprParsed(inner_condition, inner_tokens)
+                match parse_inline_if_after_condition(inner_condition, inner_tokens, value_span, depth + 1)
+                  ExprParsed(inner, after)
+                    ExprParsed(ConditionalExpr(condition, consequent, inner, value_span), after)
+                  ExprParseError(error)
+                    ExprParseError(error)
+              ExprParseError(error)
+                ExprParseError(error)
+          else
+            ExprParseError(error_at(rest, "expected 'else' or 'elif' after inline if value; both branches are required"))
+      ExprParseError(error)
+        ExprParseError(error)
+
+parse_primary(tokens, depth: Int)
+  if depth > SOURCE_NESTING_LIMIT
+    return ExprParseError(nesting_limit_error(tokens))
+  if first_kind(tokens) == TOKEN_IF
+    after_if = tail(tokens)
+    if first_kind(after_if) == TOKEN_NAME and first_text(after_if) == "let"
+      match parse_if_statement(tokens, true)
+        StmtParsed(stmt, after)
+          sp = first_span(tokens)
+          ExprParsed(CallExpr(NameExpr("__block_eval", sp), [PositionalArg(LambdaExpr([], NoTypeRef(), [stmt], sp), sp)], sp), after)
+        StmtParseError(error)
+          ExprParseError(error)
+    else
+      match parse_expr_depth(after_if, depth + 1)
+        ExprParsed(condition, rest)
+          if first_kind(rest) == TOKEN_NEWLINE
+            match parse_if_statement(tokens, true)
+              StmtParsed(stmt, after)
+                sp = first_span(tokens)
+                ExprParsed(CallExpr(NameExpr("__block_eval", sp), [PositionalArg(LambdaExpr([], NoTypeRef(), [stmt], sp), sp)], sp), after)
+              StmtParseError(error)
+                ExprParseError(error)
+          else
+            parse_inline_if_after_condition(condition, rest, first_span(tokens), depth + 1)
+        ExprParseError(error)
+          ExprParseError(error)
+  elif first_kind(tokens) == TOKEN_MATCH
+    match parse_match_statement(tokens, true)
+      StmtParsed(stmt, after)
+        sp = first_span(tokens)
+        ExprParsed(CallExpr(NameExpr("__block_eval", sp), [PositionalArg(LambdaExpr([], NoTypeRef(), [stmt], sp), sp)], sp), after)
+      StmtParseError(error)
+        ExprParseError(error)
+  elif first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "unsafe" and first_kind(tail(tokens)) == TOKEN_NEWLINE and first_kind(tail(tail(tokens))) == TOKEN_INDENT
+    sp = first_span(tokens)
+    match parse_block(tail(tail(tokens)), true)
+      StmtListParsed(body, after)
+        ExprParsed(CallExpr(NameExpr("__block_eval", sp), [PositionalArg(LambdaExpr([], NoTypeRef(), body, sp), sp)], sp), after)
+      StmtListParseError(error)
+        ExprParseError(error)
+  else
+    parse_nonconditional_primary(tokens, depth)
+
+parse_inline_branch(tokens, keyword, depth: Int)
+  kind = first_kind(tokens)
+  if kind == TOKEN_ELSE or kind == TOKEN_NEWLINE or kind == TOKEN_END or kind == TOKEN_RIGHT_PAREN or kind == TOKEN_RIGHT_BRACKET or kind == TOKEN_RIGHT_BRACE or kind == TOKEN_COMMA or kind == TOKEN_SEMICOLON
+    ExprParseError(error_at(tokens, "expected a value after '" + keyword + "' in inline if expression"))
+  else
+    parse_expr_depth(tokens, depth)

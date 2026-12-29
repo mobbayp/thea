@@ -1,0 +1,134 @@
+// Hardware-only by default. --ptx emits three standalone modules.
+import cuda
+import numthea.ndarray as nd
+import numthea.backend_cuda as nc
+from option import Result, Ok, Err
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(value)
+      value
+    Err(e)
+      abort(e)
+
+reject[T](result: Result[T, String]) -> Unit
+  match result
+    Ok(_)
+      abort("invalid NumThea CUDA operation succeeded")
+    Err(_)
+      unit
+
+compare(got: nd.NDArray, expected: nd.NDArray, tol: Float) -> Unit
+  if got.shape != expected.shape
+    abort("NumThea CUDA shape mismatch")
+  a = nd.to_array(got)
+  b = nd.to_array(expected)
+  for i in 0..len(b)
+    if not (abs_float(a[i] - b[i]) <= tol)
+      abort("NumThea CUDA mismatch at " + number_text(i) + " got " + float_text(a[i]) + " expected " + float_text(b[i]))
+  unit
+
+scalar(x: Float) -> nd.NDArray = nd.from_list([], [x])
+
+// Both factors have nonzero offsets. A is transposed, B has row padding,
+// and y has a broadcast stride of zero. The matrix tile tails are 1,3,2.
+exercise(dev: cuda.Device, p: nc.Plan, a: nd.NDArray, b: nd.NDArray, y: nd.NDArray) -> Unit
+  xg = must(nc.upload(p, a))
+  bg = must(nc.upload(p, b))
+  yg = must(nc.upload(p, y))
+  compare(must(nc.download(xg)), a, 0.0)
+  compare(must(nc.download(bg)), b, 0.0)
+  compare(must(nc.download(yg)), y, 0.0)
+  // A sub-FP32 increment must survive upload, arithmetic and download.
+  delta = 0.000000000931322574615478515625
+  shifted = must(nc.affine(p, xg, 1.0, delta))
+  compare(must(nc.download(shifted)), nd.add_scalar(a, delta), 0.0)
+  mixed = must(nc.axpy(p, xg, yg, -1.75))
+  host = nd.add(nd.scale(a, -1.75), y)
+  compare(must(nc.download(mixed)), host, 0.000000000000001)
+  result = must(nc.matmul(p, mixed, bg))
+  expected = nd.matmul(host, b)
+  compare(must(nc.download(result)), expected, 0.000000000001)
+  total = must(nc.sum(p, result))
+  compare(must(nc.download(total)), scalar(nd.sum(expected)), 0.0000000001)
+  if nc.shape(result) != [17, 18] or nc.size(result) != 306
+    abort("incorrect resident shape or element count")
+  print("PASS NumThea FP64 strided upload, affine, AXPY, tiled matmul and sum")
+
+  stream = must(cuda.open_stream(dev))
+  work = must(nc.empty(p, [nc.sum_workspace_size(result)]))
+  reject(nc.axpy(p, xg, bg, 1.0))
+  reject(nc.matmul(p, bg, xg))
+  reject(nc.affine_into(p, stream, xg, 2.0, 1.0, bg))
+  reject(nc.sum_into(p, stream, result, total, total))
+  reject(nc.sum_into(p, stream, result, result, total))
+  reject(nc.empty(p, [-1]))
+  reject(nc.empty(p, [2, 9223372036854775807]))
+  square = must(nc.empty(p, [19, 19]))
+  reject(nc.matmul_into(p, stream, xg, square, xg))
+  nc.free(square)
+
+  // The graph mutates x in place. Replaying an accidentally empty or
+  // stale graph cannot pass the comparison against four host iterations.
+  record(s: cuda.Stream) -> Result[Unit, String]
+    nc.affine_into(p, s, xg, 0.5, 0.125, xg)?
+    nc.axpy_into(p, s, xg, yg, -1.75, mixed)?
+    nc.matmul_into(p, s, mixed, bg, result)?
+    nc.sum_into(p, s, result, work, total)
+  graph = must(cuda.capture(stream, record))
+  mut current = a
+  for j in 0..4
+    must(cuda.launch_graph(stream, graph))
+    current = nd.add_scalar(nd.scale(current, 0.5), 0.125)
+  must(cuda.stream_sync(stream))
+  must(cuda.close_graph(graph))
+  must(cuda.close_stream(stream))
+  final_product = nd.matmul(nd.add(nd.scale(current, -1.75), y), b)
+  compare(must(nc.download(xg)), current, 0.000000000000001)
+  compare(must(nc.download(result)), final_product, 0.000000000001)
+  compare(must(nc.download(total)), scalar(nd.sum(final_product)), 0.0000000001)
+  for arr in [work, total, result, mixed, shifted, yg, bg, xg]
+    nc.free(arr)
+  print("PASS NumThea CUDA graph replay, in-place affine and validation")
+
+check_edges(p: nc.Plan) -> Unit
+  a = must(nc.upload(p, nd.zeros([3, 0])))
+  b = must(nc.upload(p, nd.zeros([0, 5])))
+  c = must(nc.matmul(p, a, b))
+  reject(nc.borrow_buffer(a))
+  zero = must(nc.sum(p, a))
+  compare(must(nc.download(a)), nd.zeros([3, 0]), 0.0)
+  compare(must(nc.download(c)), nd.zeros([3, 5]), 0.0)
+  compare(must(nc.download(zero)), scalar(0.0), 0.0)
+  // More than 1024 partial blocks, exercising both grid-stride loops.
+  large = must(nc.upload(p, nd.full([262147], 0.125)))
+  reduced = must(nc.sum(p, large))
+  compare(must(nc.download(reduced)), scalar(32768.375), 0.0)
+  for arr in [a, b, c, zero, large, reduced]
+    nc.free(arr)
+  print("PASS NumThea CUDA empty shapes and grid-stride reduction")
+
+main() -> Unit
+  args = arguments()
+  if len(args) == 1 and args[0] == "--ptx"
+    for module in nc.modules()
+      print(module)
+    return unit
+  a = nd.transpose(nd.slice_axis(nd.reshape(nd.linspace(-0.5, 0.75, 399), [19, 21]), 1, 2, 19), 0, 1)
+  b = nd.slice_axis(nd.reshape(nd.linspace(-0.25, 0.5, 380), [19, 20]), 1, 1, 19)
+  y = nd.broadcast_to(nd.linspace(-0.125, 0.375, 19), [17, 19])
+  if len(args) == 1 and args[0] == "--cpu"
+    host = nd.matmul(nd.add(nd.scale(a, -1.75), y), b)
+    if host.shape != [17, 18] or a.is_contiguous() or b.is_contiguous() or y.is_contiguous()
+      abort("bad NumThea reference fixture")
+    print("PASS NumThea FP64 CPU fixture sum " + float_text(nd.sum(host)))
+    return unit
+  dev = must(cuda.open(0))
+  p = must(nc.open(dev))
+  exercise(dev, p, a, b, y)
+  check_edges(p)
+  nc.close(p)
+  cuda.close(dev)
+  print("PASS NumThea CUDA")
+
+main()

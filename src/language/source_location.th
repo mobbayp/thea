@@ -1,0 +1,315 @@
+// Source coordinates and diagnostics shared by the language and its tools.
+from bytes import byte_buffer, ByteBuffer
+
+class Span
+  path: String
+  start_line: Int
+  start_col: Int
+  end_line: Int
+  end_col: Int
+
+  location(self)
+    self.path + ":" + number_text(self.start_line) + ":" + number_text(self.start_col)
+
+class Diagnostic
+  message: String
+  span: Span
+
+span(path, line, col, end_col) = Span(path, line, col, line, end_col)
+
+diagnostic(path, line, col, end_col, message)
+  Diagnostic(message, span(path, line, col, end_col))
+
+source_repeat_char(ch: String, count: Int) -> String
+  mut out = ""
+  mut i = 0
+  while i < count
+    out = out + ch
+    i = i + 1
+  out
+
+source_extract_line(source: String, target_line: Int) -> String
+  if target_line <= 0 or len(source) == 0
+    return ""
+  mut line = 1
+  mut start = 0
+  mut i = 0
+  n = len(source)
+  while i < n and line < target_line
+    if byte_at(source, i) == 10
+      line = line + 1
+      start = i + 1
+    i = i + 1
+  if line != target_line or start > n
+    return ""
+  mut stop = start
+  while stop < n and byte_at(source, stop) != 10 and byte_at(source, stop) != 13
+    stop = stop + 1
+  source[start:stop]
+
+// Replace NUL and invalid UTF-8 bytes so terminal snippets stay valid UTF-8.
+source_sanitize_utf8_line(line: String) -> String
+  n = len(line)
+  mut i = 0
+  mut start = 0
+  mut out = byte_buffer()
+  mut changed = false
+  while i < n
+    c = byte_at(line, i)
+    if c >= 1 and c < 128
+      i = i + 1
+    else
+      width = if c >= 128 then diagnostic_utf8_width(line, i, c) else 0
+      if width > 0
+        i = i + width
+      else
+        if i > start
+          out = out.append(line[start:i])
+        out = out.append("?")
+        changed = true
+        i = i + 1
+        start = i
+  if not changed
+    line
+  else
+    if start < n
+      out = out.append(line[start:n])
+    out.finish()
+
+format_diagnostic_snippet(source: String, sp: Span) -> String
+  if len(source) == 0 or sp.start_line <= 0
+    return ""
+  raw_line = source_extract_line(source, sp.start_line)
+  if len(raw_line) == 0
+    return ""
+  line_text = source_sanitize_utf8_line(raw_line)
+  line_num = number_text(sp.start_line)
+  gutter_pad = source_repeat_char(" ", len(line_num))
+  col0 = if sp.start_col > 1 then sp.start_col - 1 else 0
+  clamped_col = if col0 > len(line_text) then len(line_text) else col0
+  raw_width = if sp.end_line == sp.start_line and sp.end_col > sp.start_col then sp.end_col - sp.start_col else 1
+  width = if raw_width > 1 and clamped_col + raw_width <= len(line_text) then raw_width else 1
+  carets = "^" + source_repeat_char("~", width - 1)
+  "\n  " + line_num + " | " + line_text + "\n  " + gutter_pad + " | " + source_repeat_char(" ", clamped_col) + carets
+
+// JSON output uses 1-based UTF-8 byte coordinates; the original Span is used.
+diagnostic_utf8_tail(value: String, at: Int) -> Bool
+  at < len(value) and byte_at(value, at) >= 128 and byte_at(value, at) <= 191
+
+diagnostic_utf8_width(value: String, at: Int, first: Int) -> Int
+  if first >= 194 and first <= 223 and diagnostic_utf8_tail(value, at + 1)
+    2
+  elif first >= 224 and first <= 244 and diagnostic_utf8_tail(value, at + 1) and diagnostic_utf8_tail(value, at + 2)
+    second = byte_at(value, at + 1)
+    if (first == 224 and second < 160) or (first == 237 and second >= 160) or (first == 240 and second < 144) or (first == 244 and second >= 144)
+      0
+    elif first <= 239
+      3
+    elif diagnostic_utf8_tail(value, at + 3)
+      4
+    else
+      0
+  else
+    0
+
+diagnostic_json_quote(value: String, builder: ByteBuffer) -> ByteBuffer
+  mut out = builder.append("\"")
+  mut i = 0
+  mut start = 0
+  hex = "0123456789abcdef"
+  while i < len(value)
+    c = byte_at(value, i)
+    if c >= 32 and c < 128 and c != 34 and c != 92
+      i = i + 1
+    else
+      width = if c >= 128 then diagnostic_utf8_width(value, i, c) else 0
+      if width > 0
+        i = i + width
+      else
+        escaped = if c == 34 then "\\\"" elif c == 92 then "\\\\" else "\\u00" + hex[c / 16:c / 16 + 1] + hex[c % 16:c % 16 + 1]
+        out = out.append(value[start:i]).append(escaped)
+        i = i + 1
+        start = i
+  out.append(value[start:]).append("\"")
+
+format_diagnostics_json(errors: List[Diagnostic], code: String) -> String
+  mut out = byte_buffer().append("{\"version\":1,\"diagnostics\":[")
+  mut first = true
+  for err in errors
+    if not first
+      out = out.append(",")
+    first = false
+    out = out.append("{\"severity\":\"error\",\"code\":")
+    out = diagnostic_json_quote(code, out).append(",\"message\":")
+    out = diagnostic_json_quote(err.message, out).append(",\"span\":")
+    sp = err.span
+    if sp.path == "" or sp.start_line <= 0 or sp.start_col <= 0
+      out = out.append("null")
+    else
+      out = diagnostic_json_quote(sp.path, out.append("{\"path\":"))
+      out = out.append(",\"start\":{\"line\":" + number_text(sp.start_line) + ",\"byte_column\":" + number_text(sp.start_col) + "},\"end\":{\"line\":" + number_text(sp.end_line) + ",\"byte_column\":" + number_text(sp.end_col) + "}}")
+    out = out.append("}")
+  out.append("]}").finish()
+
+source_str_find(haystack: String, needle: String) -> Int
+  hn = len(haystack)
+  nn = len(needle)
+  if nn == 0
+    return 0
+  if nn > hn
+    return -1
+  mut i = 0
+  while i <= hn - nn
+    if haystack[i:i + nn] == needle
+      return i
+    i = i + 1
+  -1
+
+source_str_starts(s: String, prefix: String) -> Bool
+  len(s) >= len(prefix) and s[:len(prefix)] == prefix
+
+source_str_contains(s: String, sub: String) -> Bool
+  source_str_find(s, sub) >= 0
+
+diagnostic_caret_for_line(line_text: String, sp: Span) -> String
+  if len(line_text) == 0 or sp.start_line <= 0
+    return ""
+  col0 = if sp.start_col > 1 then sp.start_col - 1 else 0
+  clamped_col = if col0 > len(line_text) then len(line_text) else col0
+  raw_width = if sp.end_line == sp.start_line and sp.end_col > sp.start_col then sp.end_col - sp.start_col else 1
+  width = if raw_width > 1 and clamped_col + raw_width <= len(line_text) then raw_width else 1
+  source_repeat_char(" ", clamped_col) + "^" + source_repeat_char("~", width - 1)
+
+diagnostic_extract_did_you_mean(msg: String) -> List[String]
+  marker = "; did you mean '"
+  idx = source_str_find(msg, marker)
+  if idx < 0
+    return []
+  start = idx + len(marker)
+  mut stop = start
+  while stop < len(msg) and byte_at(msg, stop) != 39
+    stop = stop + 1
+  if stop > start
+    [msg[start:stop]]
+  else
+    []
+
+diagnostic_infer_code(default_code: String, msg: String) -> String
+  if default_code == "TH100"
+    if source_str_contains(msg, "import") or source_str_contains(msg, "export") or source_str_contains(msg, "module")
+      return "TH101"
+    return "TH100"
+  if source_str_starts(msg, "undefined name ")
+    "TH201"
+  elif source_str_contains(msg, " has no field") or source_str_contains(msg, " has no method")
+    "TH202"
+  elif source_str_contains(msg, " is not a mut binding") or source_str_contains(msg, "cannot call mutating method") or source_str_contains(msg, " is already defined")
+    "TH203"
+  elif source_str_contains(msg, "expects ") and source_str_contains(msg, "argument")
+    "TH204"
+  elif source_str_contains(msg, "opaque type ") or source_str_starts(msg, "private ")
+    "TH205"
+  elif source_str_starts(msg, "undefined type ") or source_str_starts(msg, "unknown trait ")
+    "TH206"
+  elif source_str_contains(msg, "non-exhaustive match") or source_str_starts(msg, "match is missing arm ") or source_str_contains(msg, "unreachable match arm")
+    "TH207"
+  elif source_str_contains(msg, "unused must_use") or source_str_contains(msg, "unused return value of must_use")
+    "TH208"
+  elif source_str_contains(msg, "no_alloc") or source_str_contains(msg, "no_block") or source_str_contains(msg, "ownership") or source_str_contains(msg, "already moved") or source_str_contains(msg, "resource")
+    "TH300"
+  else
+    default_code
+
+diagnostic_word_after(msg: String, prefix: String) -> String
+  if not source_str_starts(msg, prefix)
+    return ""
+  rest = msg[len(prefix):]
+  mut i = 0
+  while i < len(rest)
+    c = byte_at(rest, i)
+    if c == 59 or c == 32 or c == 39 or c == 44
+      return rest[:i]
+    i = i + 1
+  rest
+
+diagnostic_infer_fix_hint(msg: String, suggestions: List[String]) -> String
+  if len(suggestions) > 0
+    sug = head(suggestions)
+    if source_str_starts(msg, "undefined name ")
+      bad = diagnostic_word_after(msg, "undefined name ")
+      return "replace '" + bad + "' with '" + sug + "'"
+    if source_str_starts(msg, "undefined type ")
+      bad = diagnostic_word_after(msg, "undefined type ")
+      return "replace type '" + bad + "' with '" + sug + "'"
+    if source_str_contains(msg, "unknown attribute '@")
+      return "use '@" + sug + "'"
+    return "did you mean '" + sug + "'?"
+  mut_pos = source_str_find(msg, " is not a mut binding")
+  if mut_pos > 0
+    vname = msg[:mut_pos]
+    return "declare '" + vname + "' as mutable: mut " + vname + " = ..."
+  def_pos = source_str_find(msg, " is already defined")
+  if def_pos > 0
+    vname = msg[:def_pos]
+    return "declare '" + vname + "' as mutable ('mut " + vname + " = ...') to reassign, or use a distinct name"
+  decl_pos = source_str_find(msg, "declare '")
+  if decl_pos >= 0
+    return msg[decl_pos:]
+  if source_str_contains(msg, "non-exhaustive match")
+    return "add a wildcard '_' arm to handle remaining cases"
+  if source_str_starts(msg, "match is missing arm ")
+    arm = diagnostic_word_after(msg, "match is missing arm ")
+    return "add a '" + arm + "' arm to the match"
+  if source_str_contains(msg, "unused must_use") or source_str_contains(msg, "unused return value of must_use")
+    return "bind the result or explicitly discard it with '_ = ...'"
+  if source_str_contains(msg, "without a colon")
+    return "remove ':' after public/private section header"
+  if source_str_contains(msg, "expected 'then' after inline if")
+    return "use 'if condition then value else value' or move the branch onto an indented next line"
+  ""
+
+format_diagnostics_agent_json(errors: List[Diagnostic], default_code: String) -> String
+  mut out = byte_buffer().append("[")
+  mut first = true
+  for err in errors
+    if not first
+      out = out.append(",")
+    first = false
+    sp = err.span
+    code = diagnostic_infer_code(default_code, err.message)
+    suggestions = diagnostic_extract_did_you_mean(err.message)
+    fix_hint = diagnostic_infer_fix_hint(err.message, suggestions)
+    mut src_line = ""
+    mut caret = ""
+    if sp.path != "" and sp.start_line > 0
+      got = host_read_file(sp.path)
+      if len(got) == 1
+        src_line = source_extract_line(head(got), sp.start_line)
+        caret = diagnostic_caret_for_line(src_line, sp)
+    out = out.append("{\"code\":")
+    out = diagnostic_json_quote(code, out)
+    out = out.append(",\"severity\":\"error\",\"file\":")
+    out = diagnostic_json_quote(sp.path, out)
+    out = out.append(",\"line\":" + number_text(sp.start_line))
+    out = out.append(",\"col\":" + number_text(sp.start_col))
+    out = out.append(",\"end_col\":" + number_text(sp.end_col))
+    out = out.append(",\"message\":")
+    out = diagnostic_json_quote(err.message, out)
+    out = out.append(",\"source_line\":")
+    out = diagnostic_json_quote(src_line, out)
+    out = out.append(",\"caret\":")
+    out = diagnostic_json_quote(caret, out)
+    out = out.append(",\"did_you_mean\":[")
+    mut sf = true
+    for s in suggestions
+      if not sf
+        out = out.append(",")
+      sf = false
+      out = diagnostic_json_quote(s, out)
+    out = out.append("],\"fix_hint\":")
+    if fix_hint == ""
+      out = out.append("null")
+    else
+      out = diagnostic_json_quote(fix_hint, out)
+    out = out.append("}")
+  out.append("]").finish()

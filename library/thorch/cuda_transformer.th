@@ -1,0 +1,554 @@
+// Dense CUDA transformer shared by tied THEA-BRAIN/1 and untied MiniGPT.
+// Internal weights are [out, in]. MiniGPT transposes at checkpoint boundaries.
+// Token IDs in, hidden states or logits out. No Metal, tokenizer or CLI state.
+import cuda
+from os import sha256_bytes
+from thorch.safetensors import encode_f64_le_bytes
+from thorch.cuda_growth import Growth, CudaGrowth, growth_new, growth_load, growth_save, growth_observe, growth_size
+from thorch.cuda_growth import cuda_growth_open, cuda_growth_apply, cuda_growth_close
+from thorch.tensor import Tensor, shapes_equal
+from thorch.cuda_argmax import CudaArgmax, cuda_argmax_open, cuda_argmax_close, cuda_argmax_final_row, cuda_sample_final_row
+from thorch.safetensors import load_safetensors, get_named_tensor
+from thorch.cuda_ops import CudaContext, CudaTensor, cuda_upload, cuda_download, cuda_free, cuda_matmul_a_bt
+from thorch.cuda_ops import cuda_rmsnorm, cuda_add, cuda_embed_fwd, cuda_swiglu
+from thorch.cuda_attention import CudaAttention, cuda_attention_open, cuda_attention_forward, cuda_attention_close
+from thorch.cuda_attention import CudaAttentionCache, cuda_attention_with_cache, cuda_attention_cached
+from thorch.cuda_attention import cuda_attention_cache_len, cuda_attention_cache_rewind
+from option import Result, Ok, Err, Optional, Some, None
+
+public
+class CudaBrainConfig
+  layers: Int
+  hidden: Int
+  intermediate: Int
+  heads: Int
+  kv_heads: Int
+  vocab: Int
+  max_seq: Int
+  theta: Float
+  eps: Float
+
+private
+class DenseLayer
+  input_norm: CudaTensor
+  q: CudaTensor
+  k: CudaTensor
+  v: CudaTensor
+  output: CudaTensor
+  post_norm: CudaTensor
+  gate: CudaTensor
+  up: CudaTensor
+  down: CudaTensor
+
+public
+opaque class CudaBrain
+  ctx: CudaContext
+  config: CudaBrainConfig
+  attention: CudaAttention
+  argmax: CudaArgmax
+  weights: List[CudaTensor]
+  layers: List[DenseLayer]
+  output_index: Int
+
+cuda_output_index(b: CudaBrain) -> Int = b.output_index
+
+// Borrowed handles in layout order. The brain owns their lifetimes.
+cuda_brain_context(b: CudaBrain) -> CudaContext = b.ctx
+cuda_brain_config(b: CudaBrain) -> CudaBrainConfig = b.config
+cuda_brain_weights(b: CudaBrain) -> List[CudaTensor] = b.weights
+cuda_brain_plan(b: CudaBrain) -> CudaAttention = b.attention
+
+// Weight matrices are [out, in]. Validate the whole schema before allocating
+// on device. An untied head, bias, hybrid DeltaNet or extra norm is an error.
+cuda_brain_layout(c: CudaBrainConfig) -> Result[List[(String, List[Int])], String]
+  cuda_transformer_layout(c, false)
+
+cuda_transformer_layout(c: CudaBrainConfig, separate_head: Bool) -> Result[List[(String, List[Int])], String]
+  h = c.hidden
+  f = c.intermediate
+  if h <= 0 or f <= 0 or c.vocab <= 0 or c.layers < 0 or (c.layers == 0 and not separate_head) or c.max_seq <= 0
+    return Err("dense CUDA brain requires positive dimensions")
+  if c.heads <= 0 or c.kv_heads <= 0 or c.heads % c.kv_heads != 0 or h % c.heads != 0
+    return Err("invalid grouped-query head counts")
+  dim = h / c.heads
+  if dim % 2 != 0 or dim > 256 or c.max_seq > 1048575 / c.heads
+    return Err("unsupported CUDA head dimension or sequence length")
+  if not (c.eps > 0.0 and c.theta > 0.0 and c.eps - c.eps == 0.0 and c.theta - c.theta == 0.0)
+    return Err("RMS epsilon and RoPE theta must be positive and finite")
+  kv = c.kv_heads * dim
+  mut specs = [("model.embed_tokens.weight", [c.vocab, h]), ("model.norm.weight", [h])]
+  for i in 0..c.layers
+    p = "model.layers." + number_text(i) + "."
+    specs = specs + [
+      (p + "input_layernorm.weight", [h]),
+      (p + "self_attn.q_proj.weight", [h, h]),
+      (p + "self_attn.k_proj.weight", [kv, h]),
+      (p + "self_attn.v_proj.weight", [kv, h]),
+      (p + "self_attn.o_proj.weight", [h, h]),
+      (p + "post_attention_layernorm.weight", [h]),
+      (p + "mlp.gate_proj.weight", [f, h]),
+      (p + "mlp.up_proj.weight", [f, h]),
+      (p + "mlp.down_proj.weight", [h, f])
+    ]
+  if separate_head
+    specs = specs + [("lm_head.weight", [c.vocab, h])]
+  Ok(specs)
+
+cuda_brain_validate(c: CudaBrainConfig, items: List[(String, Tensor)]) -> Result[List[Tensor], String]
+  layout = match cuda_brain_layout(c)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  if len(items) != len(layout)
+    return Err("expected exactly " + number_text(len(layout)) + " dense THEA-BRAIN/1 tensors")
+  mut weights: List[Tensor] = []
+  for spec in layout
+    match get_named_tensor(items, spec.0)
+      Err(e)
+        return Err(e)
+      Ok(t)
+        if not shapes_equal(t.shape, spec.1)
+          return Err("unexpected shape for " + spec.0)
+        weights = weights + [t]
+        unit
+  Ok(weights)
+
+private
+release(ctx: CudaContext, items: List[CudaTensor]) -> Unit
+  for item in items
+    cuda_free(ctx, item)
+  unit
+
+public
+cuda_brain_load(ctx: CudaContext, path: String, c: CudaBrainConfig) -> Result[CudaBrain, String]
+  items = match load_safetensors(path)
+    Ok(ts)
+      ts
+    Err(e)
+      return Err(e)
+  host = match cuda_brain_validate(c, items)
+    Ok(ts)
+      ts
+    Err(e)
+      return Err(e)
+  cuda_transformer_upload(ctx, c, host, false)
+
+cuda_transformer_upload(ctx: CudaContext, c: CudaBrainConfig, host: List[Tensor], separate_head: Bool) -> Result[CudaBrain, String]
+  layout = cuda_transformer_layout(c, separate_head)?
+  if len(layout) != len(host)
+    return Err("wrong dense transformer tensor count")
+  for item in 0..len(layout)
+    if host[item].shape != layout[item].1
+      return Err("wrong shape for " + layout[item].0)
+  plan = match cuda_attention_open(ctx, c.max_seq, c.heads, c.kv_heads, c.hidden / c.heads, c.theta)
+    Ok(p)
+      p
+    Err(e)
+      return Err(e)
+  mut w: List[CudaTensor] = []
+  for item in host
+    match cuda_upload(ctx, item)
+      Err(e)
+        release(ctx, w)
+        cuda_attention_close(plan)
+        return Err(e)
+      Ok(t)
+        w = w + [t]
+        unit
+  assemble_brain(ctx, c, plan, w)
+
+private
+assemble_brain(ctx: CudaContext, c: CudaBrainConfig, plan: CudaAttention, w: List[CudaTensor]) -> Result[CudaBrain, String]
+  mut layers: List[DenseLayer] = []
+  for i in 0..c.layers
+    j = 2 + i * 9
+    layers = layers + [DenseLayer(w[j], w[j+1], w[j+2], w[j+3], w[j+4], w[j+5], w[j+6], w[j+7], w[j+8])]
+  match cuda_argmax_open(ctx)
+    Err(e)
+      release(ctx, w)
+      cuda_attention_close(plan)
+      Err(e)
+    Ok(argmax)
+      output_id = if len(w) == 2 + 9 * c.layers then 0 else len(w) - 1
+      Ok(CudaBrain(ctx, c, plan, argmax, w, layers, output_id))
+
+// Xavier uniform in parallel, with a distinct counter for each weight.
+// Two rounds of xor-fold and odd multiplication permute the 32-bit
+// counters. Each intermediate fits in a signed 64-bit Int.
+init_weight(t: cuda.Thread) -> Unit
+  if t.x < cuda.int_arg(0)
+    limit = cuda.float_arg(0)
+    mut value = 1.0
+    if limit > 0.0
+      x = (cuda.int_arg(1) + t.x) & 4294967295
+      a = ((x ^ (x >> 16)) * 73244475) & 4294967295
+      b = ((a ^ (a >> 16)) * 73244475) & 4294967295
+      bits = b ^ (b >> 16)
+      value = ((Float(bits) + 0.5) / 2147483648.0 - 1.0) * limit
+    cuda.store_f32(0, t.x, value)
+  unit
+
+public
+cuda_brain_init_ptx() -> String = cuda.ptx(init_weight)
+
+private
+init_params(ctx: CudaContext, layout: List[(String, List[Int])], k: cuda.Kernel, seed: Int) -> Result[List[CudaTensor], String]
+  mut w: List[CudaTensor] = []
+  mut offset = 0
+  for spec in layout
+    shape = spec.1
+    norm = len(shape) == 1
+    if not norm and shape[0] > (1048575 * 256) / shape[1]
+      release(ctx, w)
+      return Err("CUDA matrix too large for initialization")
+    n = if norm then shape[0] else shape[0] * shape[1]
+    if n > 1048575 * 256 or offset + n > 4294967296
+      release(ctx, w)
+      return Err("CUDA initializer exceeded grid or 32-bit counter capacity")
+    limit = if norm then 0.0 else sqrt(6.0 / Float(shape[0] + shape[1]))
+    out = match cuda.alloc(ctx.dev, n, "f32")
+      Err(e)
+        release(ctx, w)
+        return Err(e)
+      Ok(buf)
+        buf
+    w = w + [CudaTensor(out, shape, n)]
+    grid = cuda.dim3((n + 255) / 256, 1, 1)
+    match cuda.launch_with_floats(ctx.dev, k, grid, cuda.dim3(256, 1, 1), [out], [n, offset + seed], [limit])
+      Err(e)
+        release(ctx, w)
+        return Err(e)
+      Ok(_)
+        unit
+    offset = offset + n
+  Ok(w)
+
+public
+cuda_brain_init(ctx: CudaContext, c: CudaBrainConfig, seed: Int) -> Result[CudaBrain, String]
+  if seed < 0 or seed > 4294967295
+    return Err("CUDA initialization seed must fit in an unsigned 32-bit integer")
+  layout = cuda_brain_layout(c)?
+  plan = cuda_attention_open(ctx, c.max_seq, c.heads, c.kv_heads, c.hidden / c.heads, c.theta)?
+  k = match cuda.load_kernel(ctx.dev, cuda.kernel(init_weight))
+    Err(e)
+      cuda_attention_close(plan)
+      return Err(e)
+    Ok(kernel)
+      kernel
+  // Spread consecutive seeds far apart in the counter space.
+  weights = init_params(ctx, layout, k, (seed * 1597334677) & 4294967295)
+  cuda.close_kernel(ctx.dev, k)
+  match weights
+    Err(e)
+      cuda_attention_close(plan)
+      Err(e)
+    Ok(w)
+      assemble_brain(ctx, c, plan, w)
+
+cuda_brain_close(b: CudaBrain) -> Unit
+  cuda_argmax_close(b.argmax)
+  cuda_attention_close(b.attention)
+  release(b.ctx, b.weights)
+  unit
+
+private
+// Borrow x and all weights. The only tensor escaping is the new residual.
+residual(b: CudaBrain, layer: DenseLayer, x: CudaTensor, attend: Bool, cache: Optional[CudaAttentionCache], index: Int) -> Result[CudaTensor, String]
+  ctx = b.ctx
+  gain = if attend then layer.input_norm else layer.post_norm
+  norm = match cuda_rmsnorm(ctx, x, gain, b.config.eps)
+    Ok(y)
+      y
+    Err(e)
+      return Err(e)
+  projections = if attend then [layer.q, layer.k, layer.v] else [layer.gate, layer.up]
+  mut projected: List[CudaTensor] = []
+  for weight in projections
+    match cuda_matmul_a_bt(ctx, norm, weight)
+      Ok(y)
+        projected = projected + [y]
+        unit
+      Err(e)
+        cuda_free(ctx, norm)
+        release(ctx, projected)
+        return Err(e)
+  cuda_free(ctx, norm)
+  mixed = if attend
+    match cache
+      Some(kv)
+        cuda_attention_cached(kv, index, projected[0], projected[1], projected[2])
+      None()
+        cuda_attention_forward(b.attention, projected[0], projected[1], projected[2])
+  else
+    cuda_swiglu(ctx, projected[0], projected[1])
+  release(ctx, projected)
+  match mixed
+    Err(e)
+      Err(e)
+    Ok(y)
+      out = cuda_matmul_a_bt(ctx, y, if attend then layer.output else layer.down)
+      cuda_free(ctx, y)
+      match out
+        Err(e)
+          Err(e)
+        Ok(z)
+          result = cuda_add(ctx, x, z)
+          cuda_free(ctx, z)
+          result
+
+public
+// The context and weights are borrowed. Caller frees the returned tensor.
+cuda_brain_encode(b: CudaBrain, ids: List[Int]) -> Result[CudaTensor, String]
+  encode_impl(b, ids, None())
+
+private
+encode_impl(b: CudaBrain, ids: List[Int], cache: Optional[CudaAttentionCache]) -> Result[CudaTensor, String]
+  if len(ids) == 0 or len(ids) > b.config.max_seq
+    return Err("dense CUDA prefill input outside context window")
+  mut x = match cuda_embed_fwd(b.ctx, b.weights[0], ids)
+    Ok(emb)
+      emb
+    Err(e)
+      return Err(e)
+  for i in 0..b.config.layers
+    for attend in [true, false]
+      next = residual(b, b.layers[i], x, attend, cache, i)
+      cuda_free(b.ctx, x)
+      match next
+        Err(e)
+          return Err(e)
+        Ok(y)
+          x = y
+          unit
+  normalized = cuda_rmsnorm(b.ctx, x, b.weights[1], b.config.eps)
+  cuda_free(b.ctx, x)
+  normalized
+
+// A readout plan borrows this brain for its lifetime. Keep its parameters
+// frozen until all observations and decoding for this snapshot are done.
+readout(b: CudaBrain, x: CudaTensor, extra: Optional[CudaGrowth]) -> Result[CudaTensor, String]
+  out = cuda_matmul_a_bt(b.ctx, x, b.weights[b.output_index])?
+  match extra
+    Some(plan)
+      match cuda_growth_apply(plan, b.weights[0], x, out)
+        Err(e)
+          cuda_free(b.ctx, out)
+          return Err(e)
+        Ok(_)
+          unit
+    None()
+      unit
+  Ok(out)
+
+public
+cuda_brain_logits(b: CudaBrain, ids: List[Int], extra: Optional[CudaGrowth] = None()) -> Result[CudaTensor, String]
+  match cuda_brain_encode(b, ids)
+    Err(e)
+      Err(e)
+    Ok(hidden)
+      result = readout(b, hidden, extra)
+      cuda_free(b.ctx, hidden)
+      result
+
+// Cache sessions are serial and tied to a single brain. Reset between
+// unrelated prompts and after any weight update. Buffers are scoped to
+// the callback, which may return generated IDs or an empty list.
+class CudaBrainCache
+  brain: CudaBrain
+  capacity: Int
+  kv: CudaAttentionCache
+
+cuda_brain_with_cache(b: CudaBrain, capacity: Int, body: (CudaBrainCache) -> Result[List[Int], String]) -> Result[List[Int], String]
+  run(kv: CudaAttentionCache) -> Result[List[Int], String]
+    body(CudaBrainCache(b, capacity, kv))
+  // An embedding-only MiniGPT has no layers to append. It still uses
+  // the same scoped decoding callback for token selection.
+  depth = if b.config.layers == 0 then 1 else b.config.layers
+  cuda_attention_with_cache(b.attention, depth, capacity, run)
+
+cuda_brain_cache_len(cache: CudaBrainCache) -> Int
+  cuda_attention_cache_len(cache.kv)
+
+cuda_brain_cache_reset(cache: CudaBrainCache) -> Result[Unit, String]
+  cuda_attention_cache_rewind(cache.kv, 0)
+
+private
+// Project just the final hidden row during greedy prefill. The embedding
+// gather and argmax stay on the device. The host gets one scalar per token.
+project_logits(b: CudaBrain, hidden: CudaTensor, last_only: Bool, extra: Optional[CudaGrowth]) -> Result[CudaTensor, String]
+  if last_only and hidden.shape[0] > 1
+    last = match cuda_embed_fwd(b.ctx, hidden, [hidden.shape[0] - 1])
+      Ok(row)
+        row
+      Err(e)
+        return Err(e)
+    result = readout(b, last, extra)
+    cuda_free(b.ctx, last)
+    result
+  else
+    readout(b, hidden, extra)
+
+append_logits(cache: CudaBrainCache, ids: List[Int], last_only: Bool, extra: Optional[CudaGrowth]) -> Result[CudaTensor, String]
+  b = cache.brain
+  prefix = cuda_brain_cache_len(cache)
+  if len(ids) == 0 or len(ids) > cache.capacity - prefix
+    return Err("CUDA brain append outside cache capacity")
+  result = match encode_impl(b, ids, Some(cache.kv))
+    Err(e)
+      Err(e)
+    Ok(hidden)
+      logits = project_logits(b, hidden, last_only, extra)
+      cuda_free(b.ctx, hidden)
+      logits
+  match result
+    Ok(t)
+      Ok(t)
+    Err(e)
+      // An error in a later layer must not expose the partial append.
+      match cuda_attention_cache_rewind(cache.kv, prefix)
+        Ok(_)
+          Err(e)
+        Err(reason)
+          Err(reason)
+
+public
+// Append a prefill chunk or one token. The caller owns [new tokens, vocab].
+cuda_brain_append(cache: CudaBrainCache, ids: List[Int], extra: Optional[CudaGrowth] = None()) -> Result[CudaTensor, String]
+  append_logits(cache, ids, false, extra)
+
+// Return new token IDs only. Greedy decoding uses the first maximal logit.
+cuda_brain_greedy(b: CudaBrain, prompt: List[Int], count: Int, extra: Optional[CudaGrowth] = None()) -> Result[List[Int], String]
+  cuda_brain_generate(b, prompt, count, 0.0, 42, extra)
+
+private
+// SplitMix64 matches the seed sequence used by the Metal MiniGPT.
+uniform_draw(state: Int) -> Float
+  z1 = wrapping_mul(state ^ ((state >> 30) & 17179869183), -4658895280553007687)
+  z2 = wrapping_mul(z1 ^ ((z1 >> 27) & 137438953471), -7723592293110705685)
+  mixed = z2 ^ ((z2 >> 31) & 8589934591)
+  (Float(mixed & 4503599627370495) + 0.5) / 4503599627370496.0
+
+public
+cuda_brain_generate(b: CudaBrain, prompt: List[Int], count: Int, temperature: Float, seed: Int, extra: Optional[CudaGrowth] = None()) -> Result[List[Int], String]
+  if not (temperature >= 0.0 and temperature - temperature == 0.0)
+    return Err("generation requires finite nonnegative temperature")
+  if len(prompt) == 0 or count < 0 or count > b.config.max_seq - len(prompt)
+    return Err("CUDA brain generation outside context window")
+  for id in prompt
+    if id < 0 or id >= b.config.vocab
+      return Err("CUDA brain token out of range")
+  if count == 0
+    return Ok([])
+  generate(cache: CudaBrainCache) -> Result[List[Int], String]
+    mut rng = seed
+    mut chunk = prompt
+    mut tokens: List[Int] = []
+    for step in 0..count
+      logits = match append_logits(cache, chunk, true, extra)
+        Ok(t)
+          t
+        Err(e)
+          return Err(e)
+      rng = wrapping_add(rng, -7046029254386353131)
+      selected = cuda_sample_final_row(b.argmax, logits, temperature, if temperature > 0.0 then uniform_draw(rng) else 0.0)
+      cuda_free(b.ctx, logits)
+      match selected
+        Err(e)
+          return Err(e)
+        Ok(next)
+          tokens = tokens + [next]
+          chunk = [next]
+          unit
+    Ok(tokens)
+  cuda_brain_with_cache(b, len(prompt) + count - 1, generate)
+
+// Bind a snapshot to exact device weights once, outside the token loop.
+// The host bank is immutable. Upload a new plan after admitting corrections.
+class BrainGrowth
+  owner: cuda.Buffer
+  bank: Growth
+  signature: String
+
+private
+brain_signature(b: CudaBrain) -> Result[String, String]
+  c = b.config
+  mut signature = match b.ctx.mma
+    Some(_)
+      "bf16"
+    None()
+      "fp32"
+  for n in [c.layers, c.hidden, c.intermediate, c.heads, c.kv_heads, c.vocab, c.max_seq]
+    signature = signature + " " + number_text(n)
+  signature = signature + "\n" + encode_f64_le_bytes(Array([c.theta, c.eps]))
+  cuda.sync(b.ctx.dev)?
+  for w in b.weights
+    signature = signature + sha256_bytes(cuda.download_bytes(b.ctx.dev, w.buf)?)
+  Ok(signature)
+
+public
+cuda_brain_growth(b: CudaBrain, budget: Int, path: String = "") -> Result[BrainGrowth, String]
+  c = b.config
+  empty = growth_new(c.hidden, c.vocab, budget)?
+  signature = brain_signature(b)?
+  bank = if path == "" then empty else growth_load(c.hidden, c.vocab, budget, signature, path)?
+  Ok(BrainGrowth(b.weights[0].buf, bank, signature))
+
+cuda_brain_growth_size(state: BrainGrowth) -> Int = growth_size(state.bank)
+
+cuda_brain_growth_save(state: BrainGrowth, path: String) -> Result[Unit, String]
+  growth_save(state.bank, state.signature, path)
+
+cuda_brain_growth_open(b: CudaBrain, state: BrainGrowth) -> Result[CudaGrowth, String]
+  if not cuda.same_buffer(state.owner, b.weights[0].buf)
+    return Err("reload growth snapshot for this brain")
+  cuda_growth_open(b.ctx, b.weights[0], state.bank)
+
+// Only the last hidden state and one row of logits leave the GPU.
+// The verified answer comes from an independent checker, never a self-label.
+cuda_brain_observe(b: CudaBrain, state: BrainGrowth, ids: List[Int], verified: Int) -> Result[BrainGrowth, String]
+  if not cuda.same_buffer(state.owner, b.weights[0].buf) or verified < 0 or verified >= b.config.vocab
+    return Err("incompatible growth state or verified answer")
+  hidden = cuda_brain_encode(b, ids)?
+  row = cuda_embed_fwd(b.ctx, hidden, [len(ids) - 1])
+  cuda_free(b.ctx, hidden)
+  last = row?
+  projection = cuda_matmul_a_bt(b.ctx, last, b.weights[b.output_index])
+  features = cuda_download(b.ctx, last)
+  cuda_free(b.ctx, last)
+  logits = projection?
+  scores = cuda_download(b.ctx, logits)
+  cuda_free(b.ctx, logits)
+  x = features?
+  base = scores?
+  bank = growth_observe(state.bank, x.data, base.data, verified)?
+  Ok(state.with(bank = bank))
+
+private
+// Accept a candidate only after the actual device readout passes both
+// sets. Protected answers are gates only, never used as training inputs.
+verify_answers(b: CudaBrain, plan: CudaGrowth, cases: List[(List[Int], Int)]) -> Result[Unit, String]
+  for item in cases
+    logits = cuda_brain_logits(b, item.0, Some(plan))?
+    selected = cuda_argmax_final_row(b.argmax, logits)
+    cuda_free(b.ctx, logits)
+    token = selected?
+    if token != item.1
+      return Err("candidate growth failed a required prediction")
+  Ok(unit)
+
+public
+cuda_brain_learn(b: CudaBrain, state: BrainGrowth, verified: List[(List[Int], Int)], protect: List[(List[Int], Int)] = []) -> Result[BrainGrowth, String]
+  if len(verified) == 0
+    return Err("expected at least one verified example")
+  mut candidate = state
+  for item in verified
+    candidate = cuda_brain_observe(b, candidate, item.0, item.1)?
+  plan = cuda_brain_growth_open(b, candidate)?
+  check() -> Result[Unit, String]
+    verify_answers(b, plan, verified)?
+    verify_answers(b, plan, protect)
+  result = check()
+  cuda_growth_close(plan)
+  result?
+  Ok(candidate)

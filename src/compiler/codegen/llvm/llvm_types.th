@@ -1,0 +1,632 @@
+// Target triples, unboxed LLVM 23 type mapping, O(1) hash-trie indexing,
+// symbol mangling, constant formatting, and optimization metadata tags
+// for Thea's unified LLVM IR (.ll) backend.
+from bytes import byte_buffer
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.float_bits import native_float_bits
+from thea.language.program.builtins import thea_c_ffi_base_name
+from thea.language.program.exact_width import *
+from thea.language.program.simd import *
+from thea.language.source_location import Diagnostic, Span
+
+type LlvmEmitResult
+  LlvmOk(ir: String)
+  LlvmError(error: Diagnostic)
+
+class LlvmExportSpec
+  thea_name: String
+  c_name: String
+
+// Array element kind tags matching enum TheaLlvmElemKind in thea_llvm_runtime.c
+LL_ELEM_F64 = 0
+LL_ELEM_F32 = 1
+LL_ELEM_U8 = 2
+LL_ELEM_I8 = 3
+LL_ELEM_U16 = 4
+LL_ELEM_I16 = 5
+LL_ELEM_U32 = 6
+LL_ELEM_I32 = 7
+LL_ELEM_U64 = 8
+LL_ELEM_I64 = 9
+LL_ELEM_INT = 10
+LL_ELEM_BOOL = 11
+LL_ELEM_PTR = 12
+LL_ELEM_F32X4 = 13
+LL_ELEM_F32X8 = 14
+LL_ELEM_F64X4 = 15
+LL_ELEM_I32X4 = 16
+LL_ELEM_STRUCT = 17
+
+// Optimization metadata attachment suffixes (matching llvm_emit_metadata_defs)
+LL_MD_INVARIANT_LEN = ", !invariant.load !0, !range !1, !tbaa !18"
+LL_MD_INVARIANT_PTR = ", !invariant.load !0, !tbaa !19"
+LL_MD_LIST_PTR = ", !tbaa !19"
+LL_MD_HDR_LEN_STORE = ", !tbaa !18"
+LL_MD_HDR_PTR_STORE = ", !tbaa !19"
+LL_MD_OBJ_TAG = ", !invariant.load !0, !tbaa !20"
+LL_MD_OBJ_FIELD = ", !tbaa !21"
+LL_MD_ARR_DATA = ", !tbaa !22"
+LL_MD_LIST_DATA = ", !tbaa !23"
+LL_MD_STR_DATA = ", !invariant.load !0, !tbaa !24"
+LL_PROF_TRAP_TRUE = ", !prof !2"
+LL_PROF_TRAP_FALSE = ", !prof !3"
+
+// --- O(1) Persistent 8-way Hash Trie (String -> Int) ---
+
+class LlvmIdxEntry
+  key: String
+  val: Int
+
+type LlvmIdxTrie
+  LlvmIdxEmpty()
+  LlvmIdxNode(entries: List[LlvmIdxEntry], c0: LlvmIdxTrie, c1: LlvmIdxTrie, c2: LlvmIdxTrie, c3: LlvmIdxTrie, c4: LlvmIdxTrie, c5: LlvmIdxTrie, c6: LlvmIdxTrie, c7: LlvmIdxTrie)
+
+llvm_str_hash(s: String) -> Int
+  n = len(s)
+  mut h = 2166136261
+  mut i = 0
+  while i < n
+    h = wrapping_mul(h ^ byte_at(s, i), 16777619)
+    i = i + 1
+  h & 9223372036854775807
+
+llvm_idx_find_entry(key: String, entries: List[LlvmIdxEntry]) -> Int
+  for e in entries
+    if e.key == key
+      return e.val
+  -1
+
+llvm_idx_has_entry(key: String, entries: List[LlvmIdxEntry]) -> Bool
+  for e in entries
+    if e.key == key
+      return true
+  false
+
+llvm_idx_replace_entry(key: String, val: Int, entries: List[LlvmIdxEntry]) -> List[LlvmIdxEntry]
+  mut out_rev: List[LlvmIdxEntry] = []
+  for e in entries
+    if e.key == key
+      out_rev = [LlvmIdxEntry(key, val)] + out_rev
+    else
+      out_rev = [e] + out_rev
+  list_reverse(out_rev)
+
+llvm_idx_lookup_at(h: Int, depth: Int, key: String, trie: LlvmIdxTrie) -> Int
+  match trie
+    LlvmIdxEmpty()
+      -1
+    LlvmIdxNode(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      hit = llvm_idx_find_entry(key, entries)
+      if hit >= 0 or depth <= 0
+        hit
+      else
+        slot = h & 7
+        nh = h >> 3
+        nd = depth - 1
+        if slot == 0
+          llvm_idx_lookup_at(nh, nd, key, c0)
+        elif slot == 1
+          llvm_idx_lookup_at(nh, nd, key, c1)
+        elif slot == 2
+          llvm_idx_lookup_at(nh, nd, key, c2)
+        elif slot == 3
+          llvm_idx_lookup_at(nh, nd, key, c3)
+        elif slot == 4
+          llvm_idx_lookup_at(nh, nd, key, c4)
+        elif slot == 5
+          llvm_idx_lookup_at(nh, nd, key, c5)
+        elif slot == 6
+          llvm_idx_lookup_at(nh, nd, key, c6)
+        else
+          llvm_idx_lookup_at(nh, nd, key, c7)
+
+llvm_idx_lookup(key: String, trie: LlvmIdxTrie) -> Int
+  llvm_idx_lookup_at(llvm_str_hash(key), 8, key, trie)
+
+llvm_idx_put_at(h: Int, depth: Int, key: String, val: Int, trie: LlvmIdxTrie) -> LlvmIdxTrie
+  match trie
+    LlvmIdxEmpty()
+      LlvmIdxNode([LlvmIdxEntry(key, val)], LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty(), LlvmIdxEmpty())
+    LlvmIdxNode(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if llvm_idx_has_entry(key, entries)
+        LlvmIdxNode(llvm_idx_replace_entry(key, val, entries), c0, c1, c2, c3, c4, c5, c6, c7)
+      elif depth <= 0 or len(entries) < 4
+        LlvmIdxNode([LlvmIdxEntry(key, val)] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        slot = h & 7
+        nh = h >> 3
+        nd = depth - 1
+        if slot == 0
+          LlvmIdxNode(entries, llvm_idx_put_at(nh, nd, key, val, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif slot == 1
+          LlvmIdxNode(entries, c0, llvm_idx_put_at(nh, nd, key, val, c1), c2, c3, c4, c5, c6, c7)
+        elif slot == 2
+          LlvmIdxNode(entries, c0, c1, llvm_idx_put_at(nh, nd, key, val, c2), c3, c4, c5, c6, c7)
+        elif slot == 3
+          LlvmIdxNode(entries, c0, c1, c2, llvm_idx_put_at(nh, nd, key, val, c3), c4, c5, c6, c7)
+        elif slot == 4
+          LlvmIdxNode(entries, c0, c1, c2, c3, llvm_idx_put_at(nh, nd, key, val, c4), c5, c6, c7)
+        elif slot == 5
+          LlvmIdxNode(entries, c0, c1, c2, c3, c4, llvm_idx_put_at(nh, nd, key, val, c5), c6, c7)
+        elif slot == 6
+          LlvmIdxNode(entries, c0, c1, c2, c3, c4, c5, llvm_idx_put_at(nh, nd, key, val, c6), c7)
+        else
+          LlvmIdxNode(entries, c0, c1, c2, c3, c4, c5, c6, llvm_idx_put_at(nh, nd, key, val, c7))
+
+llvm_idx_put(key: String, val: Int, trie: LlvmIdxTrie) -> LlvmIdxTrie
+  llvm_idx_put_at(llvm_str_hash(key), 8, key, val, trie)
+
+// --- Unboxed Value Struct & Value Enum Descriptors ---
+
+class LlvmValueStructInfo
+  name: String
+  ll_name: String
+  field_names: List[String]
+  field_types: List[TypeNode]
+  field_ll_tys: List[String]
+
+class LlvmValueEnumVariant
+  name: String
+  tag_idx: Int
+  field_slot_starts: List[Int]
+  field_slot_counts: List[Int]
+  field_slots: List[Int]
+  field_types: List[TypeNode]
+
+class LlvmValueEnumInfo
+  name: String
+  ll_name: String
+  slot_ll_tys: List[String]
+  variants: List[LlvmValueEnumVariant]
+
+llvm_lookup_value_struct(name: String, vstructs: List[LlvmValueStructInfo]) -> List[LlvmValueStructInfo]
+  for vs in vstructs
+    if vs.name == name
+      return [vs]
+  []
+
+llvm_lookup_value_enum(name: String, venums: List[LlvmValueEnumInfo]) -> List[LlvmValueEnumInfo]
+  for ve in venums
+    if ve.name == name
+      return [ve]
+  []
+
+llvm_is_value_struct_ty(ll_ty: String) -> Bool
+  len(ll_ty) >= 8 and ll_ty[:8] == "%struct."
+
+llvm_is_value_enum_ty(ll_ty: String) -> Bool
+  len(ll_ty) >= 6 and ll_ty[:6] == "%enum."
+
+llvm_is_simd_ll_ty(ll_ty: String) -> Bool
+  len(ll_ty) > 0 and byte_at(ll_ty, 0) == 60
+
+llvm_is_aggregate_or_vec(ll_ty: String) -> Bool
+  llvm_is_value_struct_ty(ll_ty) or llvm_is_value_enum_ty(ll_ty) or llvm_is_simd_ll_ty(ll_ty)
+
+llvm_simd_type_str(sk: Int) -> String
+  if sk == SIMD_F32X4
+    "<4 x float>"
+  elif sk == SIMD_F32X8
+    "<8 x float>"
+  elif sk == SIMD_F64X4
+    "<4 x double>"
+  else
+    "<4 x i32>"
+
+llvm_simd_elem_ty(sk: Int) -> String
+  if sk == SIMD_F32X4 or sk == SIMD_F32X8
+    "float"
+  elif sk == SIMD_F64X4
+    "double"
+  else
+    "i32"
+
+llvm_simd_kind_from_ll_ty(ll_ty: String) -> Int
+  if ll_ty == "<4 x float>"
+    SIMD_F32X4
+  elif ll_ty == "<8 x float>"
+    SIMD_F32X8
+  elif ll_ty == "<4 x double>"
+    SIMD_F64X4
+  elif ll_ty == "<4 x i32>"
+    SIMD_I32X4
+  else
+    -1
+
+// --- Target Triple & DataLayout Helpers ---
+
+llvm_str_contains(haystack: String, needle: String) -> Bool
+  hn = len(haystack)
+  nn = len(needle)
+  if nn == 0
+    return true
+  if nn > hn
+    return false
+  mut i = 0
+  while i <= hn - nn
+    if haystack[i:i + nn] == needle
+      return true
+    i = i + 1
+  false
+
+llvm_is_windows_target(triple: String) -> Bool
+  llvm_str_contains(triple, "windows") or llvm_str_contains(triple, "win32") or llvm_str_contains(triple, "mingw")
+
+llvm_is_darwin_target(triple: String) -> Bool
+  llvm_str_contains(triple, "darwin") or llvm_str_contains(triple, "apple") or llvm_str_contains(triple, "macosx")
+
+llvm_is_aarch64_target(triple: String) -> Bool
+  llvm_str_contains(triple, "aarch64") or llvm_str_contains(triple, "arm64")
+
+llvm_target_datalayout(triple: String) -> String
+  if llvm_is_windows_target(triple)
+    if llvm_is_aarch64_target(triple)
+      "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32"
+    else
+      "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+  elif llvm_is_darwin_target(triple)
+    if llvm_is_aarch64_target(triple)
+      "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+    else
+      "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+  elif llvm_is_aarch64_target(triple)
+    "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+  else
+    "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+llvm_export_linkage(triple: String) -> String
+  if llvm_is_windows_target(triple)
+    "dllexport"
+  else
+    "dso_local"
+
+// --- Unboxed Type Mapping ---
+
+llvm_fixed_type_str(kind: Int) -> String
+  if kind == EXACT_I8 or kind == EXACT_U8
+    "i8"
+  elif kind == EXACT_I16 or kind == EXACT_U16
+    "i16"
+  elif kind == EXACT_I32 or kind == EXACT_U32
+    "i32"
+  else
+    "i64"
+
+llvm_type_of_all(vt: TypeNode, state: TypeState, vstructs: List[LlvmValueStructInfo], venums: List[LlvmValueEnumInfo]) -> String
+  resolved = prune_type(vt, state)
+  match resolved
+    NumberType()
+      "i64"
+    FixedIntType(kind)
+      llvm_fixed_type_str(kind)
+    FloatType()
+      "double"
+    F32Type()
+      "float"
+    SimdType(sk)
+      llvm_simd_type_str(sk)
+    BoolType()
+      "i1"
+    StringType()
+      "ptr"
+    ListType(_)
+      "ptr"
+    ArrayType(_)
+      "ptr"
+    FixedArrayType(_, _)
+      "ptr"
+    FunctionType(_, _)
+      "ptr"
+    NominalType(name)
+      if name == "Unit"
+        "i64"
+      else
+        vs = llvm_lookup_value_struct(name, vstructs)
+        if len(vs) > 0
+          head(vs).ll_name
+        else
+          ve = llvm_lookup_value_enum(name, venums)
+          if len(ve) > 0 then head(ve).ll_name else "ptr"
+    AppliedNominalType(_, _)
+      "ptr"
+    VariableType(_)
+      "i64"
+
+llvm_type_of_in(vt: TypeNode, state: TypeState, vstructs: List[LlvmValueStructInfo]) -> String
+  llvm_type_of_all(vt, state, vstructs, [])
+
+llvm_type_of(vt: TypeNode, state: TypeState) -> String
+  llvm_type_of_in(vt, state, [])
+
+llvm_c_abi_type(vt: TypeNode, state: TypeState, is_return: Bool) -> String
+  resolved = prune_type(vt, state)
+  match resolved
+    NumberType()
+      "i64"
+    FixedIntType(kind)
+      llvm_fixed_type_str(kind)
+    FloatType()
+      "double"
+    F32Type()
+      "float"
+    BoolType()
+      "i1"
+    NominalType(name)
+      if is_return and name == "Unit" then "void" else "ptr"
+    _
+      "ptr"
+
+llvm_c_abi_ext_attr(vt: TypeNode, state: TypeState) -> String
+  resolved = prune_type(vt, state)
+  match resolved
+    BoolType()
+      "zeroext "
+    FixedIntType(kind)
+      if kind == EXACT_U8 or kind == EXACT_U16
+        "zeroext "
+      elif kind == EXACT_I8 or kind == EXACT_I16
+        "signext "
+      else
+        ""
+    _
+      ""
+
+llvm_zero_value(ll_ty: String) -> String
+  if ll_ty == "double" or ll_ty == "float"
+    "0.0"
+  elif ll_ty == "i1"
+    "false"
+  elif ll_ty == "ptr"
+    "null"
+  elif llvm_is_aggregate_or_vec(ll_ty)
+    "zeroinitializer"
+  else
+    "0"
+
+llvm_int_bits(ll_ty: String) -> Int
+  if ll_ty == "i1"
+    1
+  elif ll_ty == "i8"
+    8
+  elif ll_ty == "i16"
+    16
+  elif ll_ty == "i32"
+    32
+  elif ll_ty == "i64"
+    64
+  else
+    0
+
+llvm_is_unit_type(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    NominalType(name)
+      name == "Unit"
+    _
+      false
+
+llvm_is_unsigned_type(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    FixedIntType(kind)
+      exact_width_is_unsigned(kind)
+    _
+      false
+
+llvm_is_f32_type(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    F32Type()
+      true
+    _
+      false
+
+llvm_is_array_type(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    ArrayType(_)
+      true
+    _
+      false
+
+llvm_array_elem_type(vt: TypeNode, state: TypeState) -> TypeNode
+  match prune_type(vt, state)
+    ArrayType(elem)
+      prune_type(elem, state)
+    FixedArrayType(elem, _)
+      prune_type(elem, state)
+    _
+      FloatType()
+
+llvm_array_elem_kind_all(elem: TypeNode, state: TypeState, vstructs: List[LlvmValueStructInfo], venums: List[LlvmValueEnumInfo]) -> Int
+  match prune_type(elem, state)
+    FloatType()
+      LL_ELEM_F64
+    F32Type()
+      LL_ELEM_F32
+    SimdType(sk)
+      if sk == SIMD_F32X4
+        LL_ELEM_F32X4
+      elif sk == SIMD_F32X8
+        LL_ELEM_F32X8
+      elif sk == SIMD_F64X4
+        LL_ELEM_F64X4
+      else
+        LL_ELEM_I32X4
+    FixedIntType(kind)
+      if kind == EXACT_U8
+        LL_ELEM_U8
+      elif kind == EXACT_I8
+        LL_ELEM_I8
+      elif kind == EXACT_U16
+        LL_ELEM_U16
+      elif kind == EXACT_I16
+        LL_ELEM_I16
+      elif kind == EXACT_U32
+        LL_ELEM_U32
+      elif kind == EXACT_I32
+        LL_ELEM_I32
+      elif kind == EXACT_U64
+        LL_ELEM_U64
+      else
+        LL_ELEM_I64
+    NumberType()
+      LL_ELEM_INT
+    BoolType()
+      LL_ELEM_BOOL
+    NominalType(tn)
+      if len(llvm_lookup_value_struct(tn, vstructs)) > 0 or len(llvm_lookup_value_enum(tn, venums)) > 0 then LL_ELEM_STRUCT else LL_ELEM_PTR
+    _
+      LL_ELEM_PTR
+
+llvm_array_elem_kind(elem: TypeNode, state: TypeState) -> Int
+  llvm_array_elem_kind_all(elem, state, [], [])
+
+llvm_array_elem_size(elem: TypeNode, state: TypeState) -> Int
+  k = llvm_array_elem_kind(elem, state)
+  if k == LL_ELEM_U8 or k == LL_ELEM_I8 or k == LL_ELEM_BOOL
+    1
+  elif k == LL_ELEM_U16 or k == LL_ELEM_I16
+    2
+  elif k == LL_ELEM_F32 or k == LL_ELEM_U32 or k == LL_ELEM_I32
+    4
+  elif k == LL_ELEM_F32X4 or k == LL_ELEM_I32X4
+    16
+  elif k == LL_ELEM_F32X8 or k == LL_ELEM_F64X4
+    32
+  else
+    8
+
+llvm_array_storage_ty_all(elem: TypeNode, state: TypeState, vstructs: List[LlvmValueStructInfo], venums: List[LlvmValueEnumInfo]) -> String
+  match prune_type(elem, state)
+    FloatType()
+      "double"
+    F32Type()
+      "float"
+    SimdType(sk)
+      llvm_simd_type_str(sk)
+    FixedIntType(kind)
+      llvm_fixed_type_str(kind)
+    BoolType()
+      "i8"
+    NominalType(tn)
+      vs = llvm_lookup_value_struct(tn, vstructs)
+      if len(vs) > 0
+        head(vs).ll_name
+      else
+        ve = llvm_lookup_value_enum(tn, venums)
+        if len(ve) > 0 then head(ve).ll_name else "i64"
+    _
+      "i64"
+
+// --- Symbol Mangling & Constant Formatting ---
+
+llvm_hex_digit(n: Int) -> String
+  d = n & 15
+  if d < 10 then byte_text(48 + d) else byte_text(55 + d)
+
+llvm_hex_byte(b: Int) -> String
+  llvm_hex_digit((b >> 4) & 15) + llvm_hex_digit(b & 15)
+
+llvm_hex64(bits: Int) -> String
+  mut sb = byte_buffer()
+  sb = sb.append("0x")
+  mut shift = 60
+  while shift >= 0
+    sb = sb.append(llvm_hex_digit((bits >> shift) & 15))
+    shift = shift - 4
+  sb.finish()
+
+llvm_double_const(text: String) -> String
+  llvm_hex64(native_float_bits(text))
+
+llvm_int_literal(n: Int) -> String
+  if n == -9223372036854775807 - 1
+    "-9223372036854775808"
+  else
+    number_text(n)
+
+llvm_fixed_literal(kind: Int, n: Int) -> String
+  norm = exact_width_normalize(kind, n)
+  llvm_int_literal(norm)
+
+llvm_is_safe_ident_byte(b: Int) -> Bool
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+llvm_mangle(name: String) -> String
+  mut sb = byte_buffer()
+  n = len(name)
+  mut i = 0
+  while i < n
+    b = byte_at(name, i)
+    if llvm_is_safe_ident_byte(b)
+      sb = sb.append_byte(b)
+    elif b == 95
+      sb = sb.append("__")
+    else
+      sb = sb.append("_x").append(llvm_hex_byte(b))
+    i = i + 1
+  sb.finish()
+
+llvm_fn_sym(name: String) -> String = "@thea_fn_" + llvm_mangle(name)
+llvm_global_sym(name: String) -> String = "@thea_g_" + llvm_mangle(name)
+
+llvm_escape_cstr(s: String) -> String
+  mut sb = byte_buffer()
+  sb = sb.append("c\"")
+  n = len(s)
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b >= 32 and b <= 126 and b != 34 and b != 92
+      sb = sb.append_byte(b)
+    else
+      sb = sb.append("\\").append(llvm_hex_byte(b))
+    i = i + 1
+  sb = sb.append("\\00\"")
+  sb.finish()
+
+llvm_escape_md_str(s: String) -> String
+  mut sb = byte_buffer()
+  n = len(s)
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 92
+      sb = sb.append("\\5C")
+    elif b == 34
+      sb = sb.append("\\22")
+    elif b >= 32 and b <= 126
+      sb = sb.append_byte(b)
+    else
+      sb = sb.append("\\").append(llvm_hex_byte(b))
+    i = i + 1
+  sb.finish()
+
+// --- C FFI Type Mapping ---
+
+llvm_c_ffi_arg_type(code: String) -> String
+  if code == "i" or code == "u"
+    "i64"
+  elif code == "I" or code == "U"
+    "i32"
+  elif code == "d"
+    "double"
+  elif code == "F"
+    "float"
+  elif code == "p" or code == "s" or code == "S" or code == "b" or code == "f"
+    "ptr"
+  else
+    abort("unsupported C FFI signature code: " + code)
+    "i64"
+
+llvm_c_ffi_ret_type(intrinsic: String) -> String
+  base = thea_c_ffi_base_name(intrinsic)
+  if base == "c_call_i32" or base == "c_call_u32"
+    "i32"
+  elif base == "c_call_i64" or base == "c_call_u64"
+    "i64"
+  elif base == "c_call_f32"
+    "float"
+  elif base == "c_call_f64"
+    "double"
+  elif base == "c_call_void"
+    "void"
+  else
+    "ptr"

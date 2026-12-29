@@ -1,0 +1,1021 @@
+from thea.compiler.analysis.checker_context import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.generic_functions import *
+from thea.language.program.syntax import *
+from thea.language.source_location import Diagnostic, Span
+
+NOMINAL_METHOD_PREFIX = "@nominal-method:"
+
+type GenericMethodLookup
+  GenericMethodMissing()
+  GenericMethodReady(symbol: String, signature: TypeNode, context: CheckContext)
+  GenericMethodError(error: Diagnostic)
+
+generic_nominal_method_owner(name)
+  if len(name) > len(NOMINAL_METHOD_PREFIX) and name[:len(NOMINAL_METHOD_PREFIX)] == NOMINAL_METHOD_PREFIX
+    generic_instance_owner_at(name, len(NOMINAL_METHOD_PREFIX))
+  else
+    ""
+
+nominal_template_names(owner, context)
+  match context_variant_entry(generic_type_key(owner), context)
+    VariantEntry(entry_owner, name, value_type, names, values, layout)
+      names
+
+find_nominal_method(symbol, methods: List[NominalMethodTemplate])
+  if len(methods) == 0
+    abort("internal: missing generic method template " + symbol)
+  else
+    if head(methods).symbol == symbol
+      head(methods)
+    else
+      find_nominal_method(symbol, tail(methods))
+
+nominal_active_symbol(template_symbol, active: List[NominalMethodFrame])
+  if len(active) == 0
+    ""
+  else
+    if head(active).template_symbol == template_symbol
+      head(active).symbol
+    else
+      nominal_active_symbol(template_symbol, tail(active))
+
+nominal_method_depth(active: List[NominalMethodFrame], count: Int)
+  if len(active) == 0
+    count
+  else
+    frame = head(active)
+    nominal_method_depth(tail(active), if generic_instance_owner(frame.symbol) == "" then count + 1 else count)
+
+nominal_types_are_concrete(values)
+  if len(values) == 0
+    true
+  else
+    nominal_type_is_concrete(head(values)) and nominal_types_are_concrete(tail(values))
+
+nominal_type_is_concrete(value)
+  match value
+    VariableType(id)
+      false
+    NumberType()
+      true
+    FixedIntType(kind)
+      true
+    FloatType()
+      true
+    F32Type()
+      true
+    SimdType(sk)
+      true
+    BoolType()
+      true
+    StringType()
+      true
+    ListType(element)
+      nominal_type_is_concrete(element)
+    ArrayType(element)
+      nominal_type_is_concrete(element)
+    FixedArrayType(element, length)
+      nominal_type_is_concrete(element)
+    FunctionType(params, result)
+      nominal_types_are_concrete(params) and nominal_type_is_concrete(result)
+    NominalType(name)
+      true
+    AppliedNominalType(name, args)
+      nominal_types_are_concrete(args)
+
+nominal_existing_instance(template_symbol, receiver_key, instances: List[NominalMethodInstance], state)
+  if len(instances) == 0
+    ""
+  else
+    value = head(instances)
+    if value.template_symbol == template_symbol and type_identity_key(value.owner_type, state) == receiver_key
+      value.symbol
+    else
+      nominal_existing_instance(template_symbol, receiver_key, tail(instances), state)
+
+nominal_instance_cache_key(template_symbol, receiver_key)
+  number_text(len(template_symbol)) + ":" + template_symbol + receiver_key
+
+nominal_lookup_method_instance(template_symbol, resolved, work: NominalWork, state)
+  receiver_key = type_identity_key(resolved, state)
+  if nominal_type_is_concrete(resolved)
+    index = symbol_index(0, nominal_instance_cache_key(template_symbol, receiver_key), work.instance_index)
+    if index >= 0
+      NOMINAL_METHOD_PREFIX + number_text(index) + ":" + template_symbol
+    else
+      nominal_existing_instance(template_symbol, receiver_key, work.pending_instances, state)
+  else
+    nominal_existing_instance(template_symbol, receiver_key, work.instances, state)
+
+nominal_signature_receiver(signature)
+  match signature
+    FunctionType(params, result)
+      head(params)
+    VariableType(id)
+      abort("internal: generic method signature is not a function")
+    NumberType()
+      abort("internal: generic method signature is not a function")
+    FixedIntType(kind)
+      abort("internal: generic method signature is not a function")
+    FloatType()
+      abort("internal: generic method signature is not a function")
+    F32Type()
+      abort("internal: generic method signature is not a function")
+    SimdType(sk)
+      abort("internal: generic method signature is not a function")
+    BoolType()
+      abort("internal: generic method signature is not a function")
+    StringType()
+      abort("internal: generic method signature is not a function")
+    ListType(element)
+      abort("internal: generic method signature is not a function")
+    ArrayType(element)
+      abort("internal: generic method signature is not a function")
+    FixedArrayType(element, length)
+      abort("internal: generic method signature is not a function")
+    NominalType(name)
+      abort("internal: generic method signature is not a function")
+    AppliedNominalType(name, args)
+      abort("internal: generic method signature is not a function")
+
+request_generic_method(receiver_type, method_name, value_span, context)
+  request_generic_method_mode(receiver_type, method_name, value_span, true, context)
+
+request_generic_method_mode(receiver_type, method_name, value_span, record_pending: Bool, context)
+  if type_structure_is_bounded(receiver_type, context_state(context))
+    request_bounded_generic_method(receiver_type, method_name, value_span, record_pending, context)
+  else
+    GenericMethodError(Diagnostic("generic nominal type exceeds 4096 structure nodes", value_span))
+
+request_bounded_generic_method(receiver_type, method_name, value_span, record_pending: Bool, context)
+  resolved = prune_type(receiver_type, context_state(context))
+  owner = nominal_type_name(resolved)
+  template_symbol = class_method_symbol(owner, method_name)
+  if context_is_generic_type(owner, context) == false or context_has_global(template_symbol, context) == false
+    GenericMethodMissing()
+  else
+    owner_bounds = if record_pending then find_generic_bound_spec(owner, context_traits(context).generic_bounds) else []
+    owner_params = if len(owner_bounds) > 0 then find_generic_bound_params(owner, context_traits(context).generic_bounds) else []
+    with_bounds = if len(owner_bounds) > 0 then context_add_bounds_for_values(owner_params, nominal_type_arguments(resolved), owner_bounds, value_span, false, context) else context
+    work = context_nominal_work(with_bounds)
+    existing = nominal_lookup_method_instance(template_symbol, resolved, work, context_state(with_bounds))
+    if existing != ""
+      GenericMethodReady(existing, context_global_type(existing, with_bounds), with_bounds)
+    else
+      if work.next_id + work.next_generic_id >= GENERIC_INSTANCE_LIMIT
+        GenericMethodError(Diagnostic("generic specialization exceeds 4096 instances", value_span))
+      else
+        if nominal_method_depth(work.active, 0) >= GENERIC_NESTING_LIMIT
+          GenericMethodError(Diagnostic("generic method specialization exceeds 256 nested instances", value_span))
+        else
+          template = find_nominal_method(template_symbol, work.methods)
+          schema = context_global_type(template_symbol, with_bounds)
+          method_key = generic_function_key(template_symbol)
+          formal = context_variant_entry(method_key, with_bounds).field_types
+          actual = nominal_type_arguments(resolved)
+          replaced = substitute_nominal_type(schema, formal, actual, context_state(with_bounds))
+          match context_instantiate(replaced, with_bounds)
+            InstantiatedContext(signature, next)
+              symbol = NOMINAL_METHOD_PREFIX + number_text(work.next_id) + ":" + template_symbol
+              with_global = context_add_global(next, symbol, signature)
+              with_params = context_add_function_params(with_global, symbol, parameter_names(template.params))
+              tmk = context_mut_self_kind(template_symbol, with_params)
+              with_mut = if tmk > 0 then context_add_mut_self(with_params, symbol, tmk) else with_params
+              body_type = nominal_signature_receiver(signature)
+              frame = NominalMethodFrame(template_symbol, symbol)
+              ancestry = [frame] + work.active
+              instance = NominalMethodInstance(template_symbol, body_type, symbol, signature)
+              emit = if context_traits(with_bounds).checking_unused then false elif len(work.active) == 0 then true else nominal_job_in_work(head(work.active).symbol, work).emit
+              job = NominalBodyJob(symbol, template.params, template.body, template.span, template.type_params, nominal_type_arguments(body_type), template_symbol, template.source_symbols, ancestry, false, emit, NominalBodyPending(), NoExpectedType())
+              concrete = nominal_type_is_concrete(resolved)
+              index = if concrete then symbol_map_put(0, nominal_instance_cache_key(template_symbol, type_identity_key(resolved, context_state(with_bounds))), IndexSymbol(work.next_id), work.instance_index) else work.instance_index
+              pending = if concrete then work.pending_instances else [instance] + work.pending_instances
+              updated = work.with(instances = [instance] + work.instances, pending_instances = pending, instance_index = index, jobs = [job] + work.jobs, job_map = nominal_job_map_put(symbol, job, work.job_map), pending_count = work.pending_count + 1, next_id = work.next_id + 1)
+              GenericMethodReady(symbol, signature, context_with_nominal_work(with_mut, updated))
+
+impl_instantiated_args(impl_def: ImplDef, body_type: TypeNode, fallback: List[TypeNode], state: TypeState) -> List[TypeNode]
+  match match_impl_for_type(impl_def, body_type, state)
+    ImplMatchFound(matched_args)
+      matched_args
+    ImplMatchNone()
+      fallback
+
+request_generic_impl_method(impl_def: ImplDef, method_name: String, receiver_type: TypeNode, actual_args: List[TypeNode], value_span: Span, record_pending: Bool, context: CheckContext) -> GenericMethodLookup
+  if type_structure_is_bounded(receiver_type, context_state(context)) == false
+    GenericMethodError(Diagnostic("generic nominal type exceeds 4096 structure nodes", value_span))
+  else
+    resolved = prune_type(receiver_type, context_state(context))
+    template_symbol = impl_method_symbol(impl_def.id, impl_def.trait_name, method_name)
+    if context_has_global(template_symbol, context) == false
+      GenericMethodMissing()
+    else
+      with_bounds = if record_pending then context_add_bounds_for_values(impl_def.type_params, actual_args, impl_def.bounds, value_span, false, context) else context
+      work = context_nominal_work(with_bounds)
+      existing = nominal_lookup_method_instance(template_symbol, resolved, work, context_state(with_bounds))
+      if existing != ""
+        GenericMethodReady(existing, context_global_type(existing, with_bounds), with_bounds)
+      else
+        if work.next_id + work.next_generic_id >= GENERIC_INSTANCE_LIMIT
+          GenericMethodError(Diagnostic("generic specialization exceeds 4096 instances", value_span))
+        elif nominal_method_depth(work.active, 0) >= GENERIC_NESTING_LIMIT
+          GenericMethodError(Diagnostic("generic method specialization exceeds 256 nested instances", value_span))
+        else
+          template = find_nominal_method(template_symbol, work.methods)
+          schema = context_global_type(template_symbol, with_bounds)
+          method_key = generic_function_key(template_symbol)
+          formal = context_variant_entry(method_key, with_bounds).field_types
+          replaced = substitute_nominal_type(schema, formal, actual_args, context_state(with_bounds))
+          match context_instantiate(replaced, with_bounds)
+            InstantiatedContext(signature, next)
+              symbol = NOMINAL_METHOD_PREFIX + number_text(work.next_id) + ":" + template_symbol
+              with_global = context_add_global(next, symbol, signature)
+              with_params = context_add_function_params(with_global, symbol, parameter_names(template.params))
+              tmk = context_mut_self_kind(template_symbol, with_params)
+              with_mut = if tmk > 0 then context_add_mut_self(with_params, symbol, tmk) else with_params
+              body_type = nominal_signature_receiver(signature)
+              inst_args = impl_instantiated_args(impl_def, body_type, actual_args, context_state(next))
+              frame = NominalMethodFrame(template_symbol, symbol)
+              ancestry = [frame] + work.active
+              instance = NominalMethodInstance(template_symbol, body_type, symbol, signature)
+              emit = if context_traits(context).checking_unused then false elif len(work.active) == 0 then true else nominal_job_in_work(head(work.active).symbol, work).emit
+              job = NominalBodyJob(symbol, template.params, template.body, template.span, template.type_params, inst_args, template_symbol, template.source_symbols, ancestry, false, emit, NominalBodyPending(), SomeExpectedType(body_type))
+              concrete = nominal_type_is_concrete(resolved)
+              index = if concrete then symbol_map_put(0, nominal_instance_cache_key(template_symbol, type_identity_key(resolved, context_state(with_bounds))), IndexSymbol(work.next_id), work.instance_index) else work.instance_index
+              pending = if concrete then work.pending_instances else [instance] + work.pending_instances
+              updated = work.with(instances = [instance] + work.instances, pending_instances = pending, instance_index = index, jobs = [job] + work.jobs, job_map = nominal_job_map_put(symbol, job, work.job_map), pending_count = work.pending_count + 1, next_id = work.next_id + 1)
+              GenericMethodReady(symbol, signature, context_with_nominal_work(with_mut, updated))
+
+reverse_nominal_jobs(values: List[NominalBodyJob], output)
+  if len(values) == 0
+    output
+  else
+    reverse_nominal_jobs(tail(values), [head(values)] + output)
+
+nominal_job_map_put_at(id: Int, value: NominalBodyJob, m: NominalJobMap) -> NominalJobMap
+  match m
+    EmptyNominalJobMap()
+      e = EmptyNominalJobMap()
+      if id == 0
+        NominalJobMapNode8([value], e, e, e, e, e, e, e, e)
+      else
+        d = id & 7
+        child = nominal_job_map_put_at(id >> 3, value, e)
+        if d == 0
+          NominalJobMapNode8([], child, e, e, e, e, e, e, e)
+        elif d == 1
+          NominalJobMapNode8([], e, child, e, e, e, e, e, e)
+        elif d == 2
+          NominalJobMapNode8([], e, e, child, e, e, e, e, e)
+        elif d == 3
+          NominalJobMapNode8([], e, e, e, child, e, e, e, e)
+        elif d == 4
+          NominalJobMapNode8([], e, e, e, e, child, e, e, e)
+        elif d == 5
+          NominalJobMapNode8([], e, e, e, e, e, child, e, e)
+        elif d == 6
+          NominalJobMapNode8([], e, e, e, e, e, e, child, e)
+        else
+          NominalJobMapNode8([], e, e, e, e, e, e, e, child)
+    NominalJobMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      if id == 0
+        NominalJobMapNode8([value] + entries, c0, c1, c2, c3, c4, c5, c6, c7)
+      else
+        d = id & 7
+        nid = id >> 3
+        if d == 0
+          NominalJobMapNode8(entries, nominal_job_map_put_at(nid, value, c0), c1, c2, c3, c4, c5, c6, c7)
+        elif d == 1
+          NominalJobMapNode8(entries, c0, nominal_job_map_put_at(nid, value, c1), c2, c3, c4, c5, c6, c7)
+        elif d == 2
+          NominalJobMapNode8(entries, c0, c1, nominal_job_map_put_at(nid, value, c2), c3, c4, c5, c6, c7)
+        elif d == 3
+          NominalJobMapNode8(entries, c0, c1, c2, nominal_job_map_put_at(nid, value, c3), c4, c5, c6, c7)
+        elif d == 4
+          NominalJobMapNode8(entries, c0, c1, c2, c3, nominal_job_map_put_at(nid, value, c4), c5, c6, c7)
+        elif d == 5
+          NominalJobMapNode8(entries, c0, c1, c2, c3, c4, nominal_job_map_put_at(nid, value, c5), c6, c7)
+        elif d == 6
+          NominalJobMapNode8(entries, c0, c1, c2, c3, c4, c5, nominal_job_map_put_at(nid, value, c6), c7)
+        else
+          NominalJobMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, nominal_job_map_put_at(nid, value, c7))
+
+nominal_job_map_put(key: String, value: NominalBodyJob, m: NominalJobMap) -> NominalJobMap
+  nominal_job_map_put_at(symbol_hash(0, key), value, m)
+
+nominal_job_map_bucket(key: String, m: NominalJobMap) -> List[NominalBodyJob]
+  mut id = symbol_hash(0, key)
+  mut cur = m
+  while true
+    match cur
+      EmptyNominalJobMap()
+        return []
+      NominalJobMapNode8(entries, c0, c1, c2, c3, c4, c5, c6, c7)
+        if id == 0
+          return entries
+        d = id & 7
+        id = id >> 3
+        cur = if d < 4 then (if d < 2 then (if d == 0 then c0 else c1) else (if d == 2 then c2 else c3)) else (if d < 6 then (if d == 4 then c4 else c5) else (if d == 6 then c6 else c7))
+        unit
+  []
+
+nominal_job_in_work(symbol: String, work: NominalWork) -> NominalBodyJob
+  mut entries = nominal_job_map_bucket(symbol, work.job_map)
+  while len(entries) > 0
+    item = head(entries)
+    if item.symbol == symbol
+      return item
+    entries = tail(entries)
+  abort("internal: missing nominal body job " + symbol)
+
+nominal_job(symbol, jobs: List[NominalBodyJob])
+  if len(jobs) == 0
+    abort("internal: missing nominal body job " + symbol)
+  else
+    if head(jobs).symbol == symbol
+      head(jobs)
+    else
+      nominal_job(symbol, tail(jobs))
+
+nominal_job_is_pending(job: NominalBodyJob) -> Bool
+  match job.checked
+    NominalBodyPending()
+      true
+    NominalBodyChecked(_)
+      false
+
+nominal_save_job(job: NominalBodyJob, context)
+  work = context_nominal_work(context)
+  old = nominal_job_in_work(job.symbol, work)
+  was_pending = nominal_job_is_pending(old)
+  now_pending = nominal_job_is_pending(job)
+  next_pending = if was_pending and not now_pending then work.pending_count - 1 else work.pending_count
+  next_completed = if was_pending and not now_pending and job.source_owner != "" then nominal_job_map_put(job.source_owner, job, work.completed_map) else work.completed_map
+  context_with_nominal_work(context, work.with(job_map = nominal_job_map_put(job.symbol, job, work.job_map), completed_map = next_completed, pending_count = next_pending))
+
+nominal_source_template(name, sources: List[NominalSourceTemplate])
+  if len(sources) == 0
+    abort("internal: missing generic source definition " + name)
+  else
+    if head(sources).name == name
+      head(sources)
+    else
+      nominal_source_template(name, tail(sources))
+
+nominal_replace_method(symbol, source_symbols, methods: List[NominalMethodTemplate], reversed)
+  if len(methods) == 0
+    list_reverse(reversed)
+  else
+    entry = head(methods)
+    updated = if entry.symbol == symbol and entry.ready == false then entry.with(source_symbols = source_symbols, ready = true) else entry
+    nominal_replace_method(symbol, source_symbols, tail(methods), [updated] + reversed)
+
+nominal_replace_source(name, source_symbols, used, sources: List[NominalSourceTemplate], reversed)
+  if len(sources) == 0
+    list_reverse(reversed)
+  else
+    entry = head(sources)
+    updated = if entry.name == name then entry.with(source_symbols = if entry.ready then entry.source_symbols else source_symbols, ready = true, used = entry.used or used) else entry
+    nominal_replace_source(name, source_symbols, used, tail(sources), [updated] + reversed)
+
+nominal_note_method(symbol, context)
+  work = context_nominal_work(context)
+  context_with_nominal_work(context, work.with(methods = nominal_replace_method(symbol, context_symbols(context), work.methods, [])))
+
+nominal_note_generic_source(name, used, context)
+  work = context_nominal_work(context)
+  context_with_nominal_work(context, work.with(sources = nominal_replace_source(name, context_symbols(context), used, work.sources, [])))
+
+// Source snapshots hide later ordinary values, but compiler-private instance
+// declarations are available in every body scope that references them.
+nominal_scope_globals(instances: List[NominalMethodInstance], jobs: List[NominalBodyJob], full, scoped)
+  nominal_copy_job_globals(len(jobs), jobs, full, scoped)
+
+nominal_copy_job_globals(remaining: Int, jobs: List[NominalBodyJob], full, scoped)
+  if remaining == 0 or len(jobs) == 0
+    scoped
+  else
+    job = head(jobs)
+    signature = context_global_type(job.symbol, full)
+    with_global = context_add_global(scoped, job.symbol, signature)
+    with_params = context_add_function_params(with_global, job.symbol, parameter_names(job.params))
+    mk = context_mut_self_kind(job.symbol, full)
+    with_mut = if mk > 0 then context_add_mut_self(with_params, job.symbol, mk) else with_params
+    if len(job.type_names) == 0
+      nominal_copy_job_globals(remaining - 1, tail(jobs), full, with_mut)
+    else
+      // Free generic jobs retain their own lexical type-parameter metadata.
+      key = generic_function_key(job.symbol)
+      if context_has_variant(key, full)
+        next = context_add_variant(with_mut, context_variant_entry(key, full))
+        nominal_copy_job_globals(remaining - 1, tail(jobs), full, next)
+      else
+        nominal_copy_job_globals(remaining - 1, tail(jobs), full, with_mut)
+
+// Maintain one compiler-private declaration map shared by every lexical
+// source snapshot. Jobs only prepend and replacement never changes a job's
+// symbol/signature metadata, so the list length is an exact cache version.
+// The map starts empty: ordinary user declarations remain exclusively in each
+// job's immutable source_symbols fallback.
+nominal_private_scope(context)
+  work = context_nominal_work(context)
+  added = len(work.jobs) - work.private_scope_jobs
+  if added < 0
+    abort("internal: nominal private scope exceeds body jobs")
+  else
+    private_context = context_with_symbols(context, work.private_scope)
+    extended = nominal_copy_job_globals(added, work.jobs, context, private_context)
+    next_work = context_nominal_work(extended).with(private_scope = context_symbols(extended), private_scope_jobs = len(work.jobs))
+    context_with_nominal_work(context, next_work)
+
+nominal_layered_source_context(source_symbols, context)
+  cached = nominal_private_scope(context)
+  work = context_nominal_work(cached)
+  context_with_symbols(cached, LayeredSymbolMap(work.private_scope, source_symbols))
+
+nominal_merge_context(full, scoped)
+  work = context_nominal_work(scoped)
+  with_state = context_with_state(full, context_state(scoped))
+  with_traits = context_with_traits(with_state, context_traits(scoped))
+  with_work = context_with_nominal_work(with_traits, work)
+  // Existing job signatures and declaration metadata already belong to full;
+  // inference updates their shared type variables through the returned state.
+  // Jobs are only prepended, and replacements preserve their position. Copy
+  // just the new prefix instead of retaining another shadow symbol entry for
+  // every existing job after every checked body.
+  added = len(work.jobs) - len(context_nominal_work(full).jobs)
+  if added < 0
+    abort("internal: nominal scope removed body jobs")
+  else
+    nominal_copy_job_globals(added, work.jobs, scoped, with_work)
+
+find_impl_def_for_stmt(trait_name: String, impl_span: Span, impls: List[ImplDef]) -> ImplDef
+  if len(impls) == 0
+    abort("internal: missing predeclared impl for " + trait_name)
+  else
+    item = head(impls)
+    if item.trait_name == trait_name and item.span.path == impl_span.path and item.span.start_line == impl_span.start_line and item.span.start_col == impl_span.start_col
+      item
+    else
+      find_impl_def_for_stmt(trait_name, impl_span, tail(impls))
+
+collect_generic_impl_methods(impl_def: ImplDef, impl_methods: List[ClassMethodNode], methods: List[NominalMethodTemplate]) -> List[NominalMethodTemplate]
+  if len(impl_methods) == 0
+    methods
+  else
+    m = head(impl_methods)
+    sym = impl_method_symbol(impl_def.id, impl_def.trait_name, m.name)
+    entry = NominalMethodTemplate(sym, "@impl_owner:" + number_text(impl_def.id), m.name, impl_def.type_params, m.params, m.result, m.body, m.span, EmptySymbolMap(), false, true, impl_def.id)
+    collect_generic_impl_methods(impl_def, tail(impl_methods), [entry] + methods)
+
+mask_class_method_bodies(values: List[ClassMethodNode], reversed: List[ClassMethodNode]) -> List[ClassMethodNode]
+  if len(values) == 0
+    list_reverse(reversed)
+  else
+    m = head(values)
+    mask_class_method_bodies(tail(values), [m.with(body = keep_function_markers(m.body))] + reversed)
+
+// Collect raw method bodies before the free-function expansion pass. Generic
+// methods are expanded only when their receiver application is known.
+nominal_collect_sources(statements, context, methods, sources)
+  if len(statements) == 0
+    NominalWork(list_reverse(methods), list_reverse(sources), [], [], EmptySymbolMap(), [], EmptyNominalJobMap(), EmptyNominalJobMap(), 0, 0, 0, [], EmptySymbolMap(), 0)
+  else
+    statement = head(statements)
+    match statement
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        if context_is_generic_type(owner, context)
+          entry = NominalMethodTemplate(class_method_symbol(owner, name), owner, name, nominal_template_names(owner, context), params, result, body, value_span, EmptySymbolMap(), false, false, -1)
+          nominal_collect_sources(tail(statements), context, [entry] + methods, sources)
+        else
+          nominal_collect_sources(tail(statements), context, methods, sources)
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        entry = NominalSourceTemplate(name, statement, EmptySymbolMap(), false, false)
+        nominal_collect_sources(tail(statements), context, methods, [entry] + sources)
+      ImplStmt(type_params, bounds, trait_name, target, impl_methods, value_span)
+        if len(type_params) > 0
+          impl_def = find_impl_def_for_stmt(trait_name, value_span, context_traits(context).impls)
+          next_methods = collect_generic_impl_methods(impl_def, impl_methods, methods)
+          nominal_collect_sources(tail(statements), context, next_methods, sources)
+        else
+          nominal_collect_sources(tail(statements), context, methods, sources)
+      BindStmt(name, value, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      FunctionStmt(name, params, result, body, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      ExprStmt(value, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      TypeStmt(name, variants, layout, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      ClassStmt(name, fields, class_methods, layout, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      MatchStmt(target, arms, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      MutBindStmt(name, value, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      AssignStmt(name, value, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      ForStmt(name, sequence, body, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      WhileStmt(condition, body, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      GenericClassStmt(name, type_params, bounds, fields, class_methods, layout, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      TupleBindStmt(names, value, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      ReturnStmt(value, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      BreakStmt(value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      ContinueStmt(value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+      TraitStmt(name, trait_methods, value_span)
+        nominal_collect_sources(tail(statements), context, methods, sources)
+
+nominal_mask_methods(statements, context, reversed)
+  if len(statements) == 0
+    reverse_class_statements(reversed, [])
+  else
+    statement = head(statements)
+    match statement
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        masked = if context_is_generic_type(owner, context) then MethodStmt(owner, name, params, result, keep_function_markers(body), is_private, value_span) else statement
+        nominal_mask_methods(tail(statements), context, [masked] + reversed)
+      ImplStmt(type_params, bounds, trait_name, target, impl_methods, value_span)
+        masked = if len(type_params) > 0 then ImplStmt(type_params, bounds, trait_name, target, mask_class_method_bodies(impl_methods, []), value_span) else statement
+        nominal_mask_methods(tail(statements), context, [masked] + reversed)
+      BindStmt(name, value, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      FunctionStmt(name, params, result, body, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      ExprStmt(value, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      TypeStmt(name, variants, layout, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      ClassStmt(name, fields, methods, layout, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      MatchStmt(target, arms, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      MutBindStmt(name, value, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      AssignStmt(name, value, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      ForStmt(name, sequence, body, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      WhileStmt(condition, body, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      GenericClassStmt(name, type_params, bounds, fields, class_methods, layout, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      TupleBindStmt(names, value, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      ReturnStmt(value, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      BreakStmt(value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      ContinueStmt(value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+      TraitStmt(name, trait_methods, value_span)
+        nominal_mask_methods(tail(statements), context, [statement] + reversed)
+
+nominal_generic_number(name, index, value)
+  if index >= len(name)
+    value
+  else
+    code = byte_at(name, index)
+    if code == 58
+      value
+    else
+      nominal_generic_number(name, index + 1, value * 10 + code - 48)
+
+nominal_next_generic_id(statements, next_id)
+  if len(statements) == 0
+    next_id
+  else
+    match head(statements)
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        if generic_instance_owner(name) == ""
+          nominal_next_generic_id(tail(statements), next_id)
+        else
+          prefix_len = if is_unused_generic_instance(name) then len(GENERIC_UNUSED_PREFIX) else len(GENERIC_INSTANCE_PREFIX)
+          used = nominal_generic_number(name, prefix_len, 0) + 1
+          nominal_next_generic_id(tail(statements), if used > next_id then used else next_id)
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      BindStmt(name, value, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      FunctionStmt(name, params, result, body, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      ExprStmt(value, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      TypeStmt(name, variants, layout, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      ClassStmt(name, fields, methods, layout, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      MatchStmt(target, arms, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      MutBindStmt(name, value, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      AssignStmt(name, value, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      ForStmt(name, sequence, body, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      WhileStmt(condition, body, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      GenericClassStmt(name, type_params, bounds, fields, class_methods, layout, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      TupleBindStmt(names, value, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      ReturnStmt(value, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      BreakStmt(value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      ContinueStmt(value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      TraitStmt(name, trait_methods, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+      ImplStmt(type_params, bounds, trait_name, target, impl_methods, value_span)
+        nominal_next_generic_id(tail(statements), next_id)
+
+nominal_source_declarations(sources: List[NominalSourceTemplate], reversed)
+  if len(sources) == 0
+    reverse_class_statements(reversed, [])
+  else
+    nominal_source_declarations(tail(sources), [head(sources).declaration] + reversed)
+
+type NominalPreparedBody
+  NominalPreparedBodyOk(body: List[Stmt], declarations: List[Stmt], next_id: Int)
+  NominalPreparedBodyError(error: Diagnostic)
+
+nominal_instance_declarations(instances: List[GenericFunctionInstance], reversed)
+  if len(instances) == 0
+    reverse_class_statements(reversed, [])
+  else
+    nominal_instance_declarations(tail(instances), [head(instances).statement] + reversed)
+
+// Deferred free bodies retain every active owner, including mutual recursive
+// helper edges. Method frames share the representation but cannot match a free
+// function's qualified owner.
+nominal_generic_recursion(ancestry: List[NominalMethodFrame], reversed: List[GenericRecursionBinding])
+  if len(ancestry) == 0
+    list_reverse(reversed)
+  else
+    frame = head(ancestry)
+    if generic_instance_owner(frame.symbol) == ""
+      nominal_generic_recursion(tail(ancestry), reversed)
+    else
+      nominal_generic_recursion(tail(ancestry), [GenericRecursionBinding(frame.template_symbol, frame.symbol)] + reversed)
+
+expand_nominal_method_body(job: NominalBodyJob, context)
+  work = context_nominal_work(context)
+  definitions = generic_definitions(nominal_source_declarations(work.sources, []), [])
+  initial = make_generic_expansion(definitions, [], work.next_generic_id, "", job.span)
+  match expand_generic_statements_mode(job.body, parameter_names(job.params), nominal_generic_recursion(job.ancestry, []), initial, [], true)
+    ExpandedGenericStatements(body, locals, state)
+      if state.failure_message != ""
+        NominalPreparedBodyError(Diagnostic(state.failure_message, state.failure_span))
+      else
+        NominalPreparedBodyOk(body, nominal_instance_declarations(state.instances, []), state.next_id)
+
+nominal_add_free_jobs(statements, ancestry, emit, context)
+  if len(statements) == 0
+    context
+  else
+    match head(statements)
+      GenericFunctionStmt(symbol, type_params, bounds, params, result, body, value_span)
+        work = context_nominal_work(context)
+        match context_variant_entry(generic_function_key(symbol), context)
+          VariantEntry(owner, name, signature, type_names, type_values, layout)
+            source_name = generic_instance_owner(symbol)
+            source = nominal_source_template(source_name, work.sources)
+            job = NominalBodyJob(symbol, params, body, value_span, type_names, type_values, source_name, source.source_symbols, [NominalMethodFrame(source_name, symbol)] + ancestry, false, emit, NominalBodyPending(), NoExpectedType())
+            next_work = work.with(jobs = [job] + work.jobs, job_map = nominal_job_map_put(symbol, job, work.job_map), pending_count = work.pending_count + 1, sources = nominal_replace_source(source_name, source.source_symbols, true, work.sources, []))
+            next = context_with_nominal_work(context, next_work)
+            nominal_add_free_jobs(tail(statements), ancestry, emit, next)
+      BindStmt(name, value, value_span)
+        abort("internal: non-function in generic method dependencies")
+      FunctionStmt(name, params, result, body, value_span)
+        abort("internal: non-function in generic method dependencies")
+      ExprStmt(value, value_span)
+        abort("internal: non-function in generic method dependencies")
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        abort("internal: non-function in generic method dependencies")
+      TypeStmt(name, variants, layout, value_span)
+        abort("internal: non-function in generic method dependencies")
+      ClassStmt(name, fields, methods, layout, value_span)
+        abort("internal: non-function in generic method dependencies")
+      MatchStmt(target, arms, value_span)
+        abort("internal: non-function in generic method dependencies")
+      MutBindStmt(name, value, value_span)
+        abort("internal: non-function in generic method dependencies")
+      AssignStmt(name, value, value_span)
+        abort("internal: non-function in generic method dependencies")
+      ForStmt(name, sequence, body, value_span)
+        abort("internal: non-function in generic method dependencies")
+      WhileStmt(condition, body, value_span)
+        abort("internal: non-function in generic method dependencies")
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        abort("internal: non-function in generic method dependencies")
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        abort("internal: non-function in generic method dependencies")
+      GenericClassStmt(name, type_params, bounds, fields, class_methods, layout, value_span)
+        abort("internal: non-function in generic method dependencies")
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        abort("internal: non-function in generic method dependencies")
+      TupleBindStmt(names, value, value_span)
+        abort("internal: non-function in generic method dependencies")
+      ReturnStmt(value, value_span)
+        abort("internal: non-function in generic method dependencies")
+      BreakStmt(value_span)
+        abort("internal: non-function in generic method dependencies")
+      ContinueStmt(value_span)
+        abort("internal: non-function in generic method dependencies")
+      TraitStmt(name, trait_methods, value_span)
+        abort("internal: non-function in generic method dependencies")
+      ImplStmt(type_params, bounds, trait_name, target, impl_methods, value_span)
+        abort("internal: non-function in generic method dependencies")
+
+nominal_place_generic_instances(statements, instances, output)
+  if len(statements) == 0
+    reverse_class_statements(output, [])
+  else
+    statement = head(statements)
+    match statement
+      GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+        values = [statement] + generic_instance_statements(name, instances, [])
+        nominal_place_generic_instances(tail(statements), instances, reverse_class_statements(values, []) + output)
+      BindStmt(name, value, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      FunctionStmt(name, params, result, body, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      ExprStmt(value, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      IfStmt(condition, body, alternative, elif_branch, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      TypeStmt(name, variants, layout, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      ClassStmt(name, fields, class_methods, layout, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      MethodStmt(owner, name, params, result, body, is_private, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      MatchStmt(target, arms, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      MutBindStmt(name, value, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      AssignStmt(name, value, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      ForStmt(name, sequence, body, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      WhileStmt(condition, body, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      TypeAliasStmt(name, type_params, type_ref, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      GenericClassStmt(name, type_params, bounds, fields, class_methods, layout, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      TupleBindStmt(names, value, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      ReturnStmt(value, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      BreakStmt(value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      ContinueStmt(value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      TraitStmt(name, trait_methods, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+      ImplStmt(type_params, bounds, trait_name, target, impl_methods, value_span)
+        nominal_place_generic_instances(tail(statements), instances, [statement] + output)
+
+expand_nominal_aware_program(statements)
+  definitions = generic_definitions(statements, [])
+  if len(definitions) == 0
+    GenericProgramOk(statements)
+  else
+    match validate_generic_bindings(statements, definitions)
+      GenericProgramError(error)
+        GenericProgramError(error)
+      GenericProgramOk(validated)
+        initial = make_generic_expansion(definitions, [], 0, "", head(definitions).span)
+        match expand_generic_statements(statements, [], [], initial, [])
+          ExpandedGenericStatements(values, locals, state)
+            if state.failure_message != ""
+              GenericProgramError(Diagnostic(state.failure_message, state.failure_span))
+            else
+              GenericProgramOk(nominal_place_generic_instances(values, state.instances, []))
+
+nominal_has_method(symbol, methods: List[NominalMethodTemplate])
+  if len(methods) == 0
+    false
+  else
+    head(methods).symbol == symbol or nominal_has_method(symbol, tail(methods))
+
+nominal_has_source(name, sources: List[NominalSourceTemplate])
+  if len(sources) == 0
+    false
+  else
+    head(sources).name == name or nominal_has_source(name, tail(sources))
+
+nominal_pending_count(jobs: List[NominalBodyJob], count)
+  if len(jobs) == 0
+    count
+  else
+    match head(jobs).checked
+      NominalBodyPending()
+        nominal_pending_count(tail(jobs), count + 1)
+      NominalBodyChecked(value)
+        nominal_pending_count(tail(jobs), count)
+
+reverse_nominal_checked_statements(values: List[CheckedStmt], output)
+  if len(values) == 0
+    output
+  else
+    reverse_nominal_checked_statements(tail(values), [head(values)] + output)
+
+nominal_checked_jobs_work(jobs: List[NominalBodyJob], work: NominalWork, emit_only, reversed)
+  if len(jobs) == 0
+    reverse_nominal_checked_statements(reversed, [])
+  else
+    job = nominal_job_in_work(head(jobs).symbol, work)
+    match job.checked
+      NominalBodyPending()
+        abort("internal: pending generic method body after checking")
+      NominalBodyChecked(value)
+        if emit_only and job.emit == false
+          nominal_checked_jobs_work(tail(jobs), work, emit_only, reversed)
+        else
+          nominal_checked_jobs_work(tail(jobs), work, emit_only, [value] + reversed)
+
+nominal_note_source_statement(statement, context)
+  match statement
+    GenericFunctionStmt(name, type_params, bounds, params, result, body, value_span)
+      owner = generic_instance_owner(name)
+      if owner == ""
+        nominal_note_generic_source(name, false, context)
+      else
+        nominal_note_generic_source(owner, true, context)
+    BindStmt(name, value, value_span)
+      context
+    FunctionStmt(name, params, result, body, value_span)
+      context
+    ExprStmt(value, value_span)
+      context
+    IfStmt(condition, body, alternative, elif_branch, value_span)
+      context
+    TypeStmt(name, variants, layout, value_span)
+      context
+    ClassStmt(name, fields, class_methods, layout, value_span)
+      context
+    MethodStmt(owner, name, params, result, body, is_private, value_span)
+      context
+    MatchStmt(target, arms, value_span)
+      context
+    MutBindStmt(name, value, value_span)
+      context
+    AssignStmt(name, value, value_span)
+      context
+    ForStmt(name, sequence, body, value_span)
+      context
+    WhileStmt(condition, body, value_span)
+      context
+    TypeAliasStmt(name, type_params, type_ref, value_span)
+      context
+    GenericTypeStmt(name, type_params, bounds, variants, layout, value_span)
+      context
+    GenericClassStmt(name, type_params, bounds, fields, class_methods, layout, value_span)
+      context
+    TupleBindStmt(names, value, value_span)
+      context
+    ReturnStmt(value, value_span)
+      context
+    BreakStmt(value_span)
+      context
+    ContinueStmt(value_span)
+      context
+    TraitStmt(name, trait_methods, value_span)
+      context
+    ImplStmt(type_params, bounds, trait_name, target, impl_methods, value_span)
+      context
+
+nominal_filter_templates(values, context, strip_unused: Bool, reversed)
+  if len(values) == 0
+    reverse_nominal_checked_statements(reversed, [])
+  else
+    value = head(values)
+    match value
+      CheckedFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        work = context_nominal_work(context)
+        if (strip_unused and is_unused_generic_instance(name)) or (len(body) == 0 and (nominal_has_method(name, work.methods) or nominal_has_source(name, work.sources)))
+          nominal_filter_templates(tail(values), context, strip_unused, reversed)
+        else
+          nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedBind(name, expression, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedExprStmt(expression, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedIf(condition, body, alternative, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedType(name, variants, layout, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedMatch(target, arms, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedMutBind(name, expression, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedAssign(name, expression, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedWhile(condition, body, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedFor(name, sequence, body, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedTypeAlias(name, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedReturn(expression, value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedBreak(value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+      CheckedContinue(value_type, value_span)
+        nominal_filter_templates(tail(values), context, strip_unused, [value] + reversed)
+
+// Distinct inference variables can later resolve to one receiver application.
+// Join its method signatures before accepting the program, so inference order
+// cannot silently turn an unannotated method parameter into a generic one.
+nominal_join_instance_signature(value, instance: NominalMethodInstance, context)
+  match value
+    GlobalSymbol(signature)
+      context_unify(signature, instance.signature, context, nominal_job_in_work(instance.symbol, context_nominal_work(context)).span)
+    InitializedSymbol()
+      abort("internal: nominal instance index namespace mismatch")
+    NominalSymbol(value_type)
+      abort("internal: nominal instance index namespace mismatch")
+    VariantSymbol(entry)
+      abort("internal: nominal instance index namespace mismatch")
+    TypeVariantsSymbol(variants)
+      abort("internal: nominal instance index namespace mismatch")
+    IndexSymbol(index)
+      abort("internal: nominal instance index namespace mismatch")
+
+nominal_join_instances(instances: List[NominalMethodInstance], context, seen)
+  if len(instances) == 0
+    ContextOk(context)
+  else
+    instance = head(instances)
+    receiver = instance.owner_type
+    if type_structure_is_bounded(receiver, context_state(context)) == false
+      ContextError(Diagnostic("generic nominal type exceeds 4096 structure nodes", nominal_job_in_work(instance.symbol, context_nominal_work(context)).span))
+    else
+      key = nominal_instance_cache_key(instance.template_symbol, type_identity_key(receiver, context_state(context)))
+      match symbol_map_lookup(0, key, seen)
+        SymbolMissing()
+          next = symbol_map_put(0, key, GlobalSymbol(instance.signature), seen)
+          nominal_join_instances(tail(instances), context, next)
+        SymbolFound(value)
+          match nominal_join_instance_signature(value, instance, context)
+            ContextError(error)
+              ContextError(error)
+            ContextOk(next_context)
+              nominal_join_instances(tail(instances), next_context, seen)
+
+resolve_nominal_instances(context, remaining)
+  match resolve_constraints(context_state(context))
+    TypeStateError(error)
+      ContextError(error)
+    TypeStateOk(resolved)
+      ready = context_with_state(context, resolved)
+      work = context_nominal_work(context)
+      instances = work.instances
+      // Concrete receiver keys are immutable and interned on insertion. Only
+      // instances created with unknown arguments can later need coalescing.
+      if len(instances) == 0 or len(work.pending_instances) == 0
+        ContextOk(ready)
+      else
+        match nominal_join_instances(instances, ready, EmptySymbolMap())
+          ContextError(error)
+            ContextError(error)
+          ContextOk(joined)
+            if state_substitutions(resolved) == state_substitutions(context_state(joined))
+              ContextOk(joined)
+            else
+              if remaining <= 0
+                ContextError(Diagnostic("generic method inference did not converge", nominal_job_in_work(head(instances).symbol, context_nominal_work(context)).span))
+              else
+                resolve_nominal_instances(joined, remaining - 1)

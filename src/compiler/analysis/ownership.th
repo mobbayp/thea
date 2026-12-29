@@ -1,0 +1,1356 @@
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.checker_expression import checked_expr_type, checked_expr_span
+from thea.compiler.analysis.checker_context import context_has_global, context_state, symbol_map_put, symbol_index
+from thea.compiler.analysis.type_system import *
+from thea.language.program.resource_scopes import RESOURCE_BUFFER_PREFIX, resource_buffer_implementation
+from thea.language.source_location import Diagnostic, Span
+from thea.language.program.exact_width import EXACT_U64
+from thea.compiler.analysis.no_alloc_check import validate_no_alloc_program, validate_no_alloc_callables, NoAllocCheckError, NoAllocCheckOk
+from thea.compiler.analysis.no_alloc_locals import expand_no_alloc_locals, ValueRecordOk, ValueRecordError
+
+// A closed, opt-in set of affine locals. Non-resource Thea values (including
+// the older callback handles) retain normal copying and capture semantics.
+// Keep the drop obligation in acquisition order even when its public name
+// changes. The hidden guard cannot be shadowed by a loop or pattern binding.
+class OwnershipSlot
+  name: String
+  guard: String
+  parent: String
+  span: Span
+
+class OwnershipScope
+  types: TypeState
+  live: List[OwnershipSlot]
+  moved: List[String]
+  loop_base: Int
+  local: Bool
+  loans: LoanScope
+
+class OwnershipBlock
+  body: List[CheckedStmt]
+  errors: List[Diagnostic]
+
+class OwnershipExpr
+  value: CheckedExpr
+  errors: List[Diagnostic]
+
+// Freestanding loans are opt-in, non-owning, opaque byte spans. The type
+// checker has resolved nominal identities before this pass. Only two trusted
+// constructors cross the raw-address boundary. Within the checked subset a
+// span can only be reborrowed lexically or lent to a direct checked helper.
+// Erase each pair before no_alloc validation so every lowered body, including
+// the SDK operations themselves, must still satisfy the scalar validator.
+
+class ByteLoan
+  name: String
+  parent: String
+  writer: Bool
+
+class LoanScope
+  enabled: Bool
+  helpers: SymbolMap
+  live: List[ByteLoan]
+  allowed: Bool
+  sdk: Bool
+
+loan_kind(t: TypeNode) -> Int
+  match t
+    NominalType(name)
+      if name == "@module:memory.bounded:ReadSpan" then 1 else (if name == "@module:memory.bounded:WriteSpan" then 2 else 0)
+    _
+      0
+
+// A function taking a span cannot itself escape as a closure, be passed
+// through a container or be reinterpreted with the pre-erasure signature.
+loan_type(t: TypeNode) -> Bool
+  match t
+    FunctionType(params, result)
+      for item in params
+        if loan_type(item)
+          return true
+      loan_type(result)
+    AppliedNominalType(_, args)
+      for item in args
+        if loan_type(item)
+          return true
+      false
+    ListType(elem)
+      loan_type(elem)
+    ArrayType(elem)
+      loan_type(elem)
+    FixedArrayType(elem, _)
+      loan_type(elem)
+    _
+      loan_kind(t) != 0
+
+loan_raw(name: String) -> Bool
+  name == "@module:memory.bounded:trusted_read_span" or name == "@module:memory.bounded:trusted_write_span"
+
+loan_factory(name: String) -> Bool
+  loan_raw(name) or name == "@module:memory.bounded:read_span" or name == "@module:memory.bounded:write_span"
+
+loan_sdk(name: String) -> Bool
+  name == "@module:memory.bounded:span_read_or" or name == "@module:memory.bounded:span_write" or name == "@module:memory.bounded:span_len" or name == "@module:memory.bounded:span_capacity" or name == "@module:memory.bounded:span_copy"
+
+loan_address(name: String) -> String = "@span:address:" + name
+loan_size(name: String) -> String = "@span:size:" + name
+
+loan_projection(name: String, index: Int, sp: Span) -> CheckedExpr
+  if index == 0 then CheckedName(loan_address(name), FixedIntType(EXACT_U64), sp) else CheckedName(loan_size(name), NumberType(), sp)
+
+// Check both membership and frozen ancestors. Multiple readers may coexist
+// on a writer; any exclusive child also prevents another read reborrow.
+loan_access(v: CheckedExpr, scope: OwnershipScope, exclusive: Bool) -> List[Diagnostic]
+  name = ownership_name(v)
+  sp = checked_expr_span(v)
+  if name != ""
+    for slot in scope.loans.live
+      if slot.parent == name and (exclusive or slot.writer)
+        return [Diagnostic("cannot use span '" + name + "' while borrowed", sp)]
+      if slot.name == name
+        if exclusive and not slot.writer
+          return [Diagnostic("cannot write a shared read-only span", sp)]
+        return []
+  [Diagnostic("span requires a live named local or helper parameter", sp)]
+
+loan_signature(types: List[TypeNode]) -> List[TypeNode]
+  mut args: List[TypeNode] = []
+  for t in types
+    if loan_kind(t) == 0
+      args = [t] + args
+    else
+      args = [NumberType(), FixedIntType(EXACT_U64)] + args
+  list_reverse(args)
+
+loan_call(callee: CheckedExpr, args: List[CheckedExpr], result: TypeNode, sp: Span, scope: OwnershipScope) -> OwnershipExpr
+  name = ownership_name(callee)
+  if not scope.loans.allowed or symbol_index(0, name, scope.loans.helpers) < 0
+    return OwnershipExpr(callee, [Diagnostic("span calls require a direct no_alloc helper with a checked body", sp)])
+  match prune_type(checked_expr_type(callee), scope.types)
+    FunctionType(types, ret)
+      if len(types) != len(args)
+        return OwnershipExpr(callee, [Diagnostic("invalid span helper arity", sp)])
+      mut actuals: List[CheckedExpr] = []
+      mut writers: List[String] = []
+      mut readers: List[String] = []
+      for i in 0..len(args)
+        v = args[i]
+        kind = loan_kind(types[i])
+        if kind == 0
+          part = ownership_expr(v, scope)
+          if len(part.errors) > 0
+            return part
+          actuals = [part.value] + actuals
+        else
+          errors = loan_access(v, scope, kind == 2)
+          if len(errors) > 0
+            return OwnershipExpr(v, errors)
+          arg = ownership_name(v)
+          at = checked_expr_span(v)
+          if kind == 2
+            for old in writers
+              if arg == old
+                return OwnershipExpr(v, [Diagnostic("cannot borrow writable span '" + arg + "' twice in one call", at)])
+            for old in readers
+              if arg == old
+                return OwnershipExpr(v, [Diagnostic("cannot borrow span '" + arg + "' as both readable and writable in one call", at)])
+            writers = [arg] + writers
+          else
+            for old in writers
+              if arg == old
+                return OwnershipExpr(v, [Diagnostic("cannot borrow span '" + arg + "' as both writable and readable in one call", at)])
+            readers = [arg] + readers
+          actuals = [loan_projection(arg, 1, at), loan_projection(arg, 0, at)] + actuals
+      target = CheckedName(name, FunctionType(loan_signature(types), ret), checked_expr_span(callee))
+      OwnershipExpr(CheckedCall(target, list_reverse(actuals), result, sp), [])
+    _
+      OwnershipExpr(callee, [Diagnostic("invalid span call", sp)])
+
+class LoanBinding
+  live: List[ByteLoan]
+  reversed: List[CheckedStmt]
+  errors: List[Diagnostic]
+
+loan_bind(name: String, v: CheckedExpr, kind: Int, scope: OwnershipScope, sp: Span) -> LoanBinding
+  if not scope.loans.allowed
+    return LoanBinding([], [], [Diagnostic("span bindings require a no_alloc function", sp)])
+  match v
+    CheckedCall(callee, args, _, _)
+      fn = ownership_name(callee)
+      if loan_factory(fn)
+        raw = loan_raw(fn)
+        writable = fn == "@module:memory.bounded:trusted_write_span" or fn == "@module:memory.bounded:write_span"
+        if len(args) != (if raw then 2 else 1) or writable != (kind == 2)
+          return LoanBinding([], [], [Diagnostic("invalid span constructor signature", sp)])
+        parent = if raw then "" else ownership_name(head(args))
+        if not raw
+          errors = loan_access(head(args), scope, writable)
+          if len(errors) > 0
+            return LoanBinding([], [], errors)
+          unit
+        mut reversed: List[CheckedStmt] = []
+        for i in 0..2
+          mut part = loan_projection(parent, i, sp)
+          if raw
+            value = ownership_expr(args[i], scope)
+            if len(value.errors) > 0
+              return LoanBinding([], [], value.errors)
+            part = value.value
+          // Materialize each expression once, in argument order.
+          slot = if i == 0 then loan_address(name) else loan_size(name)
+          reversed = [CheckedBind(slot, part, checked_expr_type(part), sp)] + reversed
+        return LoanBinding([ByteLoan(name, parent, writable)] + scope.loans.live, reversed, [])
+      unit
+    _
+      unit
+  LoanBinding([], [], [Diagnostic("cannot copy a span; use read_span or write_span to reborrow", sp)])
+
+loan_function(name: String, params: List[String], body: List[CheckedStmt], vt: TypeNode, no_heap: Bool, sp: Span, scope: OwnershipScope) -> OwnershipBlock
+  enabled = scope.loans.enabled
+  sdk = enabled and loan_sdk(name)
+  allowed = not scope.local and (no_heap or sdk)
+  mut lowered = vt
+  mut names = params
+  mut live: List[ByteLoan] = []
+  if enabled and loan_type(prune_type(vt, scope.types))
+    if not allowed or len(body) == 0
+      return OwnershipBlock([], [Diagnostic("span parameters require a direct no_alloc function with a checked body", sp)])
+    match prune_type(vt, scope.types)
+      FunctionType(types, ret)
+        if loan_type(ret)
+          return OwnershipBlock([], [Diagnostic("a span cannot be returned or escape its owner", sp)])
+        mut rev: List[String] = []
+        for i in 0..len(types)
+          p = params[i]
+          kind = loan_kind(types[i])
+          if kind == 0
+            if loan_type(types[i])
+              return OwnershipBlock([], [Diagnostic("span parameters must be direct, not nested or indirect", sp)])
+            rev = [p] + rev
+          else
+            live = [ByteLoan(p, "", kind == 2)] + live
+            rev = [loan_size(p), loan_address(p)] + rev
+        lowered = FunctionType(loan_signature(types), ret)
+        names = list_reverse(rev)
+        unit
+      _
+        return OwnershipBlock([], [Diagnostic("invalid span helper signature", sp)])
+    unit
+  // A nested function can never capture a live loan or inherit a drop stack.
+  loans = scope.loans.with(live = live, allowed = allowed, sdk = sdk)
+  f = ownership_block(body, OwnershipScope(scope.types, [], [], 0, true, loans))
+  OwnershipBlock([CheckedFunction(name, names, f.body, lowered, no_heap or sdk, sp)], f.errors)
+
+ownership_kind(t: TypeNode, scope: OwnershipScope) -> String
+  match prune_type_head(t, scope.types)
+    NominalType(name)
+      if name == RESOURCE_BUFFER_PREFIX + "UniqueBuffer" or name == RESOURCE_BUFFER_PREFIX + "ReadBorrow" then name else ""
+    _
+      ""
+
+ownership_name(v: CheckedExpr) -> String
+  match v
+    CheckedName(name, _, _)
+      name
+    _
+      ""
+
+ownership_factory(name: String) -> Bool
+  name == RESOURCE_BUFFER_PREFIX + "unique_buffer" or name == RESOURCE_BUFFER_PREFIX + "move_buffer" or name == RESOURCE_BUFFER_PREFIX + "borrow_buffer"
+
+ownership_read(method: String) -> Bool
+  method == "at" or method == "length" or method == "bytes"
+
+ownership_access_errors(v: CheckedExpr, scope: OwnershipScope, exclusive: Bool) -> List[Diagnostic]
+  name = ownership_name(v)
+  sp = checked_expr_span(v)
+  if name == ""
+    return [Diagnostic("ownership requires a named local buffer or borrow", sp)]
+  for old in scope.moved
+    if old == name
+      return [Diagnostic("use of moved buffer '" + name + "'", sp)]
+  for slot in scope.live
+    if exclusive and slot.parent == name
+      return [Diagnostic("cannot move or write buffer '" + name + "' while borrowed", sp)]
+    if slot.name == name
+      return []
+  [Diagnostic("cannot capture or pass a unique buffer or borrow into another function", sp)]
+
+// An owner can occur only as a checked intrinsic's first argument or as
+// the direct receiver of a known non-retaining method. This also excludes
+// bound methods and storing a reference through an unknown generic helper.
+ownership_expr(v: CheckedExpr, scope: OwnershipScope) -> OwnershipExpr
+  if scope.loans.enabled and loan_type(prune_type(checked_expr_type(v), scope.types))
+    return OwnershipExpr(v, [Diagnostic("span or span helper cannot be copied, captured or escape its scope", checked_expr_span(v))])
+  kind = ownership_kind(checked_expr_type(v), scope)
+  if kind != ""
+    sp = checked_expr_span(v)
+    if ownership_name(v) != ""
+      errors = ownership_access_errors(v, scope, false)
+      if len(errors) != 0
+        return OwnershipExpr(v, errors)
+      return OwnershipExpr(v, [Diagnostic("unique buffer or borrow cannot be copied or escape its scope; return detached data instead", sp)])
+    return OwnershipExpr(v, [Diagnostic("ownership requires a direct immutable local binding", sp)])
+  match v
+    CheckedName(name, _, sp)
+      if ownership_factory(name)
+        return OwnershipExpr(v, [Diagnostic("ownership operation requires a direct immutable local binding", sp)])
+      OwnershipExpr(v, [])
+    CheckedCall(callee, args, vt, sp)
+      if scope.loans.enabled and loan_type(prune_type(checked_expr_type(callee), scope.types))
+        return loan_call(callee, args, vt, sp, scope)
+      fn = ownership_name(callee)
+      mut offset = 0
+      if len(args) > 0
+        receiver = head(args)
+        owner = ownership_kind(checked_expr_type(receiver), scope)
+        prefix = "@class:" + owner + "."
+        if owner != "" and len(fn) > len(prefix) and fn[:len(prefix)] == prefix
+          method = fn[len(prefix):]
+          writes = method == "set" or method == "fill"
+          if writes or ownership_read(method)
+            errors = ownership_access_errors(receiver, scope, writes)
+            if len(errors) > 0
+              return OwnershipExpr(v, errors)
+            offset = 1
+      target = ownership_expr(callee, scope)
+      if len(target.errors) > 0
+        return target
+      mut actuals: List[CheckedExpr] = []
+      for i in offset..len(args)
+        arg = ownership_expr(args[i], scope)
+        if len(arg.errors) > 0
+          return arg
+        actuals = [arg.value] + actuals
+      ordered = if offset == 1 then [head(args)] + list_reverse(actuals) else list_reverse(actuals)
+      OwnershipExpr(CheckedCall(target.value, ordered, vt, sp), [])
+    CheckedList(items, vt, sp)
+      mut elements: List[CheckedExpr] = []
+      for item in items
+        part = ownership_expr(item, scope)
+        if len(part.errors) > 0
+          return part
+        elements = [part.value] + elements
+      OwnershipExpr(CheckedList(list_reverse(elements), vt, sp), [])
+    CheckedUnary(op, operand, vt, sp)
+      u = ownership_expr(operand, scope)
+      OwnershipExpr(CheckedUnary(op, u.value, vt, sp), u.errors)
+    CheckedBinary(op, lhs, rhs, vt, sp)
+      left = ownership_expr(lhs, scope)
+      right = ownership_expr(rhs, scope)
+      OwnershipExpr(CheckedBinary(op, left.value, right.value, vt, sp), left.errors + right.errors)
+    CheckedRecordBuild(base, name, ctor, fields, items, layout, vt, sp)
+      mut rebuilt = base
+      match base
+        SomeCheckedExpr(original)
+          r = ownership_expr(original, scope)
+          if len(r.errors) > 0
+            return r
+          rebuilt = SomeCheckedExpr(r.value)
+          unit
+        NoCheckedExpr()
+          unit
+      mut named: List[CheckedNamedValue] = []
+      for field in items
+        part = ownership_expr(field.value, scope)
+        if len(part.errors) > 0
+          return part
+        named = [field.with(value = part.value)] + named
+      OwnershipExpr(CheckedRecordBuild(rebuilt, name, ctor, fields, list_reverse(named), layout, vt, sp), [])
+    CheckedFieldAccess(target, idx, name, layout, vt, sp)
+      if scope.loans.sdk and loan_kind(prune_type_head(checked_expr_type(target), scope.types)) != 0
+        errors = loan_access(target, scope, false)
+        return OwnershipExpr(loan_projection(ownership_name(target), idx, sp), errors)
+      f = ownership_expr(target, scope)
+      OwnershipExpr(CheckedFieldAccess(f.value, idx, name, layout, vt, sp), f.errors)
+    CheckedIndex(target, index, vt, sp)
+      a = ownership_expr(target, scope)
+      b = ownership_expr(index, scope)
+      OwnershipExpr(CheckedIndex(a.value, b.value, vt, sp), a.errors + b.errors)
+    CheckedSlice(target, start, end, vt, sp)
+      seq = ownership_expr(target, scope)
+      mut bounds: List[CheckedOptionalExpr] = []
+      for opt in [start, end]
+        match opt
+          SomeCheckedExpr(original)
+            r = ownership_expr(original, scope)
+            if len(r.errors) > 0
+              return r
+            bounds = [SomeCheckedExpr(r.value)] + bounds
+            unit
+          NoCheckedExpr()
+            bounds = [opt] + bounds
+            unit
+      OwnershipExpr(CheckedSlice(seq.value, bounds[1], bounds[0], vt, sp), seq.errors)
+    CheckedConditional(condition, consequent, alternative, vt, sp)
+      test = ownership_expr(condition, scope)
+      yes = ownership_expr(consequent, scope)
+      no = ownership_expr(alternative, scope)
+      OwnershipExpr(CheckedConditional(test.value, yes.value, no.value, vt, sp), test.errors + yes.errors + no.errors)
+    CheckedBlockExpr(body, vt, sp)
+      // The checker lowers e.g. '?' to an expression containing a return.
+      block = ownership_block(body, scope)
+      OwnershipExpr(CheckedBlockExpr(block.body, vt, sp), block.errors)
+    _
+      OwnershipExpr(v, [])
+
+ownership_drops(scope: OwnershipScope, retain: Int, sp: Span) -> List[CheckedStmt]
+  mut drops: List[CheckedStmt] = []
+  for i in 0..(len(scope.live) - retain)
+    slot = scope.live[i]
+    borrow = slot.parent != ""
+    kind = NominalType(RESOURCE_BUFFER_PREFIX + (if borrow then "ReadBorrow" else "UniqueBuffer"))
+    drop = RESOURCE_BUFFER_PREFIX + (if borrow then "borrow_drop" else "unique_drop")
+    callee = CheckedName(drop, FunctionType([kind], unit_type()), sp)
+    call = CheckedCall(callee, [CheckedName(slot.guard, kind, sp)], unit_type(), sp)
+    drops = [CheckedExprStmt(call, unit_type(), sp)] + drops
+  list_reverse(drops)
+
+// Evaluate before the first drop. This matters for a final snapshot, a
+// function with effects, or a return expression observing buffer_stats().
+ownership_finish(expr: CheckedExpr, drops: List[CheckedStmt], explicit: Bool, sp: Span) -> List[CheckedStmt]
+  vt = checked_expr_type(expr)
+  temp = "@owned-result:" + number_text(sp.start_line) + ":" + number_text(sp.start_col)
+  saved = CheckedBind(temp, expr, vt, sp)
+  result = CheckedName(temp, vt, sp)
+  last = if explicit then CheckedReturn(result, never_type(), sp) else CheckedExprStmt(result, vt, sp)
+  [saved] + drops + [last]
+
+ownership_fallthrough(v: CheckedStmt, scope: OwnershipScope, base: Int) -> List[CheckedStmt]
+  match v
+    CheckedReturn(_, _, _)
+      [v]
+    CheckedBreak(_, _)
+      [v]
+    CheckedContinue(_, _)
+      [v]
+    CheckedExprStmt(expr, vt, sp)
+      if prune_type_head(vt, scope.types) == never_type() then [v] else ownership_finish(expr, ownership_drops(scope, base, sp), false, sp)
+    CheckedIf(_, _, _, vt, sp)
+      if prune_type_head(vt, scope.types) == never_type() then [v] else ownership_finish(CheckedBlockExpr([v], vt, sp), ownership_drops(scope, base, sp), false, sp)
+    CheckedMatch(_, _, vt, sp)
+      if prune_type_head(vt, scope.types) == never_type() then [v] else ownership_finish(CheckedBlockExpr([v], vt, sp), ownership_drops(scope, base, sp), false, sp)
+    CheckedAssign(name, _, vt, sp)
+      [v] + ownership_finish(CheckedName(name, vt, sp), ownership_drops(scope, base, sp), false, sp)
+    CheckedWhile(_, _, _, sp)
+      [v] + ownership_drops(scope, base, sp)
+    CheckedFor(_, _, _, _, sp)
+      [v] + ownership_drops(scope, base, sp)
+    _
+      // Source blocks end in values. Still release any slots if an internal
+      // statement-only block ever ends with a generated declaration.
+      [v] + ownership_drops(scope, base, head(scope.live).span)
+
+ownership_block(body: List[CheckedStmt], incoming: OwnershipScope) -> OwnershipBlock
+  base = len(incoming.live)
+  mut scope = incoming
+  mut output: List[CheckedStmt] = []
+  for st in body
+    mut next = st
+    match st
+      CheckedBind(name, expr, vt, sp)
+        if scope.loans.enabled
+          kind = loan_kind(prune_type_head(vt, scope.types))
+          if kind != 0
+            loan = loan_bind(name, expr, kind, scope, sp)
+            if len(loan.errors) > 0
+              return OwnershipBlock([], loan.errors)
+            scope = scope.with(loans = scope.loans.with(live = loan.live))
+            output = loan.reversed + output
+            continue
+          unit
+        if ownership_kind(vt, scope) != ""
+          if not scope.local
+            return OwnershipBlock([], [Diagnostic("unique buffers and borrows must be function locals", sp)])
+          match expr
+            CheckedCall(callee, args, rt, at)
+              fn = ownership_name(callee)
+              if ownership_factory(fn)
+                opening = fn == RESOURCE_BUFFER_PREFIX + "unique_buffer"
+                moving = fn == RESOURCE_BUFFER_PREFIX + "move_buffer"
+                expected = if opening or moving then 1 else 3
+                if len(args) != expected
+                  return OwnershipBlock([], [Diagnostic("invalid ownership operation signature", sp)])
+                skip = if opening then 0 else 1
+                if not opening
+                  errors = ownership_access_errors(head(args), scope, moving)
+                  if len(errors) != 0
+                    return OwnershipBlock([], errors)
+                  unit
+                mut actuals: List[CheckedExpr] = []
+                for i in skip..len(args)
+                  arg = ownership_expr(args[i], scope)
+                  if len(arg.errors) > 0
+                    return OwnershipBlock([], arg.errors)
+                  actuals = [arg.value] + actuals
+                if moving
+                  old = ownership_name(head(args))
+                  mut updated: List[OwnershipSlot] = []
+                  for slot in scope.live
+                    if slot.name == old and len(updated) >= len(scope.live) - base
+                      return OwnershipBlock([], [Diagnostic("move_buffer must transfer in the owner's declaring block", sp)])
+                    updated = [(if slot.name == old then slot.with(name = name) else slot)] + updated
+                  scope = scope.with(live = list_reverse(updated), moved = [old] + scope.moved)
+                  output = [CheckedBind(name, head(args), vt, sp)] + output
+                else
+                  target = if opening then CheckedName(RESOURCE_BUFFER_PREFIX + "unique_open", checked_expr_type(callee), at) else callee
+                  ordered = if opening then list_reverse(actuals) else [head(args)] + list_reverse(actuals)
+                  parent = if opening then "" else ownership_name(head(args))
+                  guard = "@owned:" + number_text(sp.start_line) + ":" + number_text(sp.start_col) + ":" + name
+                  slot = OwnershipSlot(name, guard, parent, sp)
+                  scope = scope.with(live = [slot] + scope.live)
+                  init = CheckedBind(name, CheckedCall(target, ordered, rt, at), vt, sp)
+                  output = [CheckedBind(guard, CheckedName(name, vt, sp), vt, sp), init] + output
+                continue
+              unit
+            _
+              unit
+          unit
+        checked = ownership_expr(expr, scope)
+        if len(checked.errors) > 0
+          return OwnershipBlock([], checked.errors)
+        next = CheckedBind(name, checked.value, vt, sp)
+        unit
+      CheckedMutBind(name, expr, vt, sp)
+        checked = ownership_expr(expr, scope)
+        if len(checked.errors) > 0
+          return OwnershipBlock([], checked.errors)
+        next = CheckedMutBind(name, checked.value, vt, sp)
+        unit
+      CheckedAssign(name, expr, vt, sp)
+        checked = ownership_expr(expr, scope)
+        if len(checked.errors) > 0
+          return OwnershipBlock([], checked.errors)
+        next = CheckedAssign(name, checked.value, vt, sp)
+        unit
+      CheckedExprStmt(expr, vt, sp)
+        checked = ownership_expr(expr, scope)
+        if len(checked.errors) > 0
+          return OwnershipBlock([], checked.errors)
+        next = CheckedExprStmt(checked.value, vt, sp)
+        unit
+      CheckedFunction(name, params, statements, vt, no_heap, sp)
+        if scope.loans.enabled and loan_factory(name)
+          continue
+        if not resource_buffer_implementation(name)
+          f = loan_function(name, params, statements, vt, no_heap, sp, scope)
+          if len(f.errors) > 0
+            return f
+          next = head(f.body)
+          unit
+        unit
+      CheckedIf(cond, yes, no, vt, sp)
+        test = ownership_expr(cond, scope)
+        if len(test.errors) > 0
+          return OwnershipBlock([], test.errors)
+        a = ownership_block(yes, scope)
+        if len(a.errors) > 0
+          return a
+        b = ownership_block(no, scope)
+        if len(b.errors) > 0
+          return b
+        next = CheckedIf(test.value, a.body, b.body, vt, sp)
+        unit
+      CheckedMatch(target, arms, vt, sp)
+        test = ownership_expr(target, scope)
+        if len(test.errors) > 0
+          return OwnershipBlock([], test.errors)
+        mut rewritten: List[CheckedMatchArm] = []
+        for arm in arms
+          branch = ownership_block(arm.body, scope)
+          if len(branch.errors) > 0
+            return branch
+          rewritten = [arm.with(body = branch.body)] + rewritten
+        next = CheckedMatch(test.value, list_reverse(rewritten), vt, sp)
+        unit
+      CheckedWhile(cond, statements, vt, sp)
+        test = ownership_expr(cond, scope)
+        if len(test.errors) > 0
+          return OwnershipBlock([], test.errors)
+        loop = ownership_block(statements, scope.with(loop_base = len(scope.live)))
+        if len(loop.errors) > 0
+          return loop
+        next = CheckedWhile(test.value, loop.body, vt, sp)
+        unit
+      CheckedFor(name, seq, statements, vt, sp)
+        source = ownership_expr(seq, scope)
+        if len(source.errors) > 0
+          return OwnershipBlock([], source.errors)
+        loop = ownership_block(statements, scope.with(loop_base = len(scope.live)))
+        if len(loop.errors) > 0
+          return loop
+        next = CheckedFor(name, source.value, loop.body, vt, sp)
+        unit
+      CheckedReturn(expr, vt, sp)
+        checked = ownership_expr(expr, scope)
+        if len(checked.errors) > 0
+          return OwnershipBlock([], checked.errors)
+        if len(scope.live) > 0
+          done = ownership_finish(checked.value, ownership_drops(scope, 0, sp), true, sp)
+          output = list_reverse(done) + output
+          continue
+        next = CheckedReturn(checked.value, vt, sp)
+        unit
+      CheckedBreak(_, sp)
+        output = list_reverse(ownership_drops(scope, scope.loop_base, sp)) + output
+        unit
+      CheckedContinue(_, sp)
+        output = list_reverse(ownership_drops(scope, scope.loop_base, sp)) + output
+        unit
+      _
+        unit
+    output = [next] + output
+  if len(scope.live) > base
+    return OwnershipBlock(list_reverse(tail(output)) + ownership_fallthrough(head(output), scope, base), [])
+  OwnershipBlock(list_reverse(output), [])
+
+// Stack-allocated arrays (`stack_array(...)`) live in their defining
+// function's stack frame and reuse a single entry-block alloca slot across
+// loop iterations. Reject using them at module top level, returning them,
+// storing them into non-locals or heap containers, capturing them in nested
+// functions, passing them to functions/calls whose parameter may escape, or
+// escaping a loop-local stack_array into an outer variable.
+
+class StackArrayFnInfo
+  name: String
+  params: List[String]
+  body: List[CheckedStmt]
+
+class StackArrayEnv
+  state: TypeState
+  fns: List[StackArrayFnInfo]
+  fn_index: SymbolMap
+  safe_params: SymbolMap
+  visiting: SymbolMap
+  visiting_depth: Int
+
+class StackArrayScope
+  locals: SymbolMap
+  bind_ids: SymbolMap
+  tainted: SymbolMap
+  jump_tainted: SymbolMap
+  local_names: List[String]
+  outer_tainted: SymbolMap
+  depth: Int
+  next_bind_id: Int
+  in_function: Bool
+
+class SaExprOut
+  scope: StackArrayScope
+  env: StackArrayEnv
+  taint: Int
+  used_cycle: Bool
+  errors: List[Diagnostic]
+
+class SaBlockOut
+  scope: StackArrayScope
+  env: StackArrayEnv
+  last_taint: Int
+  used_cycle: Bool
+  exits: Bool
+  errors: List[Diagnostic]
+
+class SaParamCheckOut
+  env: StackArrayEnv
+  safe: Bool
+  used_cycle: Bool
+
+sa_expr_mentions_stack_array(expr: CheckedExpr) -> Bool
+  match expr
+    CheckedName(name, _, _)
+      name == "stack_array"
+    CheckedCall(callee, args, _, _)
+      if sa_expr_mentions_stack_array(callee)
+        return true
+      for a in args
+        if sa_expr_mentions_stack_array(a)
+          return true
+      false
+    CheckedList(elems, _, _)
+      for e in elems
+        if sa_expr_mentions_stack_array(e)
+          return true
+      false
+    CheckedRecordBuild(base, _, _, _, vals, _, _, _)
+      match base
+        SomeCheckedExpr(be)
+          if sa_expr_mentions_stack_array(be)
+            return true
+          unit
+        NoCheckedExpr()
+          unit
+      for nv in vals
+        if sa_expr_mentions_stack_array(nv.value)
+          return true
+      false
+    CheckedUnary(_, right, _, _)
+      sa_expr_mentions_stack_array(right)
+    CheckedBinary(_, lhs, rhs, _, _)
+      sa_expr_mentions_stack_array(lhs) or sa_expr_mentions_stack_array(rhs)
+    CheckedFieldAccess(target, _, _, _, _, _)
+      sa_expr_mentions_stack_array(target)
+    CheckedIndex(target, index, _, _)
+      sa_expr_mentions_stack_array(target) or sa_expr_mentions_stack_array(index)
+    CheckedSlice(target, start, end, _, _)
+      if sa_expr_mentions_stack_array(target)
+        return true
+      match start
+        SomeCheckedExpr(se)
+          if sa_expr_mentions_stack_array(se)
+            return true
+          unit
+        NoCheckedExpr()
+          unit
+      match end
+        SomeCheckedExpr(ee)
+          if sa_expr_mentions_stack_array(ee)
+            return true
+          unit
+        NoCheckedExpr()
+          unit
+      false
+    CheckedConditional(cond, yes, no, _, _)
+      sa_expr_mentions_stack_array(cond) or sa_expr_mentions_stack_array(yes) or sa_expr_mentions_stack_array(no)
+    CheckedBlockExpr(body, _, _)
+      sa_stmts_mention_stack_array(body)
+    _
+      false
+
+sa_stmts_mention_stack_array(stmts: List[CheckedStmt]) -> Bool
+  for st in stmts
+    hit = match st
+      CheckedBind(_, val, _, _)
+        sa_expr_mentions_stack_array(val)
+      CheckedMutBind(_, val, _, _)
+        sa_expr_mentions_stack_array(val)
+      CheckedAssign(_, val, _, _)
+        sa_expr_mentions_stack_array(val)
+      CheckedReturn(val, _, _)
+        sa_expr_mentions_stack_array(val)
+      CheckedExprStmt(val, _, _)
+        sa_expr_mentions_stack_array(val)
+      CheckedIf(cond, yes, no, _, _)
+        sa_expr_mentions_stack_array(cond) or sa_stmts_mention_stack_array(yes) or sa_stmts_mention_stack_array(no)
+      CheckedMatch(target, arms, _, _)
+        if sa_expr_mentions_stack_array(target)
+          true
+        else
+          mut found = false
+          for arm in arms
+            if sa_stmts_mention_stack_array(arm.body)
+              found = true
+              break
+          found
+      CheckedWhile(cond, body, _, _)
+        sa_expr_mentions_stack_array(cond) or sa_stmts_mention_stack_array(body)
+      CheckedFor(_, seq, body, _, _)
+        sa_expr_mentions_stack_array(seq) or sa_stmts_mention_stack_array(body)
+      CheckedFunction(_, _, body, _, _, _)
+        sa_stmts_mention_stack_array(body)
+      _
+        false
+    if hit
+      return true
+  false
+
+sa_build_env(stmts: List[CheckedStmt], state: TypeState) -> StackArrayEnv
+  mut rev_fns: List[StackArrayFnInfo] = []
+  mut fn_index = EmptySymbolMap()
+  mut idx = 0
+  for st in stmts
+    match st
+      CheckedFunction(name, params, body, _, _, _)
+        if len(body) > 0
+          rev_fns = [StackArrayFnInfo(name, params, body)] + rev_fns
+          fn_index = symbol_map_put(0, name, IndexSymbol(idx), fn_index)
+          idx = idx + 1
+        unit
+      _
+        unit
+  StackArrayEnv(state, list_compact(list_reverse(rev_fns)), fn_index, EmptySymbolMap(), EmptySymbolMap(), 0)
+
+sa_scope_bind(scope: StackArrayScope, name: String, taint_depth: Int) -> StackArrayScope
+  bid = scope.next_bind_id
+  next_locals = symbol_map_put(0, name, IndexSymbol(scope.depth), scope.locals)
+  next_bids = symbol_map_put(0, name, IndexSymbol(bid), scope.bind_ids)
+  next_tainted = symbol_map_put(0, name, IndexSymbol(taint_depth), scope.tainted)
+  next_names = if symbol_index(0, name, scope.locals) < 0 then [name] + scope.local_names else scope.local_names
+  next_outer = symbol_map_put(0, name, IndexSymbol(0), scope.outer_tainted)
+  StackArrayScope(next_locals, next_bids, next_tainted, scope.jump_tainted, next_names, next_outer, scope.depth, bid + 1, scope.in_function)
+
+sa_scope_set_taint(scope: StackArrayScope, name: String, taint_depth: Int) -> StackArrayScope
+  next_tainted = symbol_map_put(0, name, IndexSymbol(taint_depth), scope.tainted)
+  scope.with(tainted = next_tainted)
+
+sa_scope_record_jump(scope: StackArrayScope) -> StackArrayScope
+  mut jt = scope.jump_tainted
+  for name in scope.local_names
+    td = symbol_index(0, name, scope.tainted)
+    if td >= 0
+      old_j = symbol_index(0, name, jt)
+      if td > old_j
+        jt = symbol_map_put(0, name, IndexSymbol(td), jt)
+  scope.with(jump_tainted = jt)
+
+sa_scope_project_seq(outer: StackArrayScope, inner: StackArrayScope) -> StackArrayScope
+  mut tainted = outer.tainted
+  mut jt = outer.jump_tainted
+  for name in outer.local_names
+    obid = symbol_index(0, name, outer.bind_ids)
+    if symbol_index(0, name, inner.bind_ids) == obid
+      tainted = symbol_map_put(0, name, IndexSymbol(symbol_index(0, name, inner.tainted)), tainted)
+    ij = symbol_index(0, name, inner.jump_tainted)
+    oj = symbol_index(0, name, jt)
+    if ij > oj
+      jt = symbol_map_put(0, name, IndexSymbol(ij), jt)
+  outer.with(tainted = tainted, jump_tainted = jt, next_bind_id = inner.next_bind_id)
+
+sa_scope_project_with_jumps(outer: StackArrayScope, live: StackArrayScope, dead: StackArrayScope) -> StackArrayScope
+  mut tainted = outer.tainted
+  mut jt = outer.jump_tainted
+  for name in outer.local_names
+    obid = symbol_index(0, name, outer.bind_ids)
+    if symbol_index(0, name, live.bind_ids) == obid
+      tainted = symbol_map_put(0, name, IndexSymbol(symbol_index(0, name, live.tainted)), tainted)
+    jl = symbol_index(0, name, live.jump_tainted)
+    jd = symbol_index(0, name, dead.jump_tainted)
+    jm = if jl > jd then jl else jd
+    jo = symbol_index(0, name, jt)
+    if jm > jo
+      jt = symbol_map_put(0, name, IndexSymbol(jm), jt)
+  max_bid = if live.next_bind_id > dead.next_bind_id then live.next_bind_id else dead.next_bind_id
+  outer.with(tainted = tainted, jump_tainted = jt, next_bind_id = max_bid)
+
+sa_scope_merge_jumps_only(outer: StackArrayScope, dead: StackArrayScope) -> StackArrayScope
+  mut jt = outer.jump_tainted
+  for name in outer.local_names
+    jd = symbol_index(0, name, dead.jump_tainted)
+    jo = symbol_index(0, name, jt)
+    if jd > jo
+      jt = symbol_map_put(0, name, IndexSymbol(jd), jt)
+  max_bid = if dead.next_bind_id > outer.next_bind_id then dead.next_bind_id else outer.next_bind_id
+  outer.with(jump_tainted = jt, next_bind_id = max_bid)
+
+sa_scope_join_two(base: StackArrayScope, a: StackArrayScope, b: StackArrayScope) -> StackArrayScope
+  mut tainted = base.tainted
+  mut jt = base.jump_tainted
+  for name in base.local_names
+    bbid = symbol_index(0, name, base.bind_ids)
+    da = if symbol_index(0, name, a.bind_ids) == bbid then symbol_index(0, name, a.tainted) else symbol_index(0, name, base.tainted)
+    db = if symbol_index(0, name, b.bind_ids) == bbid then symbol_index(0, name, b.tainted) else symbol_index(0, name, base.tainted)
+    td = if da > db then da else db
+    tainted = symbol_map_put(0, name, IndexSymbol(td), tainted)
+    ja = symbol_index(0, name, a.jump_tainted)
+    jb = symbol_index(0, name, b.jump_tainted)
+    jm = if ja > jb then ja else jb
+    jo = symbol_index(0, name, jt)
+    if jm > jo
+      jt = symbol_map_put(0, name, IndexSymbol(jm), jt)
+  max_bid = if a.next_bind_id > b.next_bind_id then a.next_bind_id else b.next_bind_id
+  base.with(tainted = tainted, jump_tainted = jt, next_bind_id = max_bid)
+
+sa_scope_join_loop(cur: StackArrayScope, body_out: StackArrayScope) -> (StackArrayScope, Bool)
+  mut tainted = cur.tainted
+  mut changed = false
+  for name in cur.local_names
+    cbid = symbol_index(0, name, cur.bind_ids)
+    cd = symbol_index(0, name, tainted)
+    bd = if symbol_index(0, name, body_out.bind_ids) == cbid then symbol_index(0, name, body_out.tainted) else cd
+    jd = symbol_index(0, name, body_out.jump_tainted)
+    nd = if bd > jd then bd else jd
+    if nd > cd
+      tainted = symbol_map_put(0, name, IndexSymbol(nd), tainted)
+      changed = true
+  max_bid = if body_out.next_bind_id > cur.next_bind_id then body_out.next_bind_id else cur.next_bind_id
+  (cur.with(tainted = tainted, next_bind_id = max_bid), changed)
+
+sa_check_param_non_escaping(env: StackArrayEnv, fn_idx: Int, param_idx: Int) -> SaParamCheckOut
+  info = env.fns[fn_idx]
+  key = info.name + "#" + number_text(param_idx)
+  cached = symbol_index(0, key, env.safe_params)
+  if cached == 1
+    return SaParamCheckOut(env, true, false)
+  if cached == 2
+    return SaParamCheckOut(env, false, false)
+  if symbol_index(0, key, env.visiting) == 1
+    return SaParamCheckOut(env, true, true)
+  visiting_next = symbol_map_put(0, key, IndexSymbol(1), env.visiting)
+  sub_env = env.with(visiting = visiting_next, visiting_depth = env.visiting_depth + 1)
+  mut fn_scope = StackArrayScope(EmptySymbolMap(), EmptySymbolMap(), EmptySymbolMap(), EmptySymbolMap(), [], EmptySymbolMap(), 0, 1, true)
+  mut i = 0
+  for p in info.params
+    fn_scope = sa_scope_bind(fn_scope, p, if i == param_idx then 0 else -1)
+    i = i + 1
+  rb = sa_check_block(info.body, fn_scope, sub_env, true)
+  restored_visiting = symbol_map_put(0, key, IndexSymbol(0), rb.env.visiting)
+  mut out_env = rb.env.with(visiting = restored_visiting, visiting_depth = env.visiting_depth)
+  if len(rb.errors) > 0
+    out_env = out_env.with(safe_params = symbol_map_put(0, key, IndexSymbol(2), out_env.safe_params))
+    return SaParamCheckOut(out_env, false, false)
+  if not rb.used_cycle or env.visiting_depth == 0
+    out_env = out_env.with(safe_params = symbol_map_put(0, key, IndexSymbol(1), out_env.safe_params))
+  SaParamCheckOut(out_env, true, rb.used_cycle)
+
+sa_check_expr(expr: CheckedExpr, scope: StackArrayScope, env: StackArrayEnv) -> SaExprOut
+  match expr
+    CheckedName(name, _, sp)
+      if symbol_index(0, name, scope.outer_tainted) == 1
+        return SaExprOut(scope, env, -1, false, [Diagnostic("cannot capture stack_array '" + name + "' in nested function or closure", sp)])
+      SaExprOut(scope, env, symbol_index(0, name, scope.tainted), false, [])
+    CheckedCall(callee, args, _, sp)
+      cr = sa_check_expr(callee, scope, env)
+      if len(cr.errors) > 0
+        return cr
+      mut cur_scope = cr.scope
+      mut cur_env = cr.env
+      mut used_cycle = cr.used_cycle
+      mut arg_depths: List[Int] = []
+      mut any_tainted = false
+      for a in args
+        ar = sa_check_expr(a, cur_scope, cur_env)
+        if len(ar.errors) > 0
+          return SaExprOut(ar.scope, ar.env, -1, used_cycle or ar.used_cycle, ar.errors)
+        cur_scope = ar.scope
+        cur_env = ar.env
+        used_cycle = used_cycle or ar.used_cycle
+        if ar.taint >= 0
+          any_tainted = true
+        arg_depths = [ar.taint] + arg_depths
+      depths = list_reverse(arg_depths)
+      match callee
+        CheckedConstructor(_, cname, _, _, _, _)
+          if any_tainted
+            return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array in constructor '" + cname + "'", sp)])
+          SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+        CheckedName(cname, _, _)
+          if cname == "stack_array"
+            if not cur_scope.in_function
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("stack_array(...) can only be used inside a function", sp)])
+            if len(depths) >= 2 and depths[1] >= 0
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array as an element of another array", sp)])
+            SaExprOut(cur_scope, cur_env, cur_scope.depth, used_cycle, [])
+          elif cname == "array_write"
+            if len(depths) >= 3 and depths[2] >= 0
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array as an element of another array", sp)])
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+          elif cname == "array_filled"
+            if len(depths) >= 2 and depths[1] >= 0
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array as an element of another array", sp)])
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+          elif cname == "buffer_push"
+            if len(depths) >= 2 and depths[1] >= 0
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array in a heap buffer", sp)])
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+          elif (cname == "typed_storage_new" and len(depths) >= 2 and depths[1] >= 0) or (cname == "typed_storage_write" and len(depths) >= 3 and depths[2] >= 0)
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array in heap storage", sp)])
+          elif cname == "len" or cname == "array_data_ptr" or cname == "array_matmul" or cname == "host_accelerate_matmul" or cname == "byte_string"
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+          elif cname == "print"
+            SaExprOut(cur_scope, cur_env, if len(depths) >= 1 then depths[0] else -1, used_cycle, [])
+          elif not any_tainted
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+          elif symbol_index(0, cname, cur_scope.locals) >= 0
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot pass stack_array to indirect or local function '" + cname + "'", sp)])
+          else
+            fn_idx = symbol_index(0, cname, cur_env.fn_index)
+            if fn_idx < 0
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot pass stack_array to unverified function '" + cname + "'", sp)])
+            info = cur_env.fns[fn_idx]
+            if len(info.params) != len(depths)
+              return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot pass stack_array to function '" + cname + "'", sp)])
+            mut pi = 0
+            while pi < len(depths)
+              if depths[pi] >= 0
+                pc = sa_check_param_non_escaping(cur_env, fn_idx, pi)
+                cur_env = pc.env
+                used_cycle = used_cycle or pc.used_cycle
+                if not pc.safe
+                  return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot pass stack_array to function '" + cname + "' because parameter '" + info.params[pi] + "' may escape", sp)])
+              pi = pi + 1
+            SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+        _
+          if any_tainted
+            return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot pass stack_array to indirect or unverified call", sp)])
+          SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+    CheckedList(elems, _, sp)
+      mut cur_scope = scope
+      mut cur_env = env
+      mut used_cycle = false
+      for e in elems
+        er = sa_check_expr(e, cur_scope, cur_env)
+        if len(er.errors) > 0
+          return SaExprOut(er.scope, er.env, -1, used_cycle or er.used_cycle, er.errors)
+        cur_scope = er.scope
+        cur_env = er.env
+        used_cycle = used_cycle or er.used_cycle
+        if er.taint >= 0
+          return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array in a List", sp)])
+      SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+    CheckedRecordBuild(base, _, rname, _, vals, _, _, sp)
+      mut cur_scope = scope
+      mut cur_env = env
+      mut used_cycle = false
+      match base
+        SomeCheckedExpr(be)
+          br = sa_check_expr(be, cur_scope, cur_env)
+          if len(br.errors) > 0
+            return br
+          cur_scope = br.scope
+          cur_env = br.env
+          used_cycle = used_cycle or br.used_cycle
+          unit
+        NoCheckedExpr()
+          unit
+      for nv in vals
+        vr = sa_check_expr(nv.value, cur_scope, cur_env)
+        if len(vr.errors) > 0
+          return SaExprOut(vr.scope, vr.env, -1, used_cycle or vr.used_cycle, vr.errors)
+        cur_scope = vr.scope
+        cur_env = vr.env
+        used_cycle = used_cycle or vr.used_cycle
+        if vr.taint >= 0
+          return SaExprOut(cur_scope, cur_env, -1, used_cycle, [Diagnostic("cannot store stack_array in record '" + rname + "'", sp)])
+      SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+    CheckedUnary(_, right, _, _)
+      rr = sa_check_expr(right, scope, env)
+      SaExprOut(rr.scope, rr.env, -1, rr.used_cycle, rr.errors)
+    CheckedBinary(_, lhs, rhs, _, _)
+      lr = sa_check_expr(lhs, scope, env)
+      if len(lr.errors) > 0
+        return lr
+      rr = sa_check_expr(rhs, lr.scope, lr.env)
+      SaExprOut(rr.scope, rr.env, -1, lr.used_cycle or rr.used_cycle, rr.errors)
+    CheckedFieldAccess(target, _, _, _, _, _)
+      tr = sa_check_expr(target, scope, env)
+      SaExprOut(tr.scope, tr.env, -1, tr.used_cycle, tr.errors)
+    CheckedIndex(target, index, _, _)
+      tr = sa_check_expr(target, scope, env)
+      if len(tr.errors) > 0
+        return tr
+      ir = sa_check_expr(index, tr.scope, tr.env)
+      SaExprOut(ir.scope, ir.env, -1, tr.used_cycle or ir.used_cycle, ir.errors)
+    CheckedSlice(target, start, end, _, _)
+      tr = sa_check_expr(target, scope, env)
+      if len(tr.errors) > 0
+        return tr
+      mut cur_scope = tr.scope
+      mut cur_env = tr.env
+      mut used_cycle = tr.used_cycle
+      match start
+        SomeCheckedExpr(se)
+          sr = sa_check_expr(se, cur_scope, cur_env)
+          if len(sr.errors) > 0
+            return SaExprOut(sr.scope, sr.env, -1, used_cycle or sr.used_cycle, sr.errors)
+          cur_scope = sr.scope
+          cur_env = sr.env
+          used_cycle = used_cycle or sr.used_cycle
+          unit
+        NoCheckedExpr()
+          unit
+      match end
+        SomeCheckedExpr(ee)
+          er = sa_check_expr(ee, cur_scope, cur_env)
+          if len(er.errors) > 0
+            return SaExprOut(er.scope, er.env, -1, used_cycle or er.used_cycle, er.errors)
+          cur_scope = er.scope
+          cur_env = er.env
+          used_cycle = used_cycle or er.used_cycle
+          unit
+        NoCheckedExpr()
+          unit
+      SaExprOut(cur_scope, cur_env, -1, used_cycle, [])
+    CheckedConditional(cond, yes, no, _, _)
+      cr = sa_check_expr(cond, scope, env)
+      if len(cr.errors) > 0
+        return cr
+      yr = sa_check_expr(yes, cr.scope, cr.env)
+      if len(yr.errors) > 0
+        return SaExprOut(yr.scope, yr.env, -1, cr.used_cycle or yr.used_cycle, yr.errors)
+      nr = sa_check_expr(no, cr.scope, yr.env)
+      if len(nr.errors) > 0
+        return SaExprOut(nr.scope, nr.env, -1, cr.used_cycle or yr.used_cycle or nr.used_cycle, nr.errors)
+      joined = sa_scope_join_two(cr.scope, yr.scope, nr.scope)
+      taint = if yr.taint > nr.taint then yr.taint else nr.taint
+      SaExprOut(joined, nr.env, taint, cr.used_cycle or yr.used_cycle or nr.used_cycle, [])
+    CheckedBlockExpr(body, _, _)
+      rb = sa_check_block(body, scope, env, false)
+      if len(rb.errors) > 0
+        return SaExprOut(rb.scope, rb.env, -1, rb.used_cycle, rb.errors)
+      proj = sa_scope_project_seq(scope, rb.scope)
+      SaExprOut(proj, rb.env, rb.last_taint, rb.used_cycle, [])
+    _
+      SaExprOut(scope, env, -1, false, [])
+
+sa_check_block(stmts: List[CheckedStmt], incoming: StackArrayScope, env_in: StackArrayEnv, is_fn_tail: Bool) -> SaBlockOut
+  mut scope = incoming
+  mut env = env_in
+  mut last_depth = -1
+  mut used_cycle = false
+  mut exits = false
+  mut remaining = len(stmts)
+  for st in stmts
+    remaining = remaining - 1
+    tail_pos = is_fn_tail and remaining == 0
+    last_depth = -1
+    match st
+      CheckedBind(bname, val, _, _)
+        vr = sa_check_expr(val, scope, env)
+        if len(vr.errors) > 0
+          return SaBlockOut(vr.scope, vr.env, -1, used_cycle or vr.used_cycle, exits, vr.errors)
+        scope = sa_scope_bind(vr.scope, bname, vr.taint)
+        env = vr.env
+        used_cycle = used_cycle or vr.used_cycle
+        unit
+      CheckedMutBind(bname, val, _, _)
+        vr = sa_check_expr(val, scope, env)
+        if len(vr.errors) > 0
+          return SaBlockOut(vr.scope, vr.env, -1, used_cycle or vr.used_cycle, exits, vr.errors)
+        scope = sa_scope_bind(vr.scope, bname, vr.taint)
+        env = vr.env
+        used_cycle = used_cycle or vr.used_cycle
+        unit
+      CheckedAssign(name, val, _, sp)
+        vr = sa_check_expr(val, scope, env)
+        if len(vr.errors) > 0
+          return SaBlockOut(vr.scope, vr.env, -1, used_cycle or vr.used_cycle, exits, vr.errors)
+        scope = vr.scope
+        env = vr.env
+        used_cycle = used_cycle or vr.used_cycle
+        decl_d = symbol_index(0, name, scope.locals)
+        if vr.taint >= 0
+          if scope.in_function and decl_d < 0
+            return SaBlockOut(scope, env, -1, used_cycle, exits, [Diagnostic("cannot store stack_array into non-local binding '" + name + "'", sp)])
+          if decl_d >= 0 and vr.taint > decl_d
+            return SaBlockOut(scope, env, -1, used_cycle, exits, [Diagnostic("cannot assign loop-local stack_array to outer variable '" + name + "'", sp)])
+          if decl_d >= 0
+            scope = sa_scope_set_taint(scope, name, vr.taint)
+        elif decl_d >= 0
+          scope = sa_scope_set_taint(scope, name, -1)
+        cur_d = if decl_d >= 0 then symbol_index(0, name, scope.tainted) else -1
+        last_depth = cur_d
+        if tail_pos and scope.in_function and cur_d >= 0
+          return SaBlockOut(scope, env, -1, used_cycle, exits, [Diagnostic("cannot return stack_array from its defining function", sp)])
+        unit
+      CheckedReturn(val, _, sp)
+        vr = sa_check_expr(val, scope, env)
+        if len(vr.errors) > 0
+          return SaBlockOut(vr.scope, vr.env, -1, used_cycle or vr.used_cycle, exits, vr.errors)
+        scope = vr.scope
+        env = vr.env
+        used_cycle = used_cycle or vr.used_cycle
+        if scope.in_function and vr.taint >= 0
+          return SaBlockOut(scope, env, -1, used_cycle, exits, [Diagnostic("cannot return stack_array from its defining function", sp)])
+        exits = true
+        unit
+      CheckedBreak(_, _)
+        scope = sa_scope_record_jump(scope)
+        unit
+      CheckedContinue(_, _)
+        scope = sa_scope_record_jump(scope)
+        unit
+      CheckedExprStmt(val, vt, sp)
+        vr = sa_check_expr(val, scope, env)
+        if len(vr.errors) > 0
+          return SaBlockOut(vr.scope, vr.env, -1, used_cycle or vr.used_cycle, exits, vr.errors)
+        scope = vr.scope
+        env = vr.env
+        used_cycle = used_cycle or vr.used_cycle
+        last_depth = vr.taint
+        if tail_pos and scope.in_function and vr.taint >= 0
+          return SaBlockOut(scope, env, -1, used_cycle, exits, [Diagnostic("cannot return stack_array from its defining function", sp)])
+        if prune_type_head(vt, env.state) == never_type()
+          exits = true
+        unit
+      CheckedIf(cond, yes, no, _, _)
+        cr = sa_check_expr(cond, scope, env)
+        if len(cr.errors) > 0
+          return SaBlockOut(cr.scope, cr.env, -1, used_cycle or cr.used_cycle, exits, cr.errors)
+        base = cr.scope
+        used_cycle = used_cycle or cr.used_cycle
+        ra = sa_check_block(yes, base, cr.env, tail_pos)
+        if len(ra.errors) > 0
+          return SaBlockOut(ra.scope, ra.env, -1, used_cycle or ra.used_cycle, exits, ra.errors)
+        used_cycle = used_cycle or ra.used_cycle
+        rb = sa_check_block(no, base.with(next_bind_id = ra.scope.next_bind_id), ra.env, tail_pos)
+        if len(rb.errors) > 0
+          return SaBlockOut(rb.scope, rb.env, -1, used_cycle or rb.used_cycle, exits, rb.errors)
+        used_cycle = used_cycle or rb.used_cycle
+        env = rb.env
+        if ra.exits and rb.exits
+          scope = sa_scope_join_two(base, ra.scope, rb.scope)
+          exits = true
+        elif ra.exits
+          scope = sa_scope_project_with_jumps(base, rb.scope, ra.scope)
+        elif rb.exits
+          scope = sa_scope_project_with_jumps(base, ra.scope, rb.scope)
+        else
+          scope = sa_scope_join_two(base, ra.scope, rb.scope)
+        last_depth = if ra.last_taint > rb.last_taint then ra.last_taint else rb.last_taint
+        unit
+      CheckedMatch(target, arms, _, _)
+        tr = sa_check_expr(target, scope, env)
+        if len(tr.errors) > 0
+          return SaBlockOut(tr.scope, tr.env, -1, used_cycle or tr.used_cycle, exits, tr.errors)
+        base = tr.scope
+        env = tr.env
+        used_cycle = used_cycle or tr.used_cycle
+        mut have_live = false
+        mut joined = base
+        mut next_bid = base.next_bind_id
+        mut max_d = -1
+        for arm in arms
+          mut arm_scope = base.with(next_bind_id = next_bid)
+          for bname in arm.bindings
+            if bname != "_"
+              arm_scope = sa_scope_bind(arm_scope, bname, -1)
+          rb = sa_check_block(arm.body, arm_scope, env, tail_pos)
+          if len(rb.errors) > 0
+            return SaBlockOut(rb.scope, rb.env, -1, used_cycle or rb.used_cycle, exits, rb.errors)
+          env = rb.env
+          used_cycle = used_cycle or rb.used_cycle
+          next_bid = rb.scope.next_bind_id
+          if rb.exits
+            joined = sa_scope_merge_jumps_only(joined, rb.scope)
+          elif not have_live
+            joined = sa_scope_project_with_jumps(base, rb.scope, joined)
+            have_live = true
+          else
+            joined = sa_scope_join_two(base, joined, rb.scope)
+          if rb.last_taint > max_d
+            max_d = rb.last_taint
+        if len(arms) > 0 and not have_live
+          exits = true
+        scope = joined.with(next_bind_id = next_bid)
+        last_depth = max_d
+        unit
+      CheckedWhile(cond, body, _, _)
+        outer_jt = scope.jump_tainted
+        mut cur = scope.with(jump_tainted = EmptySymbolMap())
+        mut changed = true
+        while changed
+          changed = false
+          cr = sa_check_expr(cond, cur, env)
+          if len(cr.errors) > 0
+            return SaBlockOut(cr.scope, cr.env, -1, used_cycle or cr.used_cycle, exits, cr.errors)
+          env = cr.env
+          used_cycle = used_cycle or cr.used_cycle
+          jc = sa_scope_join_loop(cur, cr.scope)
+          cur = jc.0
+          if jc.1
+            changed = true
+          rb = sa_check_block(body, cur.with(depth = cur.depth + 1, jump_tainted = EmptySymbolMap()), env, false)
+          if len(rb.errors) > 0
+            return SaBlockOut(rb.scope, rb.env, -1, used_cycle or rb.used_cycle, exits, rb.errors)
+          env = rb.env
+          used_cycle = used_cycle or rb.used_cycle
+          jb = sa_scope_join_loop(cur, rb.scope)
+          cur = jb.0
+          if jb.1
+            changed = true
+        scope = cur.with(jump_tainted = outer_jt)
+        unit
+      CheckedFor(vname, seq, body, _, _)
+        sr = sa_check_expr(seq, scope, env)
+        if len(sr.errors) > 0
+          return SaBlockOut(sr.scope, sr.env, -1, used_cycle or sr.used_cycle, exits, sr.errors)
+        env = sr.env
+        used_cycle = used_cycle or sr.used_cycle
+        outer_jt = sr.scope.jump_tainted
+        mut cur = sr.scope.with(jump_tainted = EmptySymbolMap())
+        mut changed = true
+        while changed
+          changed = false
+          loop_base = sa_scope_bind(cur.with(depth = cur.depth + 1, jump_tainted = EmptySymbolMap()), vname, -1)
+          rb = sa_check_block(body, loop_base, env, false)
+          if len(rb.errors) > 0
+            return SaBlockOut(rb.scope, rb.env, -1, used_cycle or rb.used_cycle, exits, rb.errors)
+          env = rb.env
+          used_cycle = used_cycle or rb.used_cycle
+          jb = sa_scope_join_loop(cur, rb.scope)
+          cur = jb.0
+          if jb.1
+            changed = true
+        scope = cur.with(jump_tainted = outer_jt)
+        unit
+      CheckedFunction(_, params, body, _, _, _)
+        mut next_outer = scope.outer_tainted
+        if scope.in_function
+          for tn in scope.local_names
+            if symbol_index(0, tn, scope.tainted) >= 0
+              next_outer = symbol_map_put(0, tn, IndexSymbol(1), next_outer)
+        mut fn_scope = StackArrayScope(EmptySymbolMap(), EmptySymbolMap(), EmptySymbolMap(), EmptySymbolMap(), [], next_outer, 0, 1, true)
+        for p in params
+          fn_scope = sa_scope_bind(fn_scope, p, -1)
+        rf = sa_check_block(body, fn_scope, env, true)
+        if len(rf.errors) > 0
+          return SaBlockOut(rf.scope, rf.env, -1, used_cycle or rf.used_cycle, exits, rf.errors)
+        env = rf.env
+        used_cycle = used_cycle or rf.used_cycle
+        unit
+      _
+        unit
+  SaBlockOut(scope, env, last_depth, used_cycle, exits, [])
+
+validate_stack_array_escapes(stmts: List[CheckedStmt], state: TypeState) -> List[Diagnostic]
+  if not sa_stmts_mention_stack_array(stmts)
+    return []
+  env = sa_build_env(stmts, state)
+  root = StackArrayScope(EmptySymbolMap(), EmptySymbolMap(), EmptySymbolMap(), EmptySymbolMap(), [], EmptySymbolMap(), 0, 1, false)
+  sa_check_block(stmts, root, env, false).errors
+
+apply_local_ownership(checked: List[CheckedStmt], emitted: List[CheckedStmt], context: CheckContext, all_functions_no_alloc: Bool) -> CheckResult
+  state = context_state(context)
+  spans = context_has_global("@module:memory.bounded:trusted_read_span", context)
+  owners = context_has_global(RESOURCE_BUFFER_PREFIX + "unique_buffer", context)
+  mut helpers = EmptySymbolMap()
+  if spans
+    for st in checked
+      match st
+        CheckedFunction(name, _, body, vt, no_heap, _)
+          if (no_heap or loan_sdk(name)) and len(body) != 0 and loan_type(prune_type(vt, state)) and not loan_factory(name)
+            helpers = symbol_map_put(0, name, IndexSymbol(0), helpers)
+          unit
+        _
+          unit
+    unit
+  root = OwnershipScope(state, [], [], 0, false, LoanScope(spans, helpers, [], false, false))
+  mut result = emitted
+  mut full = checked
+  if spans or owners
+    lowered = ownership_block(emitted, root)
+    if len(lowered.errors) > 0
+      return CheckError(head(lowered.errors))
+    result = lowered.body
+    // Unused templates are checked, but never emitted.
+    if len(checked) != len(emitted)
+      validation = ownership_block(checked, root)
+      if len(validation.errors) > 0
+        return CheckError(head(validation.errors))
+      full = validation.body
+    else
+      full = result
+    unit
+  sa_errors = validate_stack_array_escapes(full, state)
+  if len(sa_errors) > 0
+    return CheckError(head(sa_errors))
+  match validate_no_alloc_callables(full, context, all_functions_no_alloc)
+    NoAllocCheckError(error)
+      return CheckError(error)
+    NoAllocCheckOk()
+      unit
+  match expand_no_alloc_locals(full, context, all_functions_no_alloc)
+    ValueRecordError(error)
+      CheckError(error)
+    ValueRecordOk(expanded_full)
+      match validate_no_alloc_program(expanded_full, state)
+        NoAllocCheckError(error)
+          CheckError(error)
+        NoAllocCheckOk()
+          if len(checked) == len(emitted)
+            CheckOk(CheckedProgram(expanded_full, state))
+          else
+            match expand_no_alloc_locals(result, context, all_functions_no_alloc)
+              ValueRecordError(error)
+                CheckError(error)
+              ValueRecordOk(expanded_result)
+                CheckOk(CheckedProgram(expanded_result, state))

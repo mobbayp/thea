@@ -1,0 +1,531 @@
+// Pure-Thea Agent-Friendly Typed CLI & Flag Parser (`import cli`).
+// 100% pure Thea Language v2 — zero C FFI, declarative `CliSpec` (`flag_bool`,
+// `flag_int`, `flag_string`, `positional`), `--flag=val` / `--flag val` / `-f val` / `--`,
+// auto-generated `--help`, Levenshtein typo suggestions, and structured RFC 8259
+// JSON diagnostics (`CliError.to_json()` / `error_json(err)`) for AI agents!
+from bytes import byte_buffer, ByteBuffer
+from option import Optional, Some, None, Result, Ok, Err
+
+private
+
+FLAG_BOOL = 0
+FLAG_INT = 1
+FLAG_STRING = 2
+
+JSON_HEX = "0123456789abcdef"
+
+// RFC 8259 JSON string encoder with strict UTF-8 validation:
+// preserves valid UTF-8 sequences verbatim and replaces any malformed byte
+// (lone continuation, overlong encoding, truncated lead, UTF-16 surrogate,
+// or >U+10FFFF) with `\uFFFD` so every diagnostic is valid UTF-8 and JSON.
+json_quote_into(s: String, bb: ByteBuffer) -> ByteBuffer
+  mut out = bb.append("\"")
+  n = len(s)
+  mut i = 0
+  while i < n
+    c = byte_at(s, i)
+    if c < 128
+      if c == 34
+        out = out.append("\\\"")
+      elif c == 92
+        out = out.append("\\\\")
+      elif c == 10
+        out = out.append("\\n")
+      elif c == 13
+        out = out.append("\\r")
+      elif c == 9
+        out = out.append("\\t")
+      elif c < 32
+        hi = (c >> 4) & 15
+        lo = c & 15
+        out = out.append("\\u00").append_byte(byte_at(JSON_HEX, hi)).append_byte(byte_at(JSON_HEX, lo))
+      else
+        out = out.append_byte(c)
+      i = i + 1
+    elif c >= 194 and c <= 223 and i + 1 < n and (byte_at(s, i + 1) & 192) == 128
+      out = out.append_byte(c).append_byte(byte_at(s, i + 1))
+      i = i + 2
+    elif c >= 224 and c <= 239 and i + 2 < n
+      b1 = byte_at(s, i + 1)
+      b2 = byte_at(s, i + 2)
+      if (b1 & 192) == 128 and (b2 & 192) == 128 and (c != 224 or b1 >= 160) and (c != 237 or b1 < 160)
+        out = out.append_byte(c).append_byte(b1).append_byte(b2)
+        i = i + 3
+      else
+        out = out.append("\\uFFFD")
+        i = i + 1
+    elif c >= 240 and c <= 244 and i + 3 < n
+      b1 = byte_at(s, i + 1)
+      b2 = byte_at(s, i + 2)
+      b3 = byte_at(s, i + 3)
+      if (b1 & 192) == 128 and (b2 & 192) == 128 and (b3 & 192) == 128 and (c != 240 or b1 >= 144) and (c != 244 or b1 <= 143)
+        out = out.append_byte(c).append_byte(b1).append_byte(b2).append_byte(b3)
+        i = i + 4
+      else
+        out = out.append("\\uFFFD")
+        i = i + 1
+    else
+      out = out.append("\\uFFFD")
+      i = i + 1
+  out.append("\"")
+
+// Overflow-safe strict signed 64-bit integer parser (handles INT64_MIN & INT64_MAX).
+parse_int_strict(text: String) -> Result[Int, String]
+  n = len(text)
+  if n == 0
+    return Err("empty integer")
+  mut i = 0
+  mut neg = false
+  first = byte_at(text, 0)
+  if first == 45
+    neg = true
+    i = 1
+  elif first == 43
+    i = 1
+  if i >= n
+    return Err("invalid integer '" + text + "'")
+  // Accumulate magnitude in U64 to avoid checked signed Int overflow on INT64_MIN.
+  max_pos = U64(9223372036854775807)
+  max_neg = U64(1) << 63
+  limit = if neg then max_neg else max_pos
+  mut acc = U64(0)
+  while i < n
+    ch = byte_at(text, i)
+    if ch < 48 or ch > 57
+      return Err("invalid integer '" + text + "'")
+    d = U64(ch - 48)
+    if acc > (limit - d) / U64(10)
+      return Err("integer overflow '" + text + "'")
+    acc = acc * U64(10) + d
+    i = i + 1
+  if neg
+    if acc == max_neg
+      Ok(-9223372036854775807 - 1)
+    else
+      Ok(-Int(acc))
+  else
+    Ok(Int(acc))
+
+parse_bool_strict(text: String) -> Result[Bool, String]
+  if text == "true" or text == "1" or text == "yes"
+    Ok(true)
+  elif text == "false" or text == "0" or text == "no"
+    Ok(false)
+  else
+    Err("invalid boolean '" + text + "' (expected true/false)")
+
+// Levenshtein edit distance for AI-agent-friendly flag typo suggestions.
+levenshtein(a: String, b: String) -> Int
+  la = len(a)
+  lb = len(b)
+  if la == 0
+    return lb
+  if lb == 0
+    return la
+  mut prev = array_filled(lb + 1, 0)
+  mut curr = array_filled(lb + 1, 0)
+  mut j = 0
+  while j <= lb
+    array_write(prev, j, j)
+    j = j + 1
+  mut i = 1
+  while i <= la
+    array_write(curr, 0, i)
+    ca = byte_at(a, i - 1)
+    mut k = 1
+    while k <= lb
+      cost = if ca == byte_at(b, k - 1) then 0 else 1
+      del_c = prev[k] + 1
+      ins_c = curr[k - 1] + 1
+      sub_c = prev[k - 1] + cost
+      mut best = if del_c < ins_c then del_c else ins_c
+      if sub_c < best
+        best = sub_c
+      array_write(curr, k, best)
+      k = k + 1
+    mut cpy = 0
+    while cpy <= lb
+      array_write(prev, cpy, curr[cpy])
+      cpy = cpy + 1
+    i = i + 1
+  prev[lb]
+
+find_eq_index(s: String) -> Int
+  n = len(s)
+  mut i = 0
+  while i < n
+    if byte_at(s, i) == 61
+      return i
+    i = i + 1
+  -1
+
+find_flag_by_long(defs: List[FlagDef], name: String) -> Int
+  mut i = 0
+  for f in defs
+    if f.name == name
+      return i
+    i = i + 1
+  -1
+
+find_flag_by_short(defs: List[FlagDef], short: String) -> Int
+  if len(short) == 0
+    return -1
+  mut i = 0
+  for f in defs
+    if f.short == short
+      return i
+    i = i + 1
+  -1
+
+suggest_flag(defs: List[FlagDef], query: String) -> String
+  if len(query) == 0
+    return ""
+  mut best_name = ""
+  mut best_dist = 3
+  for f in defs
+    d = levenshtein(query, f.name)
+    if d < best_dist
+      best_dist = d
+      best_name = "--" + f.name
+  if levenshtein(query, "help") < best_dist
+    best_name = "--help"
+  best_name
+
+set_str_at(xs: List[String], idx: Int, val: String) -> List[String]
+  mut rev: List[String] = []
+  mut i = 0
+  for x in xs
+    rev = [if i == idx then val else x] + rev
+    i = i + 1
+  list_reverse(rev)
+
+set_bool_at(xs: List[Bool], idx: Int, val: Bool) -> List[Bool]
+  mut rev: List[Bool] = []
+  mut i = 0
+  for x in xs
+    rev = [if i == idx then val else x] + rev
+    i = i + 1
+  list_reverse(rev)
+
+set_int_at(xs: List[Int], idx: Int, val: Int) -> List[Int]
+  mut rev: List[Int] = []
+  mut i = 0
+  for x in xs
+    rev = [if i == idx then val else x] + rev
+    i = i + 1
+  list_reverse(rev)
+
+public
+
+class FlagDef
+  name: String
+  short: String
+  kind: Int
+  required: Bool
+  default_str: String
+  default_int: Int
+  default_bool: Bool
+  help: String
+
+class PosDef
+  name: String
+  required: Bool
+  default_val: String
+  help: String
+
+class CliError
+  code: String
+  flag: String
+  message: String
+  did_you_mean: String
+
+  to_json(self) -> String
+    mut bb = byte_buffer().append("{\"error\":true,\"code\":")
+    bb = json_quote_into(self.code, bb)
+    bb = bb.append(",\"flag\":")
+    bb = json_quote_into(self.flag, bb)
+    bb = bb.append(",\"message\":")
+    bb = json_quote_into(self.message, bb)
+    bb = bb.append(",\"did_you_mean\":")
+    if len(self.did_you_mean) == 0
+      bb = bb.append("null")
+    else
+      bb = json_quote_into(self.did_you_mean, bb)
+    bb.append("}").finish()
+
+error_json(err: CliError) -> String = err.to_json()
+
+class ParsedArgs
+  private flag_defs: List[FlagDef]
+  private flag_present: List[Bool]
+  private flag_bools: List[Bool]
+  private flag_ints: List[Int]
+  private flag_strs: List[String]
+  private pos_defs: List[PosDef]
+  private pos_present: List[Bool]
+  private pos_vals: List[String]
+  private help_flag: Bool
+
+  wants_help(self) -> Bool = self.help_flag
+
+  has_flag(self, name: String) -> Bool
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 then false else self.flag_present[idx]
+
+  get_bool(self, name: String) -> Bool
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 then false else self.flag_bools[idx]
+
+  get_int(self, name: String) -> Int
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 then 0 else self.flag_ints[idx]
+
+  get_string(self, name: String) -> String
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 then "" else self.flag_strs[idx]
+
+  opt_bool(self, name: String) -> Optional[Bool]
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 or not self.flag_present[idx] then None() else Some(self.flag_bools[idx])
+
+  opt_int(self, name: String) -> Optional[Int]
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 or not self.flag_present[idx] then None() else Some(self.flag_ints[idx])
+
+  opt_string(self, name: String) -> Optional[String]
+    idx = find_flag_by_long(self.flag_defs, name)
+    if idx < 0 or not self.flag_present[idx] then None() else Some(self.flag_strs[idx])
+
+  get_positional(self, name: String) -> String
+    mut i = 0
+    for p in self.pos_defs
+      if p.name == name
+        return self.pos_vals[i]
+      i = i + 1
+    ""
+
+  opt_positional(self, name: String) -> Optional[String]
+    mut i = 0
+    for p in self.pos_defs
+      if p.name == name
+        if self.pos_present[i]
+          return Some(self.pos_vals[i])
+        return None()
+      i = i + 1
+    None()
+
+  positionals(self) -> List[String] = self.pos_vals
+
+class CliSpec
+  program: String
+  description: String
+  private flags: List[FlagDef]
+  private pos: List[PosDef]
+
+  flag_bool(mut self, name: String, short: String = "", default_val: Bool = false, help: String = "") -> Unit
+    self.flags = self.flags + [FlagDef(name, short, FLAG_BOOL, false, "", 0, default_val, help)]
+    unit
+
+  flag_int(mut self, name: String, short: String = "", required: Bool = false, default_val: Int = 0, help: String = "") -> Unit
+    self.flags = self.flags + [FlagDef(name, short, FLAG_INT, required, "", default_val, false, help)]
+    unit
+
+  flag_string(mut self, name: String, short: String = "", required: Bool = false, default_val: String = "", help: String = "") -> Unit
+    self.flags = self.flags + [FlagDef(name, short, FLAG_STRING, required, default_val, 0, false, help)]
+    unit
+
+  positional(mut self, name: String, required: Bool = true, default_val: String = "", help: String = "") -> Unit
+    self.pos = self.pos + [PosDef(name, required, default_val, help)]
+    unit
+
+  help_text(self) -> String
+    mut bb = byte_buffer()
+    bb = bb.append("Usage: " + self.program + " [OPTIONS]")
+    for p in self.pos
+      if p.required
+        bb = bb.append(" <" + p.name + ">")
+      else
+        bb = bb.append(" [" + p.name + "]")
+    bb = bb.append("\n")
+    if len(self.description) > 0
+      bb = bb.append("\n" + self.description + "\n")
+    if len(self.pos) > 0
+      bb = bb.append("\nArguments:\n")
+      for p in self.pos
+        bb = bb.append("  " + p.name)
+        if len(p.help) > 0
+          bb = bb.append("  " + p.help)
+        if not p.required and len(p.default_val) > 0
+          bb = bb.append(" (default: " + p.default_val + ")")
+        bb = bb.append("\n")
+    bb = bb.append("\nOptions:\n")
+    for f in self.flags
+      bb = bb.append("  ")
+      if len(f.short) > 0
+        bb = bb.append("-" + f.short + ", ")
+      bb = bb.append("--" + f.name)
+      if f.kind == FLAG_INT
+        bb = bb.append(" <INT>")
+      elif f.kind == FLAG_STRING
+        bb = bb.append(" <STRING>")
+      if len(f.help) > 0
+        bb = bb.append("  " + f.help)
+      if f.required
+        bb = bb.append(" [required]")
+      elif f.kind == FLAG_INT
+        bb = bb.append(" (default: " + number_text(f.default_int) + ")")
+      elif f.kind == FLAG_STRING and len(f.default_str) > 0
+        bb = bb.append(" (default: " + f.default_str + ")")
+      elif f.kind == FLAG_BOOL and f.default_bool
+        bb = bb.append(" (default: true)")
+      bb = bb.append("\n")
+    bb = bb.append("  -h, --help  Show this help message\n")
+    bb.finish()
+
+  parse(self, args: List[String]) -> Result[ParsedArgs, CliError]
+    mut present: List[Bool] = []
+    mut bools: List[Bool] = []
+    mut ints: List[Int] = []
+    mut strs: List[String] = []
+    for f in self.flags
+      present = present + [false]
+      bools = bools + [f.default_bool]
+      ints = ints + [f.default_int]
+      strs = strs + [f.default_str]
+
+    mut pos_collected: List[String] = []
+    mut end_of_opts = false
+    mut i = 0
+    n = len(args)
+    while i < n
+      tok = args[i]
+      if not end_of_opts and tok == "--"
+        end_of_opts = true
+        i = i + 1
+      elif not end_of_opts and (tok == "--help" or tok == "-h")
+        mut p_empty: List[String] = []
+        mut p_pres: List[Bool] = []
+        for p in self.pos
+          p_empty = p_empty + [p.default_val]
+          p_pres = p_pres + [false]
+        return Ok(ParsedArgs(self.flags, present, bools, ints, strs, self.pos, p_pres, p_empty, true))
+      elif not end_of_opts and len(tok) >= 2 and byte_at(tok, 0) == 45 and byte_at(tok, 1) == 45
+        // Long flag: --name or --name=value
+        body = tok[2:len(tok)]
+        eq = find_eq_index(body)
+        fname = if eq >= 0 then body[0:eq] else body
+        has_inline_val = eq >= 0
+        inline_val = if eq >= 0 then body[eq + 1:len(body)] else ""
+        idx = find_flag_by_long(self.flags, fname)
+        if idx < 0
+          sug = suggest_flag(self.flags, fname)
+          msg = if len(sug) > 0 then "unknown flag '--" + fname + "'; did you mean '" + sug + "'?" else "unknown flag '--" + fname + "'"
+          return Err(CliError("CLI_UNKNOWN_FLAG", "--" + fname, msg, sug))
+        fdef = self.flags[idx]
+        if fdef.kind == FLAG_BOOL
+          if has_inline_val
+            match parse_bool_strict(inline_val)
+              Ok(bv)
+                bools = set_bool_at(bools, idx, bv)
+              Err(em)
+                return Err(CliError("CLI_INVALID_BOOL", "--" + fname, "invalid value for '--" + fname + "': " + em, ""))
+          else
+            bools = set_bool_at(bools, idx, true)
+          present = set_bool_at(present, idx, true)
+          i = i + 1
+        else
+          mut val_str = ""
+          if has_inline_val
+            val_str = inline_val
+            i = i + 1
+          elif i + 1 < n
+            val_str = args[i + 1]
+            i = i + 2
+          else
+            return Err(CliError("CLI_MISSING_VALUE", "--" + fname, "flag '--" + fname + "' requires a value", ""))
+          if fdef.kind == FLAG_INT
+            match parse_int_strict(val_str)
+              Ok(iv)
+                ints = set_int_at(ints, idx, iv)
+              Err(em)
+                return Err(CliError("CLI_INVALID_INT", "--" + fname, "invalid integer for '--" + fname + "': " + em, ""))
+          else
+            strs = set_str_at(strs, idx, val_str)
+          present = set_bool_at(present, idx, true)
+      elif not end_of_opts and len(tok) >= 2 and byte_at(tok, 0) == 45
+        // Short flag: -f or -f val or -f=val
+        body = tok[1:len(tok)]
+        eq = find_eq_index(body)
+        sname = if eq >= 0 then body[0:eq] else body
+        has_inline_val = eq >= 0
+        inline_val = if eq >= 0 then body[eq + 1:len(body)] else ""
+        idx = find_flag_by_short(self.flags, sname)
+        if idx < 0
+          return Err(CliError("CLI_UNKNOWN_FLAG", "-" + sname, "unknown short flag '-" + sname + "'", ""))
+        fdef = self.flags[idx]
+        if fdef.kind == FLAG_BOOL
+          if has_inline_val
+            match parse_bool_strict(inline_val)
+              Ok(bv)
+                bools = set_bool_at(bools, idx, bv)
+              Err(em)
+                return Err(CliError("CLI_INVALID_BOOL", "-" + sname, "invalid value for '-" + sname + "': " + em, ""))
+          else
+            bools = set_bool_at(bools, idx, true)
+          present = set_bool_at(present, idx, true)
+          i = i + 1
+        else
+          mut val_str = ""
+          if has_inline_val
+            val_str = inline_val
+            i = i + 1
+          elif i + 1 < n
+            val_str = args[i + 1]
+            i = i + 2
+          else
+            return Err(CliError("CLI_MISSING_VALUE", "-" + sname, "flag '-" + sname + "' requires a value", ""))
+          if fdef.kind == FLAG_INT
+            match parse_int_strict(val_str)
+              Ok(iv)
+                ints = set_int_at(ints, idx, iv)
+              Err(em)
+                return Err(CliError("CLI_INVALID_INT", "-" + sname, "invalid integer for '-" + sname + "': " + em, ""))
+          else
+            strs = set_str_at(strs, idx, val_str)
+          present = set_bool_at(present, idx, true)
+      else
+        pos_collected = pos_collected + [tok]
+        i = i + 1
+
+    // Validate required flags
+    mut fi = 0
+    for f in self.flags
+      if f.required and not present[fi]
+        return Err(CliError("CLI_MISSING_REQUIRED", "--" + f.name, "missing required flag '--" + f.name + "'", ""))
+      fi = fi + 1
+
+    // Validate & bind positional arguments
+    if len(pos_collected) > len(self.pos)
+      extra = pos_collected[len(self.pos)]
+      return Err(CliError("CLI_UNEXPECTED_POSITIONAL", "", "unexpected positional argument '" + extra + "'", ""))
+    mut final_pos: List[String] = []
+    mut final_pos_present: List[Bool] = []
+    mut pi = 0
+    for p in self.pos
+      if pi < len(pos_collected)
+        final_pos = final_pos + [pos_collected[pi]]
+        final_pos_present = final_pos_present + [true]
+      elif p.required
+        return Err(CliError("CLI_MISSING_REQUIRED", p.name, "missing required argument '<" + p.name + ">'", ""))
+      else
+        final_pos = final_pos + [p.default_val]
+        final_pos_present = final_pos_present + [false]
+      pi = pi + 1
+
+    Ok(ParsedArgs(self.flags, present, bools, ints, strs, self.pos, final_pos_present, final_pos, false))
+
+spec(program: String, description: String = "") -> CliSpec
+  CliSpec(program, description, [], [])
+
+cli_spec(program: String, description: String = "") -> CliSpec
+  spec(program, description)

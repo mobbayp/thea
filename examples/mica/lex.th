@@ -1,0 +1,164 @@
+from integers import ParsedInt, InvalidInt, parse as parse_int
+from syntax import MicaToken, MicaLexed, reverse_tokens
+
+export lex_mica
+
+class StringScan
+  value: String
+  index: Int
+  line: Int
+  column: Int
+  error: String
+
+digit(code: Int) -> Bool = code >= 48 and code <= 57
+
+letter(code: Int) -> Bool
+  (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95
+
+name_byte(code: Int) -> Bool = letter(code) or digit(code)
+
+name_end(source: String, index: Int) -> Int
+  if index >= len(source) or not name_byte(byte_at(source, index)) then index else name_end(source, index + 1)
+
+number_end(source: String, index: Int) -> Int
+  if index >= len(source) or not digit(byte_at(source, index)) then index else number_end(source, index + 1)
+
+comment_end(source: String, index: Int) -> Int
+  if index >= len(source) or byte_at(source, index) == 10 then index else comment_end(source, index + 1)
+
+escape_text(code: Int) -> String
+  if code == 110
+    "\n"
+  elif code == 114
+    "\r"
+  elif code == 116
+    "\t"
+  elif code == 34
+    "\""
+  elif code == 92
+    "\\"
+  else
+    ""
+
+scan_string(source: String, index: Int, line: Int, column: Int, value: String) -> StringScan
+  if index >= len(source)
+    StringScan(value, index, line, column, "unterminated string")
+  else
+    code = byte_at(source, index)
+    if code == 34
+      StringScan(value, index + 1, line, column + 1, "")
+    elif code == 10
+      StringScan(value, index, line, column, "newline in string")
+    elif code == 92
+      if index + 1 >= len(source)
+        StringScan(value, index + 1, line, column + 1, "unterminated string escape")
+      else
+        escaped = escape_text(byte_at(source, index + 1))
+        if len(escaped) == 0
+          StringScan(value, index + 2, line, column + 2, "unknown string escape")
+        else
+          scan_string(source, index + 2, line, column + 2, value + escaped)
+    else
+      scan_string(source, index + 1, line, column + 1, value + source[index:index + 1])
+
+token(kind: String, text: String, value: Int, line: Int, column: Int) -> MicaToken
+  MicaToken(kind, text, value, line, column)
+
+error_at(line: Int, column: Int, message: String) -> String
+  "line " + number_text(line) + ":" + number_text(column) + ": " + message
+
+push_number(source: String, start: Int, end: Int, line: Int, column: Int, tokens: List[MicaToken], errors: List[String]) -> MicaLexed
+  text = source[start:end]
+  match parse_int(text)
+    InvalidInt(message)
+      lex_from(source, end, line, column + end - start, tokens, [error_at(line, column, message)] + errors)
+    ParsedInt(value)
+      lex_from(source, end, line, column + end - start, [token("int", text, value, line, column)] + tokens, errors)
+
+two_char(source: String, index: Int, first: Int, second: Int) -> Bool
+  index + 1 < len(source) and byte_at(source, index) == first and byte_at(source, index + 1) == second
+
+punctuation_kind(code: Int) -> String
+  if code == 40
+    "("
+  elif code == 41
+    ")"
+  elif code == 123
+    "{"
+  elif code == 125
+    "}"
+  elif code == 58
+    ":"
+  elif code == 59
+    ";"
+  elif code == 44
+    ","
+  elif code == 43
+    "+"
+  elif code == 45
+    "-"
+  elif code == 42
+    "*"
+  elif code == 47
+    "/"
+  elif code == 37
+    "%"
+  elif code == 33
+    "!"
+  elif code == 60
+    "<"
+  elif code == 62
+    ">"
+  elif code == 61
+    "="
+  else
+    ""
+
+lex_from(source: String, index: Int, line: Int, column: Int, tokens: List[MicaToken], errors: List[String]) -> MicaLexed
+  if index >= len(source)
+    ending = token("end", "", 0, line, column)
+    MicaLexed(reverse_tokens([ending] + tokens), list_reverse(errors), line, column)
+  else
+    code = byte_at(source, index)
+    if code == 10
+      lex_from(source, index + 1, line + 1, 1, tokens, errors)
+    elif code == 32 or code == 9 or code == 13
+      lex_from(source, index + 1, line, column + 1, tokens, errors)
+    elif two_char(source, index, 47, 47)
+      next = comment_end(source, index + 2)
+      lex_from(source, next, line, column + next - index, tokens, errors)
+    elif code == 34
+      scanned = scan_string(source, index + 1, line, column + 1, "")
+      if len(scanned.error) == 0
+        lex_from(source, scanned.index, scanned.line, scanned.column, [token("string", scanned.value, 0, line, column)] + tokens, errors)
+      else
+        lex_from(source, scanned.index, scanned.line, scanned.column, tokens, [error_at(line, column, scanned.error)] + errors)
+    elif digit(code)
+      finish = number_end(source, index)
+      push_number(source, index, finish, line, column, tokens, errors)
+    elif letter(code)
+      finish = name_end(source, index)
+      text = source[index:finish]
+      lex_from(source, finish, line, column + finish - index, [token("name", text, 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 45, 62)
+      lex_from(source, index + 2, line, column + 2, [token("->", "->", 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 61, 61)
+      lex_from(source, index + 2, line, column + 2, [token("==", "==", 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 33, 61)
+      lex_from(source, index + 2, line, column + 2, [token("!=", "!=", 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 60, 61)
+      lex_from(source, index + 2, line, column + 2, [token("<=", "<=", 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 62, 61)
+      lex_from(source, index + 2, line, column + 2, [token(">=", ">=", 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 38, 38)
+      lex_from(source, index + 2, line, column + 2, [token("&&", "&&", 0, line, column)] + tokens, errors)
+    elif two_char(source, index, 124, 124)
+      lex_from(source, index + 2, line, column + 2, [token("||", "||", 0, line, column)] + tokens, errors)
+    else
+      kind = punctuation_kind(code)
+      if len(kind) > 0
+        lex_from(source, index + 1, line, column + 1, [token(kind, kind, 0, line, column)] + tokens, errors)
+      else
+        lex_from(source, index + 1, line, column + 1, tokens, [error_at(line, column, "unexpected byte " + number_text(code))] + errors)
+
+lex_mica(source: String) -> MicaLexed = lex_from(source, 0, 1, 1, [], [])

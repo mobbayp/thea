@@ -1,0 +1,188 @@
+import math
+from math import inv_exprel, is_finite
+
+// The classical four-state Hodgkin-Huxley squid-axon model, integrated with
+// coupled RK4. State stays in scalar tail-call arguments so the 5,000-step
+// scientific path does not manufacture a linked graveyard of heap snapshots.
+
+class HHResult
+  voltage: Float
+  activation_sodium: Float
+  inactivation_sodium: Float
+  activation_potassium: Float
+  maximum_voltage: Float
+  minimum_voltage: Float
+  spike_count: Int
+  voltage_5ms: Float
+  voltage_10ms: Float
+  voltage_15ms: Float
+  voltage_20ms: Float
+  voltage_30ms: Float
+  voltage_40ms: Float
+
+alpha_m(voltage: Float) -> Float = inv_exprel(-((voltage + 40.0) / 10.0))
+beta_m(voltage: Float) -> Float = 4.0 * exp(-((voltage + 65.0) / 18.0))
+alpha_h(voltage: Float) -> Float = 0.07 * exp(-((voltage + 65.0) / 20.0))
+beta_h(voltage: Float) -> Float = 1.0 / (1.0 + exp(-((voltage + 35.0) / 10.0)))
+alpha_n(voltage: Float) -> Float = 0.1 * inv_exprel(-((voltage + 55.0) / 10.0))
+beta_n(voltage: Float) -> Float = 0.125 * exp(-((voltage + 65.0) / 80.0))
+
+steady_state(alpha: Float, beta: Float) -> Float = alpha / (alpha + beta)
+
+voltage_rate(current: Float, voltage: Float, m: Float, h: Float, n: Float) -> Float
+  sodium = 120.0 * m ** 3.0 * h * (voltage - 50.0)
+  potassium = 36.0 * n ** 4.0 * (voltage + 77.0)
+  leak = 0.3 * (voltage + 54.387)
+  current - sodium - potassium - leak
+
+m_rate(voltage: Float, m: Float) -> Float
+  alpha = alpha_m(voltage)
+  beta = beta_m(voltage)
+  alpha * (1.0 - m) - beta * m
+
+h_rate(voltage: Float, h: Float) -> Float
+  alpha = alpha_h(voltage)
+  beta = beta_h(voltage)
+  alpha * (1.0 - h) - beta * h
+
+n_rate(voltage: Float, n: Float) -> Float
+  alpha = alpha_n(voltage)
+  beta = beta_n(voltage)
+  alpha * (1.0 - n) - beta * n
+
+injected_current(step: Int) -> Float
+  if step >= 1000 and step < 4000
+    10.0
+  else
+    0.0
+
+larger_float(left: Float, right: Float) -> Float
+  if left > right
+    left
+  else
+    right
+
+smaller_float(left: Float, right: Float) -> Float
+  if left < right
+    left
+  else
+    right
+
+count_upward_crossing(previous: Float, current: Float, count: Int) -> Int
+  if previous < 0.0 and current >= 0.0
+    count + 1
+  else
+    count
+
+require_voltage(value: Float) -> Float
+  if is_finite(value) and value >= -200.0 and value <= 200.0
+    value
+  else
+    abort("Hodgkin-Huxley voltage became non-finite or left the physical envelope")
+
+require_gate(value: Float) -> Float
+  if is_finite(value) and value >= 0.0 and value <= 1.0
+    value
+  else
+    abort("Hodgkin-Huxley gate became non-finite or left [0, 1]")
+
+capture_voltage(step: Int, target_step: Int, voltage: Float, previous: Float) -> Float
+  if step == target_step
+    voltage
+  else
+    previous
+
+simulate_hh(step: Int, stop_step: Int, voltage: Float, m: Float, h: Float, n: Float, maximum_voltage: Float, minimum_voltage: Float, spike_count: Int, voltage_5ms: Float, voltage_10ms: Float, voltage_15ms: Float, voltage_20ms: Float, voltage_30ms: Float, voltage_40ms: Float) -> HHResult
+  if step == stop_step
+    HHResult(voltage, m, h, n, maximum_voltage, minimum_voltage, spike_count, voltage_5ms, voltage_10ms, voltage_15ms, voltage_20ms, voltage_30ms, voltage_40ms)
+  else
+    current = injected_current(step)
+    half_step = 0.005
+    full_step = 0.01
+
+    k1_voltage = voltage_rate(current, voltage, m, h, n)
+    k1_m = m_rate(voltage, m)
+    k1_h = h_rate(voltage, h)
+    k1_n = n_rate(voltage, n)
+
+    voltage_2 = voltage + half_step * k1_voltage
+    m_2 = m + half_step * k1_m
+    h_2 = h + half_step * k1_h
+    n_2 = n + half_step * k1_n
+    k2_voltage = voltage_rate(current, voltage_2, m_2, h_2, n_2)
+    k2_m = m_rate(voltage_2, m_2)
+    k2_h = h_rate(voltage_2, h_2)
+    k2_n = n_rate(voltage_2, n_2)
+
+    voltage_3 = voltage + half_step * k2_voltage
+    m_3 = m + half_step * k2_m
+    h_3 = h + half_step * k2_h
+    n_3 = n + half_step * k2_n
+    k3_voltage = voltage_rate(current, voltage_3, m_3, h_3, n_3)
+    k3_m = m_rate(voltage_3, m_3)
+    k3_h = h_rate(voltage_3, h_3)
+    k3_n = n_rate(voltage_3, n_3)
+
+    voltage_4 = voltage + full_step * k3_voltage
+    m_4 = m + full_step * k3_m
+    h_4 = h + full_step * k3_h
+    n_4 = n + full_step * k3_n
+    k4_voltage = voltage_rate(current, voltage_4, m_4, h_4, n_4)
+    k4_m = m_rate(voltage_4, m_4)
+    k4_h = h_rate(voltage_4, h_4)
+    k4_n = n_rate(voltage_4, n_4)
+
+    next_voltage = require_voltage(voltage + full_step * (k1_voltage + 2.0 * k2_voltage + 2.0 * k3_voltage + k4_voltage) / 6.0)
+    next_m = require_gate(m + full_step * (k1_m + 2.0 * k2_m + 2.0 * k3_m + k4_m) / 6.0)
+    next_h = require_gate(h + full_step * (k1_h + 2.0 * k2_h + 2.0 * k3_h + k4_h) / 6.0)
+    next_n = require_gate(n + full_step * (k1_n + 2.0 * k2_n + 2.0 * k3_n + k4_n) / 6.0)
+
+    next_maximum = larger_float(next_voltage, maximum_voltage)
+    next_minimum = smaller_float(next_voltage, minimum_voltage)
+    next_spikes = count_upward_crossing(voltage, next_voltage, spike_count)
+    next_step = step + 1
+    next_voltage_5ms = capture_voltage(next_step, 500, next_voltage, voltage_5ms)
+    next_voltage_10ms = capture_voltage(next_step, 1000, next_voltage, voltage_10ms)
+    next_voltage_15ms = capture_voltage(next_step, 1500, next_voltage, voltage_15ms)
+    next_voltage_20ms = capture_voltage(next_step, 2000, next_voltage, voltage_20ms)
+    next_voltage_30ms = capture_voltage(next_step, 3000, next_voltage, voltage_30ms)
+    next_voltage_40ms = capture_voltage(next_step, 4000, next_voltage, voltage_40ms)
+
+    simulate_hh(next_step, stop_step, next_voltage, next_m, next_h, next_n, next_maximum, next_minimum, next_spikes, next_voltage_5ms, next_voltage_10ms, next_voltage_15ms, next_voltage_20ms, next_voltage_30ms, next_voltage_40ms)
+
+requested_steps(args: List[String]) -> Int
+  if len(args) == 0
+    5000
+  else
+    if len(args) == 1
+      count = parse_number(args[0])
+      if count <= 0 or count > 5000
+        abort("Hodgkin-Huxley steps must be between 1 and 5000")
+      else
+        count
+    else
+      abort("usage: hodgkin-huxley [steps]")
+
+initial_voltage = -65.0
+initial_m = steady_state(alpha_m(initial_voltage), beta_m(initial_voltage))
+initial_h = steady_state(alpha_h(initial_voltage), beta_h(initial_voltage))
+initial_n = steady_state(alpha_n(initial_voltage), beta_n(initial_voltage))
+result = simulate_hh(0, requested_steps(arguments()), initial_voltage, initial_m, initial_h, initial_n, initial_voltage, initial_voltage, 0, initial_voltage, initial_voltage, initial_voltage, initial_voltage, initial_voltage, initial_voltage)
+
+// The singular-rate values are part of the receipt, not trivia: naive exp(x)-1
+// arithmetic produces 0/0 at exactly these two voltages.
+print(alpha_m(-40.0))
+print(alpha_n(-55.0))
+print(result.spike_count)
+print(result.maximum_voltage)
+print(result.minimum_voltage)
+print(result.voltage)
+print(result.activation_sodium)
+print(result.inactivation_sodium)
+print(result.activation_potassium)
+print(result.voltage_5ms)
+print(result.voltage_10ms)
+print(result.voltage_15ms)
+print(result.voltage_20ms)
+print(result.voltage_30ms)
+print(result.voltage_40ms)

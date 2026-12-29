@@ -1,0 +1,53 @@
+// Reproducible xoshiro256** draws, seeded with SplitMix64. Use random_bytes
+// directly for secrets. Entropy seeding does not make a PRNG cryptographic.
+import os
+import math
+public from os import Rng, RngInt, RngFloat, RngU64, random_bytes, random_int, random_u64
+
+public
+seed(value: Int) -> Rng = os.rng_from_seed(u64_bits(value))
+from_entropy() -> Rng = os.rng_from_seed(os.random_u64())
+
+// Box-Muller. The first uniform is in (0, 1] so log never sees zero.
+normal(rng: Rng, mean: Float = 0.0, stddev: Float = 1.0) -> RngFloat
+  if not math.is_finite(mean) or not math.is_finite(stddev) or stddev < 0.0
+    abort("normal requires a finite mean and a finite nonnegative standard deviation")
+  u = rng.next_float()
+  v = u.rng.next_float()
+  radius = sqrt(-2.0 * ln(1.0 - u.value))
+  RngFloat(mean + stddev * radius * cos(6.283185307179586 * v.value), v.rng)
+
+class Sample[T]
+  value: List[T]
+  rng: Rng
+
+// Partial Fisher-Yates over indices. Equal values at different positions are
+// distinct candidates. Returning the advanced state makes draws composable.
+sample[T](rng: Rng, values: List[T], count: Int) -> Result[Sample[T], String]
+  n = len(values)
+  if count < 0 or count > n
+    return Err("sample size outside population")
+  if count == 0
+    return Ok(Sample([], rng))
+  pool = list_compact(values)
+  indices = array_filled(n, 0)
+  for i in 0..n
+    array_write(indices, i, i)
+  mut state = rng
+  mut out: List[T] = buffer()
+  for i in 0..count
+    mut j = i
+    if i + 1 < n
+      draw = state.next_int(i, n)
+      j = draw.value
+      state = draw.rng
+    out = buffer_push(out, pool[indices[j]])
+    array_write(indices, j, indices[i])
+  Ok(Sample(freeze(out), state))
+
+shuffle[T](rng: Rng, values: List[T]) -> Sample[T]
+  match sample(rng, values, len(values))
+    Ok(result)
+      result
+    Err(message)
+      abort(message)

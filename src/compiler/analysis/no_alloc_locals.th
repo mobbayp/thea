@@ -1,0 +1,2079 @@
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.checker_context import context_state, context_has_symbol, context_type_variant_names, context_variant_for_type, SYMBOL_TYPE_VARIANTS, symbol_map_put, symbol_index, string_member
+from thea.compiler.analysis.checker_expression import checked_expr_type, checked_expr_span, named_values_in_order
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import thea_bit_cast_name
+from thea.language.program.exact_width import EXACT_U8, EXACT_U16, EXACT_U32, EXACT_U64, exact_width_kind, exact_width_minimum, exact_width_maximum, exact_width_normalize
+from thea.language.program.resource_scopes import RESOURCE_BUFFER_PREFIX
+from thea.language.program.tokens import TOKEN_MINUS, TOKEN_LESS, TOKEN_NOT, TOKEN_TILDE, TOKEN_EQUAL_EQUAL, TOKEN_NOT_EQUAL
+from thea.language.source_location import Diagnostic, Span
+
+// Stack/register scalarization (SROA) for value `layout class` records and
+// local fixed arrays in `no_alloc` (and freestanding) functions.
+// Every field expression runs once in source order, including unused fields
+// that may perform volatile MMIO reads. Surviving heap aggregates still fail
+// the downstream `validate_no_alloc_program` check fail-closed.
+
+type ValueRecordResult
+  ValueRecordOk(statements: List[CheckedStmt])
+  ValueRecordError(error: Diagnostic)
+
+class VrSchema
+  valid: Bool
+  owner: String
+  ctor: String
+  field_names: List[String]
+  field_types: List[TypeNode]
+  layout: LayoutInfo
+
+class VrLocal
+  name: String
+  kind: TypeNode
+  slot_names: List[String]
+  field_types: List[TypeNode]
+  is_mut: Bool
+  is_array: Bool
+  array_exprs: List[CheckedExpr]
+
+class VrConstRecord
+  name: String
+  kind: TypeNode
+  slots: List[CheckedExpr]
+
+class VrHelper
+  name: String
+  params: List[String]
+  param_types: List[TypeNode]
+  ret_type: TypeNode
+  ret_schema: VrSchema
+  body: List[CheckedStmt]
+  span: Span
+
+class VrSigInfo
+  name: String
+  orig_params: List[TypeNode]
+  orig_ret: TypeNode
+  flat_params: List[TypeNode]
+  flat_ret: TypeNode
+  multi_ret: Bool
+  has_vr_sig: Bool
+
+class VrState
+  context: CheckContext
+  types: TypeState
+  consts: List[VrConstRecord]
+  sigs: List[VrSigInfo]
+  helpers: List[VrHelper]
+  next_id: Int
+  errors: List[Diagnostic]
+  fn_ret1: VrSchema
+  fn_locals: List[String]
+  inline_depth: Int
+
+class VrEval
+  stmts: List[CheckedStmt]
+  slots: List[CheckedExpr]
+  st: VrState
+
+class VrExprOut
+  stmts: List[CheckedStmt]
+  expr: CheckedExpr
+  st: VrState
+
+class VrStmtsOut
+  stmts: List[CheckedStmt]
+  locals: List[VrLocal]
+  st: VrState
+
+vr_invalid_schema() -> VrSchema
+  VrSchema(false, "", "", [], [], ordinary_layout_info())
+
+vr_leaf_allowed(vt: TypeNode, state: TypeState) -> Bool
+  match prune_type(vt, state)
+    NumberType()
+      true
+    FloatType()
+      true
+    F32Type()
+      true
+    SimdType(_)
+      true
+    BoolType()
+      true
+    FixedIntType(_)
+      true
+    NominalType(name)
+      name == "StaticBytes" or is_builtin_handle_nominal(name)
+    FixedArrayType(elem, _)
+      prune_type(elem, state) == FixedIntType(EXACT_U8)
+    _
+      false
+
+vr_excluded_nominal(name: String) -> Bool
+  if name == "Unit" or name == "Never" or name == "StaticBytes" or is_builtin_handle_nominal(name)
+    return true
+  if name == "@module:memory.bounded:ReadSpan" or name == "@module:memory.bounded:WriteSpan"
+    return true
+  len(name) > len(RESOURCE_BUFFER_PREFIX) and name[:len(RESOURCE_BUFFER_PREFIX)] == RESOURCE_BUFFER_PREFIX
+
+class VrTuple2Info
+  valid: Bool
+  t0: TypeNode
+  s0: VrSchema
+  t1: TypeNode
+  s1: VrSchema
+
+vr_invalid_tuple2() -> VrTuple2Info
+  VrTuple2Info(false, unit_type(), vr_invalid_schema(), unit_type(), vr_invalid_schema())
+
+vr_layout_schema(vt: TypeNode, context: CheckContext) -> VrSchema
+  state = context_state(context)
+  t = prune_type(vt, state)
+  owner = match t
+    NominalType(n)
+      n
+    AppliedNominalType(n, _)
+      n
+    _
+      ""
+  if owner == "" or vr_excluded_nominal(owner) or type_has_variable(t)
+    return vr_invalid_schema()
+  base = nominal_base_name(owner)
+  if not context_has_symbol(SYMBOL_TYPE_VARIANTS, base, context) and not context_has_symbol(SYMBOL_TYPE_VARIANTS, owner, context)
+    return vr_invalid_schema()
+  variants = context_type_variant_names(owner, context)
+  if len(variants) != 1
+    return vr_invalid_schema()
+  entry = context_variant_for_type(head(variants), t, context)
+  if not entry.layout.enabled or len(entry.field_types) < 1 or len(entry.field_types) > 32
+    return vr_invalid_schema()
+  mut ftypes: List[TypeNode] = []
+  for ft in entry.field_types
+    pt = prune_type(ft, state)
+    if not vr_leaf_allowed(pt, state)
+      return vr_invalid_schema()
+    ftypes = [pt] + ftypes
+  VrSchema(true, owner, entry.name, entry.field_names, list_reverse(ftypes), entry.layout)
+
+vr_tuple2_info(vt: TypeNode, context: CheckContext) -> VrTuple2Info
+  state = context_state(context)
+  t = prune_type(vt, state)
+  if type_has_variable(t)
+    return vr_invalid_tuple2()
+  match t
+    AppliedNominalType(tn, targs)
+      if tn != "@tuple:2" or len(targs) != 2
+        return vr_invalid_tuple2()
+      t0 = prune_type(targs[0], state)
+      t1 = prune_type(targs[1], state)
+      s0 = vr_layout_schema(t0, context)
+      if not s0.valid
+        return vr_invalid_tuple2()
+      s1 = vr_layout_schema(t1, context)
+      if not s1.valid and not vr_leaf_allowed(t1, state)
+        return vr_invalid_tuple2()
+      total = len(s0.field_types) + (if s1.valid then len(s1.field_types) else 1)
+      if total < 2 or total > 32
+        return vr_invalid_tuple2()
+      VrTuple2Info(true, t0, s0, t1, s1)
+    _
+      vr_invalid_tuple2()
+
+vr_schema(vt: TypeNode, context: CheckContext) -> VrSchema
+  direct = vr_layout_schema(vt, context)
+  if direct.valid
+    return direct
+  tinfo = vr_tuple2_info(vt, context)
+  if not tinfo.valid
+    return vr_invalid_schema()
+  mut fnames: List[String] = []
+  mut ftypes: List[TypeNode] = []
+  for j in 0..len(tinfo.s0.field_types)
+    fnames = ["_0_" + number_text(j)] + fnames
+    ftypes = [tinfo.s0.field_types[j]] + ftypes
+  if tinfo.s1.valid
+    for j in 0..len(tinfo.s1.field_types)
+      fnames = ["_1_" + number_text(j)] + fnames
+      ftypes = [tinfo.s1.field_types[j]] + ftypes
+  else
+    fnames = ["_1"] + fnames
+    ftypes = [tinfo.t1] + ftypes
+  VrSchema(true, "@tuple:2", "@tuple:2", list_reverse(fnames), list_reverse(ftypes), ordinary_layout_info())
+
+vr_wide_array_elem(vt: TypeNode, state: TypeState) -> Bool
+  et = prune_type(vt, state)
+  et == FixedIntType(EXACT_U16) or et == FixedIntType(EXACT_U32) or et == FixedIntType(EXACT_U64)
+
+vr_zero_expr(vt: TypeNode, sp: Span, state: TypeState) -> CheckedExpr
+  match prune_type(vt, state)
+    NumberType()
+      CheckedNumber(0, NumberType(), sp)
+    FloatType()
+      CheckedFloat("0.0", FloatType(), sp)
+    F32Type()
+      CheckedFloat("0.0", F32Type(), sp)
+    BoolType()
+      CheckedBool(0, BoolType(), sp)
+    FixedIntType(k)
+      CheckedNumber(0, FixedIntType(k), sp)
+    NominalType(name)
+      if name == "StaticBytes"
+        CheckedCall(CheckedName("static_bytes", FunctionType([StringType()], static_bytes_type()), sp), [CheckedString("", StringType(), sp)], static_bytes_type(), sp)
+      else
+        CheckedName("unit", unit_type(), sp)
+    FixedArrayType(elem, count)
+      u8 = FixedIntType(EXACT_U8)
+      mut zeros: List[CheckedExpr] = []
+      for _ in 0..count
+        zeros = [CheckedNumber(0, u8, sp)] + zeros
+      CheckedList(zeros, FixedArrayType(u8, count), sp)
+    _
+      CheckedNumber(0, NumberType(), sp)
+
+vr_fresh_id(st: VrState) -> (Int, VrState)
+  (st.next_id, st.with(next_id = st.next_id + 1))
+
+vr_add_error(msg: String, sp: Span, st: VrState) -> VrState
+  if len(st.errors) > 0
+    st
+  else
+    st.with(errors = [Diagnostic(msg, sp)])
+
+vr_find_local(name: String, locals: List[VrLocal]) -> (Bool, VrLocal)
+  for item in locals
+    if item.name == name
+      return (true, item)
+  (false, VrLocal("", unit_type(), [], [], false, false, []))
+
+vr_remove_local(name: String, locals: List[VrLocal]) -> List[VrLocal]
+  mut rev: List[VrLocal] = []
+  for item in locals
+    if item.name != name
+      rev = [item] + rev
+  list_reverse(rev)
+
+vr_is_match_abort(stmts: List[CheckedStmt]) -> Bool
+  if len(stmts) != 1
+    return false
+  match head(stmts)
+    CheckedExprStmt(expr, _, _)
+      match expr
+        CheckedCall(callee, args, _, _)
+          if len(args) != 1
+            false
+          else
+            match (callee, head(args))
+              (CheckedName(cname, _, _), CheckedString(msg, _, _))
+                cname == "abort" and (msg == "non-exhaustive match" or msg == "internal: match extract")
+              _
+                false
+        _
+          false
+    _
+      false
+
+vr_slots_alias_any(slots: List[CheckedExpr], target_names: List[String]) -> Bool
+  for s in slots
+    match s
+      CheckedName(n, _, _)
+        if string_member(n, target_names)
+          return true
+      _
+        unit
+  false
+
+vr_find_const(name: String, consts: List[VrConstRecord]) -> (Bool, VrConstRecord)
+  for c in consts
+    if c.name == name
+      return (true, c)
+  (false, VrConstRecord("", unit_type(), []))
+
+vr_find_sig(name: String, sigs: List[VrSigInfo]) -> (Bool, VrSigInfo)
+  for s in sigs
+    if s.name == name
+      return (true, s)
+  (false, VrSigInfo("", [], unit_type(), [], unit_type(), false, false))
+
+vr_find_helper(name: String, helpers: List[VrHelper]) -> (Bool, VrHelper)
+  for h in helpers
+    if h.name == name
+      return (true, h)
+  (false, VrHelper("", [], [], unit_type(), vr_invalid_schema(), [], Span("", 1, 1, 1, 1)))
+
+// Flatten value-record parameters (including inside callback FunctionTypes).
+vr_flatten_type(vt: TypeNode, context: CheckContext, sp: Span, fn_name: String) -> (TypeNode, List[Diagnostic])
+  state = context_state(context)
+  pt = prune_type(vt, state)
+  match pt
+    FunctionType(params, ret)
+      mut flat_ps: List[TypeNode] = []
+      for p in params
+        ps = vr_schema(p, context)
+        if ps.valid
+          for ft in ps.field_types
+            flat_ps = [ft] + flat_ps
+        else
+          sub = vr_flatten_type(p, context, sp, fn_name)
+          if len(sub.1) > 0
+            return (pt, sub.1)
+          flat_ps = [sub.0] + flat_ps
+      rs = vr_schema(ret, context)
+      if rs.valid
+        if len(rs.field_types) == 1
+          (FunctionType(list_reverse(flat_ps), head(rs.field_types)), [])
+        else
+          (pt, [Diagnostic("no_alloc function '" + fn_name + "' callback type cannot return multi-field layout class", sp)])
+      else
+        sub_r = vr_flatten_type(ret, context, sp, fn_name)
+        if len(sub_r.1) > 0
+          return (pt, sub_r.1)
+        (FunctionType(list_reverse(flat_ps), sub_r.0), [])
+    _
+      (pt, [])
+
+vr_is_pure_const_leaf(e: CheckedExpr, state: TypeState) -> Bool
+  match e
+    CheckedNumber(_, _, _)
+      true
+    CheckedFloat(_, _, _)
+      true
+    CheckedBool(_, _, _)
+      true
+    CheckedUnary(op, inner, _, _)
+      (op == TOKEN_MINUS or op == TOKEN_TILDE or op == TOKEN_NOT) and vr_is_pure_const_leaf(inner, state)
+    CheckedCall(callee, args, _, _)
+      match callee
+        CheckedName(cname, _, _)
+          if cname == "static_bytes" and len(args) == 1
+            match head(args)
+              CheckedString(_, _, _)
+                true
+              _
+                false
+          elif (exact_width_kind(cname) >= 0 or cname == "Int" or thea_bit_cast_name(cname)) and len(args) == 1
+            vr_is_pure_const_leaf(head(args), state)
+          else
+            false
+        _
+          false
+    _
+      false
+
+vr_extract_const_record(expr: CheckedExpr, schema: VrSchema, consts: List[VrConstRecord], state: TypeState) -> List[CheckedExpr]
+  match expr
+    CheckedCall(callee, args, _, _)
+      match callee
+        CheckedConstructor(owner, _, fields, layout, _, _)
+          if layout.enabled and owner == schema.owner and len(args) == len(fields)
+            for a in args
+              if not vr_is_pure_const_leaf(a, state)
+                return []
+            return args
+          unit
+        _
+          unit
+    CheckedRecordBuild(base, owner, _, fields, values, layout, _, sp)
+      if layout.enabled and owner == schema.owner
+        mut base_slots: List[CheckedExpr] = []
+        match base
+          NoCheckedExpr()
+            if len(values) != len(fields)
+              return []
+            unit
+          SomeCheckedExpr(target)
+            match target
+              CheckedName(bname, _, _)
+                found = vr_find_const(bname, consts)
+                if not found.0 or len(found.1.slots) != len(fields)
+                  return []
+                base_slots = found.1.slots
+              _
+                return []
+        for nv in values
+          if not vr_is_pure_const_leaf(nv.value, state)
+            return []
+        mut refs: List[CheckedNamedValue] = []
+        for i in 0..len(base_slots)
+          refs = [CheckedNamedValue(fields[i], i, base_slots[i], sp)] + refs
+        for nv in values
+          refs = [nv] + refs
+        return named_values_in_order(0, len(fields), refs, [])
+      unit
+    _
+      unit
+  []
+
+// Cycle check among multi-field layout-returning no_alloc helpers.
+vr_collect_helper_calls_expr(e: CheckedExpr, helper_map: SymbolMap, acc: List[String]) -> List[String]
+  match e
+    CheckedCall(callee, args, _, _)
+      mut out = vr_collect_helper_calls_expr(callee, helper_map, acc)
+      for a in args
+        out = vr_collect_helper_calls_expr(a, helper_map, out)
+      match callee
+        CheckedName(cname, _, _)
+          if symbol_index(0, cname, helper_map) >= 0 and not string_member(cname, out)
+            out = [cname] + out
+          unit
+        _
+          unit
+      out
+    CheckedList(elems, _, _)
+      mut out = acc
+      for x in elems
+        out = vr_collect_helper_calls_expr(x, helper_map, out)
+      out
+    CheckedUnary(_, r, _, _)
+      vr_collect_helper_calls_expr(r, helper_map, acc)
+    CheckedBinary(_, l, r, _, _)
+      vr_collect_helper_calls_expr(r, helper_map, vr_collect_helper_calls_expr(l, helper_map, acc))
+    CheckedRecordBuild(base, _, _, _, vals, _, _, _)
+      mut out = match base
+        NoCheckedExpr()
+          acc
+        SomeCheckedExpr(b)
+          vr_collect_helper_calls_expr(b, helper_map, acc)
+      for v in vals
+        out = vr_collect_helper_calls_expr(v.value, helper_map, out)
+      out
+    CheckedFieldAccess(t, _, _, _, _, _)
+      vr_collect_helper_calls_expr(t, helper_map, acc)
+    CheckedIndex(t, i, _, _)
+      vr_collect_helper_calls_expr(i, helper_map, vr_collect_helper_calls_expr(t, helper_map, acc))
+    CheckedSlice(t, s, en, _, _)
+      o1 = vr_collect_helper_calls_expr(t, helper_map, acc)
+      o2 = match s
+        NoCheckedExpr()
+          o1
+        SomeCheckedExpr(se)
+          vr_collect_helper_calls_expr(se, helper_map, o1)
+      match en
+        NoCheckedExpr()
+          o2
+        SomeCheckedExpr(ee)
+          vr_collect_helper_calls_expr(ee, helper_map, o2)
+    CheckedConditional(c, y, n, _, _)
+      vr_collect_helper_calls_expr(n, helper_map, vr_collect_helper_calls_expr(y, helper_map, vr_collect_helper_calls_expr(c, helper_map, acc)))
+    CheckedBlockExpr(body, _, _)
+      vr_collect_helper_calls_stmts(body, helper_map, acc)
+    _
+      acc
+
+vr_collect_helper_calls_stmts(stmts: List[CheckedStmt], helper_map: SymbolMap, acc: List[String]) -> List[String]
+  mut out = acc
+  for st in stmts
+    match st
+      CheckedBind(_, v, _, _)
+        out = vr_collect_helper_calls_expr(v, helper_map, out)
+      CheckedMutBind(_, v, _, _)
+        out = vr_collect_helper_calls_expr(v, helper_map, out)
+      CheckedAssign(_, v, _, _)
+        out = vr_collect_helper_calls_expr(v, helper_map, out)
+      CheckedExprStmt(v, _, _)
+        out = vr_collect_helper_calls_expr(v, helper_map, out)
+      CheckedReturn(v, _, _)
+        out = vr_collect_helper_calls_expr(v, helper_map, out)
+      CheckedIf(c, b, a, _, _)
+        out = vr_collect_helper_calls_expr(c, helper_map, out)
+        out = vr_collect_helper_calls_stmts(b, helper_map, out)
+        out = vr_collect_helper_calls_stmts(a, helper_map, out)
+      CheckedWhile(c, b, _, _)
+        out = vr_collect_helper_calls_expr(c, helper_map, out)
+        out = vr_collect_helper_calls_stmts(b, helper_map, out)
+      CheckedFor(_, seq, b, _, _)
+        out = vr_collect_helper_calls_expr(seq, helper_map, out)
+        out = vr_collect_helper_calls_stmts(b, helper_map, out)
+      CheckedMatch(t, arms, _, _)
+        out = vr_collect_helper_calls_expr(t, helper_map, out)
+        for arm in arms
+          out = vr_collect_helper_calls_stmts(arm.body, helper_map, out)
+      _
+        unit
+  out
+
+vr_reaches_helper(curr: String, target: String, helpers: List[VrHelper], helper_map: SymbolMap, visited: List[String]) -> Bool
+  if string_member(curr, visited)
+    return false
+  found = vr_find_helper(curr, helpers)
+  if not found.0
+    return false
+  callees = vr_collect_helper_calls_stmts(found.1.body, helper_map, [])
+  if string_member(target, callees)
+    return true
+  next_vis = [curr] + visited
+  for c in callees
+    if vr_reaches_helper(c, target, helpers, helper_map, next_vis)
+      return true
+  false
+
+// Alpha-rename local bindings when inline-expanding a multi-field helper.
+vr_rename_lookup(name: String, pairs: List[(String, String)]) -> String
+  for p in pairs
+    if p.0 == name
+      return p.1
+  name
+
+vr_alpha_opt(opt: CheckedOptionalExpr, pairs: List[(String, String)], tag: String) -> CheckedOptionalExpr
+  match opt
+    NoCheckedExpr()
+      NoCheckedExpr()
+    SomeCheckedExpr(e)
+      SomeCheckedExpr(vr_alpha_expr(e, pairs, tag))
+
+vr_alpha_expr(e: CheckedExpr, pairs: List[(String, String)], tag: String) -> CheckedExpr
+  match e
+    CheckedName(name, vt, sp)
+      CheckedName(vr_rename_lookup(name, pairs), vt, sp)
+    CheckedList(elems, vt, sp)
+      mut rev: List[CheckedExpr] = []
+      mut i = 0
+      for x in elems
+        i = i + 1
+        rev = [vr_alpha_expr(x, pairs, tag + "e" + number_text(i))] + rev
+      CheckedList(list_reverse(rev), vt, sp)
+    CheckedUnary(op, r, vt, sp)
+      CheckedUnary(op, vr_alpha_expr(r, pairs, tag + "u"), vt, sp)
+    CheckedBinary(op, l, r, vt, sp)
+      CheckedBinary(op, vr_alpha_expr(l, pairs, tag + "l"), vr_alpha_expr(r, pairs, tag + "r"), vt, sp)
+    CheckedCall(c, args, vt, sp)
+      mut rev: List[CheckedExpr] = []
+      mut i = 0
+      for a in args
+        i = i + 1
+        rev = [vr_alpha_expr(a, pairs, tag + "a" + number_text(i))] + rev
+      CheckedCall(vr_alpha_expr(c, pairs, tag + "c"), list_reverse(rev), vt, sp)
+    CheckedRecordBuild(base, tn, cn, fns, vals, lay, vt, sp)
+      mut rev: List[CheckedNamedValue] = []
+      mut i = 0
+      for nv in vals
+        i = i + 1
+        rev = [nv.with(value = vr_alpha_expr(nv.value, pairs, tag + "f" + number_text(i)))] + rev
+      CheckedRecordBuild(vr_alpha_opt(base, pairs, tag + "o"), tn, cn, fns, list_reverse(rev), lay, vt, sp)
+    CheckedFieldAccess(t, idx, fn_name, lay, vt, sp)
+      CheckedFieldAccess(vr_alpha_expr(t, pairs, tag + "t"), idx, fn_name, lay, vt, sp)
+    CheckedIndex(t, idx, vt, sp)
+      CheckedIndex(vr_alpha_expr(t, pairs, tag + "t"), vr_alpha_expr(idx, pairs, tag + "i"), vt, sp)
+    CheckedSlice(t, s, en, vt, sp)
+      CheckedSlice(vr_alpha_expr(t, pairs, tag + "t"), vr_alpha_opt(s, pairs, tag + "s"), vr_alpha_opt(en, pairs, tag + "e"), vt, sp)
+    CheckedConditional(c, y, n, vt, sp)
+      CheckedConditional(vr_alpha_expr(c, pairs, tag + "c"), vr_alpha_expr(y, pairs, tag + "y"), vr_alpha_expr(n, pairs, tag + "n"), vt, sp)
+    CheckedBlockExpr(body, vt, sp)
+      CheckedBlockExpr(vr_alpha_stmts(body, pairs, tag + "b").0, vt, sp)
+    _
+      e
+
+vr_alpha_stmts(stmts: List[CheckedStmt], initial_pairs: List[(String, String)], tag: String) -> (List[CheckedStmt], List[(String, String)])
+  mut pairs = initial_pairs
+  mut rev: List[CheckedStmt] = []
+  mut idx = 0
+  for st in stmts
+    idx = idx + 1
+    sub_tag = tag + "_" + number_text(idx)
+    match st
+      CheckedBind(name, val, vt, sp)
+        new_val = vr_alpha_expr(val, pairs, sub_tag)
+        fresh = "@inl:" + sub_tag + ":" + name
+        pairs = [(name, fresh)] + pairs
+        rev = [CheckedBind(fresh, new_val, vt, sp)] + rev
+      CheckedMutBind(name, val, vt, sp)
+        new_val = vr_alpha_expr(val, pairs, sub_tag)
+        fresh = "@inl:" + sub_tag + ":" + name
+        pairs = [(name, fresh)] + pairs
+        rev = [CheckedMutBind(fresh, new_val, vt, sp)] + rev
+      CheckedAssign(name, val, vt, sp)
+        rev = [CheckedAssign(vr_rename_lookup(name, pairs), vr_alpha_expr(val, pairs, sub_tag), vt, sp)] + rev
+      CheckedExprStmt(val, vt, sp)
+        rev = [CheckedExprStmt(vr_alpha_expr(val, pairs, sub_tag), vt, sp)] + rev
+      CheckedReturn(val, vt, sp)
+        rev = [CheckedReturn(vr_alpha_expr(val, pairs, sub_tag), vt, sp)] + rev
+      CheckedIf(c, b, a, vt, sp)
+        nb = vr_alpha_stmts(b, pairs, sub_tag + "y").0
+        na = vr_alpha_stmts(a, pairs, sub_tag + "n").0
+        rev = [CheckedIf(vr_alpha_expr(c, pairs, sub_tag + "c"), nb, na, vt, sp)] + rev
+      CheckedWhile(c, b, vt, sp)
+        nb = vr_alpha_stmts(b, pairs, sub_tag + "w").0
+        rev = [CheckedWhile(vr_alpha_expr(c, pairs, sub_tag + "c"), nb, vt, sp)] + rev
+      CheckedFor(name, seq, b, vt, sp)
+        fresh = "@inl:" + sub_tag + ":" + name
+        nb = vr_alpha_stmts(b, [(name, fresh)] + pairs, sub_tag + "f").0
+        rev = [CheckedFor(fresh, vr_alpha_expr(seq, pairs, sub_tag + "s"), nb, vt, sp)] + rev
+      CheckedMatch(t, arms, vt, sp)
+        mut rev_arms: List[CheckedMatchArm] = []
+        mut ai = 0
+        for arm in arms
+          ai = ai + 1
+          arm_tag = sub_tag + "m" + number_text(ai)
+          mut arm_pairs = pairs
+          mut rev_bs: List[String] = []
+          mut bi = 0
+          for bn in arm.bindings
+            bi = bi + 1
+            fb = "@inl:" + arm_tag + "_" + number_text(bi) + ":" + bn
+            arm_pairs = [(bn, fb)] + arm_pairs
+            rev_bs = [fb] + rev_bs
+          ab = vr_alpha_stmts(arm.body, arm_pairs, arm_tag).0
+          rev_arms = [arm.with(bindings = list_reverse(rev_bs), body = ab)] + rev_arms
+        rev = [CheckedMatch(vr_alpha_expr(t, pairs, sub_tag + "t"), list_reverse(rev_arms), vt, sp)] + rev
+      _
+        rev = [st] + rev
+  (list_reverse(rev), pairs)
+
+vr_expr_has_return(e: CheckedExpr) -> Bool
+  match e
+    CheckedBlockExpr(body, _, _)
+      vr_body_has_return(body)
+    CheckedUnary(_, r, _, _)
+      vr_expr_has_return(r)
+    CheckedBinary(_, l, r, _, _)
+      vr_expr_has_return(l) or vr_expr_has_return(r)
+    CheckedCall(c, args, _, _)
+      if vr_expr_has_return(c)
+        return true
+      for a in args
+        if vr_expr_has_return(a)
+          return true
+      false
+    CheckedList(elems, _, _)
+      for x in elems
+        if vr_expr_has_return(x)
+          return true
+      false
+    CheckedRecordBuild(base, _, _, _, vals, _, _, _)
+      mut base_r = false
+      match base
+        NoCheckedExpr()
+          unit
+        SomeCheckedExpr(b)
+          base_r = vr_expr_has_return(b)
+      if base_r
+        return true
+      for nv in vals
+        if vr_expr_has_return(nv.value)
+          return true
+      false
+    CheckedFieldAccess(t, _, _, _, _, _)
+      vr_expr_has_return(t)
+    CheckedIndex(t, i, _, _)
+      vr_expr_has_return(t) or vr_expr_has_return(i)
+    CheckedConditional(c, y, n, _, _)
+      vr_expr_has_return(c) or vr_expr_has_return(y) or vr_expr_has_return(n)
+    _
+      false
+
+vr_body_has_return(stmts: List[CheckedStmt]) -> Bool
+  for st in stmts
+    match st
+      CheckedReturn(_, _, _)
+        return true
+      CheckedIf(c, b, a, _, _)
+        if vr_expr_has_return(c) or vr_body_has_return(b) or vr_body_has_return(a)
+          return true
+      CheckedWhile(c, b, _, _)
+        if vr_expr_has_return(c) or vr_body_has_return(b)
+          return true
+      CheckedBind(_, v, _, _)
+        if vr_expr_has_return(v)
+          return true
+      CheckedMutBind(_, v, _, _)
+        if vr_expr_has_return(v)
+          return true
+      CheckedAssign(_, v, _, _)
+        if vr_expr_has_return(v)
+          return true
+      CheckedExprStmt(v, _, _)
+        if vr_expr_has_return(v)
+          return true
+      _
+        unit
+  false
+
+// Dynamic index selection on local wide FixedArray[U16/U32/U64; 1..32]
+scalar_index(expr: CheckedExpr, size: Int) -> Int
+  match expr
+    CheckedNumber(index, _, _)
+      if index < 0 then size + index else index
+    CheckedUnary(op, arg, _, _)
+      match arg
+        CheckedNumber(i, _, _)
+          if op == TOKEN_MINUS and i >= 0 and i <= size then (if i == 0 then 0 else size - i) else -1
+        _
+          -1
+    _
+      -1
+
+scalar_select(slots: List[CheckedExpr], lo: Int, hi: Int, idx: CheckedExpr, vt: TypeNode, sp: Span) -> CheckedExpr
+  if hi - lo == 1
+    return slots[lo]
+  mid = lo + (hi - lo) / 2
+  threshold = CheckedNumber(mid, FixedIntType(EXACT_U8), sp)
+  test = CheckedBinary(TOKEN_LESS, idx, threshold, BoolType(), sp)
+  left = scalar_select(slots, lo, mid, idx, vt, sp)
+  right = scalar_select(slots, mid, hi, idx, vt, sp)
+  CheckedConditional(test, left, right, vt, sp)
+
+scalar_lookup(slots: List[CheckedExpr], index: CheckedExpr, vt: TypeNode, sp: Span, id: Int) -> CheckedExpr
+  byte = FixedIntType(EXACT_U8)
+  mut ids: List[CheckedExpr] = []
+  for i in 0..len(slots)
+    ids = [CheckedNumber(i, byte, sp)] + ids
+  table = CheckedList(list_reverse(ids), FixedArrayType(byte, len(slots)), sp)
+  checked = CheckedIndex(table, index, byte, sp)
+  temp = "@checked-index:" + number_text(id)
+  selected = scalar_select(slots, 0, len(slots), CheckedName(temp, byte, sp), vt, sp)
+  CheckedBlockExpr([CheckedBind(temp, checked, byte, sp), CheckedExprStmt(selected, vt, sp)], vt, sp)
+
+vr_wrap_block(pre: List[CheckedStmt], expr: CheckedExpr, sp: Span) -> CheckedExpr
+  if len(pre) == 0
+    expr
+  else
+    vt = checked_expr_type(expr)
+    CheckedBlockExpr(pre + [CheckedExprStmt(expr, vt, sp)], vt, sp)
+
+// Evaluate a value-record expression into pre-statements + K pure scalar slot expressions.
+vr_eval_record(expr: CheckedExpr, schema: VrSchema, locals: List[VrLocal], st: VrState) -> VrEval
+  sp = checked_expr_span(expr)
+  k = len(schema.field_types)
+  match expr
+    CheckedName(vname, _, _)
+      found = vr_find_local(vname, locals)
+      if found.0 and not found.1.is_array and len(found.1.slot_names) == k
+        if not found.1.is_mut
+          mut refs: List[CheckedExpr] = []
+          for j in 0..k
+            refs = [CheckedName(found.1.slot_names[j], found.1.field_types[j], sp)] + refs
+          return VrEval([], list_reverse(refs), st)
+        else
+          id_pair = vr_fresh_id(st)
+          mut snaps: List[CheckedStmt] = []
+          mut refs: List[CheckedExpr] = []
+          for j in 0..k
+            ft = found.1.field_types[j]
+            sname = "@vr_snap:" + number_text(id_pair.0) + ":" + number_text(j)
+            snaps = [CheckedBind(sname, CheckedName(found.1.slot_names[j], ft, sp), ft, sp)] + snaps
+            refs = [CheckedName(sname, ft, sp)] + refs
+          return VrEval(list_reverse(snaps), list_reverse(refs), id_pair.1)
+      cfound = vr_find_const(vname, st.consts)
+      if cfound.0 and len(cfound.1.slots) == k
+        return VrEval([], cfound.1.slots, st)
+      mut zeros: List[CheckedExpr] = []
+      for ft in schema.field_types
+        zeros = [vr_zero_expr(ft, sp, st.types)] + zeros
+      VrEval([], list_reverse(zeros), vr_add_error("no_alloc function cannot reference non-local heap record '" + vname + "'", sp, st))
+    CheckedCall(callee, args, vt, csp)
+      match callee
+        CheckedConstructor(owner, _, fields, layout, _, _)
+          if layout.enabled and len(args) == k
+            id_pair = vr_fresh_id(st)
+            mut cur_st = id_pair.1
+            mut pre: List[CheckedStmt] = []
+            mut refs: List[CheckedExpr] = []
+            for j in 0..k
+              part = vr_lower_scalar_expr(args[j], locals, cur_st)
+              cur_st = part.st
+              ft = schema.field_types[j]
+              at = checked_expr_span(args[j])
+              tname = "@vr_ctor:" + number_text(id_pair.0) + ":" + number_text(j)
+              pre = [CheckedBind(tname, part.expr, ft, at)] + list_reverse(part.stmts) + pre
+              refs = [CheckedName(tname, ft, at)] + refs
+            return VrEval(list_reverse(pre), list_reverse(refs), cur_st)
+          if owner == "@tuple:2" and len(args) == 2
+            tinfo = vr_tuple2_info(vt, st.context)
+            if tinfo.valid
+              id_pair = vr_fresh_id(st)
+              mut cur_st = id_pair.1
+              ev0 = vr_eval_record(args[0], tinfo.s0, locals, cur_st)
+              cur_st = ev0.st
+              mut pre: List[CheckedStmt] = list_reverse(ev0.stmts)
+              mut refs: List[CheckedExpr] = []
+              at0 = checked_expr_span(args[0])
+              for j in 0..len(ev0.slots)
+                ft = tinfo.s0.field_types[j]
+                tname = "@vr_t2a:" + number_text(id_pair.0) + ":" + number_text(j)
+                pre = [CheckedBind(tname, ev0.slots[j], ft, at0)] + pre
+                refs = [CheckedName(tname, ft, at0)] + refs
+              at1 = checked_expr_span(args[1])
+              if tinfo.s1.valid
+                ev1 = vr_eval_record(args[1], tinfo.s1, locals, cur_st)
+                cur_st = ev1.st
+                pre = list_reverse(ev1.stmts) + pre
+                for j in 0..len(ev1.slots)
+                  ft = tinfo.s1.field_types[j]
+                  tname = "@vr_t2b:" + number_text(id_pair.0) + ":" + number_text(j)
+                  pre = [CheckedBind(tname, ev1.slots[j], ft, at1)] + pre
+                  refs = [CheckedName(tname, ft, at1)] + refs
+              else
+                p1 = vr_lower_scalar_expr(args[1], locals, cur_st)
+                cur_st = p1.st
+                tname = "@vr_t2b:" + number_text(id_pair.0)
+                pre = [CheckedBind(tname, p1.expr, tinfo.t1, at1)] + list_reverse(p1.stmts) + pre
+                refs = [CheckedName(tname, tinfo.t1, at1)] + refs
+              return VrEval(list_reverse(pre), list_reverse(refs), cur_st)
+          unit
+        CheckedName(cname, _, cn_sp)
+          if not string_member(cname, st.fn_locals)
+            sig_found = vr_find_sig(cname, st.sigs)
+            if sig_found.0
+              return vr_eval_helper_call(cname, cn_sp, sig_found.1, args, schema, locals, csp, st)
+          if k == 1 and string_member(cname, st.fn_locals)
+            match prune_type(checked_expr_type(callee), st.types)
+              FunctionType(cparams, _)
+                cp_out = vr_lower_scalar_expr(callee, locals, st)
+                expanded = vr_expand_call_args_no_alloc(args, cparams, locals, cp_out.st)
+                ft0 = head(schema.field_types)
+                call_expr = CheckedCall(cp_out.expr, expanded.1, ft0, csp)
+                id_pair = vr_fresh_id(expanded.2)
+                rname = "@vr_ret1:" + number_text(id_pair.0)
+                return VrEval(cp_out.stmts + expanded.0 + [CheckedBind(rname, call_expr, ft0, csp)], [CheckedName(rname, ft0, csp)], id_pair.1)
+              _
+                unit
+          unit
+        _
+          if k == 1
+            match prune_type(checked_expr_type(callee), st.types)
+              FunctionType(cparams, _)
+                cp_out = vr_lower_scalar_expr(callee, locals, st)
+                expanded = vr_expand_call_args_no_alloc(args, cparams, locals, cp_out.st)
+                ft0 = head(schema.field_types)
+                call_expr = CheckedCall(cp_out.expr, expanded.1, ft0, csp)
+                id_pair = vr_fresh_id(expanded.2)
+                rname = "@vr_ret1:" + number_text(id_pair.0)
+                return VrEval(cp_out.stmts + expanded.0 + [CheckedBind(rname, call_expr, ft0, csp)], [CheckedName(rname, ft0, csp)], id_pair.1)
+              _
+                unit
+          unit
+      mut zeros: List[CheckedExpr] = []
+      for ft in schema.field_types
+        zeros = [vr_zero_expr(ft, sp, st.types)] + zeros
+      VrEval([], list_reverse(zeros), vr_add_error("no_alloc function cannot call non-no_alloc function returning layout record", sp, st))
+    CheckedRecordBuild(base, rb_owner, _, fields, values, layout, rb_vt, bsp)
+      if rb_owner == "@tuple:2" and len(values) == 2
+        tinfo = vr_tuple2_info(rb_vt, st.context)
+        if tinfo.valid
+          id_pair = vr_fresh_id(st)
+          mut cur_st = id_pair.1
+          a0 = values[0].value
+          a1 = values[1].value
+          ev0 = vr_eval_record(a0, tinfo.s0, locals, cur_st)
+          cur_st = ev0.st
+          mut pre: List[CheckedStmt] = list_reverse(ev0.stmts)
+          mut refs: List[CheckedExpr] = []
+          at0 = checked_expr_span(a0)
+          for j in 0..len(ev0.slots)
+            ft = tinfo.s0.field_types[j]
+            tname = "@vr_rt2a:" + number_text(id_pair.0) + ":" + number_text(j)
+            pre = [CheckedBind(tname, ev0.slots[j], ft, at0)] + pre
+            refs = [CheckedName(tname, ft, at0)] + refs
+          at1 = checked_expr_span(a1)
+          if tinfo.s1.valid
+            ev1 = vr_eval_record(a1, tinfo.s1, locals, cur_st)
+            cur_st = ev1.st
+            pre = list_reverse(ev1.stmts) + pre
+            for j in 0..len(ev1.slots)
+              ft = tinfo.s1.field_types[j]
+              tname = "@vr_rt2b:" + number_text(id_pair.0) + ":" + number_text(j)
+              pre = [CheckedBind(tname, ev1.slots[j], ft, at1)] + pre
+              refs = [CheckedName(tname, ft, at1)] + refs
+          else
+            p1 = vr_lower_scalar_expr(a1, locals, cur_st)
+            cur_st = p1.st
+            tname = "@vr_rt2b:" + number_text(id_pair.0)
+            pre = [CheckedBind(tname, p1.expr, tinfo.t1, at1)] + list_reverse(p1.stmts) + pre
+            refs = [CheckedName(tname, tinfo.t1, at1)] + refs
+          return VrEval(list_reverse(pre), list_reverse(refs), cur_st)
+      if layout.enabled and len(fields) == k
+        id_pair = vr_fresh_id(st)
+        mut cur_st = id_pair.1
+        mut pre: List[CheckedStmt] = []
+        mut base_slots: List[CheckedExpr] = []
+        match base
+          NoCheckedExpr()
+            unit
+          SomeCheckedExpr(target)
+            beval = vr_eval_record(target, schema, locals, cur_st)
+            cur_st = beval.st
+            pre = list_reverse(beval.stmts) + pre
+            base_slots = beval.slots
+        mut val_refs: List[CheckedNamedValue] = []
+        for idx in 0..len(values)
+          nv = values[idx]
+          part = vr_lower_scalar_expr(nv.value, locals, cur_st)
+          cur_st = part.st
+          ft = prune_type(checked_expr_type(nv.value), cur_st.types)
+          at = checked_expr_span(nv.value)
+          tname = "@vr_fld:" + number_text(id_pair.0) + ":" + number_text(idx)
+          pre = [CheckedBind(tname, part.expr, ft, at)] + list_reverse(part.stmts) + pre
+          val_refs = [nv.with(value = CheckedName(tname, ft, at))] + val_refs
+        mut all_refs: List[CheckedNamedValue] = []
+        for j in 0..len(base_slots)
+          all_refs = [CheckedNamedValue(fields[j], j, base_slots[j], bsp)] + all_refs
+        for nv in list_reverse(val_refs)
+          all_refs = [nv] + all_refs
+        ordered = named_values_in_order(0, k, all_refs, [])
+        return VrEval(list_reverse(pre), ordered, cur_st)
+      mut zeros: List[CheckedExpr] = []
+      for ft in schema.field_types
+        zeros = [vr_zero_expr(ft, sp, st.types)] + zeros
+      VrEval([], list_reverse(zeros), vr_add_error("no_alloc function cannot construct heap record", sp, st))
+    CheckedConditional(cond, yes, no, _, csp)
+      cpart = vr_lower_scalar_expr(cond, locals, st)
+      yeval = vr_eval_record(yes, schema, locals, cpart.st)
+      neval = vr_eval_record(no, schema, locals, yeval.st)
+      if k == 1 and len(yeval.stmts) == 0 and len(neval.stmts) == 0
+        ft0 = head(schema.field_types)
+        return VrEval(cpart.stmts, [CheckedConditional(cpart.expr, head(yeval.slots), head(neval.slots), ft0, csp)], neval.st)
+      id_pair = vr_fresh_id(neval.st)
+      mut decls: List[CheckedStmt] = []
+      mut y_assigns: List[CheckedStmt] = []
+      mut n_assigns: List[CheckedStmt] = []
+      mut refs: List[CheckedExpr] = []
+      for j in 0..k
+        ft = schema.field_types[j]
+        rname = "@vr_cond:" + number_text(id_pair.0) + ":" + number_text(j)
+        decls = [CheckedMutBind(rname, vr_zero_expr(ft, csp, id_pair.1.types), ft, csp)] + decls
+        y_assigns = [CheckedAssign(rname, yeval.slots[j], ft, csp)] + y_assigns
+        n_assigns = [CheckedAssign(rname, neval.slots[j], ft, csp)] + n_assigns
+        refs = [CheckedName(rname, ft, csp)] + refs
+      u_stmt = CheckedExprStmt(CheckedName("unit", unit_type(), csp), unit_type(), csp)
+      if_stmt = CheckedIf(cpart.expr, yeval.stmts + list_reverse(y_assigns) + [u_stmt], neval.stmts + list_reverse(n_assigns) + [u_stmt], unit_type(), csp)
+      VrEval(cpart.stmts + list_reverse(decls) + [if_stmt], list_reverse(refs), id_pair.1)
+    CheckedFieldAccess(target, fidx, _, _, _, _)
+      tinfo = vr_tuple2_info(checked_expr_type(target), st.context)
+      if tinfo.valid
+        tschema = vr_schema(checked_expr_type(target), st.context)
+        ev = vr_eval_record(target, tschema, locals, st)
+        k0 = len(tinfo.s0.field_types)
+        if fidx == 0 and k0 == k
+          return VrEval(ev.stmts, ev.slots[:k0], ev.st)
+        elif fidx == 1 and tinfo.s1.valid and len(tinfo.s1.field_types) == k
+          return VrEval(ev.stmts, ev.slots[k0:], ev.st)
+      mut zeros: List[CheckedExpr] = []
+      for ft in schema.field_types
+        zeros = [vr_zero_expr(ft, sp, st.types)] + zeros
+      VrEval([], list_reverse(zeros), vr_add_error("unsupported value-record expression in no_alloc function", sp, st))
+    CheckedBlockExpr(body, _, bsp)
+      id_pair = vr_fresh_id(st)
+      renamed_blk = vr_alpha_stmts(body, [], "blk" + number_text(id_pair.0)).0
+      mut res_names: List[String] = []
+      mut decls: List[CheckedStmt] = []
+      mut refs: List[CheckedExpr] = []
+      for j in 0..k
+        ft = schema.field_types[j]
+        rname = "@vr_blk:" + number_text(id_pair.0) + ":" + number_text(j)
+        res_names = [rname] + res_names
+        decls = [CheckedMutBind(rname, vr_zero_expr(ft, bsp, id_pair.1.types), ft, bsp)] + decls
+        refs = [CheckedName(rname, ft, bsp)] + refs
+      assigned = vr_tail_assign_stmts(renamed_blk, list_reverse(res_names), schema, locals, id_pair.1)
+      VrEval(list_reverse(decls) + assigned.stmts, list_reverse(refs), assigned.st)
+    _
+      mut zeros: List[CheckedExpr] = []
+      for ft in schema.field_types
+        zeros = [vr_zero_expr(ft, sp, st.types)] + zeros
+      VrEval([], list_reverse(zeros), vr_add_error("unsupported value-record expression in no_alloc function", sp, st))
+
+// Expand arguments to a no_alloc function taking value-record parameters.
+vr_expand_call_args_no_alloc(args: List[CheckedExpr], orig_params: List[TypeNode], locals: List[VrLocal], st: VrState) -> (List[CheckedStmt], List[CheckedExpr], VrState)
+  id_pair = vr_fresh_id(st)
+  mut cur_st = id_pair.1
+  mut pre: List[CheckedStmt] = []
+  mut flat_args: List[CheckedExpr] = []
+  for i in 0..len(args)
+    arg = args[i]
+    pt = if i < len(orig_params) then orig_params[i] else checked_expr_type(arg)
+    pschema = vr_schema(pt, cur_st.context)
+    if pschema.valid
+      aeval = vr_eval_record(arg, pschema, locals, cur_st)
+      cur_st = aeval.st
+      pre = list_reverse(aeval.stmts) + pre
+      for j in 0..len(aeval.slots)
+        ft = pschema.field_types[j]
+        at = checked_expr_span(arg)
+        aname = "@vr_arg:" + number_text(id_pair.0) + ":" + number_text(i) + ":" + number_text(j)
+        pre = [CheckedBind(aname, aeval.slots[j], ft, at)] + pre
+        flat_args = [CheckedName(aname, ft, at)] + flat_args
+    else
+      apart = vr_lower_scalar_expr(arg, locals, cur_st)
+      cur_st = apart.st
+      ft = prune_type(checked_expr_type(apart.expr), cur_st.types)
+      at = checked_expr_span(arg)
+      aname = "@vr_sarg:" + number_text(id_pair.0) + ":" + number_text(i)
+      pre = [CheckedBind(aname, apart.expr, ft, at)] + list_reverse(apart.stmts) + pre
+      flat_args = [CheckedName(aname, ft, at)] + flat_args
+  (list_reverse(pre), list_reverse(flat_args), cur_st)
+
+vr_eval_helper_call(cname: String, cn_sp: Span, sig: VrSigInfo, args: List[CheckedExpr], ret_schema: VrSchema, locals: List[VrLocal], sp: Span, st: VrState) -> VrEval
+  expanded = vr_expand_call_args_no_alloc(args, sig.orig_params, locals, st)
+  pre_args = expanded.0
+  flat_args = expanded.1
+  mut cur_st = expanded.2
+  k = len(ret_schema.field_types)
+  if k == 1
+    ft0 = head(ret_schema.field_types)
+    lowered_callee = CheckedName(cname, FunctionType(sig.flat_params, sig.flat_ret), cn_sp)
+    call_expr = CheckedCall(lowered_callee, flat_args, ft0, sp)
+    id_pair = vr_fresh_id(cur_st)
+    rname = "@vr_ret1:" + number_text(id_pair.0)
+    return VrEval(pre_args + [CheckedBind(rname, call_expr, ft0, sp)], [CheckedName(rname, ft0, sp)], id_pair.1)
+  hfound = vr_find_helper(cname, cur_st.helpers)
+  if not hfound.0
+    mut zeros: List[CheckedExpr] = []
+    for ft in ret_schema.field_types
+      zeros = [vr_zero_expr(ft, sp, cur_st.types)] + zeros
+    return VrEval(pre_args, list_reverse(zeros), vr_add_error("missing no_alloc helper body for '" + cname + "'", sp, cur_st))
+  vr_inline_multi_helper(hfound.1, pre_args, flat_args, sp, cur_st)
+
+vr_stmt_is_fn_attr(st: CheckedStmt) -> Bool
+  match st
+    CheckedExprStmt(e, _, _)
+      match e
+        CheckedCall(callee, _, _, _)
+          match callee
+            CheckedName(an, _, _)
+              an == "@llvm_fn_attr"
+            _
+              false
+        _
+          false
+    _
+      false
+
+vr_split_fn_attrs(stmts: List[CheckedStmt]) -> (List[CheckedStmt], List[CheckedStmt])
+  mut attrs_rev: List[CheckedStmt] = []
+  mut rest = stmts
+  while len(rest) > 0 and vr_stmt_is_fn_attr(head(rest))
+    attrs_rev = [head(rest)] + attrs_rev
+    rest = tail(rest)
+  (list_reverse(attrs_rev), rest)
+
+vr_inline_multi_helper(helper: VrHelper, pre_args: List[CheckedStmt], flat_args: List[CheckedExpr], sp: Span, st: VrState) -> VrEval
+  if st.inline_depth >= 64
+    mut zeros: List[CheckedExpr] = []
+    for ft in helper.ret_schema.field_types
+      zeros = [vr_zero_expr(ft, sp, st.types)] + zeros
+    return VrEval(pre_args, list_reverse(zeros), vr_add_error("no_alloc function '" + helper.name + "' exceeded maximum value-record helper inline depth", sp, st))
+  id_pair = vr_fresh_id(st)
+  inl_id = id_pair.0
+  saved_ret1 = id_pair.1.fn_ret1
+  saved_locals = id_pair.1.fn_locals
+  saved_depth = id_pair.1.inline_depth
+  mut helper_fn_locals: List[String] = []
+  mut cur_st = id_pair.1.with(fn_ret1 = vr_invalid_schema(), inline_depth = saved_depth + 1)
+  tag = number_text(inl_id)
+  // Build parameter environment and rename helper body locals.
+  mut param_pairs: List[(String, String)] = []
+  mut param_binds: List[CheckedStmt] = []
+  mut inner_locals: List[VrLocal] = []
+  mut flat_idx = 0
+  for i in 0..len(helper.params)
+    pname = helper.params[i]
+    pt = helper.param_types[i]
+    pschema = vr_schema(pt, cur_st.context)
+    if pschema.valid
+      is_mut_p = pname == "self"
+      mut snames: List[String] = []
+      for j in 0..len(pschema.field_types)
+        ft = pschema.field_types[j]
+        sname = "@inl_p:" + tag + ":" + pname + ":" + number_text(j)
+        pbind = if is_mut_p then CheckedMutBind(sname, flat_args[flat_idx], ft, sp) else CheckedBind(sname, flat_args[flat_idx], ft, sp)
+        param_binds = [pbind] + param_binds
+        snames = [sname] + snames
+        flat_idx = flat_idx + 1
+      fresh_rec = "@inl_pr:" + tag + ":" + pname
+      param_pairs = [(pname, fresh_rec)] + param_pairs
+      inner_locals = [VrLocal(fresh_rec, prune_type(pt, cur_st.types), list_reverse(snames), pschema.field_types, is_mut_p, false, [])] + inner_locals
+      helper_fn_locals = [fresh_rec] + helper_fn_locals
+    else
+      ft_res = vr_flatten_type(pt, cur_st.context, sp, helper.name)
+      ft = ft_res.0
+      sname = "@inl_ps:" + tag + ":" + pname
+      param_binds = [CheckedBind(sname, flat_args[flat_idx], ft, sp)] + param_binds
+      param_pairs = [(pname, sname)] + param_pairs
+      helper_fn_locals = [sname] + helper_fn_locals
+      flat_idx = flat_idx + 1
+  cur_st = cur_st.with(fn_locals = helper_fn_locals)
+  clean_hbody = vr_split_fn_attrs(helper.body).1
+  renamed_body = vr_alpha_stmts(clean_hbody, param_pairs, tag).0
+  k = len(helper.ret_schema.field_types)
+  mut res_names: List[String] = []
+  mut res_decls: List[CheckedStmt] = []
+  mut res_refs: List[CheckedExpr] = []
+  for j in 0..k
+    ft = helper.ret_schema.field_types[j]
+    rname = "@vr_mret:" + tag + ":" + number_text(j)
+    res_names = [rname] + res_names
+    res_decls = [CheckedMutBind(rname, vr_zero_expr(ft, sp, cur_st.types), ft, sp)] + res_decls
+    res_refs = [CheckedName(rname, ft, sp)] + res_refs
+  ordered_res_names = list_reverse(res_names)
+  if not vr_body_has_return(renamed_body)
+    lowered = vr_tail_assign_stmts(renamed_body, ordered_res_names, helper.ret_schema, inner_locals, cur_st)
+    restored_st = lowered.st.with(fn_ret1 = saved_ret1, fn_locals = saved_locals, inline_depth = saved_depth)
+    all_stmts = pre_args + list_reverse(param_binds) + list_reverse(res_decls) + lowered.stmts
+    VrEval(all_stmts, list_reverse(res_refs), restored_st)
+  else
+    done_name = "@vr_done:" + tag
+    done_decl = CheckedMutBind(done_name, CheckedBool(0, BoolType(), sp), BoolType(), sp)
+    lowered = vr_early_return_stmts(renamed_body, ordered_res_names, done_name, false, true, helper.ret_schema, inner_locals, cur_st)
+    restored_st = lowered.st.with(fn_ret1 = saved_ret1, fn_locals = saved_locals, inline_depth = saved_depth)
+    all_stmts = pre_args + list_reverse(param_binds) + list_reverse(res_decls) + [done_decl] + lowered.stmts
+    VrEval(all_stmts, list_reverse(res_refs), restored_st)
+
+vr_assign_slots(res_names: List[String], slots: List[CheckedExpr], types: List[TypeNode], sp: Span) -> List[CheckedStmt]
+  mut rev: List[CheckedStmt] = []
+  for j in 0..len(res_names)
+    rev = [CheckedAssign(res_names[j], slots[j], types[j], sp)] + rev
+  list_reverse(rev)
+
+vr_tail_assign_stmts(stmts: List[CheckedStmt], res_names: List[String], schema: VrSchema, locals: List[VrLocal], st: VrState) -> VrStmtsOut
+  if len(stmts) == 0
+    return VrStmtsOut([], locals, st)
+  n = len(stmts)
+  mut cur_locals = locals
+  mut cur_st = st
+  mut prefix_rev: List[CheckedStmt] = []
+  for i in 0..(n - 1)
+    step = vr_lower_stmt(stmts[i], cur_locals, unit_type(), vr_invalid_schema(), "", false, cur_st)
+    cur_locals = step.locals
+    cur_st = step.st
+    prefix_rev = list_reverse(step.stmts) + prefix_rev
+  last = stmts[n - 1]
+  match last
+    CheckedExprStmt(val, _, sp)
+      if prune_type(checked_expr_type(val), cur_st.types) == never_type()
+        step = vr_lower_stmt(last, cur_locals, unit_type(), vr_invalid_schema(), "", false, cur_st)
+        VrStmtsOut(list_reverse(prefix_rev) + step.stmts, step.locals, step.st)
+      else
+        ev = vr_eval_record(val, schema, cur_locals, cur_st)
+        assigns = vr_assign_slots(res_names, ev.slots, schema.field_types, sp)
+        VrStmtsOut(list_reverse(prefix_rev) + ev.stmts + assigns, cur_locals, ev.st)
+    CheckedIf(cond, yes, no, _, sp)
+      cp = vr_lower_scalar_expr(cond, cur_locals, cur_st)
+      u_end = [CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)]
+      if vr_is_match_abort(no)
+        yb = vr_tail_assign_stmts(yes, res_names, schema, cur_locals, cp.st)
+        y_stmts = if vr_is_match_abort(yes) then yes else yb.stmts + u_end
+        if_st = CheckedIf(cp.expr, y_stmts, no, unit_type(), sp)
+        VrStmtsOut(list_reverse(prefix_rev) + cp.stmts + [if_st], cur_locals, yb.st)
+      elif vr_is_match_abort(yes)
+        nb = vr_tail_assign_stmts(no, res_names, schema, cur_locals, cp.st)
+        if_st = CheckedIf(cp.expr, yes, nb.stmts + u_end, unit_type(), sp)
+        VrStmtsOut(list_reverse(prefix_rev) + cp.stmts + [if_st], cur_locals, nb.st)
+      else
+        yb = vr_tail_assign_stmts(yes, res_names, schema, cur_locals, cp.st)
+        nb = vr_tail_assign_stmts(no, res_names, schema, cur_locals, yb.st)
+        if_st = CheckedIf(cp.expr, yb.stmts + u_end, nb.stmts + u_end, unit_type(), sp)
+        VrStmtsOut(list_reverse(prefix_rev) + cp.stmts + [if_st], cur_locals, nb.st)
+    _
+      step = vr_lower_stmt(last, cur_locals, unit_type(), vr_invalid_schema(), "", false, cur_st)
+      VrStmtsOut(list_reverse(prefix_rev) + step.stmts, step.locals, step.st)
+
+vr_early_return_stmts(stmts: List[CheckedStmt], res_names: List[String], done_name: String, in_loop: Bool, is_tail: Bool, schema: VrSchema, locals: List[VrLocal], st: VrState) -> VrStmtsOut
+  if len(stmts) == 0
+    return VrStmtsOut([], locals, st)
+  head_st = head(stmts)
+  rest = tail(stmts)
+  last_here = len(rest) == 0
+  mut cur_locals = locals
+  mut cur_st = st
+  mut emitted: List[CheckedStmt] = []
+  mut may_have_returned = false
+  match head_st
+    CheckedReturn(val, _, sp)
+      ev = vr_eval_record(val, schema, cur_locals, cur_st)
+      cur_st = ev.st
+      assigns = vr_assign_slots(res_names, ev.slots, schema.field_types, sp)
+      set_done = CheckedAssign(done_name, CheckedBool(1, BoolType(), sp), BoolType(), sp)
+      brk = if in_loop then [CheckedBreak(never_type(), sp)] else []
+      return VrStmtsOut(ev.stmts + assigns + [set_done] + brk, cur_locals, cur_st)
+    CheckedIf(cond, yes, no, _, sp)
+      cp = vr_lower_scalar_expr(cond, cur_locals, cur_st)
+      u_end = [CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)]
+      if vr_is_match_abort(no)
+        yb = vr_early_return_stmts(yes, res_names, done_name, in_loop, is_tail and last_here, schema, cur_locals, cp.st)
+        cur_st = yb.st
+        y_stmts = if vr_is_match_abort(yes) then yes else yb.stmts + u_end
+        if_st = CheckedIf(cp.expr, y_stmts, no, unit_type(), sp)
+        emitted = cp.stmts + [if_st]
+        may_have_returned = vr_body_has_return(yes)
+      elif vr_is_match_abort(yes)
+        nb = vr_early_return_stmts(no, res_names, done_name, in_loop, is_tail and last_here, schema, cur_locals, cp.st)
+        cur_st = nb.st
+        if_st = CheckedIf(cp.expr, yes, nb.stmts + u_end, unit_type(), sp)
+        emitted = cp.stmts + [if_st]
+        may_have_returned = vr_body_has_return(no)
+      else
+        yb = vr_early_return_stmts(yes, res_names, done_name, in_loop, is_tail and last_here, schema, cur_locals, cp.st)
+        nb = vr_early_return_stmts(no, res_names, done_name, in_loop, is_tail and last_here, schema, cur_locals, yb.st)
+        cur_st = nb.st
+        if_st = CheckedIf(cp.expr, yb.stmts + u_end, nb.stmts + u_end, unit_type(), sp)
+        emitted = cp.stmts + [if_st]
+        may_have_returned = vr_body_has_return(yes) or vr_body_has_return(no)
+    CheckedWhile(cond, body, _, sp)
+      cp = vr_lower_scalar_expr(cond, cur_locals, cur_st)
+      wb = vr_early_return_stmts(body, res_names, done_name, true, false, schema, cur_locals, cp.st)
+      cur_st = wb.st
+      u_end = [CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)]
+      guard_cond = if len(cp.stmts) == 0 then cp.expr else vr_wrap_block(cp.stmts, cp.expr, sp)
+      not_done = CheckedUnary(TOKEN_NOT, CheckedName(done_name, BoolType(), sp), BoolType(), sp)
+      full_cond = CheckedConditional(not_done, guard_cond, CheckedBool(0, BoolType(), sp), BoolType(), sp)
+      emitted = [CheckedWhile(full_cond, wb.stmts + u_end, unit_type(), sp)]
+      may_have_returned = vr_body_has_return(body)
+    CheckedExprStmt(val, _, sp)
+      if is_tail and last_here and prune_type(checked_expr_type(val), cur_st.types) != never_type()
+        ev = vr_eval_record(val, schema, cur_locals, cur_st)
+        cur_st = ev.st
+        emitted = ev.stmts + vr_assign_slots(res_names, ev.slots, schema.field_types, sp)
+      else
+        step = vr_lower_stmt(head_st, cur_locals, unit_type(), vr_invalid_schema(), "", false, cur_st)
+        cur_locals = step.locals
+        cur_st = step.st
+        emitted = step.stmts
+    _
+      step = vr_lower_stmt(head_st, cur_locals, unit_type(), vr_invalid_schema(), "", false, cur_st)
+      cur_locals = step.locals
+      cur_st = step.st
+      emitted = step.stmts
+  if last_here
+    return VrStmtsOut(emitted, cur_locals, cur_st)
+  tail_out = vr_early_return_stmts(rest, res_names, done_name, in_loop, is_tail, schema, cur_locals, cur_st)
+  if not may_have_returned
+    VrStmtsOut(emitted + tail_out.stmts, tail_out.locals, tail_out.st)
+  else
+    sp = Span("", 1, 1, 1, 1)
+    not_done = CheckedUnary(TOKEN_NOT, CheckedName(done_name, BoolType(), sp), BoolType(), sp)
+    u_end = [CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)]
+    guarded = CheckedIf(not_done, tail_out.stmts + u_end, u_end, unit_type(), sp)
+    VrStmtsOut(emitted + [guarded], tail_out.locals, tail_out.st)
+
+vr_flat_vt(vt: TypeNode, st: VrState) -> TypeNode
+  r = vr_flatten_type(vt, st.context, Span("", 1, 1, 1, 1), "")
+  if len(r.1) == 0 then r.0 else prune_type(vt, st.types)
+
+// Lower an expression producing a non-record scalar / StaticBytes / FixedArray / FunctionType value.
+vr_lower_scalar_expr(expr: CheckedExpr, locals: List[VrLocal], st: VrState) -> VrExprOut
+  match expr
+    CheckedFieldAccess(target, idx, fname, layout, vt, sp)
+      tschema = vr_schema(checked_expr_type(target), st.context)
+      if layout.enabled and tschema.valid and idx >= 0 and idx < len(tschema.field_types)
+        match target
+          CheckedName(vname, _, _)
+            found = vr_find_local(vname, locals)
+            if found.0 and not found.1.is_array and idx < len(found.1.slot_names)
+              return VrExprOut([], CheckedName(found.1.slot_names[idx], vt, sp), st)
+            cfound = vr_find_const(vname, st.consts)
+            if cfound.0 and idx < len(cfound.1.slots)
+              return VrExprOut([], cfound.1.slots[idx], st)
+            unit
+          _
+            unit
+        ev = vr_eval_record(target, tschema, locals, st)
+        return VrExprOut(ev.stmts, ev.slots[idx], ev.st)
+      tinfo = vr_tuple2_info(checked_expr_type(target), st.context)
+      if tinfo.valid and idx == 1 and not tinfo.s1.valid
+        slot_idx = len(tinfo.s0.field_types)
+        match target
+          CheckedName(vname, _, _)
+            found = vr_find_local(vname, locals)
+            if found.0 and not found.1.is_array and slot_idx < len(found.1.slot_names)
+              return VrExprOut([], CheckedName(found.1.slot_names[slot_idx], vt, sp), st)
+            unit
+          _
+            unit
+        ev = vr_eval_record(target, tschema, locals, st)
+        return VrExprOut(ev.stmts, ev.slots[slot_idx], ev.st)
+      tp = vr_lower_scalar_expr(target, locals, st)
+      VrExprOut(tp.stmts, CheckedFieldAccess(tp.expr, idx, fname, layout, vt, sp), tp.st)
+    CheckedIndex(target, index, vt, sp)
+      match target
+        CheckedName(aname, _, _)
+          found = vr_find_local(aname, locals)
+          if found.0 and found.1.is_array and len(found.1.array_exprs) > 0
+            slots = found.1.array_exprs
+            ip = vr_lower_scalar_expr(index, locals, st)
+            ci = scalar_index(ip.expr, len(slots))
+            if ci >= 0 and ci < len(slots)
+              return VrExprOut(ip.stmts, slots[ci], ip.st)
+            id_pair = vr_fresh_id(ip.st)
+            return VrExprOut(ip.stmts, scalar_lookup(slots, ip.expr, vt, sp, id_pair.0), id_pair.1)
+          unit
+        _
+          unit
+      tp = vr_lower_scalar_expr(target, locals, st)
+      ip = vr_lower_scalar_expr(index, locals, tp.st)
+      VrExprOut([], CheckedIndex(vr_wrap_block(tp.stmts, tp.expr, sp), vr_wrap_block(ip.stmts, ip.expr, sp), vt, sp), ip.st)
+    CheckedName(name, vt, sp)
+      if not string_member(name, st.fn_locals)
+        sig_found = vr_find_sig(name, st.sigs)
+        if sig_found.0
+          if sig_found.1.multi_ret
+            return VrExprOut([], expr, vr_add_error("cannot use multi-field layout-returning no_alloc function '" + name + "' as an indirect function value", sp, st))
+          if sig_found.1.has_vr_sig
+            return VrExprOut([], CheckedName(name, FunctionType(sig_found.1.flat_params, sig_found.1.flat_ret), sp), st)
+      ft_res = vr_flatten_type(vt, st.context, sp, name)
+      if ft_res.0 != prune_type(vt, st.types) and len(ft_res.1) == 0
+        return VrExprOut([], CheckedName(name, ft_res.0, sp), st)
+      VrExprOut([], expr, st)
+    CheckedCall(callee, args, vt, sp)
+      match callee
+        CheckedName(cname, ctype, csp)
+          if cname == "len" and len(args) == 1
+            match args[0]
+              CheckedName(aname, _, _)
+                found = vr_find_local(aname, locals)
+                if found.0 and found.1.is_array and len(found.1.array_exprs) > 0
+                  return VrExprOut([], CheckedNumber(len(found.1.array_exprs), vt, sp), st)
+                unit
+              _
+                unit
+          if not vr_find_local(cname, locals).0 and not string_member(cname, st.fn_locals)
+            sig_found = vr_find_sig(cname, st.sigs)
+            if sig_found.0 and sig_found.1.has_vr_sig
+              expanded = vr_expand_call_args_no_alloc(args, sig_found.1.orig_params, locals, st)
+              lowered_callee = CheckedName(cname, FunctionType(sig_found.1.flat_params, sig_found.1.flat_ret), csp)
+              return VrExprOut(expanded.0, CheckedCall(lowered_callee, expanded.1, sig_found.1.flat_ret, sp), expanded.2)
+          // Check indirect callback call with value-record parameter(s)
+          match prune_type(ctype, st.types)
+            FunctionType(cparams, cret)
+              mut any_vr_param = false
+              for cp in cparams
+                if vr_schema(cp, st.context).valid
+                  any_vr_param = true
+              if any_vr_param
+                cp_out = vr_lower_scalar_expr(callee, locals, st)
+                expanded = vr_expand_call_args_no_alloc(args, cparams, locals, cp_out.st)
+                ret_s = vr_schema(cret, expanded.2.context)
+                actual_ret = if ret_s.valid and len(ret_s.field_types) == 1 then head(ret_s.field_types) else cret
+                return VrExprOut(cp_out.stmts + expanded.0, CheckedCall(cp_out.expr, expanded.1, actual_ret, sp), expanded.2)
+              unit
+            _
+              unit
+        _
+          match prune_type(checked_expr_type(callee), st.types)
+            FunctionType(cparams, cret)
+              mut any_vr_param = false
+              for cp in cparams
+                if vr_schema(cp, st.context).valid
+                  any_vr_param = true
+              if any_vr_param
+                cp_out = vr_lower_scalar_expr(callee, locals, st)
+                expanded = vr_expand_call_args_no_alloc(args, cparams, locals, cp_out.st)
+                ret_s = vr_schema(cret, expanded.2.context)
+                actual_ret = if ret_s.valid and len(ret_s.field_types) == 1 then head(ret_s.field_types) else cret
+                return VrExprOut(cp_out.stmts + expanded.0, CheckedCall(cp_out.expr, expanded.1, actual_ret, sp), expanded.2)
+              unit
+            _
+              unit
+      cp = vr_lower_scalar_expr(callee, locals, st)
+      mut cur_st = cp.st
+      mut lowered_args: List[CheckedExpr] = []
+      for a in args
+        ap = vr_lower_scalar_expr(a, locals, cur_st)
+        cur_st = ap.st
+        lowered_args = [vr_wrap_block(ap.stmts, ap.expr, checked_expr_span(a))] + lowered_args
+      VrExprOut([], CheckedCall(vr_wrap_block(cp.stmts, cp.expr, checked_expr_span(callee)), list_reverse(lowered_args), vr_flat_vt(vt, cur_st), sp), cur_st)
+    CheckedList(elems, vt, sp)
+      mut cur_st = st
+      mut rev: List[CheckedExpr] = []
+      for e in elems
+        ep = vr_lower_scalar_expr(e, locals, cur_st)
+        cur_st = ep.st
+        rev = [vr_wrap_block(ep.stmts, ep.expr, checked_expr_span(e))] + rev
+      VrExprOut([], CheckedList(list_reverse(rev), vt, sp), cur_st)
+    CheckedUnary(op, right, vt, sp)
+      rp = vr_lower_scalar_expr(right, locals, st)
+      VrExprOut(rp.stmts, CheckedUnary(op, rp.expr, vt, sp), rp.st)
+    CheckedBinary(op, left, right, vt, sp)
+      if op == TOKEN_EQUAL_EQUAL or op == TOKEN_NOT_EQUAL
+        lschema = vr_schema(checked_expr_type(left), st.context)
+        if lschema.valid
+          leval = vr_eval_record(left, lschema, locals, st)
+          id_pair = vr_fresh_id(leval.st)
+          cid = id_pair.0
+          mut lbinds: List[CheckedStmt] = []
+          mut lrefs: List[CheckedExpr] = []
+          for j in 0..len(lschema.field_types)
+            ft = lschema.field_types[j]
+            lname = "@vr_eql:" + number_text(cid) + ":" + number_text(j)
+            lbinds = [CheckedBind(lname, leval.slots[j], ft, sp)] + lbinds
+            lrefs = [CheckedName(lname, ft, sp)] + lrefs
+          reval = vr_eval_record(right, lschema, locals, id_pair.1)
+          mut rbinds: List[CheckedStmt] = []
+          mut rrefs: List[CheckedExpr] = []
+          for j in 0..len(lschema.field_types)
+            ft = lschema.field_types[j]
+            rname = "@vr_eqr:" + number_text(cid) + ":" + number_text(j)
+            rbinds = [CheckedBind(rname, reval.slots[j], ft, sp)] + rbinds
+            rrefs = [CheckedName(rname, ft, sp)] + rrefs
+          ordered_l = list_reverse(lrefs)
+          ordered_r = list_reverse(rrefs)
+          mut eq_st = reval.st
+          mut cmp_terms: List[CheckedExpr] = []
+          for j in 0..len(lschema.field_types)
+            ft = lschema.field_types[j]
+            match ft
+              FixedArrayType(elem, count)
+                et = prune_type(elem, eq_st.types)
+                if count <= 8
+                  for idx in 0..count
+                    ix = CheckedNumber(idx, NumberType(), sp)
+                    li = CheckedIndex(ordered_l[j], ix, et, sp)
+                    ri = CheckedIndex(ordered_r[j], ix, et, sp)
+                    cmp_terms = [CheckedBinary(TOKEN_EQUAL_EQUAL, li, ri, BoolType(), sp)] + cmp_terms
+                else
+                  lp_id = vr_fresh_id(eq_st)
+                  eq_st = lp_id.1
+                  i_name = "@vr_fai:" + number_text(lp_id.0)
+                  ok_name = "@vr_faok:" + number_text(lp_id.0)
+                  i_ref = CheckedName(i_name, NumberType(), sp)
+                  ok_ref = CheckedName(ok_name, BoolType(), sp)
+                  li = CheckedIndex(ordered_l[j], i_ref, et, sp)
+                  ri = CheckedIndex(ordered_r[j], i_ref, et, sp)
+                  u_stmt = CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)
+                  step_i = CheckedCall(CheckedName("wrapping_add", FunctionType([NumberType(), NumberType()], NumberType()), sp), [i_ref, CheckedNumber(1, NumberType(), sp)], NumberType(), sp)
+                  neq_if = CheckedIf(CheckedBinary(TOKEN_NOT_EQUAL, li, ri, BoolType(), sp), [CheckedAssign(ok_name, CheckedBool(0, BoolType(), sp), BoolType(), sp), CheckedBreak(never_type(), sp)], [u_stmt], unit_type(), sp)
+                  wloop = CheckedWhile(CheckedBinary(TOKEN_LESS, i_ref, CheckedNumber(count, NumberType(), sp), BoolType(), sp), [neq_if, CheckedAssign(i_name, step_i, NumberType(), sp)], unit_type(), sp)
+                  loop_blk = CheckedBlockExpr([CheckedMutBind(i_name, CheckedNumber(0, NumberType(), sp), NumberType(), sp), CheckedMutBind(ok_name, CheckedBool(1, BoolType(), sp), BoolType(), sp), wloop, CheckedExprStmt(ok_ref, BoolType(), sp)], BoolType(), sp)
+                  cmp_terms = [loop_blk] + cmp_terms
+              _
+                cmp_terms = [CheckedBinary(TOKEN_EQUAL_EQUAL, ordered_l[j], ordered_r[j], BoolType(), sp)] + cmp_terms
+          mut acc: CheckedExpr = CheckedBool(1, BoolType(), sp)
+          for term in cmp_terms
+            acc = CheckedConditional(term, acc, CheckedBool(0, BoolType(), sp), BoolType(), sp)
+          final_cmp = if op == TOKEN_NOT_EQUAL then CheckedUnary(TOKEN_NOT, acc, BoolType(), sp) else acc
+          all_pre = leval.stmts + list_reverse(lbinds) + reval.stmts + list_reverse(rbinds)
+          return VrExprOut(all_pre, final_cmp, eq_st)
+      lp = vr_lower_scalar_expr(left, locals, st)
+      rp = vr_lower_scalar_expr(right, locals, lp.st)
+      if len(rp.stmts) == 0
+        VrExprOut(lp.stmts, CheckedBinary(op, lp.expr, rp.expr, vt, sp), rp.st)
+      else
+        VrExprOut([], CheckedBinary(op, vr_wrap_block(lp.stmts, lp.expr, checked_expr_span(left)), vr_wrap_block(rp.stmts, rp.expr, checked_expr_span(right)), vt, sp), rp.st)
+    CheckedConditional(cond, yes, no, vt, sp)
+      cp = vr_lower_scalar_expr(cond, locals, st)
+      yp = vr_lower_scalar_expr(yes, locals, cp.st)
+      np = vr_lower_scalar_expr(no, locals, yp.st)
+      VrExprOut(cp.stmts, CheckedConditional(cp.expr, vr_wrap_block(yp.stmts, yp.expr, checked_expr_span(yes)), vr_wrap_block(np.stmts, np.expr, checked_expr_span(no)), vr_flat_vt(vt, np.st), sp), np.st)
+    CheckedBlockExpr(body, vt, sp)
+      saved_fn_locals = st.fn_locals
+      bp = vr_lower_stmts(body, locals, unit_type(), vr_invalid_schema(), false, st)
+      VrExprOut([], CheckedBlockExpr(bp.stmts, vr_flat_vt(vt, bp.st), sp), bp.st.with(fn_locals = saved_fn_locals))
+    _
+      VrExprOut([], expr, st)
+
+vr_lower_stmt(stmt: CheckedStmt, locals: List[VrLocal], fn_ret_1: TypeNode, fn_ret_schema: VrSchema, outer_tag: String, allow_wide_array: Bool, st: VrState) -> VrStmtsOut
+  match stmt
+    CheckedBind(name, value, vt, sp)
+      kind = prune_type(vt, st.types)
+      schema = vr_schema(kind, st.context)
+      if schema.valid
+        ev = vr_eval_record(value, schema, locals, st)
+        id_pair = vr_fresh_id(ev.st)
+        mut binds: List[CheckedStmt] = []
+        mut snames: List[String] = []
+        for j in 0..len(schema.field_types)
+          ft = schema.field_types[j]
+          sname = "@valrec:" + number_text(id_pair.0) + ":" + name + ":" + number_text(j)
+          binds = [CheckedBind(sname, ev.slots[j], ft, sp)] + binds
+          snames = [sname] + snames
+        entry = VrLocal(name, kind, list_reverse(snames), schema.field_types, false, false, [])
+        return VrStmtsOut(ev.stmts + list_reverse(binds), [entry] + locals, id_pair.1)
+      if allow_wide_array
+        match kind
+          FixedArrayType(elem, count)
+            if count >= 1 and count <= 32 and vr_wide_array_elem(elem, st.types)
+              match value
+                CheckedList(items, _, _)
+                  if len(items) == count
+                    id_pair = vr_fresh_id(st)
+                    mut cur_st = id_pair.1
+                    mut binds: List[CheckedStmt] = []
+                    mut aexprs: List[CheckedExpr] = []
+                    et = prune_type(elem, cur_st.types)
+                    for j in 0..count
+                      ip = vr_lower_scalar_expr(items[j], locals, cur_st)
+                      cur_st = ip.st
+                      at = checked_expr_span(items[j])
+                      sname = "@scalar:" + number_text(id_pair.0) + ":" + number_text(j)
+                      binds = [CheckedBind(sname, vr_wrap_block(ip.stmts, ip.expr, at), et, at)] + binds
+                      aexprs = [CheckedName(sname, et, at)] + aexprs
+                    entry = VrLocal(name, kind, [], [], false, true, list_reverse(aexprs))
+                    return VrStmtsOut(list_reverse(binds), [entry] + locals, cur_st)
+                _
+                  unit
+          _
+            unit
+      ft_res = vr_flatten_type(kind, st.context, sp, name)
+      vp = vr_lower_scalar_expr(value, locals, st)
+      next_st = vp.st.with(fn_locals = [name] + vp.st.fn_locals)
+      VrStmtsOut(vp.stmts + [CheckedBind(name, vp.expr, ft_res.0, sp)], vr_remove_local(name, locals), next_st)
+    CheckedMutBind(name, value, vt, sp)
+      kind = prune_type(vt, st.types)
+      schema = vr_schema(kind, st.context)
+      if schema.valid
+        ev = vr_eval_record(value, schema, locals, st)
+        id_pair = vr_fresh_id(ev.st)
+        mut binds: List[CheckedStmt] = []
+        mut snames: List[String] = []
+        for j in 0..len(schema.field_types)
+          ft = schema.field_types[j]
+          sname = "@valrec_mut:" + number_text(id_pair.0) + ":" + name + ":" + number_text(j)
+          binds = [CheckedMutBind(sname, ev.slots[j], ft, sp)] + binds
+          snames = [sname] + snames
+        entry = VrLocal(name, kind, list_reverse(snames), schema.field_types, true, false, [])
+        return VrStmtsOut(ev.stmts + list_reverse(binds), [entry] + locals, id_pair.1)
+      ft_res = vr_flatten_type(kind, st.context, sp, name)
+      vp = vr_lower_scalar_expr(value, locals, st)
+      next_st = vp.st.with(fn_locals = [name] + vp.st.fn_locals)
+      VrStmtsOut(vp.stmts + [CheckedMutBind(name, vp.expr, ft_res.0, sp)], vr_remove_local(name, locals), next_st)
+    CheckedAssign(name, value, vt, sp)
+      found = vr_find_local(name, locals)
+      if found.0 and not found.1.is_array and found.1.is_mut
+        schema = vr_schema(found.1.kind, st.context)
+        if schema.valid
+          ev = vr_eval_record(value, schema, locals, st)
+          if not vr_slots_alias_any(ev.slots, found.1.slot_names)
+            mut assigns: List[CheckedStmt] = []
+            for j in 0..len(schema.field_types)
+              ft = schema.field_types[j]
+              assigns = [CheckedAssign(found.1.slot_names[j], ev.slots[j], ft, sp)] + assigns
+            return VrStmtsOut(ev.stmts + list_reverse(assigns), locals, ev.st)
+          id_pair = vr_fresh_id(ev.st)
+          mut tmps: List[CheckedStmt] = []
+          mut assigns: List[CheckedStmt] = []
+          for j in 0..len(schema.field_types)
+            ft = schema.field_types[j]
+            tname = "@vr_asg:" + number_text(id_pair.0) + ":" + number_text(j)
+            tmps = [CheckedBind(tname, ev.slots[j], ft, sp)] + tmps
+            assigns = [CheckedAssign(found.1.slot_names[j], CheckedName(tname, ft, sp), ft, sp)] + assigns
+          return VrStmtsOut(ev.stmts + list_reverse(tmps) + list_reverse(assigns), locals, id_pair.1)
+      ft_res = vr_flatten_type(vt, st.context, sp, name)
+      vp = vr_lower_scalar_expr(value, locals, st)
+      VrStmtsOut(vp.stmts + [CheckedAssign(name, vp.expr, ft_res.0, sp)], locals, vp.st)
+    CheckedReturn(value, vt, sp)
+      ret_s = if st.fn_ret1.valid and len(st.fn_ret1.field_types) == 1 then st.fn_ret1 else fn_ret_schema
+      if ret_s.valid and len(ret_s.field_types) == 1
+        ev = vr_eval_record(value, ret_s, locals, st)
+        return VrStmtsOut(ev.stmts + [CheckedReturn(head(ev.slots), vr_flat_vt(vt, ev.st), sp)], locals, ev.st)
+      vp = vr_lower_scalar_expr(value, locals, st)
+      VrStmtsOut(vp.stmts + [CheckedReturn(vp.expr, vr_flat_vt(vt, vp.st), sp)], locals, vp.st)
+    CheckedExprStmt(value, vt, sp)
+      vschema = vr_schema(checked_expr_type(value), st.context)
+      if vschema.valid
+        ev = vr_eval_record(value, vschema, locals, st)
+        if fn_ret_schema.valid and len(fn_ret_schema.field_types) == 1 and vschema.owner == fn_ret_schema.owner
+          ft0 = head(fn_ret_schema.field_types)
+          return VrStmtsOut(ev.stmts + [CheckedExprStmt(head(ev.slots), ft0, sp)], locals, ev.st)
+        return VrStmtsOut(ev.stmts + [CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)], locals, ev.st)
+      vp = vr_lower_scalar_expr(value, locals, st)
+      VrStmtsOut(vp.stmts + [CheckedExprStmt(vp.expr, vr_flat_vt(vt, vp.st), sp)], locals, vp.st)
+    CheckedIf(cond, yes, no, vt, sp)
+      cp = vr_lower_scalar_expr(cond, locals, st)
+      saved_fn_locals = cp.st.fn_locals
+      ischema = vr_schema(vt, st.context)
+      next_if_t = if ischema.valid then (if fn_ret_schema.valid and len(fn_ret_schema.field_types) == 1 and ischema.owner == fn_ret_schema.owner then head(fn_ret_schema.field_types) else unit_type()) else vr_flat_vt(vt, cp.st)
+      pass_schema = if ischema.valid and next_if_t != unit_type() then fn_ret_schema else vr_invalid_schema()
+      yb = vr_lower_stmts(yes, locals, fn_ret_1, pass_schema, false, cp.st)
+      nb = vr_lower_stmts(no, locals, fn_ret_1, pass_schema, false, yb.st.with(fn_locals = saved_fn_locals))
+      VrStmtsOut(cp.stmts + [CheckedIf(cp.expr, yb.stmts, nb.stmts, next_if_t, sp)], locals, nb.st.with(fn_locals = saved_fn_locals))
+    CheckedWhile(cond, body, vt, sp)
+      cp = vr_lower_scalar_expr(cond, locals, st)
+      saved_fn_locals = cp.st.fn_locals
+      wb = vr_lower_stmts(body, locals, unit_type(), vr_invalid_schema(), false, cp.st)
+      wcond = vr_wrap_block(cp.stmts, cp.expr, checked_expr_span(cond))
+      VrStmtsOut([CheckedWhile(wcond, wb.stmts, vt, sp)], locals, wb.st.with(fn_locals = saved_fn_locals))
+    _
+      VrStmtsOut([stmt], locals, st)
+
+vr_lower_stmts(stmts: List[CheckedStmt], initial_locals: List[VrLocal], fn_ret_1: TypeNode, tail_schema: VrSchema, allow_wide_array: Bool, st: VrState) -> VrStmtsOut
+  if len(stmts) == 0
+    return VrStmtsOut([], initial_locals, st)
+  n = len(stmts)
+  mut cur_locals = initial_locals
+  mut cur_st = st
+  mut out_rev: List[CheckedStmt] = []
+  for i in 0..n
+    is_last = i == n - 1
+    active_tail = if is_last then tail_schema else vr_invalid_schema()
+    step = vr_lower_stmt(stmts[i], cur_locals, fn_ret_1, active_tail, "", allow_wide_array, cur_st)
+    cur_locals = step.locals
+    cur_st = step.st
+    out_rev = list_reverse(step.stmts) + out_rev
+  VrStmtsOut(list_reverse(out_rev), cur_locals, cur_st)
+
+// Rewrite hosted (non-no_alloc) calls to scalarized no_alloc functions so
+// mixed hosted + no_alloc programs interoperate seamlessly.
+vr_host_rewrite_opt(opt: CheckedOptionalExpr, local_shadows: List[String], st: VrState) -> (CheckedOptionalExpr, VrState)
+  match opt
+    NoCheckedExpr()
+      (NoCheckedExpr(), st)
+    SomeCheckedExpr(e)
+      r = vr_host_rewrite_expr(e, local_shadows, st)
+      (SomeCheckedExpr(r.0), r.1)
+
+vr_host_rewrite_expr(expr: CheckedExpr, shadows: List[String], st: VrState) -> (CheckedExpr, VrState)
+  match expr
+    CheckedName(name, vt, sp)
+      if not string_member(name, shadows)
+        sig_found = vr_find_sig(name, st.sigs)
+        if sig_found.0 and sig_found.1.has_vr_sig
+          return (expr, vr_add_error("cannot use value-record no_alloc function '" + name + "' as a hosted first-class function value; wrap it in a hosted helper", sp, st))
+      (expr, st)
+    CheckedCall(callee, args, vt, sp)
+      match callee
+        CheckedName(cname, _, csp)
+          if not string_member(cname, shadows)
+            sig_found = vr_find_sig(cname, st.sigs)
+            if sig_found.0 and sig_found.1.has_vr_sig
+              return vr_host_rewrite_noalloc_call(cname, csp, sig_found.1, args, vt, shadows, sp, st)
+          unit
+        _
+          unit
+      rc = vr_host_rewrite_expr(callee, shadows, st)
+      mut cur_st = rc.1
+      mut rev_args: List[CheckedExpr] = []
+      for a in args
+        ra = vr_host_rewrite_expr(a, shadows, cur_st)
+        cur_st = ra.1
+        rev_args = [ra.0] + rev_args
+      (CheckedCall(rc.0, list_reverse(rev_args), vt, sp), cur_st)
+    CheckedList(elems, vt, sp)
+      mut cur_st = st
+      mut rev: List[CheckedExpr] = []
+      for e in elems
+        re = vr_host_rewrite_expr(e, shadows, cur_st)
+        cur_st = re.1
+        rev = [re.0] + rev
+      (CheckedList(list_reverse(rev), vt, sp), cur_st)
+    CheckedUnary(op, r, vt, sp)
+      rr = vr_host_rewrite_expr(r, shadows, st)
+      (CheckedUnary(op, rr.0, vt, sp), rr.1)
+    CheckedBinary(op, l, r, vt, sp)
+      rl = vr_host_rewrite_expr(l, shadows, st)
+      rr = vr_host_rewrite_expr(r, shadows, rl.1)
+      (CheckedBinary(op, rl.0, rr.0, vt, sp), rr.1)
+    CheckedRecordBuild(base, tn, cn, fns, vals, lay, vt, sp)
+      rb = vr_host_rewrite_opt(base, shadows, st)
+      mut cur_st = rb.1
+      mut rev: List[CheckedNamedValue] = []
+      for nv in vals
+        rv = vr_host_rewrite_expr(nv.value, shadows, cur_st)
+        cur_st = rv.1
+        rev = [nv.with(value = rv.0)] + rev
+      (CheckedRecordBuild(rb.0, tn, cn, fns, list_reverse(rev), lay, vt, sp), cur_st)
+    CheckedFieldAccess(t, idx, fn_name, lay, vt, sp)
+      rt = vr_host_rewrite_expr(t, shadows, st)
+      (CheckedFieldAccess(rt.0, idx, fn_name, lay, vt, sp), rt.1)
+    CheckedIndex(t, idx, vt, sp)
+      rt = vr_host_rewrite_expr(t, shadows, st)
+      ri = vr_host_rewrite_expr(idx, shadows, rt.1)
+      (CheckedIndex(rt.0, ri.0, vt, sp), ri.1)
+    CheckedSlice(t, s, en, vt, sp)
+      rt = vr_host_rewrite_expr(t, shadows, st)
+      rs = vr_host_rewrite_opt(s, shadows, rt.1)
+      re = vr_host_rewrite_opt(en, shadows, rs.1)
+      (CheckedSlice(rt.0, rs.0, re.0, vt, sp), re.1)
+    CheckedConditional(c, y, n, vt, sp)
+      rc = vr_host_rewrite_expr(c, shadows, st)
+      ry = vr_host_rewrite_expr(y, shadows, rc.1)
+      rn = vr_host_rewrite_expr(n, shadows, ry.1)
+      (CheckedConditional(rc.0, ry.0, rn.0, vt, sp), rn.1)
+    CheckedBlockExpr(body, vt, sp)
+      rb = vr_host_rewrite_stmts(body, shadows, st)
+      (CheckedBlockExpr(rb.0, vt, sp), rb.1)
+    _
+      (expr, st)
+
+vr_host_rewrite_callback_arg(arg: CheckedExpr, flat_pt: TypeNode, shadows: List[String], st: VrState) -> (CheckedExpr, VrState)
+  match arg
+    CheckedName(aname, _, asp)
+      asig = vr_find_sig(aname, st.sigs)
+      if not string_member(aname, shadows) and asig.0 and asig.1.has_vr_sig and not asig.1.multi_ret and flat_pt == FunctionType(asig.1.flat_params, asig.1.flat_ret)
+        (CheckedName(aname, flat_pt, asp), st)
+      else
+        vr_host_rewrite_expr(arg, shadows, st)
+    CheckedConditional(c, y, n, _, csp)
+      rc = vr_host_rewrite_expr(c, shadows, st)
+      ry = vr_host_rewrite_callback_arg(y, flat_pt, shadows, rc.1)
+      rn = vr_host_rewrite_callback_arg(n, flat_pt, shadows, ry.1)
+      (CheckedConditional(rc.0, ry.0, rn.0, flat_pt, csp), rn.1)
+    _
+      vr_host_rewrite_expr(arg, shadows, st)
+
+vr_host_rewrite_noalloc_call(cname: String, csp: Span, sig: VrSigInfo, args: List[CheckedExpr], vt: TypeNode, shadows: List[String], sp: Span, st: VrState) -> (CheckedExpr, VrState)
+  id_pair = vr_fresh_id(st)
+  cid = id_pair.0
+  mut cur_st = id_pair.1
+  mut pre: List[CheckedStmt] = []
+  mut flat_args: List[CheckedExpr] = []
+  for i in 0..len(args)
+    pt = if i < len(sig.orig_params) then sig.orig_params[i] else checked_expr_type(args[i])
+    flat_pt = vr_flatten_type(pt, cur_st.context, sp, cname)
+    ra = if len(flat_pt.1) == 0 and flat_pt.0 != prune_type(pt, cur_st.types) then vr_host_rewrite_callback_arg(args[i], flat_pt.0, shadows, cur_st) else vr_host_rewrite_expr(args[i], shadows, cur_st)
+    cur_st = ra.1
+    pschema = vr_schema(pt, cur_st.context)
+    at = checked_expr_span(ra.0)
+    if pschema.valid
+      harg = "@host_vr:" + number_text(cid) + ":" + number_text(i)
+      apt = prune_type(pt, cur_st.types)
+      pre = [CheckedBind(harg, ra.0, apt, at)] + pre
+      href = CheckedName(harg, apt, at)
+      for j in 0..len(pschema.field_types)
+        ft = pschema.field_types[j]
+        fn_j = pschema.field_names[j]
+        proj = CheckedFieldAccess(href, j, fn_j, pschema.layout, ft, at)
+        sname = "@host_vrf:" + number_text(cid) + ":" + number_text(i) + ":" + number_text(j)
+        pre = [CheckedBind(sname, proj, ft, at)] + pre
+        flat_args = [CheckedName(sname, ft, at)] + flat_args
+    else
+      sname = "@host_vrs:" + number_text(cid) + ":" + number_text(i)
+      ft = prune_type(checked_expr_type(ra.0), cur_st.types)
+      pre = [CheckedBind(sname, ra.0, ft, at)] + pre
+      flat_args = [CheckedName(sname, ft, at)] + flat_args
+  ordered_pre = list_reverse(pre)
+  ordered_args = list_reverse(flat_args)
+  ret_schema = vr_schema(sig.orig_ret, cur_st.context)
+  if not ret_schema.valid
+    if sig.flat_ret != prune_type(sig.orig_ret, cur_st.types)
+      return (CheckedNumber(0, prune_type(vt, cur_st.types), sp), vr_add_error("cannot call no_alloc function '" + cname + "' returning value-record callback type from hosted code; wrap it in a hosted helper", sp, cur_st))
+    callee = CheckedName(cname, FunctionType(sig.flat_params, sig.flat_ret), csp)
+    call_expr = CheckedCall(callee, ordered_args, sig.flat_ret, sp)
+    return (vr_wrap_block(ordered_pre, call_expr, sp), cur_st)
+  ret_vt = prune_type(vt, cur_st.types)
+  ctor = CheckedConstructor(ret_schema.owner, ret_schema.ctor, ret_schema.field_names, ret_schema.layout, FunctionType(ret_schema.field_types, ret_vt), sp)
+  if len(ret_schema.field_types) == 1
+    callee = CheckedName(cname, FunctionType(sig.flat_params, sig.flat_ret), csp)
+    call_expr = CheckedCall(callee, ordered_args, sig.flat_ret, sp)
+    built = CheckedCall(ctor, [call_expr], ret_vt, sp)
+    return (vr_wrap_block(ordered_pre, built, sp), cur_st)
+  hfound = vr_find_helper(cname, cur_st.helpers)
+  if not hfound.0
+    return (CheckedNumber(0, ret_vt, sp), vr_add_error("missing no_alloc helper body for '" + cname + "'", sp, cur_st))
+  inlined = vr_inline_multi_helper(hfound.1, ordered_pre, ordered_args, sp, cur_st)
+  tinfo = vr_tuple2_info(sig.orig_ret, inlined.st.context)
+  if tinfo.valid
+    k0 = len(tinfo.s0.field_types)
+    ctor0 = CheckedConstructor(tinfo.s0.owner, tinfo.s0.ctor, tinfo.s0.field_names, tinfo.s0.layout, FunctionType(tinfo.s0.field_types, tinfo.t0), sp)
+    built0 = CheckedCall(ctor0, inlined.slots[:k0], tinfo.t0, sp)
+    built1 = if tinfo.s1.valid
+      ctor1 = CheckedConstructor(tinfo.s1.owner, tinfo.s1.ctor, tinfo.s1.field_names, tinfo.s1.layout, FunctionType(tinfo.s1.field_types, tinfo.t1), sp)
+      CheckedCall(ctor1, inlined.slots[k0:], tinfo.t1, sp)
+    else
+      inlined.slots[k0]
+    built = CheckedRecordBuild(NoCheckedExpr(), "@tuple:2", "@tuple:2", ["_0", "_1"], [CheckedNamedValue("_0", 0, built0, sp), CheckedNamedValue("_1", 1, built1, sp)], ordinary_layout_info(), ret_vt, sp)
+    return (vr_wrap_block(inlined.stmts, built, sp), inlined.st)
+  built = CheckedCall(ctor, inlined.slots, ret_vt, sp)
+  (vr_wrap_block(inlined.stmts, built, sp), inlined.st)
+
+vr_host_rewrite_stmts(stmts: List[CheckedStmt], initial_shadows: List[String], st: VrState) -> (List[CheckedStmt], VrState)
+  mut shadows = initial_shadows
+  mut cur_st = st
+  mut rev: List[CheckedStmt] = []
+  for stmt in stmts
+    match stmt
+      CheckedBind(name, val, vt, sp)
+        rv = vr_host_rewrite_expr(val, shadows, cur_st)
+        cur_st = rv.1
+        shadows = [name] + shadows
+        rev = [CheckedBind(name, rv.0, vt, sp)] + rev
+      CheckedMutBind(name, val, vt, sp)
+        rv = vr_host_rewrite_expr(val, shadows, cur_st)
+        cur_st = rv.1
+        shadows = [name] + shadows
+        rev = [CheckedMutBind(name, rv.0, vt, sp)] + rev
+      CheckedAssign(name, val, vt, sp)
+        rv = vr_host_rewrite_expr(val, shadows, cur_st)
+        cur_st = rv.1
+        rev = [CheckedAssign(name, rv.0, vt, sp)] + rev
+      CheckedExprStmt(val, vt, sp)
+        rv = vr_host_rewrite_expr(val, shadows, cur_st)
+        cur_st = rv.1
+        rev = [CheckedExprStmt(rv.0, vt, sp)] + rev
+      CheckedReturn(val, vt, sp)
+        rv = vr_host_rewrite_expr(val, shadows, cur_st)
+        cur_st = rv.1
+        rev = [CheckedReturn(rv.0, vt, sp)] + rev
+      CheckedIf(c, b, a, vt, sp)
+        rc = vr_host_rewrite_expr(c, shadows, cur_st)
+        rb = vr_host_rewrite_stmts(b, shadows, rc.1)
+        ra = vr_host_rewrite_stmts(a, shadows, rb.1)
+        cur_st = ra.1
+        rev = [CheckedIf(rc.0, rb.0, ra.0, vt, sp)] + rev
+      CheckedWhile(c, b, vt, sp)
+        rc = vr_host_rewrite_expr(c, shadows, cur_st)
+        rb = vr_host_rewrite_stmts(b, shadows, rc.1)
+        cur_st = rb.1
+        rev = [CheckedWhile(rc.0, rb.0, vt, sp)] + rev
+      CheckedFor(name, seq, b, vt, sp)
+        rs = vr_host_rewrite_expr(seq, shadows, cur_st)
+        rb = vr_host_rewrite_stmts(b, [name] + shadows, rs.1)
+        cur_st = rb.1
+        rev = [CheckedFor(name, rs.0, rb.0, vt, sp)] + rev
+      CheckedMatch(t, arms, vt, sp)
+        rt = vr_host_rewrite_expr(t, shadows, cur_st)
+        cur_st = rt.1
+        mut rev_arms: List[CheckedMatchArm] = []
+        for arm in arms
+          ra = vr_host_rewrite_stmts(arm.body, arm.bindings + shadows, cur_st)
+          cur_st = ra.1
+          rev_arms = [arm.with(body = ra.0)] + rev_arms
+        rev = [CheckedMatch(rt.0, list_reverse(rev_arms), vt, sp)] + rev
+      CheckedFunction(inner_name, inner_params, inner_body, vt, fn_na, sp)
+        rb = vr_host_rewrite_stmts(inner_body, [inner_name] + inner_params + shadows, cur_st)
+        cur_st = rb.1
+        rev = [CheckedFunction(inner_name, inner_params, rb.0, vt, fn_na, sp)] + rev
+      _
+        rev = [stmt] + rev
+  (list_reverse(rev), cur_st)
+
+vr_is_imported_fn(name: String) -> Bool
+  (len(name) > 8 and name[:8] == "@module:") or (len(name) > 15 and name[:15] == "@class:@module:")
+
+expand_no_alloc_locals(statements: List[CheckedStmt], context: CheckContext, all_functions_no_alloc: Bool) -> ValueRecordResult
+  mut has_any_no_alloc = all_functions_no_alloc
+  if not has_any_no_alloc
+    for st in statements
+      match st
+        CheckedFunction(_, _, _, _, no_heap, _)
+          if no_heap
+            has_any_no_alloc = true
+            break
+          unit
+        _
+          unit
+  if not has_any_no_alloc
+    return ValueRecordOk(statements)
+
+  state = context_state(context)
+  mut consts: List[VrConstRecord] = []
+  mut const_names: List[String] = []
+  mut sigs: List[VrSigInfo] = []
+  mut helpers: List[VrHelper] = []
+  mut helper_map = EmptySymbolMap()
+  mut any_vr_sig = false
+
+  for st in statements
+    match st
+      CheckedBind(bname, bval, bvt, _)
+        bschema = vr_schema(bvt, context)
+        if bschema.valid
+          cslots = vr_extract_const_record(bval, bschema, consts, state)
+          if len(cslots) == len(bschema.field_types)
+            consts = [VrConstRecord(bname, prune_type(bvt, state), cslots)] + consts
+            const_names = [bname] + const_names
+        unit
+      CheckedFunction(fname, params, body, vt, no_heap, sp)
+        if no_heap or (all_functions_no_alloc and not vr_is_imported_fn(fname))
+          match prune_type(vt, state)
+            FunctionType(ptypes, rtype)
+              mut flat_ps: List[TypeNode] = []
+              mut changed_sig = false
+              for pt in ptypes
+                ps = vr_schema(pt, context)
+                if ps.valid
+                  changed_sig = true
+                  for ft in ps.field_types
+                    flat_ps = [ft] + flat_ps
+                else
+                  sub = vr_flatten_type(pt, context, sp, fname)
+                  if len(sub.1) > 0
+                    return ValueRecordError(head(sub.1))
+                  if sub.0 != prune_type(pt, state)
+                    changed_sig = true
+                  flat_ps = [sub.0] + flat_ps
+              ordered_flat_ps = list_reverse(flat_ps)
+              rs = vr_schema(rtype, context)
+              mut flat_ret = prune_type(rtype, state)
+              mut is_multi = false
+              if rs.valid
+                changed_sig = true
+                if len(rs.field_types) == 1
+                  flat_ret = head(rs.field_types)
+                else
+                  is_multi = true
+                  flat_ret = unit_type()
+                  helpers = [VrHelper(fname, params, ptypes, rtype, rs, body, sp)] + helpers
+                  helper_map = symbol_map_put(0, fname, IndexSymbol(1), helper_map)
+              else
+                sub_r = vr_flatten_type(rtype, context, sp, fname)
+                if len(sub_r.1) > 0
+                  return ValueRecordError(head(sub_r.1))
+                if sub_r.0 != flat_ret
+                  changed_sig = true
+                flat_ret = sub_r.0
+              if changed_sig
+                any_vr_sig = true
+              sigs = [VrSigInfo(fname, ptypes, rtype, ordered_flat_ps, flat_ret, is_multi, changed_sig)] + sigs
+            _
+              unit
+        unit
+      _
+        unit
+
+  for h in helpers
+    if vr_reaches_helper(h.name, h.name, helpers, helper_map, [])
+      return ValueRecordError(Diagnostic("no_alloc function '" + h.name + "' cannot recursively return multi-field layout class; use an iterative loop", h.span))
+
+  // Second scan: propagate flattened FunctionType to top-level aliases (`DEFAULT_OP = paint_op`, multi-hop).
+  mut alias_changed = true
+  while alias_changed
+    alias_changed = false
+    for st in statements
+      match st
+        CheckedBind(bname, bval, _, _)
+          if not vr_find_sig(bname, sigs).0
+            match bval
+              CheckedName(tname, _, _)
+                tsig = vr_find_sig(tname, sigs)
+                if tsig.0 and tsig.1.has_vr_sig and not tsig.1.multi_ret
+                  sigs = [VrSigInfo(bname, tsig.1.orig_params, tsig.1.orig_ret, tsig.1.flat_params, tsig.1.flat_ret, false, true)] + sigs
+                  alias_changed = true
+              _
+                unit
+          unit
+        _
+          unit
+
+  mut vr_st = VrState(context, state, consts, sigs, helpers, 0, [], vr_invalid_schema(), [], 0)
+  mut out_rev: List[CheckedStmt] = []
+  for st in statements
+    match st
+      CheckedBind(bname, bval, _, bsp)
+        if all_functions_no_alloc and string_member(bname, const_names)
+          continue
+        bsig = vr_find_sig(bname, sigs)
+        if bsig.0 and bsig.1.has_vr_sig and not bsig.1.multi_ret
+          match bval
+            CheckedName(tname, _, tsp)
+              flat_ft = FunctionType(bsig.1.flat_params, bsig.1.flat_ret)
+              out_rev = [CheckedBind(bname, CheckedName(tname, flat_ft, tsp), flat_ft, bsp)] + out_rev
+              continue
+            _
+              unit
+        if any_vr_sig
+          rw = vr_host_rewrite_stmts([st], [], vr_st)
+          vr_st = rw.1
+          if len(vr_st.errors) > 0
+            return ValueRecordError(head(vr_st.errors))
+          out_rev = list_reverse(rw.0) + out_rev
+        else
+          out_rev = [st] + out_rev
+      CheckedFunction(fname, params, body, vt, no_heap, sp)
+        if no_heap or (all_functions_no_alloc and not vr_is_imported_fn(fname))
+          sig_found = vr_find_sig(fname, sigs)
+          if sig_found.0 and sig_found.1.multi_ret
+            // Check body validity directly as well (even if uncalled in `thea check`)!
+            mut check_locals: List[VrLocal] = []
+            for i in 0..len(params)
+              pname = params[i]
+              pt = sig_found.1.orig_params[i]
+              ps = vr_schema(pt, context)
+              if ps.valid
+                is_mut_p = pname == "self"
+                mut snames: List[String] = []
+                for j in 0..len(ps.field_types)
+                  snames = ["@valrec:param:" + pname + ":" + number_text(j)] + snames
+                check_locals = [VrLocal(pname, prune_type(pt, state), list_reverse(snames), ps.field_types, is_mut_p, false, [])] + check_locals
+            mut dummy_res: List[String] = []
+            mut dummy_decls: List[CheckedStmt] = []
+            for j in 0..len(vr_schema(sig_found.1.orig_ret, context).field_types)
+              ft = vr_schema(sig_found.1.orig_ret, context).field_types[j]
+              rname = "@valrec:mret:" + number_text(j)
+              dummy_res = [rname] + dummy_res
+              dummy_decls = [CheckedMutBind(rname, vr_zero_expr(ft, sp, state), ft, sp)] + dummy_decls
+            rschema = vr_schema(sig_found.1.orig_ret, context)
+            split_mbody = vr_split_fn_attrs(body)
+            vr_st = vr_st.with(fn_ret1 = vr_invalid_schema(), fn_locals = params, inline_depth = 0)
+            checked_body = if not vr_body_has_return(split_mbody.1)
+              vr_tail_assign_stmts(split_mbody.1, list_reverse(dummy_res), rschema, check_locals, vr_st)
+            else
+              dname = "@valrec:mdone"
+              out_b = vr_early_return_stmts(split_mbody.1, list_reverse(dummy_res), dname, false, true, rschema, check_locals, vr_st)
+              VrStmtsOut([CheckedMutBind(dname, CheckedBool(0, BoolType(), sp), BoolType(), sp)] + out_b.stmts, out_b.locals, out_b.st)
+            vr_st = checked_body.st.with(fn_ret1 = vr_invalid_schema(), fn_locals = [], inline_depth = 0)
+            if len(vr_st.errors) > 0
+              return ValueRecordError(head(vr_st.errors))
+            // Keep a scalarized validation shell with `@valrec:` param marker so
+            // `validate_no_alloc_program` checks every expression in `body` even
+            // if the helper is uncalled, AND `export extern "C"` rejects it cleanly!
+            mut flat_pnames: List[String] = []
+            for i in 0..len(params)
+              pname = params[i]
+              ps = vr_schema(sig_found.1.orig_params[i], context)
+              if ps.valid
+                for j in 0..len(ps.field_types)
+                  flat_pnames = ["@valrec:param:" + pname + ":" + number_text(j)] + flat_pnames
+              else
+                flat_pnames = [pname] + flat_pnames
+            shell_params = ["@valrec:return"] + list_reverse(flat_pnames)
+            shell_ptypes = [unit_type()] + sig_found.1.flat_params
+            u_end = [CheckedExprStmt(CheckedName("unit", unit_type(), sp), unit_type(), sp)]
+            shell_body = split_mbody.0 + list_reverse(dummy_decls) + checked_body.stmts + u_end
+            out_rev = [CheckedFunction(fname, shell_params, shell_body, FunctionType(shell_ptypes, unit_type()), no_heap, sp)] + out_rev
+            continue
+          if sig_found.0
+            mut flat_pnames: List[String] = []
+            mut init_locals: List[VrLocal] = []
+            mut mut_self_binds: List[CheckedStmt] = []
+            for i in 0..len(params)
+              pname = params[i]
+              pt = sig_found.1.orig_params[i]
+              ps = vr_schema(pt, context)
+              if ps.valid
+                is_mut_p = pname == "self"
+                mut snames: List[String] = []
+                for j in 0..len(ps.field_types)
+                  ft = ps.field_types[j]
+                  sname = "@valrec:param:" + pname + ":" + number_text(j)
+                  flat_pnames = [sname] + flat_pnames
+                  if is_mut_p
+                    mname = "@valrec:mself:" + number_text(j)
+                    mut_self_binds = [CheckedMutBind(mname, CheckedName(sname, ft, sp), ft, sp)] + mut_self_binds
+                    snames = [mname] + snames
+                  else
+                    snames = [sname] + snames
+                init_locals = [VrLocal(pname, prune_type(pt, state), list_reverse(snames), ps.field_types, is_mut_p, false, [])] + init_locals
+              else
+                flat_pnames = [pname] + flat_pnames
+            rschema = vr_schema(sig_found.1.orig_ret, context)
+            ret1_schema = if rschema.valid and len(rschema.field_types) == 1 then rschema else vr_invalid_schema()
+            split_body = vr_split_fn_attrs(body)
+            vr_st = vr_st.with(fn_ret1 = ret1_schema, fn_locals = params, inline_depth = 0)
+            lowered_body_raw = vr_lower_stmts(split_body.1, init_locals, sig_found.1.flat_ret, ret1_schema, true, vr_st)
+            lowered_body = VrStmtsOut(list_reverse(mut_self_binds) + lowered_body_raw.stmts, lowered_body_raw.locals, lowered_body_raw.st)
+            vr_st = lowered_body.st.with(fn_ret1 = vr_invalid_schema(), fn_locals = [], inline_depth = 0)
+            if len(vr_st.errors) > 0
+              return ValueRecordError(head(vr_st.errors))
+            lowered_vt = FunctionType(sig_found.1.flat_params, sig_found.1.flat_ret)
+            // Mark 1-field value-record return so C-ABI export check catches `export extern "C" -> Color`!
+            final_body_core = if ret1_schema.valid and len(init_locals) == 0 and len(flat_pnames) > 0
+              old0 = head(list_reverse(flat_pnames))
+              t0 = head(sig_found.1.flat_params)
+              [CheckedBind(old0, CheckedName("@valrec:ret1:" + old0, t0, sp), t0, sp)] + lowered_body.stmts
+            elif ret1_schema.valid and len(init_locals) == 0 and len(flat_pnames) == 0
+              [CheckedBind("@valrec:ret1_fn", CheckedName("unit", unit_type(), sp), unit_type(), sp)] + lowered_body.stmts
+            else
+              lowered_body.stmts
+            final_body = split_body.0 + final_body_core
+            actual_pnames = if ret1_schema.valid and len(init_locals) == 0 and len(flat_pnames) > 0
+              ordered = list_reverse(flat_pnames)
+              ["@valrec:ret1:" + head(ordered)] + tail(ordered)
+            else
+              list_reverse(flat_pnames)
+            out_rev = [CheckedFunction(fname, actual_pnames, final_body, lowered_vt, no_heap, sp)] + out_rev
+            continue
+        if any_vr_sig
+          rw = vr_host_rewrite_stmts([st], [], vr_st)
+          vr_st = rw.1
+          if len(vr_st.errors) > 0
+            return ValueRecordError(head(vr_st.errors))
+          out_rev = list_reverse(rw.0) + out_rev
+        else
+          out_rev = [st] + out_rev
+      _
+        if any_vr_sig
+          rw = vr_host_rewrite_stmts([st], [], vr_st)
+          vr_st = rw.1
+          if len(vr_st.errors) > 0
+            return ValueRecordError(head(vr_st.errors))
+          out_rev = list_reverse(rw.0) + out_rev
+        else
+          out_rev = [st] + out_rev
+  ValueRecordOk(list_reverse(out_rev))

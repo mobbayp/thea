@@ -1,0 +1,40 @@
+from thea.compiler.parsing.parser import *
+from thea.compiler.parsing.parse_results import *
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.ir.lower import *
+from thea.compiler.ir.dead_strip import strip_unused_imported_ir_functions
+from thea.compiler.ir.optimizer import *
+from thea.compiler.codegen.bytecode.write_tbc2 import *
+from thea.compiler.codegen.bytecode.lower_to_bytecode import compile_ir_program
+from thea.compiler.ir.flow_analysis import *
+from thea.language.source_location import Diagnostic, Span
+
+report_failure(error)
+  match error
+    Diagnostic(message, error_span)
+      match error_span
+        Span(path, start_line, start_col, end_line, end_col)
+          abort(path + ":" + number_text(start_line) + ":" + number_text(start_col) + ": " + message)
+
+run_bytecode_test(args)
+  source_path = args[0]
+  output_path = args[1]
+  match parse_source(read_file(source_path), source_path)
+    ParseOk(program)
+      match typecheck_program(program)
+        CheckOk(checked)
+          ir = lower_checked_program(checked)
+          stripped = strip_unused_imported_ir_functions(ir)
+          match optimize_ir_program(stripped)
+            OptimizationResult(optimized, rewrites)
+              flow = analyze_flow(optimized)
+              bytecode = compile_ir_program(flow_source_program(flow))
+              artifact = serialize_bytecode_program(bytecode)
+              print(write_file(output_path, artifact))
+        CheckError(error)
+          report_failure(error)
+    ParseError(error)
+      report_failure(error)
+
+run_bytecode_test(arguments())

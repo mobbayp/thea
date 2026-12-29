@@ -1,0 +1,1187 @@
+// Linear-time O(N * M) Thompson NFA & Flat-Array PikeVM Regular Expression Engine.
+// 100% pure Thea Language v2 — zero C FFI, zero legacy `export`, immune to ReDoS
+// catastrophic backtracking (`(a?){25}a{25}` finishes in sub-millisecond time!).
+//
+// Features:
+//   - Literals, `.` wildcard, anchors `^` / `$`
+//   - Escapes `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, and literal escapes
+//   - Character classes `[a-z0-9_]` and negated `[^...]` compiled to O(1) 256-bit `U64` masks
+//   - Capturing groups `(...)`, non-capturing `(?:...)`, alternation `a|b`
+//   - Greedy & lazy quantifiers `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `*?`, `+?`, `??`
+//   - Flat `Array[Int]` bytecode + generation-stamped `visited_gen` (zero per-byte allocation!)
+from option import Optional, Some, None, Result, Ok, Err
+from bytes import byte_buffer
+
+private
+
+// NFA instruction opcodes
+RE_LIT = 0
+RE_ANY = 1
+RE_CLASS = 2
+RE_SPLIT = 3
+RE_JMP = 4
+RE_SAVE = 5
+RE_BOL = 6
+RE_EOL = 7
+RE_MATCH = 8
+RE_ANY_ALL = 9
+
+class CharRange
+  lo: Int
+  hi: Int
+
+class ReInst
+  op: Int
+  byte_val: Int
+  negated: Bool
+  ranges: List[CharRange]
+  out1: Int
+  out2: Int
+
+// As in Python byte patterns, $ also matches just before a final LF.
+first_eol(text: String) -> Int
+  n = len(text)
+  if n > 0 and byte_at(text, n - 1) == 10 then n - 1 else n
+
+public
+
+class MatchSpan
+  start: Int
+  end: Int
+  text: String
+
+class RegexMatch
+  start: Int
+  end: Int
+  text: String
+  groups: List[Optional[String]]
+
+class Regex
+  pattern: String
+  num_groups: Int
+  private inst_ops: Array[Int]
+  private inst_arg: Array[Int]
+  private inst_out1: Array[Int]
+  private inst_out2: Array[Int]
+  private inst_len: Int
+  private class_masks: Array[U64]
+  private anchored_bol: Bool
+  private lead_pc: Int
+  private lead_byte: Int
+
+  is_match(self, text: String) -> Bool
+    re_is_match_fast(self, text)
+
+  find_span(self, text: String) -> Optional[MatchSpan]
+    re_find_span_fast(self, text, 0)
+
+  find_all_spans(self, text: String) -> List[MatchSpan]
+    mut rev: List[MatchSpan] = []
+    mut pos = 0
+    // After an empty match retry this offset once, suppressing only that
+    // empty acceptance. A lower-priority nonempty alternative may start here.
+    mut skip_empty = false
+    mut done = false
+    while not done
+      match re_find_span_fast(self, text, pos, skip_empty)
+        None()
+          done = true
+          unit
+        Some(m)
+          rev = [m] + rev
+          pos = m.end
+          skip_empty = m.start == m.end
+          done = (skip_empty and pos == len(text)) or (self.anchored_bol and pos > 0)
+          unit
+    list_compact(list_reverse(rev))
+
+  find(self, text: String) -> Optional[RegexMatch]
+    if self.num_groups <= 1
+      match re_find_span_fast(self, text, 0)
+        None() => None()
+        Some(sp) => Some(RegexMatch(sp.start, sp.end, sp.text, []))
+    else
+      re_exec_pike(self, text, 0)
+
+  find_all(self, text: String) -> List[RegexMatch]
+    mut out: List[RegexMatch] = []
+    mut pos = 0
+    // After an empty match retry this offset once, suppressing only that
+    // empty acceptance. A lower-priority nonempty alternative may start here.
+    mut skip_empty = false
+    mut done = false
+    while not done
+      mut res: Optional[RegexMatch] = None()
+      if self.num_groups <= 1
+        res = match re_find_span_fast(self, text, pos, skip_empty)
+          None() => None()
+          Some(sp) => Some(RegexMatch(sp.start, sp.end, sp.text, []))
+      else
+        res = re_exec_pike(self, text, pos, skip_empty)
+      match res
+        None()
+          done = true
+          unit
+        Some(m)
+          out = [m] + out
+          pos = m.end
+          skip_empty = m.start == m.end
+          done = (skip_empty and pos == len(text)) or (self.anchored_bol and pos > 0)
+          unit
+    list_reverse(out)
+
+  replace(self, text: String, replacement: String) -> String
+    match re_find_span_fast(self, text, 0)
+      None()
+        text
+      Some(m)
+        text[0:m.start] + replacement + text[m.end:len(text)]
+
+  replace_all(self, text: String, replacement: String) -> String
+    spans = self.find_all_spans(text)
+    if len(spans) == 0
+      return text
+    mut buf = byte_buffer()
+    mut cursor = 0
+    for m in spans
+      buf = buf.append(text[cursor:m.start]).append(replacement)
+      cursor = m.end
+    buf.append(text[cursor:len(text)]).finish()
+
+  split(self, text: String) -> List[String]
+    spans = self.find_all_spans(text)
+    if len(spans) == 0
+      return [text]
+    mut out: List[String] = []
+    mut cursor = 0
+    for m in spans
+      out = [text[cursor:m.start]] + out
+      cursor = m.end
+    list_reverse([text[cursor:len(text)]] + out)
+
+private
+
+// ============================================================================
+// AST & Recursive-Descent Parser
+// ============================================================================
+
+type ReAst
+  AstEmpty()
+  AstLit(b: Int)
+  AstAny()
+  AstBol()
+  AstEol()
+  AstClass(negated: Bool, ranges: List[CharRange])
+  AstSeq(items: List[ReAst])
+  AstAlt(left: ReAst, right: ReAst)
+  AstRep(inner: ReAst, min_c: Int, max_c: Int, lazy: Bool)
+  AstCapture(slot: Int, inner: ReAst)
+
+class ParseState
+  pat: String
+  pos: Int
+  next_group: Int
+
+class ParseRes
+  ok: Bool
+  err: String
+  ast: ReAst
+  state: ParseState
+
+p_ok(ast: ReAst, st: ParseState) -> ParseRes = ParseRes(true, "", ast, st)
+p_err(msg: String, st: ParseState) -> ParseRes = ParseRes(false, msg, AstEmpty(), st)
+
+digit_ranges() -> List[CharRange] = [CharRange(48, 57)]
+non_digit_ranges() -> List[CharRange] = [CharRange(0, 47), CharRange(58, 255)]
+word_ranges() -> List[CharRange] = [CharRange(48, 57), CharRange(65, 90), CharRange(95, 95), CharRange(97, 122)]
+non_word_ranges() -> List[CharRange] = [CharRange(0, 47), CharRange(58, 64), CharRange(91, 94), CharRange(96, 96), CharRange(123, 255)]
+space_ranges() -> List[CharRange] = [CharRange(9, 13), CharRange(32, 32)]
+non_space_ranges() -> List[CharRange] = [CharRange(0, 8), CharRange(14, 31), CharRange(33, 255)]
+
+parse_escape_atom(st: ParseState) -> ParseRes
+  if st.pos >= len(st.pat)
+    return p_err("trailing backslash in regex", st)
+  ch = byte_at(st.pat, st.pos)
+  ns = ParseState(st.pat, st.pos + 1, st.next_group)
+  if ch == 100
+    p_ok(AstClass(false, digit_ranges()), ns)
+  elif ch == 68
+    p_ok(AstClass(true, digit_ranges()), ns)
+  elif ch == 119
+    p_ok(AstClass(false, word_ranges()), ns)
+  elif ch == 87
+    p_ok(AstClass(true, word_ranges()), ns)
+  elif ch == 115
+    p_ok(AstClass(false, space_ranges()), ns)
+  elif ch == 83
+    p_ok(AstClass(true, space_ranges()), ns)
+  elif ch == 110
+    p_ok(AstLit(10), ns)
+  elif ch == 114
+    p_ok(AstLit(13), ns)
+  elif ch == 116
+    p_ok(AstLit(9), ns)
+  else
+    p_ok(AstLit(ch), ns)
+
+parse_class_escape(pat: String, pos: Int) -> (Bool, Int, List[CharRange], Int)
+  if pos >= len(pat)
+    return (false, 0, [], pos)
+  ch = byte_at(pat, pos)
+  if ch == 100
+    (true, -1, digit_ranges(), pos + 1)
+  elif ch == 68
+    (true, -1, non_digit_ranges(), pos + 1)
+  elif ch == 119
+    (true, -1, word_ranges(), pos + 1)
+  elif ch == 87
+    (true, -1, non_word_ranges(), pos + 1)
+  elif ch == 115
+    (true, -1, space_ranges(), pos + 1)
+  elif ch == 83
+    (true, -1, non_space_ranges(), pos + 1)
+  elif ch == 110
+    (true, 10, [], pos + 1)
+  elif ch == 114
+    (true, 13, [], pos + 1)
+  elif ch == 116
+    (true, 9, [], pos + 1)
+  else
+    (true, ch, [], pos + 1)
+
+parse_char_class(st: ParseState) -> ParseRes
+  pat = st.pat
+  n = len(pat)
+  mut pos = st.pos
+  mut neg = false
+  if pos < n and byte_at(pat, pos) == 94
+    neg = true
+    pos = pos + 1
+  mut ranges: List[CharRange] = []
+  mut first = true
+  while pos < n and (first or byte_at(pat, pos) != 93)
+    first = false
+    ch = byte_at(pat, pos)
+    if ch == 92
+      esc = parse_class_escape(pat, pos + 1)
+      if not esc.0
+        return p_err("unterminated escape in character class", st)
+      pos = esc.3
+      if esc.1 < 0
+        if pos + 1 < n and byte_at(pat, pos) == 45 and byte_at(pat, pos + 1) != 93
+          return p_err("invalid range start in character class", st)
+        ranges = esc.2 + ranges
+      else
+        if pos + 1 < n and byte_at(pat, pos) == 45 and byte_at(pat, pos + 1) != 93
+          pos = pos + 1
+          mut hi = byte_at(pat, pos)
+          pos = pos + 1
+          if hi == 92
+            e2 = parse_class_escape(pat, pos)
+            if not e2.0 or e2.1 < 0
+              return p_err("invalid range end in character class", st)
+            hi = e2.1
+            pos = e2.3
+          if esc.1 > hi
+            return p_err("reversed range in character class", st)
+          ranges = [CharRange(esc.1, hi)] + ranges
+        else
+          ranges = [CharRange(esc.1, esc.1)] + ranges
+    else
+      pos = pos + 1
+      if pos + 1 < n and byte_at(pat, pos) == 45 and byte_at(pat, pos + 1) != 93
+        pos = pos + 1
+        mut hi = byte_at(pat, pos)
+        pos = pos + 1
+        if hi == 92
+          e2 = parse_class_escape(pat, pos)
+          if not e2.0 or e2.1 < 0
+            return p_err("invalid range end in character class", st)
+          hi = e2.1
+          pos = e2.3
+        if ch > hi
+          return p_err("reversed range in character class", st)
+        ranges = [CharRange(ch, hi)] + ranges
+      else
+        ranges = [CharRange(ch, ch)] + ranges
+  if pos >= n or byte_at(pat, pos) != 93
+    return p_err("unclosed character class '['", st)
+  p_ok(AstClass(neg, list_reverse(ranges)), ParseState(pat, pos + 1, st.next_group))
+
+parse_atom(st: ParseState, depth: Int) -> ParseRes
+  pat = st.pat
+  if st.pos >= len(pat)
+    return p_err("unexpected end of regex", st)
+  ch = byte_at(pat, st.pos)
+  if ch == 123
+    br = parse_brace_repeat(st)
+    if br.status == 1
+      return p_err("regex repeat needs a preceding atom", st)
+    if br.status < 0
+      return p_err(br.err, st)
+  if ch == 46
+    p_ok(AstAny(), ParseState(pat, st.pos + 1, st.next_group))
+  elif ch == 94
+    p_ok(AstBol(), ParseState(pat, st.pos + 1, st.next_group))
+  elif ch == 36
+    p_ok(AstEol(), ParseState(pat, st.pos + 1, st.next_group))
+  elif ch == 92
+    parse_escape_atom(ParseState(pat, st.pos + 1, st.next_group))
+  elif ch == 91
+    parse_char_class(ParseState(pat, st.pos + 1, st.next_group))
+  elif ch == 40
+    mut inner_pos = st.pos + 1
+    mut capturing = true
+    mut slot = st.next_group
+    mut next_g = st.next_group
+    if inner_pos + 1 < len(pat) and byte_at(pat, inner_pos) == 63 and byte_at(pat, inner_pos + 1) == 58
+      capturing = false
+      inner_pos = inner_pos + 2
+      unit
+    else
+      if next_g < 16
+        next_g = next_g + 1
+        unit
+      else
+        return p_err("regex: pattern exceeds maximum of 15 capture groups", st)
+      unit
+    if depth >= 128
+      return p_err("regex grouping depth exceeds 128", st)
+    sub = parse_alt(ParseState(pat, inner_pos, next_g), depth + 1)
+    if not sub.ok
+      return sub
+    if sub.state.pos >= len(pat) or byte_at(pat, sub.state.pos) != 41
+      return p_err("unclosed '(' in regex", sub.state)
+    after = ParseState(pat, sub.state.pos + 1, sub.state.next_group)
+    if capturing then p_ok(AstCapture(slot, sub.ast), after) else p_ok(sub.ast, after)
+  elif ch == 42 or ch == 43 or ch == 63 or ch == 41 or ch == 124
+    p_err("unexpected regex metacharacter", st)
+  else
+    p_ok(AstLit(ch), ParseState(pat, st.pos + 1, st.next_group))
+
+// Status: 0 = not a brace quantifier (literal '{'), 1 = valid, -1 = malformed error
+class BraceRes
+  status: Int
+  min_v: Int
+  max_v: Int
+  next_pos: Int
+  err: String
+
+parse_brace_repeat(st: ParseState) -> BraceRes
+  pat = st.pat
+  n = len(pat)
+  mut pos = st.pos + 1
+  mut min_v = 0
+  mut has_min = false
+  while pos < n and byte_at(pat, pos) >= 48 and byte_at(pat, pos) <= 57
+    if min_v <= 1000
+      min_v = min_v * 10 + (byte_at(pat, pos) - 48)
+    has_min = true
+    pos = pos + 1
+  if not has_min
+    return BraceRes(0, 0, 0, st.pos, "")
+  if pos >= n
+    return BraceRes(-1, 0, 0, st.pos, "unclosed '{' quantifier in regex")
+  if min_v > 256
+    return BraceRes(-1, 0, 0, st.pos, "quantifier repeat count exceeds 256")
+  if byte_at(pat, pos) == 125
+    return BraceRes(1, min_v, min_v, pos + 1, "")
+  if byte_at(pat, pos) != 44
+    return BraceRes(0, 0, 0, st.pos, "")
+  pos = pos + 1
+  if pos < n and byte_at(pat, pos) == 125
+    return BraceRes(1, min_v, -1, pos + 1, "")
+  mut max_v = 0
+  mut has_max = false
+  while pos < n and byte_at(pat, pos) >= 48 and byte_at(pat, pos) <= 57
+    if max_v <= 1000
+      max_v = max_v * 10 + (byte_at(pat, pos) - 48)
+    has_max = true
+    pos = pos + 1
+  if not has_max or pos >= n or byte_at(pat, pos) != 125
+    return BraceRes(-1, 0, 0, st.pos, "malformed '{m,n}' quantifier in regex")
+  if max_v < min_v
+    return BraceRes(-1, 0, 0, st.pos, "invalid quantifier range: max < min")
+  if max_v > 256
+    return BraceRes(-1, 0, 0, st.pos, "quantifier repeat count exceeds 256")
+  BraceRes(1, min_v, max_v, pos + 1, "")
+
+can_match_empty(ast: ReAst) -> Bool
+  match ast
+    AstEmpty() => true
+    AstBol() => true
+    AstEol() => true
+    AstCapture(_, body) => can_match_empty(body)
+    AstSeq(items)
+      for item in items
+        if not can_match_empty(item)
+          return false
+      true
+    AstAlt(left, right) => can_match_empty(left) or can_match_empty(right)
+    AstRep(inner, low, _, _) => low == 0 or can_match_empty(inner)
+    _ => false
+
+parse_quantified(st: ParseState, depth: Int) -> ParseRes
+  base = parse_atom(st, depth)
+  if not base.ok
+    return base
+  cur = base.state
+  pat = cur.pat
+  n = len(pat)
+  if cur.pos == n
+    return base
+  ch = byte_at(pat, cur.pos)
+  mut end = cur.pos + 1
+  mut low = 0
+  mut high = -1
+  if ch == 43
+    low = 1
+  elif ch == 63
+    high = 1
+  elif ch == 123
+    br = parse_brace_repeat(cur)
+    if br.status < 0
+      return p_err(br.err, cur)
+    if br.status == 0
+      return base
+    low = br.min_v
+    high = br.max_v
+    end = br.next_pos
+  elif ch != 42
+    return base
+  if byte_at(pat, st.pos) == 94 or byte_at(pat, st.pos) == 36
+    return p_err("cannot quantify a regex anchor", st)
+  lazy = end < n and byte_at(pat, end) == 63
+  if lazy
+    end += 1
+  // The next token must be an atom. This rejects stacked repeats such as
+  // a** and a{2}{3}, while grouped repeats such as (a+)+ remain valid.
+  p_ok(AstRep(base.ast, low, high, lazy), ParseState(pat, end, cur.next_group))
+
+parse_seq(st: ParseState, depth: Int) -> ParseRes
+  mut items: List[ReAst] = []
+  mut cur = st
+  pat = cur.pat
+  n = len(pat)
+  while cur.pos < n and byte_at(pat, cur.pos) != 124 and byte_at(pat, cur.pos) != 41
+    part = parse_quantified(cur, depth)
+    if not part.ok
+      return part
+    items = [part.ast] + items
+    cur = part.state
+  ordered = list_reverse(items)
+  if len(ordered) == 0
+    p_ok(AstEmpty(), cur)
+  elif len(ordered) == 1
+    p_ok(head(ordered), cur)
+  else
+    p_ok(AstSeq(ordered), cur)
+
+// Balance long alternatives to keep compilation stack depth logarithmic
+// in the number of branches without changing left-to-right priority.
+alternatives(items: List[ReAst], lo: Int, hi: Int) -> ReAst
+  if lo + 1 == hi
+    items[lo]
+  else
+    mid = lo + (hi - lo) / 2
+    AstAlt(alternatives(items, lo, mid), alternatives(items, mid, hi))
+
+parse_alt(st: ParseState, depth: Int) -> ParseRes
+  first = parse_seq(st, depth)
+  if not first.ok
+    return first
+  mut cur = first.state
+  pat = cur.pat
+  mut items = [first.ast]
+  while cur.pos < len(pat) and byte_at(pat, cur.pos) == 124
+    right = parse_seq(ParseState(pat, cur.pos + 1, cur.next_group), depth)
+    if not right.ok
+      return right
+    items = [right.ast] + items
+    cur = right.state
+  if len(items) == 1 then first else p_ok(alternatives(list_compact(list_reverse(items)), 0, len(items)), cur)
+
+ast_starts_with_bol(ast: ReAst) -> Bool
+  match ast
+    AstBol() => true
+    AstCapture(_, inner) => ast_starts_with_bol(inner)
+    AstSeq(items) => if len(items) > 0 then ast_starts_with_bol(head(items)) else false
+    AstAlt(l, r) => ast_starts_with_bol(l) and ast_starts_with_bol(r)
+    _ => false
+
+MAX_NFA_INSTS = 8192
+
+ast_est_size(ast: ReAst) -> Int
+  match ast
+    AstEmpty() => 0
+    AstLit(_) => 1
+    AstAny() => 1
+    AstBol() => 1
+    AstEol() => 1
+    AstClass(_, _) => 1
+    AstCapture(_, inner)
+      s = ast_est_size(inner)
+      if s > MAX_NFA_INSTS then MAX_NFA_INSTS + 1 else s + 2
+    AstSeq(items)
+      mut total = 0
+      for it in items
+        total = total + ast_est_size(it)
+        if total > MAX_NFA_INSTS
+          return MAX_NFA_INSTS + 1
+      total
+    AstAlt(l, r)
+      ls = ast_est_size(l)
+      if ls > MAX_NFA_INSTS
+        return MAX_NFA_INSTS + 1
+      rs = ast_est_size(r)
+      if ls + rs + 2 > MAX_NFA_INSTS then MAX_NFA_INSTS + 1 else ls + rs + 2
+    AstRep(inner, min_c, max_c, _)
+      base = ast_est_size(inner)
+      if base > MAX_NFA_INSTS
+        return MAX_NFA_INSTS + 1
+      mut total = 0
+      if min_c > 0
+        if base > 0 and min_c > MAX_NFA_INSTS / base
+          return MAX_NFA_INSTS + 1
+        total = min_c * base
+      if max_c < 0
+        total = total + base + 2
+        if can_match_empty(inner)
+          total += base
+      else
+        rem = max_c - min_c
+        if rem > 0
+          step = base + 1
+          if rem > MAX_NFA_INSTS / step
+            return MAX_NFA_INSTS + 1
+          total = total + rem * step
+          if rem > 1 and can_match_empty(inner)
+            total += (rem - 1) * step
+      if total > MAX_NFA_INSTS then MAX_NFA_INSTS + 1 else total
+
+// ============================================================================
+// AST -> Flat-Array Thompson NFA Bytecode & O(1) 256-bit Class Masks
+// ============================================================================
+
+re_inst(op: Int, byte_val: Int, negated: Bool, ranges: List[CharRange], out1: Int, out2: Int) -> ReInst
+  ReInst(op, byte_val, negated, ranges, out1, out2)
+
+emit_ast_list(items: List[ReAst], code: List[ReInst]) -> List[ReInst]
+  mut cur = code
+  for item in items
+    cur = emit_ast(item, cur)
+  cur
+
+emit_rep_exact(inner: ReAst, count: Int, code: List[ReInst]) -> List[ReInst]
+  mut cur = code
+  mut i = 0
+  while i < count
+    before = len(cur)
+    cur = emit_ast(inner, cur)
+    // Repeating empty bytecode (even nested {256}) needs no expansion.
+    if len(cur) == before
+      break
+    i = i + 1
+  cur
+
+shift_code(code: List[ReInst], delta: Int) -> List[ReInst]
+  mut out: List[ReInst] = []
+  for inst in code
+    o1 = if inst.out1 >= 0 then inst.out1 + delta else inst.out1
+    o2 = if inst.out2 >= 0 then inst.out2 + delta else inst.out2
+    out = [ReInst(inst.op, inst.byte_val, inst.negated, inst.ranges, o1, o2)] + out
+  list_reverse(out)
+
+// At loop entry a nullable body may exit without consuming a byte. Keep
+// that epsilon traversal distinct from the suffix of a productive iteration.
+// The first consuming instruction rejoins the normal body. Falling off this
+// copy exits the loop with the empty iteration's captures and priority intact.
+// Each PC still runs at most once per byte, even for nested nullable loops.
+loop_entry(body: List[ReInst], original: Int, start: Int) -> List[ReInst]
+  mut rev: List[ReInst] = []
+  for inst in shift_code(body, start)
+    if inst.op == RE_LIT or inst.op == RE_ANY or inst.op == RE_CLASS
+      rev = [re_inst(RE_JMP, 0, false, [], original + len(rev), -1)] + rev
+    else
+      rev = [inst] + rev
+  list_reverse(rev)
+
+// Once the minimum has been met, skipping an iteration or taking an
+// empty one ends the entire repeat. Only a consuming path may continue
+// to the next optional copy. This also preserves the last captured value.
+emit_optional(inner: ReAst, count: Int, lazy: Bool, code: List[ReInst]) -> List[ReInst]
+  if count == 0
+    return code
+  body = emit_ast(inner, [])
+  step = 1 + len(body)
+  nullable = count > 1 and can_match_empty(inner)
+  end_pc = len(code) + count * step + (if nullable then (count - 1) * step else 0)
+  mut cur = code
+  for i in 0..count
+    entry = len(cur) + 1
+    split = if lazy then re_inst(RE_SPLIT, 0, false, [], end_pc, entry) else re_inst(RE_SPLIT, 0, false, [], entry, end_pc)
+    cur = cur + [split]
+    if nullable and i + 1 < count
+      cur = cur + loop_entry(body, entry + step, entry) + [re_inst(RE_JMP, 0, false, [], end_pc, -1)]
+    cur = list_compact(cur + shift_code(body, len(cur)))
+  cur
+
+emit_ast(ast: ReAst, code: List[ReInst]) -> List[ReInst]
+  base = len(code)
+  match ast
+    AstEmpty()
+      code
+    AstLit(b)
+      list_compact(code + [re_inst(RE_LIT, b, false, [], -1, -1)])
+    AstAny()
+      list_compact(code + [re_inst(RE_ANY, 0, false, [], -1, -1)])
+    AstBol()
+      list_compact(code + [re_inst(RE_BOL, 0, false, [], -1, -1)])
+    AstEol()
+      list_compact(code + [re_inst(RE_EOL, 0, false, [], -1, -1)])
+    AstClass(neg, ranges)
+      list_compact(code + [re_inst(RE_CLASS, 0, neg, ranges, -1, -1)])
+    AstSeq(items)
+      emit_ast_list(items, code)
+    AstCapture(slot, inner)
+      s_open = re_inst(RE_SAVE, slot * 2, false, [], -1, -1)
+      mid = emit_ast(inner, list_compact(code + [s_open]))
+      s_close = re_inst(RE_SAVE, slot * 2 + 1, false, [], -1, -1)
+      list_compact(mid + [s_close])
+    AstAlt(left, right)
+      l_code = emit_ast(left, [])
+      r_code = emit_ast(right, [])
+      l_start = base + 1
+      jmp_pc = l_start + len(l_code)
+      r_start = jmp_pc + 1
+      end_pc = r_start + len(r_code)
+      split_inst = re_inst(RE_SPLIT, 0, false, [], l_start, r_start)
+      jmp_inst = re_inst(RE_JMP, 0, false, [], end_pc, -1)
+      list_compact(code + [split_inst] + shift_code(l_code, l_start) + [jmp_inst] + shift_code(r_code, r_start))
+    AstRep(inner, min_c, max_c, lazy)
+      cur = emit_rep_exact(inner, min_c, code)
+      if max_c < 0
+        body = emit_ast(inner, [])
+        loop_base = len(cur)
+        b_start = loop_base + 1
+        jmp_pc = b_start + len(body)
+        nullable = can_match_empty(inner)
+        entry = if nullable then jmp_pc + 1 else b_start
+        extra = if nullable then loop_entry(body, b_start, entry) else []
+        after_pc = jmp_pc + 1 + len(extra)
+        split_inst = if lazy then re_inst(RE_SPLIT, 0, false, [], after_pc, entry) else re_inst(RE_SPLIT, 0, false, [], entry, after_pc)
+        jmp_inst = re_inst(RE_JMP, 0, false, [], loop_base, -1)
+        list_compact(cur + [split_inst] + shift_code(body, b_start) + [jmp_inst] + extra)
+      else
+        emit_optional(inner, max_c - min_c, lazy, cur)
+
+flatten_nfa(pattern: String, full: List[ReInst], num_groups: Int, anchored_bol: Bool) -> Regex
+  m = len(full)
+  mut ops = array_filled(m, 0)
+  mut args = array_filled(m, 0)
+  mut o1 = array_filled(m, -1)
+  mut o2 = array_filled(m, -1)
+
+  // Count character classes to size the flat 256-bit mask table once
+  mut num_classes = 0
+  for inst in full
+    if inst.op == RE_CLASS
+      num_classes = num_classes + 1
+  mut masks = array_filled(if num_classes > 0 then num_classes * 4 else 4, U64(0))
+  all_ones = U64(0) - U64(1)
+
+  mut pc = 0
+  mut cls_off = 0
+  for inst in full
+    array_write(ops, pc, inst.op)
+    array_write(o1, pc, inst.out1)
+    array_write(o2, pc, inst.out2)
+    if inst.op == RE_CLASS
+      array_write(args, pc, cls_off)
+      mut w0 = U64(0)
+      mut w1 = U64(0)
+      mut w2 = U64(0)
+      mut w3 = U64(0)
+      for r in inst.ranges
+        mut b = if r.lo < 0 then 0 else r.lo
+        hi = if r.hi > 255 then 255 else r.hi
+        while b <= hi
+          q = b >> 6
+          bit = U64(1) << (b & 63)
+          if q == 0
+            w0 = w0 | bit
+          elif q == 1
+            w1 = w1 | bit
+          elif q == 2
+            w2 = w2 | bit
+          else
+            w3 = w3 | bit
+          b = b + 1
+      if inst.negated
+        w0 = w0 ^ all_ones
+        w1 = w1 ^ all_ones
+        w2 = w2 ^ all_ones
+        w3 = w3 ^ all_ones
+      array_write(masks, cls_off, w0)
+      array_write(masks, cls_off + 1, w1)
+      array_write(masks, cls_off + 2, w2)
+      array_write(masks, cls_off + 3, w3)
+      cls_off = cls_off + 4
+    else
+      array_write(args, pc, inst.byte_val)
+    pc = pc + 1
+
+  // Sound literal-byte fast-skip analysis for unanchored patterns:
+  // If path from PC 3 hits RE_LIT via only linear RE_SAVE / RE_JMP instructions,
+  // EVERY valid match MUST begin with that exact literal byte at `lead_pc`!
+  mut lead_pc = -1
+  mut lead_byte = -1
+  if not anchored_bol and m > 3
+    mut cur = 3
+    mut steps = 0
+    while cur >= 0 and cur < m and steps < m
+      op = ops[cur]
+      if op == RE_SAVE
+        cur = cur + 1
+      elif op == RE_JMP
+        cur = o1[cur]
+      elif op == RE_LIT
+        lead_pc = cur
+        lead_byte = args[cur]
+        steps = m
+      else
+        steps = m
+      steps = steps + 1
+
+  Regex(pattern, num_groups, ops, args, o1, o2, m, masks, anchored_bol, lead_pc, lead_byte)
+
+public
+
+compile(pattern: String) -> Result[Regex, String]
+  parsed = parse_alt(ParseState(pattern, 0, 1), 0)
+  if not parsed.ok
+    return Err(parsed.err)
+  if parsed.state.pos != len(pattern)
+    return Err("unexpected trailing characters in regex")
+  if ast_est_size(parsed.ast) + 6 > MAX_NFA_INSTS
+    return Err("compiled regex exceeds maximum NFA instruction limit (8192)")
+  anchored = ast_starts_with_bol(parsed.ast)
+  inner_code = emit_ast(AstCapture(0, parsed.ast), [])
+  if anchored
+    full = list_compact(inner_code + [re_inst(RE_MATCH, 0, false, [], -1, -1)])
+    Ok(flatten_nfa(pattern, full, parsed.state.next_group, true))
+  else
+    // Unanchored search prefix: 0: SPLIT(3, 1), 1: ANY_ALL, 2: JMP(0), 3..: inner, end: MATCH
+    prefix = [re_inst(RE_SPLIT, 0, false, [], 3, 1), re_inst(RE_ANY_ALL, 0, false, [], -1, -1), re_inst(RE_JMP, 0, false, [], 0, -1)]
+    shifted = shift_code(inner_code, 3)
+    full = list_compact(prefix + shifted + [re_inst(RE_MATCH, 0, false, [], -1, -1)])
+    Ok(flatten_nfa(pattern, full, parsed.state.next_group, false))
+
+private
+
+// ============================================================================
+// Engine 1: Zero-Allocation Flat-Array Thompson NFA Boolean Matcher
+// ============================================================================
+
+@inline
+inst_matches_byte(op: Int, arg: Int, masks: Array[U64], b: Int) -> Bool
+  if op == RE_LIT
+    b == arg
+  elif op == RE_ANY_ALL
+    true
+  elif op == RE_ANY
+    b != 10
+  elif op == RE_CLASS
+    ((masks[arg + (b >> 6)] >> (b & 63)) & U64(1)) != U64(0)
+  else
+    false
+
+// Iterative epsilon closure for boolean NFA; returns -1 immediately on RE_MATCH!
+nfa_add_bool(ops: Array[Int], o1: Array[Int], o2: Array[Int], m: Int, start_pc: Int, pos: Int, eol: Int, out_list: Array[Int], out_len: Int, vis_gen: Array[Int], gen: Int, stack: Array[Int]) -> Int
+  mut sp = 1
+  array_write(stack, 0, start_pc)
+  mut len_now = out_len
+  while sp > 0
+    sp = sp - 1
+    pc = stack[sp]
+    if pc >= 0 and pc < m and vis_gen[pc] != gen
+      array_write(vis_gen, pc, gen)
+      op = ops[pc]
+      if op == RE_MATCH
+        return -1
+      elif op == RE_JMP
+        array_write(stack, sp, o1[pc])
+        sp = sp + 1
+      elif op == RE_SPLIT
+        // Push out2 first so out1 is popped & explored first
+        array_write(stack, sp, o2[pc])
+        array_write(stack, sp + 1, o1[pc])
+        sp = sp + 2
+      elif op == RE_SAVE
+        array_write(stack, sp, pc + 1)
+        sp = sp + 1
+      elif op == RE_BOL
+        if pos == 0
+          array_write(stack, sp, pc + 1)
+          sp = sp + 1
+      elif op == RE_EOL
+        if pos >= eol
+          array_write(stack, sp, pc + 1)
+          sp = sp + 1
+      else
+        array_write(out_list, len_now, pc)
+        len_now = len_now + 1
+  len_now
+
+re_is_match_fast(re: Regex, text: String) -> Bool
+  eol = first_eol(text)
+  ops = re.inst_ops
+  args = re.inst_arg
+  o1 = re.inst_out1
+  o2 = re.inst_out2
+  m = re.inst_len
+  masks = re.class_masks
+  n = len(text)
+  lead_pc = re.lead_pc
+  lead_byte = re.lead_byte
+
+  mut clist = array_filled(m, 0)
+  mut nlist = array_filled(m, 0)
+  mut vis_gen = array_filled(m, 0)
+  mut stack = array_filled(m * 2 + 4, 0)
+
+  mut gen = 1
+  mut c_len = nfa_add_bool(ops, o1, o2, m, 0, 0, eol, clist, 0, vis_gen, gen, stack)
+  if c_len < 0
+    return true
+
+  mut pos = 0
+  while pos < n and c_len > 0
+    // Literal-prefix fast skip when only idle unanchored search threads are active
+    if lead_byte >= 0 and c_len == 2 and clist[0] == lead_pc and clist[1] == 1
+      while pos < n and byte_at(text, pos) != lead_byte
+        pos = pos + 1
+      if pos >= n
+        return false
+    b = byte_at(text, pos)
+    next_pos = pos + 1
+    gen = gen + 1
+    mut n_len = 0
+    mut i = 0
+    while i < c_len
+      pc = clist[i]
+      if inst_matches_byte(ops[pc], args[pc], masks, b)
+        n_len = nfa_add_bool(ops, o1, o2, m, pc + 1, next_pos, eol, nlist, n_len, vis_gen, gen, stack)
+        if n_len < 0
+          return true
+      i = i + 1
+    tmp = clist
+    clist = nlist
+    nlist = tmp
+    c_len = n_len
+    pos = next_pos
+  false
+
+// ============================================================================
+// Engine 2: Zero-Allocation 2-Int-Per-Thread Span NFA (Exact Leftmost-First)
+// ============================================================================
+
+nfa_add_span(ops: Array[Int], args: Array[Int], o1: Array[Int], o2: Array[Int], m: Int, start_pc: Int, start_st: Int, pos: Int, eol: Int, out_pc: Array[Int], out_st: Array[Int], out_len: Int, vis_gen: Array[Int], gen: Int, stk_pc: Array[Int], stk_st: Array[Int]) -> Int
+  mut sp = 1
+  array_write(stk_pc, 0, start_pc)
+  array_write(stk_st, 0, start_st)
+  mut len_now = out_len
+  while sp > 0
+    sp = sp - 1
+    pc = stk_pc[sp]
+    st = stk_st[sp]
+    if pc >= 0 and pc < m and vis_gen[pc] != gen
+      array_write(vis_gen, pc, gen)
+      op = ops[pc]
+      if op == RE_JMP
+        array_write(stk_pc, sp, o1[pc])
+        array_write(stk_st, sp, st)
+        sp = sp + 1
+      elif op == RE_SPLIT
+        array_write(stk_pc, sp, o2[pc])
+        array_write(stk_st, sp, st)
+        array_write(stk_pc, sp + 1, o1[pc])
+        array_write(stk_st, sp + 1, st)
+        sp = sp + 2
+      elif op == RE_SAVE
+        nst = if args[pc] == 0 then pos else st
+        array_write(stk_pc, sp, pc + 1)
+        array_write(stk_st, sp, nst)
+        sp = sp + 1
+      elif op == RE_BOL
+        if pos == 0
+          array_write(stk_pc, sp, pc + 1)
+          array_write(stk_st, sp, st)
+          sp = sp + 1
+      elif op == RE_EOL
+        if pos >= eol
+          array_write(stk_pc, sp, pc + 1)
+          array_write(stk_st, sp, st)
+          sp = sp + 1
+      else
+        array_write(out_pc, len_now, pc)
+        array_write(out_st, len_now, st)
+        len_now = len_now + 1
+  len_now
+
+re_find_span_fast(re: Regex, text: String, start_pos: Int, skip_empty: Bool = false) -> Optional[MatchSpan]
+  n = len(text)
+  if start_pos < 0 or start_pos > n
+    return None()
+  if re.anchored_bol and start_pos > 0
+    return None()
+  eol = first_eol(text)
+  ops = re.inst_ops
+  args = re.inst_arg
+  o1 = re.inst_out1
+  o2 = re.inst_out2
+  m = re.inst_len
+  masks = re.class_masks
+  lead_pc = re.lead_pc
+  lead_byte = re.lead_byte
+
+  mut c_pc = array_filled(m, 0)
+  mut c_st = array_filled(m, -1)
+  mut n_pc = array_filled(m, 0)
+  mut n_st = array_filled(m, -1)
+  mut vis_gen = array_filled(m, 0)
+  mut stk_pc = array_filled(m * 2 + 4, 0)
+  mut stk_st = array_filled(m * 2 + 4, -1)
+
+  mut gen = 1
+  mut c_len = nfa_add_span(ops, args, o1, o2, m, 0, -1, start_pos, eol, c_pc, c_st, 0, vis_gen, gen, stk_pc, stk_st)
+  mut best_found = false
+  mut best_start = 0
+  mut best_end = 0
+  mut pos = start_pos
+
+  while pos <= n and c_len > 0
+    if not best_found and lead_byte >= 0 and pos < n and c_len == 2 and c_pc[0] == lead_pc and c_pc[1] == 1
+      while pos < n and byte_at(text, pos) != lead_byte
+        pos = pos + 1
+      if pos >= n
+        return None()
+      array_write(c_st, 0, pos)
+
+    gen = gen + 1
+    mut n_len = 0
+    mut i = 0
+    mut stop_step = false
+    has_byte = pos < n
+    b = if has_byte then byte_at(text, pos) else 0
+    next_pos = pos + 1
+
+    while i < c_len and not stop_step
+      pc = c_pc[i]
+      st = c_st[i]
+      op = ops[pc]
+      if op == RE_MATCH and (not skip_empty or pos > start_pos)
+        best_found = true
+        best_start = st
+        best_end = pos
+        stop_step = true
+      elif has_byte and inst_matches_byte(op, args[pc], masks, b)
+        n_len = nfa_add_span(ops, args, o1, o2, m, pc + 1, st, next_pos, eol, n_pc, n_st, n_len, vis_gen, gen, stk_pc, stk_st)
+      i = i + 1
+
+    tmp_pc = c_pc
+    c_pc = n_pc
+    n_pc = tmp_pc
+    tmp_st = c_st
+    c_st = n_st
+    n_st = tmp_st
+    c_len = n_len
+    pos = next_pos
+
+  if not best_found
+    None()
+  else
+    Some(MatchSpan(best_start, best_end, text[best_start:best_end]))
+
+// ============================================================================
+// Engine 3: Flat-Array PikeVM with Full Capturing Groups (Zero Per-Byte Alloc)
+// ============================================================================
+
+// Iterative epsilon closure for PikeVM with explicit capture-slot undo stack
+// (zero recursion, O(1) call stack even on deep 8192-instruction epsilon chains).
+// Stack entries: stk_pc[sp] >= 0 is a PC to visit; stk_pc[sp] <= -2 restores
+// work_slots[-2 - stk_pc[sp]] = stk_val[sp] after its subtree completes (-1 is ignored).
+pike_add(ops: Array[Int], args: Array[Int], o1: Array[Int], o2: Array[Int], m: Int, start_pc: Int, pos: Int, eol: Int, work_slots: Array[Int], slot_count: Int, out_pc: Array[Int], out_slots: Array[Int], out_len: Int, vis_gen: Array[Int], gen: Int, stk_pc: Array[Int], stk_val: Array[Int]) -> Int
+  mut sp = 1
+  array_write(stk_pc, 0, start_pc)
+  mut len_now = out_len
+  while sp > 0
+    sp = sp - 1
+    pc = stk_pc[sp]
+    if pc <= -2
+      array_write(work_slots, -2 - pc, stk_val[sp])
+    elif pc >= 0 and pc < m and vis_gen[pc] != gen
+      array_write(vis_gen, pc, gen)
+      op = ops[pc]
+      if op == RE_JMP
+        array_write(stk_pc, sp, o1[pc])
+        sp = sp + 1
+      elif op == RE_SPLIT
+        array_write(stk_pc, sp, o2[pc])
+        array_write(stk_pc, sp + 1, o1[pc])
+        sp = sp + 2
+      elif op == RE_SAVE
+        slot = args[pc]
+        if slot >= 0 and slot < slot_count
+          array_write(stk_pc, sp, -2 - slot)
+          array_write(stk_val, sp, work_slots[slot])
+          array_write(work_slots, slot, pos)
+          array_write(stk_pc, sp + 1, pc + 1)
+          sp = sp + 2
+        else
+          array_write(stk_pc, sp, pc + 1)
+          sp = sp + 1
+      elif op == RE_BOL
+        if pos == 0
+          array_write(stk_pc, sp, pc + 1)
+          sp = sp + 1
+      elif op == RE_EOL
+        if pos >= eol
+          array_write(stk_pc, sp, pc + 1)
+          sp = sp + 1
+      else
+        array_write(out_pc, len_now, pc)
+        base = len_now * slot_count
+        mut k = 0
+        while k < slot_count
+          array_write(out_slots, base + k, work_slots[k])
+          k = k + 1
+        len_now = len_now + 1
+  len_now
+
+re_build_groups_arr(text: String, slots: Array[Int], num_groups: Int) -> List[Optional[String]]
+  mut out: List[Optional[String]] = []
+  mut g = 1
+  n = len(text)
+  while g < num_groups
+    s = slots[g * 2]
+    e = slots[g * 2 + 1]
+    if s >= 0 and e >= s and e <= n
+      out = [Some(text[s:e])] + out
+    else
+      out = [None()] + out
+    g = g + 1
+  list_reverse(out)
+
+re_exec_pike(re: Regex, text: String, start_pos: Int, skip_empty: Bool = false) -> Optional[RegexMatch]
+  n = len(text)
+  if start_pos < 0 or start_pos > n
+    return None()
+  if re.anchored_bol and start_pos > 0
+    return None()
+  eol = first_eol(text)
+  ops = re.inst_ops
+  args = re.inst_arg
+  o1 = re.inst_out1
+  o2 = re.inst_out2
+  m = re.inst_len
+  masks = re.class_masks
+  slot_count = re.num_groups * 2
+
+  mut c_pc = array_filled(m, 0)
+  mut n_pc = array_filled(m, 0)
+  mut c_slots = array_filled(m * slot_count, -1)
+  mut n_slots = array_filled(m * slot_count, -1)
+  mut work_slots = array_filled(slot_count, -1)
+  mut best_slots = array_filled(slot_count, -1)
+  mut vis_gen = array_filled(m, 0)
+  mut stk_pc = array_filled(m * 2 + 4, 0)
+  mut stk_val = array_filled(m * 2 + 4, -1)
+
+  mut gen = 1
+  mut c_len = pike_add(ops, args, o1, o2, m, 0, start_pos, eol, work_slots, slot_count, c_pc, c_slots, 0, vis_gen, gen, stk_pc, stk_val)
+  mut best_found = false
+  mut pos = start_pos
+
+  while pos <= n and c_len > 0
+    gen = gen + 1
+    mut n_len = 0
+    mut i = 0
+    mut stop_step = false
+    has_byte = pos < n
+    b = if has_byte then byte_at(text, pos) else 0
+    next_pos = pos + 1
+
+    while i < c_len and not stop_step
+      pc = c_pc[i]
+      op = ops[pc]
+      s_base = i * slot_count
+      if op == RE_MATCH and (not skip_empty or pos > start_pos)
+        best_found = true
+        mut k = 0
+        while k < slot_count
+          array_write(best_slots, k, c_slots[s_base + k])
+          k = k + 1
+        stop_step = true
+      elif has_byte and inst_matches_byte(op, args[pc], masks, b)
+        mut k = 0
+        while k < slot_count
+          array_write(work_slots, k, c_slots[s_base + k])
+          k = k + 1
+        n_len = pike_add(ops, args, o1, o2, m, pc + 1, next_pos, eol, work_slots, slot_count, n_pc, n_slots, n_len, vis_gen, gen, stk_pc, stk_val)
+      i = i + 1
+
+    tmp_pc = c_pc
+    c_pc = n_pc
+    n_pc = tmp_pc
+    tmp_sl = c_slots
+    c_slots = n_slots
+    n_slots = tmp_sl
+    c_len = n_len
+    pos = next_pos
+
+  if not best_found
+    None()
+  else
+    ms = best_slots[0]
+    me = best_slots[1]
+    Some(RegexMatch(ms, me, text[ms:me], re_build_groups_arr(text, best_slots, re.num_groups)))
+
+public
+
+// Precompiled `Regex` convenience functions (zero recompile overhead)
+re_is_match(re: Regex, text: String) -> Bool = re.is_match(text)
+re_find(re: Regex, text: String) -> Optional[MatchSpan] = re.find_span(text)
+re_find_all(re: Regex, text: String) -> List[MatchSpan] = re.find_all_spans(text)
+re_replace_all(re: Regex, text: String, replacement: String) -> String = re.replace_all(text, replacement)
+
+// Pattern-string convenience functions (100% backward compatible with existing stdlib)
+is_match(pattern: String, text: String) -> Result[Bool, String]
+  match compile(pattern)
+    Err(e) => Err(e)
+    Ok(re) => Ok(re.is_match(text))
+
+find(pattern: String, text: String) -> Result[Optional[RegexMatch], String]
+  match compile(pattern)
+    Err(e) => Err(e)
+    Ok(re) => Ok(re.find(text))
+
+find_all(pattern: String, text: String) -> Result[List[RegexMatch], String]
+  match compile(pattern)
+    Err(e) => Err(e)
+    Ok(re) => Ok(re.find_all(text))
+
+replace(pattern: String, text: String, replacement: String) -> Result[String, String]
+  match compile(pattern)
+    Err(e) => Err(e)
+    Ok(re) => Ok(re.replace(text, replacement))
+
+replace_all(pattern: String, text: String, replacement: String) -> Result[String, String]
+  match compile(pattern)
+    Err(e) => Err(e)
+    Ok(re) => Ok(re.replace_all(text, replacement))
+
+split(pattern: String, text: String) -> Result[List[String], String]
+  match compile(pattern)
+    Err(e) => Err(e)
+    Ok(re) => Ok(re.split(text))

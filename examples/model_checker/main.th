@@ -1,0 +1,206 @@
+// CPU-only safety, k-induction and fair response checking with an ordinary
+// Thea CDCL solver. A bounded answer is never labelled an unbounded proof.
+from io import read, FileRead, ReadError
+from strings import split, trim
+from bytes import byte_buffer
+from model import Model, parse_model
+from encode import Formula, encode_model, encode_liveness
+from sat import SatResult, solve
+
+read_source(path: String) -> String
+  match read(path)
+    FileRead(contents)
+      contents
+    ReadError(failed, message)
+      abort("model-checker input '" + failed + "': " + message)
+
+words(line: String) -> List[String]
+  mut reversed = []
+  mut index = 0
+  mut start = 0
+  while index <= len(line)
+    boundary = index == len(line) or byte_at(line, index) <= 32
+    if boundary
+      if index > start
+        reversed = [line[start:index]] + reversed
+      start = index + 1
+    index = index + 1
+  list_reverse(reversed)
+
+parse_dimacs(source: String) -> Formula
+  mut variables = -1
+  mut expected = -1
+  mut clauses = []
+  mut current = []
+  mut count = 0
+  mut line_number = 0
+  for raw in split(source, "\n")
+    line_number = line_number + 1
+    for code in raw
+      if code < 32 and code != 9 and code != 13
+        abort("DIMACS line " + number_text(line_number) + ": invalid control byte")
+    line = trim(raw)
+    if len(line) > 0 and line[0] != "c"
+      tokens = words(line)
+      if tokens[0] == "p"
+        if variables != -1 or len(tokens) != 4
+          abort("DIMACS line " + number_text(line_number) + ": expected one p cnf VARIABLES CLAUSES header")
+        if tokens[1] != "cnf"
+          abort("DIMACS line " + number_text(line_number) + ": only cnf is supported")
+        variables = parse_number(tokens[2])
+        expected = parse_number(tokens[3])
+        if variables < 0 or expected < 0
+          abort("DIMACS header counts must be nonnegative")
+      else
+        if variables == -1
+          abort("DIMACS clauses require a p cnf header")
+        for token in tokens
+          literal = parse_number(token)
+          if literal == 0
+            clauses = [list_reverse(current)] + clauses
+            current = []
+            count = count + 1
+            ()
+          else
+            if literal > variables or literal < -variables
+              abort("DIMACS line " + number_text(line_number) + ": literal exceeds declared variable count")
+            current = [literal] + current
+            ()
+  if variables == -1
+    abort("DIMACS requires a p cnf header")
+  if len(current) != 0
+    abort("DIMACS final clause requires a terminating zero")
+  if count != expected
+    abort("DIMACS clause count differs from header")
+  Formula(variables, list_reverse(clauses))
+
+print_stats(formula: Formula, result: SatResult) -> Int
+  print("VARS " + number_text(formula.variables))
+  print("CLAUSES " + number_text(len(formula.clauses)))
+  print("DECISIONS " + number_text(result.decisions))
+  print("PROPAGATIONS " + number_text(result.propagations))
+  print("CONFLICTS " + number_text(result.conflicts))
+  print("LEARNED " + number_text(result.learned))
+  print("BACKJUMPS " + number_text(result.backjumps))
+  0
+
+render_bits(assignment: List[Int], start: Int, count: Int) -> String
+  mut output = byte_buffer()
+  mut index = 0
+  while index < count
+    output = output.append(if assignment[start + index] == 1 then "1" else "0")
+    index = index + 1
+  output.finish()
+
+print_trace(model: Model, depth: Int, result: SatResult) -> Int
+  mut names = byte_buffer()
+  for name in model.names
+    names = names.append(" " + name)
+  print("NAMES" + names.finish())
+  mut frame = 0
+  while frame <= depth
+    print("FRAME " + number_text(frame) + " " + render_bits(result.assignment, frame * len(model.names), len(model.names)))
+    frame = frame + 1
+  0
+
+// A scalar result closes this query's allocation region before the next depth.
+// Retaining Formula/SatResult in the outer loop retains obsolete search graphs
+// on Linux. The parsed model lives in the caller and remains valid here.
+check_depth(model: Model, depth: Int, final: Bool) -> Bool
+  formula = encode_model(model, depth, false)
+  result = solve(formula.variables, formula.clauses)
+  if result.satisfiable
+    print("RESULT UNSAFE")
+    print("BOUND " + number_text(depth))
+    print("PHASE BASE")
+    print_trace(model, depth, result)
+    print_stats(formula, result)
+  elif final
+    print("RESULT BOUNDED_SAFE")
+    print("BOUND " + number_text(depth))
+    print("PHASE BASE")
+    print_stats(formula, result)
+  result.satisfiable
+
+prove_step(model: Model, depth: Int) -> Int
+  formula = encode_model(model, depth, true)
+  result = solve(formula.variables, formula.clauses)
+  print(if result.satisfiable then "RESULT UNKNOWN" else "RESULT PROVED")
+  print("BOUND " + number_text(depth))
+  print("PHASE STEP")
+  print_stats(formula, result)
+  0
+
+check_model(model: Model, bound: Int, induction: Bool) -> Int
+  if len(model.properties) == 0
+    abort("safety checking requires at least one assert")
+  mut depth = 0
+  mut stopped = false
+  while depth <= bound and not stopped
+    stopped = check_depth(model, depth, depth == bound and not induction)
+    depth = depth + 1
+  if induction and not stopped
+    prove_step(model, bound)
+  0
+
+live_depth(model: Model, depth: Int, response_index: Int, final: Bool) -> Bool
+  encoded = encode_liveness(model, depth, response_index)
+  formula = encoded.formula
+  result = solve(formula.variables, formula.clauses)
+  if result.satisfiable
+    mut loop = -1
+    mut index = 0
+    while index < len(encoded.loop_selectors) and loop < 0
+      if result.assignment[encoded.loop_selectors[index] - 1] == 1
+        loop = index
+      index = index + 1
+    if loop < 0
+      abort("liveness internal missing loop selector")
+    print("RESULT LIVENESS_VIOLATION")
+    print("BOUND " + number_text(depth))
+    print("PHASE LASSO")
+    print("LOOP " + number_text(loop))
+    print("RESPONSE " + number_text(response_index))
+    print_trace(model, depth, result)
+    print_stats(formula, result)
+  elif final
+    print("RESULT NO_LASSO_WITHIN_BOUND")
+    print("BOUND " + number_text(depth))
+    print("PHASE LASSO")
+    print_stats(formula, result)
+  result.satisfiable
+
+check_liveness(model: Model, bound: Int) -> Int
+  if len(model.responses) == 0
+    abort("liveness checking requires at least one response")
+  mut depth = 0
+  mut stopped = false
+  while depth <= bound and not stopped
+    mut response_index = 0
+    while response_index < len(model.responses) and not stopped
+      final = depth == bound and response_index == len(model.responses) - 1
+      stopped = live_depth(model, depth, response_index, final)
+      response_index = response_index + 1
+    depth = depth + 1
+  0
+
+main(args: List[String]) -> Int
+  if len(args) == 2 and args[0] == "sat"
+    formula = parse_dimacs(read_source(args[1]))
+    result = solve(formula.variables, formula.clauses)
+    print(if result.satisfiable then "RESULT SAT" else "RESULT UNSAT")
+    if result.satisfiable
+      print("ASSIGN " + render_bits(result.assignment, 0, formula.variables))
+    print_stats(formula, result)
+    0
+  elif len(args) == 3 and (args[0] == "check" or args[0] == "prove" or args[0] == "live")
+    bound = parse_number(args[2])
+    if bound < 0 or (args[0] == "prove" and bound == 0)
+      abort("bound must be nonnegative; induction requires at least one step")
+    model = parse_model(read_source(args[1]))
+    if args[0] == "live" then check_liveness(model, bound) else check_model(model, bound, args[0] == "prove")
+  else
+    print("usage: model-checker check MODEL BOUND | prove MODEL K | live MODEL BOUND | sat DIMACS")
+    if len(args) == 1 and (args[0] == "--help" or args[0] == "-h") then 0 else 2
+
+exit(main(arguments()))

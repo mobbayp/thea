@@ -1,0 +1,417 @@
+// The exported kernels return scalars. Rewind temporary storage on every
+// return so repeated measurements include cleanup and have bounded memory.
+import arena
+
+export extern "C" thea_bench_splitmix64, thea_bench_saxpy_dot, thea_bench_gemm_f32, thea_bench_gemm_f32_simd, thea_bench_quicksort, thea_bench_radix_sort, thea_bench_json_scan, thea_bench_stream_copy_reduce
+
+no_alloc splitmix64_step(x_in: U64) -> U64
+  inc = (U64(0x9e3779b9) << 32) | U64(0x7f4a7c15)
+  mul1 = (U64(0xbf58476d) << 32) | U64(0x1ce4e5b9)
+  mul2 = (U64(0x94d049bb) << 32) | U64(0x133111eb)
+  mut x = x_in + inc
+  x = (x ^ (x >> 30)) * mul1
+  x = (x ^ (x >> 27)) * mul2
+  x ^ (x >> 31)
+
+// 1. SplitMix64 (10M hashes)
+no_alloc thea_bench_splitmix64(n: Int) -> U64
+  mut acc = U64(0)
+  mut s = (U64(0x12345678) << 32) | U64(0x9ABCDEF0)
+  mut i = 0
+  while i < n
+    s = splitmix64_step(s ^ U64(i))
+    acc = acc ^ s
+    i = i + 1
+  acc
+
+// 2. F32 SAXPY + Dot Product
+saxpy_step(x: Array[F32], y: Array[F32], alpha: F32, n: Int) -> F32
+  if len(x) < n or len(y) < n
+    abort("len")
+  mut i = 0
+  while i < n
+    array_write(y, i, alpha * x[i] + y[i])
+    i = i + 1
+  mut dot = F32(0.0)
+  mut j = 0
+  while j < n
+    dot = dot + y[j] * x[j]
+    j = j + 1
+  dot
+
+thea_bench_saxpy_dot(n: Int, reps: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  x = array_filled(n, F32(0.0))
+  y = array_filled(n, F32(0.0))
+  mut i = 0
+  while i < n
+    array_write(x, i, F32(Float((i % 251) - 125) * 0.03125))
+    array_write(y, i, F32(Float((i % 199) - 99) * 0.0625))
+    i = i + 1
+  mut total = 0.0
+  mut r = 0
+  while r < reps
+    alpha = if (r & 1) != 0 then F32(0.99609375) else F32(1.00390625)
+    total = total + Float(saxpy_step(x, y, alpha, n))
+    r = r + 1
+  mut h = U64(1469598103934665603)
+  mut k = 0
+  while k < n
+    h = (h ^ U64(Int(f32_bits(y[k])))) * U64(1099511628211)
+    k = k + 64
+  h ^ f64_bits(total)
+
+// 3A. 512x512 Tiled F32 GEMM (32x32 cache-blocked i-k-j order, scalar source)
+gemm_tiled_scalar(a: Array[F32], b: Array[F32], c: Array[F32], n: Int) -> Unit
+  nn = n * n
+  if len(a) < nn or len(b) < nn or len(c) < nn
+    abort("len")
+  bs = 32
+  mut ii = 0
+  while ii < n
+    i_end = if ii + bs < n then ii + bs else n
+    mut kk = 0
+    while kk < n
+      k_end = if kk + bs < n then kk + bs else n
+      mut jj = 0
+      while jj < n
+        j_end = if jj + bs < n then jj + bs else n
+        mut i = ii
+        while i < i_end
+          ci_off = i * n
+          ai_off = i * n
+          mut k = kk
+          while k < k_end
+            aik = a[ai_off + k]
+            bk_off = k * n
+            mut j = jj
+            while j < j_end
+              array_write(c, ci_off + j, c[ci_off + j] + aik * b[bk_off + j])
+              j = j + 1
+            k = k + 1
+          i = i + 1
+        jj = jj + bs
+      kk = kk + bs
+    ii = ii + bs
+  ()
+
+thea_bench_gemm_f32(n: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  nn = n * n
+  a = array_filled(nn, F32(0.0))
+  b = array_filled(nn, F32(0.0))
+  c = array_filled(nn, F32(0.0))
+  mut i = 0
+  while i < nn
+    array_write(a, i, F32(Float(((i * 17) % 97) - 48) * 0.0625))
+    array_write(b, i, F32(Float(((i * 31) % 89) - 44) * 0.0625))
+    i = i + 1
+  gemm_tiled_scalar(a, b, c, n)
+  mut h = U64(1469598103934665603)
+  mut j = 0
+  while j < nn
+    h = (h ^ U64(Int(f32_bits(c[j])))) * U64(1099511628211)
+    j = j + 1
+  h
+
+// 3B. 512x512 Tiled F32 GEMM with Explicit F32x8 SIMD inner loop (32-wide unrolled!)
+gemm_tiled_simd(a: Array[F32], b: Array[F32], c: Array[F32], n: Int) -> Unit
+  nn = n * n
+  if len(a) < nn or len(b) < nn or len(c) < nn
+    abort("len")
+  bs = 32
+  mut ii = 0
+  while ii < n
+    i_end = if ii + bs < n then ii + bs else n
+    mut kk = 0
+    while kk < n
+      k_end = if kk + bs < n then kk + bs else n
+      mut jj = 0
+      while jj < n
+        j_end = if jj + bs < n then jj + bs else n
+        mut i = ii
+        if jj + 32 <= j_end
+          while i < i_end
+            ci_off = i * n + jj
+            ai_off = i * n
+            mut c0 = f32x8_load(c, ci_off)
+            mut c1 = f32x8_load(c, ci_off + 8)
+            mut c2 = f32x8_load(c, ci_off + 16)
+            mut c3 = f32x8_load(c, ci_off + 24)
+            mut k = kk
+            while k < k_end
+              va = f32x8_splat(a[ai_off + k])
+              bk = k * n + jj
+              c0 = f32x8_add(c0, f32x8_mul(va, f32x8_load(b, bk)))
+              c1 = f32x8_add(c1, f32x8_mul(va, f32x8_load(b, bk + 8)))
+              c2 = f32x8_add(c2, f32x8_mul(va, f32x8_load(b, bk + 16)))
+              c3 = f32x8_add(c3, f32x8_mul(va, f32x8_load(b, bk + 24)))
+              k = k + 1
+            f32x8_store(c, ci_off, c0)
+            f32x8_store(c, ci_off + 8, c1)
+            f32x8_store(c, ci_off + 16, c2)
+            f32x8_store(c, ci_off + 24, c3)
+            i = i + 1
+        else
+          while i < i_end
+            ci_off = i * n
+            ai_off = i * n
+            mut k = kk
+            while k < k_end
+              va = f32x8_splat(a[ai_off + k])
+              bk_off = k * n
+              mut j = jj
+              while j + 8 <= j_end
+                vc = f32x8_load(c, ci_off + j)
+                vb = f32x8_load(b, bk_off + j)
+                f32x8_store(c, ci_off + j, f32x8_add(vc, f32x8_mul(va, vb)))
+                j = j + 8
+              while j < j_end
+                array_write(c, ci_off + j, c[ci_off + j] + a[ai_off + k] * b[bk_off + j])
+                j = j + 1
+              k = k + 1
+            i = i + 1
+        jj = jj + bs
+      kk = kk + bs
+    ii = ii + bs
+  ()
+
+thea_bench_gemm_f32_simd(n: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  nn = n * n
+  a = array_filled(nn, F32(0.0))
+  b = array_filled(nn, F32(0.0))
+  c = array_filled(nn, F32(0.0))
+  mut i = 0
+  while i < nn
+    array_write(a, i, F32(Float(((i * 17) % 97) - 48) * 0.0625))
+    array_write(b, i, F32(Float(((i * 31) % 89) - 44) * 0.0625))
+    i = i + 1
+  gemm_tiled_simd(a, b, c, n)
+  mut h = U64(1469598103934665603)
+  mut j = 0
+  while j < nn
+    h = (h ^ U64(Int(f32_bits(c[j])))) * U64(1099511628211)
+    j = j + 1
+  h
+
+// 4A. In-Place Iterative Quicksort (1M U32 keys, stack_array stack!)
+qsort_u32_kernel(a: Array[U32], n: Int) -> Unit
+  if n <= 1 or len(a) < n
+    return ()
+  stk_lo = stack_array(128, 0)
+  stk_hi = stack_array(128, 0)
+  mut sp = 0
+  array_write(stk_lo, 0, 0)
+  array_write(stk_hi, 0, n - 1)
+  sp = 1
+  while sp > 0
+    sp = sp - 1
+    mut lo = stk_lo[sp]
+    mut hi = stk_hi[sp]
+    while hi - lo > 16
+      mid = lo + ((hi - lo) >> 1)
+      pivot = a[mid]
+      mut i = lo
+      mut j = hi
+      while i <= j
+        while a[i] < pivot
+          i = i + 1
+        while a[j] > pivot
+          j = j - 1
+        if i <= j
+          tmp = a[i]
+          array_write(a, i, a[j])
+          array_write(a, j, tmp)
+          i = i + 1
+          j = j - 1
+      if j - lo < hi - i
+        if i < hi
+          array_write(stk_lo, sp, i)
+          array_write(stk_hi, sp, hi)
+          sp = sp + 1
+        hi = j
+      else
+        if lo < j
+          array_write(stk_lo, sp, lo)
+          array_write(stk_hi, sp, j)
+          sp = sp + 1
+        lo = i
+    mut ii = lo + 1
+    while ii <= hi
+      key = a[ii]
+      mut jj = ii - 1
+      while jj >= lo and a[jj] > key
+        array_write(a, jj + 1, a[jj])
+        jj = jj - 1
+      array_write(a, jj + 1, key)
+      ii = ii + 1
+  ()
+
+thea_bench_quicksort(n: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  a = array_filled(n, U32(0))
+  mut s = (U64(0xCAFEBABE) << 32) | U64(0x12345678)
+  mut i = 0
+  while i < n
+    s = splitmix64_step(s)
+    array_write(a, i, U32(Int(s & U64(0xFFFFFFFF))))
+    i = i + 1
+  qsort_u32_kernel(a, n)
+  mut h = U64(1469598103934665603)
+  mut j = 0
+  while j < n
+    if j > 0 and a[j] < a[j - 1]
+      return U64(0)
+    h = (h ^ U64(Int(a[j]))) * U64(1099511628211)
+    j = j + 1
+  h
+
+// 4B. 4-Pass 8-bit LSD Radix Sort (1M U32 keys, stack_array histogram!)
+radix_pass(src: Array[U32], dst: Array[U32], n: Int, shift: Int) -> Unit
+  if len(src) < n or len(dst) < n
+    abort("len")
+  counts = stack_array(256, 0)
+  mut i = 0
+  while i < n
+    bucket = Int((src[i] >> shift) & U32(255))
+    array_write(counts, bucket, counts[bucket] + 1)
+    i = i + 1
+  mut sum = 0
+  mut b = 0
+  while b < 256
+    c = counts[b]
+    array_write(counts, b, sum)
+    sum = sum + c
+    b = b + 1
+  mut j = 0
+  while j < n
+    v = src[j]
+    bucket = Int((v >> shift) & U32(255))
+    pos = counts[bucket]
+    array_write(counts, bucket, pos + 1)
+    array_write(dst, pos, v)
+    j = j + 1
+  ()
+
+thea_bench_radix_sort(n: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  a = array_filled(n, U32(0))
+  tmp = array_filled(n, U32(0))
+  mut s = (U64(0xCAFEBABE) << 32) | U64(0x12345678)
+  mut i = 0
+  while i < n
+    s = splitmix64_step(s)
+    array_write(a, i, U32(Int(s & U64(0xFFFFFFFF))))
+    i = i + 1
+  radix_pass(a, tmp, n, 0)
+  radix_pass(tmp, a, n, 8)
+  radix_pass(a, tmp, n, 16)
+  radix_pass(tmp, a, n, 24)
+  mut h = U64(1469598103934665603)
+  mut j = 0
+  while j < n
+    if j > 0 and a[j] < a[j - 1]
+      return U64(0)
+    h = (h ^ U64(Int(a[j]))) * U64(1099511628211)
+    j = j + 1
+  h
+
+// 5. JSON / Lexer Scanning Throughput (build and scan repeated records)
+scan_json_str(buf: String) -> U64
+  total = len(buf)
+  mut tokens = 0
+  mut in_str = 0
+  mut num_sum = 0
+  mut i = 0
+  while i < total
+    ch = byte_at(buf, i)
+    if in_str != 0
+      if ch == 34
+        in_str = 0
+        tokens = tokens + 1
+      i = i + 1
+    elif ch == 34
+      in_str = 1
+      i = i + 1
+    elif ch == 123 or ch == 125 or ch == 91 or ch == 93 or ch == 58 or ch == 44
+      tokens = tokens + 1
+      i = i + 1
+    elif ch >= 48 and ch <= 57
+      mut val = 0
+      while i < total and byte_at(buf, i) >= 48 and byte_at(buf, i) <= 57
+        val = val * 10 + (byte_at(buf, i) - 48)
+        i = i + 1
+      num_sum = num_sum + val
+      tokens = tokens + 1
+    else
+      i = i + 1
+  (U64(tokens) << 32) ^ U64(num_sum)
+
+thea_bench_json_scan(repeats: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  rec = "{\"id\":123456,\"name\":\"thea_llvm23\",\"score\":99.875,\"tags\":[\"fast\",\"safe\",\"simd\"],\"active\":true},"
+  // Build repeated payload via binary doubling (O(N), exact `repeats` copies)
+  mut out = ""
+  mut chunk = rec
+  mut rem = repeats
+  while rem > 0
+    if (rem & 1) != 0
+      out = out + chunk
+    rem = rem >> 1
+    if rem > 0
+      chunk = chunk + chunk
+  scan_json_str(out)
+
+// 6. SIMD Stream Copy + Scale + Reduction (8M F32 = 32 MB per buffer, explicit F32x8)
+stream_copy_reduce_step(src: Array[F32], dst: Array[F32], sc: F32, n: Int) -> Float
+  if len(src) < n or len(dst) < n
+    abort("len")
+  vsc = f32x8_splat(sc)
+  vbias = f32x8_splat(F32(0.25))
+  mut i = 0
+  while i + 8 <= n
+    v = f32x8_add(f32x8_mul(f32x8_load(src, i), vsc), vbias)
+    f32x8_store(dst, i, v)
+    i = i + 8
+  while i < n
+    array_write(dst, i, src[i] * sc + F32(0.25))
+    i = i + 1
+  mut vacc = f32x8_splat(F32(0.0))
+  mut j = 0
+  while j + 8 <= n
+    vacc = f32x8_add(vacc, f32x8_load(dst, j))
+    j = j + 8
+  mut total = f32x8_hadd(vacc)
+  while j < n
+    total = total + dst[j]
+    j = j + 1
+  Float(total)
+
+thea_bench_stream_copy_reduce(n: Int, reps: Int) -> U64
+  mark = arena.tlab_mark()
+  defer arena.tlab_rewind(mark)
+  src = array_filled(n, F32(0.0))
+  dst = array_filled(n, F32(0.0))
+  mut i = 0
+  while i < n
+    array_write(src, i, F32(Float((i % 257) - 128) * 0.015625))
+    i = i + 1
+  mut grand = 0.0
+  mut r = 0
+  while r < reps
+    sc = if (r & 1) != 0 then F32(1.5) else F32(0.75)
+    grand = grand + stream_copy_reduce_step(src, dst, sc, n)
+    r = r + 1
+  mut h = U64(1469598103934665603)
+  mut k = 0
+  while k < n
+    h = (h ^ U64(Int(f32_bits(dst[k])))) * U64(1099511628211)
+    k = k + 64
+  h ^ f64_bits(grand)

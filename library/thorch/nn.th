@@ -1,0 +1,676 @@
+// Modular neural network layers built on GradTape:
+// Linear, LayerNorm, RMSNorm, Embedding, Conv2d, MultiHeadAttention,
+// TransformerBlock, and MiniGPT.
+from thorch.tensor import Tensor, GradTape, zeros, ones, randn_seeded, kaiming_seeded, xavier_seeded, t_scale
+
+public
+class LayerOut
+  tape: GradTape
+  out: Int
+  param_ids: List[Int]
+
+// ============================================================================
+// Linear (y = x @ weight + bias; weight shape [in_features, out_features])
+// ============================================================================
+
+class Linear
+  in_features: Int
+  out_features: Int
+  weight: Tensor
+  bias: Tensor
+  has_bias: Bool
+
+linear_init(in_features: Int, out_features: Int, seed: Int = 42, has_bias: Bool = true) -> Linear
+  w = xavier_seeded([in_features, out_features], in_features, out_features, seed)
+  b = zeros([out_features])
+  Linear(in_features, out_features, w, b, has_bias)
+
+linear_forward(lin: Linear, tape: GradTape, x_id: Int) -> LayerOut
+  sw = tape.param(lin.weight)
+  mut t = sw.tape
+  sm = t.matmul(x_id, sw.id)
+  t = sm.tape
+  if lin.has_bias
+    sb = t.param(lin.bias)
+    t = sb.tape
+    sa = t.add(sm.id, sb.id)
+    LayerOut(sa.tape, sa.id, [sw.id, sb.id])
+  else
+    LayerOut(t, sm.id, [sw.id])
+
+linear_params(lin: Linear) -> List[Tensor]
+  if lin.has_bias then [lin.weight, lin.bias] else [lin.weight]
+
+linear_update(lin: Linear, params: List[Tensor]) -> Linear
+  if lin.has_bias
+    Linear(lin.in_features, lin.out_features, params[0], params[1], true)
+  else
+    Linear(lin.in_features, lin.out_features, params[0], lin.bias, false)
+
+linear_state_dict(lin: Linear, prefix: String) -> List[(String, Tensor)]
+  if lin.has_bias
+    [(prefix + ".weight", lin.weight), (prefix + ".bias", lin.bias)]
+  else
+    [(prefix + ".weight", lin.weight)]
+
+// ============================================================================
+// LayerNorm
+// ============================================================================
+
+class LayerNorm
+  dim: Int
+  eps: Float
+  gamma: Tensor
+  beta: Tensor
+
+layernorm_init(dim: Int, eps: Float = 0.00001) -> LayerNorm
+  LayerNorm(dim, eps, ones([dim]), zeros([dim]))
+
+layernorm_forward(ln_mod: LayerNorm, tape: GradTape, x_id: Int) -> LayerOut
+  sg = tape.param(ln_mod.gamma)
+  sb = sg.tape.param(ln_mod.beta)
+  so = sb.tape.layer_norm(x_id, sg.id, sb.id, ln_mod.eps)
+  LayerOut(so.tape, so.id, [sg.id, sb.id])
+
+layernorm_params(ln_mod: LayerNorm) -> List[Tensor] = [ln_mod.gamma, ln_mod.beta]
+
+layernorm_update(ln_mod: LayerNorm, params: List[Tensor]) -> LayerNorm
+  LayerNorm(ln_mod.dim, ln_mod.eps, params[0], params[1])
+
+layernorm_state_dict(ln_mod: LayerNorm, prefix: String) -> List[(String, Tensor)]
+  [(prefix + ".gamma", ln_mod.gamma), (prefix + ".beta", ln_mod.beta)]
+
+// ============================================================================
+// RMSNorm
+// ============================================================================
+
+class RMSNorm
+  dim: Int
+  eps: Float
+  gamma: Tensor
+
+rmsnorm_init(dim: Int, eps: Float = 0.000001) -> RMSNorm
+  RMSNorm(dim, eps, ones([dim]))
+
+rmsnorm_forward(rn: RMSNorm, tape: GradTape, x_id: Int) -> LayerOut
+  sg = tape.param(rn.gamma)
+  so = sg.tape.rms_norm(x_id, sg.id, rn.eps)
+  LayerOut(so.tape, so.id, [sg.id])
+
+rmsnorm_params(rn: RMSNorm) -> List[Tensor] = [rn.gamma]
+
+rmsnorm_update(rn: RMSNorm, params: List[Tensor]) -> RMSNorm
+  RMSNorm(rn.dim, rn.eps, params[0])
+
+rmsnorm_state_dict(rn: RMSNorm, prefix: String) -> List[(String, Tensor)]
+  [(prefix + ".gamma", rn.gamma)]
+
+// ============================================================================
+// Embedding
+// ============================================================================
+
+class Embedding
+  vocab_size: Int
+  dim: Int
+  weight: Tensor
+
+embedding_init(vocab_size: Int, dim: Int, seed: Int = 101) -> Embedding
+  std = 1.0 / sqrt(Float(dim))
+  w = t_scale(randn_seeded([vocab_size, dim], seed), std)
+  Embedding(vocab_size, dim, w)
+
+embedding_forward(emb: Embedding, tape: GradTape, token_ids: List[Int]) -> LayerOut
+  sw = tape.param(emb.weight)
+  so = sw.tape.embedding(sw.id, token_ids)
+  LayerOut(so.tape, so.id, [sw.id])
+
+embedding_params(emb: Embedding) -> List[Tensor] = [emb.weight]
+
+embedding_update(emb: Embedding, params: List[Tensor]) -> Embedding
+  Embedding(emb.vocab_size, emb.dim, params[0])
+
+embedding_state_dict(emb: Embedding, prefix: String) -> List[(String, Tensor)]
+  [(prefix + ".weight", emb.weight)]
+
+// ============================================================================
+// Conv2d
+// ============================================================================
+
+class Conv2d
+  in_ch: Int
+  out_ch: Int
+  kh: Int
+  kw: Int
+  stride: Int
+  padding: Int
+  weight: Tensor
+  bias: Tensor
+
+conv2d_init(in_ch: Int, out_ch: Int, kh: Int, kw: Int, seed: Int = 202, stride: Int = 1, padding: Int = 0) -> Conv2d
+  w = kaiming_seeded([out_ch, in_ch, kh, kw], in_ch * kh * kw, seed)
+  b = zeros([out_ch])
+  Conv2d(in_ch, out_ch, kh, kw, stride, padding, w, b)
+
+conv2d_forward(conv: Conv2d, tape: GradTape, x_id: Int) -> LayerOut
+  sw = tape.param(conv.weight)
+  sb = sw.tape.param(conv.bias)
+  so = sb.tape.conv2d(x_id, sw.id, sb.id, conv.stride, conv.padding)
+  LayerOut(so.tape, so.id, [sw.id, sb.id])
+
+conv2d_params(conv: Conv2d) -> List[Tensor] = [conv.weight, conv.bias]
+
+conv2d_update(conv: Conv2d, params: List[Tensor]) -> Conv2d
+  Conv2d(conv.in_ch, conv.out_ch, conv.kh, conv.kw, conv.stride, conv.padding, params[0], params[1])
+
+conv2d_state_dict(conv: Conv2d, prefix: String) -> List[(String, Tensor)]
+  [(prefix + ".weight", conv.weight), (prefix + ".bias", conv.bias)]
+
+// ============================================================================
+// MultiHeadAttention (Scaled Dot-Product Attention with Optional Causal Mask)
+// ============================================================================
+
+class MultiHeadAttention
+  dim: Int
+  num_heads: Int
+  head_dim: Int
+  causal: Bool
+  wq: Linear
+  wk: Linear
+  wv: Linear
+  wo: Linear
+
+mha_init(dim: Int, num_heads: Int, seed: Int = 303, causal: Bool = true) -> MultiHeadAttention
+  if num_heads <= 0 or (dim % num_heads) != 0
+    abort("MultiHeadAttention dim must be divisible by num_heads")
+  hd = dim / num_heads
+  wq = linear_init(dim, dim, seed + 1, false)
+  wk = linear_init(dim, dim, seed + 2, false)
+  wv = linear_init(dim, dim, seed + 3, false)
+  wo = linear_init(dim, dim, seed + 4, false)
+  MultiHeadAttention(dim, num_heads, hd, causal, wq, wk, wv, wo)
+
+mha_forward(mha: MultiHeadAttention, tape: GradTape, x_id: Int) -> LayerOut
+  xv = tape.value_of(x_id)
+  xr = len(xv.shape)
+  mut t = tape
+  mut x3_id = x_id
+  mut batch = 1
+  mut seq_len = 0
+  if xr == 2
+    seq_len = xv.shape[0]
+    s_unsq = t.reshape(x_id, [1, seq_len, mha.dim])
+    t = s_unsq.tape
+    x3_id = s_unsq.id
+  elif xr == 3
+    batch = xv.shape[0]
+    seq_len = xv.shape[1]
+  else
+    abort("MultiHeadAttention expects input of shape [T, D] or [B, T, D]")
+  h = mha.num_heads
+  hd = mha.head_dim
+
+  rq = linear_forward(mha.wq, t, x3_id)
+  t = rq.tape
+  rk = linear_forward(mha.wk, t, x3_id)
+  t = rk.tape
+  rv = linear_forward(mha.wv, t, x3_id)
+  t = rv.tape
+
+  sq1 = t.reshape(rq.out, [batch, seq_len, h, hd])
+  t = sq1.tape
+  sq2 = t.transpose_dims(sq1.id, 1, 2)
+  t = sq2.tape
+
+  sk1 = t.reshape(rk.out, [batch, seq_len, h, hd])
+  t = sk1.tape
+  sk2 = t.transpose_dims(sk1.id, 1, 2)
+  t = sk2.tape
+
+  sv1 = t.reshape(rv.out, [batch, seq_len, h, hd])
+  t = sv1.tape
+  sv2 = t.transpose_dims(sv1.id, 1, 2)
+  t = sv2.tape
+
+  skt = t.transpose(sk2.id)
+  t = skt.tape
+  s_raw = t.matmul(sq2.id, skt.id)
+  t = s_raw.tape
+  s_scaled = t.scale(s_raw.id, 1.0 / sqrt(Float(hd)))
+  t = s_scaled.tape
+
+  mut s_scores = s_scaled.id
+  if mha.causal
+    s_mask = t.causal_mask_add(s_scores)
+    t = s_mask.tape
+    s_scores = s_mask.id
+
+  s_attn = t.softmax(s_scores)
+  t = s_attn.tape
+  s_ctx = t.matmul(s_attn.id, sv2.id)
+  t = s_ctx.tape
+  s_ct = t.transpose_dims(s_ctx.id, 1, 2)
+  t = s_ct.tape
+  s_flat = t.reshape(s_ct.id, [batch, seq_len, mha.dim])
+  t = s_flat.tape
+
+  ro = linear_forward(mha.wo, t, s_flat.id)
+  t = ro.tape
+  mut out_id = ro.out
+  if xr == 2
+    s_sq = t.reshape(out_id, [seq_len, mha.dim])
+    t = s_sq.tape
+    out_id = s_sq.id
+  pids = list_compact(rq.param_ids + rk.param_ids + rv.param_ids + ro.param_ids)
+  LayerOut(t, out_id, pids)
+
+mha_params(mha: MultiHeadAttention) -> List[Tensor]
+  list_compact(linear_params(mha.wq) + linear_params(mha.wk) + linear_params(mha.wv) + linear_params(mha.wo))
+
+mha_update(mha: MultiHeadAttention, params: List[Tensor]) -> MultiHeadAttention
+  nq = len(linear_params(mha.wq))
+  nk = len(linear_params(mha.wk))
+  nv = len(linear_params(mha.wv))
+  no = len(linear_params(mha.wo))
+  wq = linear_update(mha.wq, params[0:nq])
+  wk = linear_update(mha.wk, params[nq:nq + nk])
+  wv = linear_update(mha.wv, params[nq + nk:nq + nk + nv])
+  wo = linear_update(mha.wo, params[nq + nk + nv:nq + nk + nv + no])
+  MultiHeadAttention(mha.dim, mha.num_heads, mha.head_dim, mha.causal, wq, wk, wv, wo)
+
+mha_state_dict(mha: MultiHeadAttention, prefix: String) -> List[(String, Tensor)]
+  list_compact(
+    linear_state_dict(mha.wq, prefix + ".wq")
+    + linear_state_dict(mha.wk, prefix + ".wk")
+    + linear_state_dict(mha.wv, prefix + ".wv")
+    + linear_state_dict(mha.wo, prefix + ".wo")
+  )
+
+// ============================================================================
+// TransformerBlock (Pre-RMSNorm + MHA + Residual + Pre-RMSNorm + MLP + Residual)
+// ============================================================================
+
+class TransformerBlock
+  dim: Int
+  num_heads: Int
+  mlp_dim: Int
+  causal: Bool
+  use_silu: Bool
+  norm1: RMSNorm
+  attn: MultiHeadAttention
+  norm2: RMSNorm
+  fc1: Linear
+  fc2: Linear
+
+transformer_block_init(dim: Int, num_heads: Int, mlp_dim: Int, seed: Int = 404, causal: Bool = true, use_silu: Bool = false) -> TransformerBlock
+  n1 = rmsnorm_init(dim)
+  attn = mha_init(dim, num_heads, seed + 10, causal)
+  n2 = rmsnorm_init(dim)
+  fc1 = linear_init(dim, mlp_dim, seed + 20, true)
+  fc2 = linear_init(mlp_dim, dim, seed + 30, true)
+  TransformerBlock(dim, num_heads, mlp_dim, causal, use_silu, n1, attn, n2, fc1, fc2)
+
+transformer_block_forward(blk: TransformerBlock, tape: GradTape, x_id: Int) -> LayerOut
+  rn1 = rmsnorm_forward(blk.norm1, tape, x_id)
+  ra = mha_forward(blk.attn, rn1.tape, rn1.out)
+  s_res1 = ra.tape.add(x_id, ra.out)
+
+  rn2 = rmsnorm_forward(blk.norm2, s_res1.tape, s_res1.id)
+  rf1 = linear_forward(blk.fc1, rn2.tape, rn2.out)
+  s_act = if blk.use_silu then rf1.tape.silu(rf1.out) else rf1.tape.gelu(rf1.out)
+  rf2 = linear_forward(blk.fc2, s_act.tape, s_act.id)
+  s_res2 = rf2.tape.add(s_res1.id, rf2.out)
+
+  pids = list_compact(rn1.param_ids + ra.param_ids + rn2.param_ids + rf1.param_ids + rf2.param_ids)
+  LayerOut(s_res2.tape, s_res2.id, pids)
+
+transformer_block_params(blk: TransformerBlock) -> List[Tensor]
+  list_compact(
+    rmsnorm_params(blk.norm1)
+    + mha_params(blk.attn)
+    + rmsnorm_params(blk.norm2)
+    + linear_params(blk.fc1)
+    + linear_params(blk.fc2)
+  )
+
+transformer_block_update(blk: TransformerBlock, params: List[Tensor]) -> TransformerBlock
+  mut off = 0
+  k1 = len(rmsnorm_params(blk.norm1))
+  n1 = rmsnorm_update(blk.norm1, params[off:off + k1])
+  off = off + k1
+  k2 = len(mha_params(blk.attn))
+  attn = mha_update(blk.attn, params[off:off + k2])
+  off = off + k2
+  k3 = len(rmsnorm_params(blk.norm2))
+  n2 = rmsnorm_update(blk.norm2, params[off:off + k3])
+  off = off + k3
+  k4 = len(linear_params(blk.fc1))
+  fc1 = linear_update(blk.fc1, params[off:off + k4])
+  off = off + k4
+  k5 = len(linear_params(blk.fc2))
+  fc2 = linear_update(blk.fc2, params[off:off + k5])
+  TransformerBlock(blk.dim, blk.num_heads, blk.mlp_dim, blk.causal, blk.use_silu, n1, attn, n2, fc1, fc2)
+
+transformer_block_state_dict(blk: TransformerBlock, prefix: String) -> List[(String, Tensor)]
+  list_compact(
+    rmsnorm_state_dict(blk.norm1, prefix + ".norm1")
+    + mha_state_dict(blk.attn, prefix + ".attn")
+    + rmsnorm_state_dict(blk.norm2, prefix + ".norm2")
+    + linear_state_dict(blk.fc1, prefix + ".fc1")
+    + linear_state_dict(blk.fc2, prefix + ".fc2")
+  )
+
+// ============================================================================
+// MiniGPT (Causal Transformer Language Model)
+// ============================================================================
+
+class MiniGPT
+  vocab_size: Int
+  max_seq_len: Int
+  dim: Int
+  num_heads: Int
+  mlp_dim: Int
+  num_layers: Int
+  tok_emb: Embedding
+  pos_emb: Embedding
+  blocks: List[TransformerBlock]
+  final_norm: RMSNorm
+  lm_head: Linear
+
+minigpt_init(vocab_size: Int, max_seq_len: Int, dim: Int, num_heads: Int, mlp_dim: Int, num_layers: Int, seed: Int = 1337) -> MiniGPT
+  tok = embedding_init(vocab_size, dim, seed + 1)
+  pos = embedding_init(max_seq_len, dim, seed + 2)
+  mut blks: List[TransformerBlock] = buffer()
+  mut i = 0
+  while i < num_layers
+    blks = buffer_push(blks, transformer_block_init(dim, num_heads, mlp_dim, seed + 100 + i * 50, true, false))
+    i = i + 1
+  fnorm = rmsnorm_init(dim)
+  head_l = linear_init(dim, vocab_size, seed + 999, true)
+  MiniGPT(vocab_size, max_seq_len, dim, num_heads, mlp_dim, num_layers, tok, pos, list_compact(freeze(blks)), fnorm, head_l)
+
+minigpt_forward(model: MiniGPT, tape: GradTape, token_ids: List[Int]) -> LayerOut
+  seq_len = len(token_ids)
+  if seq_len <= 0 or seq_len > model.max_seq_len
+    abort("MiniGPT sequence length out of bounds: " + number_text(seq_len))
+  mut pos_ids: List[Int] = buffer()
+  mut pi = 0
+  while pi < seq_len
+    pos_ids = buffer_push(pos_ids, pi)
+    pi = pi + 1
+  rt = embedding_forward(model.tok_emb, tape, token_ids)
+  rp = embedding_forward(model.pos_emb, rt.tape, list_compact(freeze(pos_ids)))
+  s_emb = rp.tape.add(rt.out, rp.out)
+  s_in = s_emb.tape.reshape(s_emb.id, [1, seq_len, model.dim])
+  mut t = s_in.tape
+  mut cur = s_in.id
+  mut pids = list_compact(rt.param_ids + rp.param_ids)
+  mut bi = 0
+  while bi < len(model.blocks)
+    rb = transformer_block_forward(model.blocks[bi], t, cur)
+    t = rb.tape
+    cur = rb.out
+    pids = list_compact(pids + rb.param_ids)
+    bi = bi + 1
+  rn = rmsnorm_forward(model.final_norm, t, cur)
+  s_flat = rn.tape.reshape(rn.out, [seq_len, model.dim])
+  rl = linear_forward(model.lm_head, s_flat.tape, s_flat.id)
+  all_pids = list_compact(pids + rn.param_ids + rl.param_ids)
+  LayerOut(rl.tape, rl.out, all_pids)
+
+minigpt_params(model: MiniGPT) -> List[Tensor]
+  mut ps = list_compact(embedding_params(model.tok_emb) + embedding_params(model.pos_emb))
+  mut bi = 0
+  while bi < len(model.blocks)
+    ps = list_compact(ps + transformer_block_params(model.blocks[bi]))
+    bi = bi + 1
+  list_compact(ps + rmsnorm_params(model.final_norm) + linear_params(model.lm_head))
+
+minigpt_update(model: MiniGPT, params: List[Tensor]) -> MiniGPT
+  mut off = 0
+  kt = len(embedding_params(model.tok_emb))
+  tok = embedding_update(model.tok_emb, params[off:off + kt])
+  off = off + kt
+  kp = len(embedding_params(model.pos_emb))
+  pos = embedding_update(model.pos_emb, params[off:off + kp])
+  off = off + kp
+  mut blks: List[TransformerBlock] = buffer()
+  mut bi = 0
+  while bi < len(model.blocks)
+    kb = len(transformer_block_params(model.blocks[bi]))
+    blks = buffer_push(blks, transformer_block_update(model.blocks[bi], params[off:off + kb]))
+    off = off + kb
+    bi = bi + 1
+  kn = len(rmsnorm_params(model.final_norm))
+  fnorm = rmsnorm_update(model.final_norm, params[off:off + kn])
+  off = off + kn
+  kl = len(linear_params(model.lm_head))
+  head_l = linear_update(model.lm_head, params[off:off + kl])
+  MiniGPT(model.vocab_size, model.max_seq_len, model.dim, model.num_heads, model.mlp_dim, model.num_layers, tok, pos, list_compact(freeze(blks)), fnorm, head_l)
+
+minigpt_state_dict(model: MiniGPT, prefix: String = "gpt") -> List[(String, Tensor)]
+  mut sd = list_compact(embedding_state_dict(model.tok_emb, prefix + ".tok_emb") + embedding_state_dict(model.pos_emb, prefix + ".pos_emb"))
+  mut bi = 0
+  while bi < len(model.blocks)
+    sd = list_compact(sd + transformer_block_state_dict(model.blocks[bi], prefix + ".blocks." + number_text(bi)))
+    bi = bi + 1
+  list_compact(sd + rmsnorm_state_dict(model.final_norm, prefix + ".final_norm") + linear_state_dict(model.lm_head, prefix + ".lm_head"))
+
+// ============================================================================
+// Model Utilities, Conv1d, BatchNorm1d, SwiGLU, GRUCell & GRU
+// ============================================================================
+
+model_param_count(params: List[Tensor]) -> Int
+  mut total = 0
+  for p in params
+    total = total + p.numel
+  total
+
+class Conv1d
+  in_ch: Int
+  out_ch: Int
+  kernel_size: Int
+  stride: Int
+  padding: Int
+  weight: Tensor
+  bias: Tensor
+
+conv1d_init(in_ch: Int, out_ch: Int, kernel_size: Int, seed: Int = 212, stride: Int = 1, padding: Int = 0) -> Conv1d
+  w = kaiming_seeded([out_ch, in_ch, kernel_size], in_ch * kernel_size, seed)
+  b = zeros([out_ch])
+  Conv1d(in_ch, out_ch, kernel_size, stride, padding, w, b)
+
+conv1d_forward(conv: Conv1d, tape: GradTape, x_id: Int) -> LayerOut
+  sw = tape.param(conv.weight)
+  sb = sw.tape.param(conv.bias)
+  so = sb.tape.conv1d(x_id, sw.id, sb.id, conv.stride, conv.padding)
+  LayerOut(so.tape, so.id, [sw.id, sb.id])
+
+conv1d_params(conv: Conv1d) -> List[Tensor] = [conv.weight, conv.bias]
+
+conv1d_update(conv: Conv1d, params: List[Tensor]) -> Conv1d
+  Conv1d(conv.in_ch, conv.out_ch, conv.kernel_size, conv.stride, conv.padding, params[0], params[1])
+
+conv1d_state_dict(conv: Conv1d, prefix: String) -> List[(String, Tensor)]
+  [(prefix + ".weight", conv.weight), (prefix + ".bias", conv.bias)]
+
+class BatchNorm1d
+  num_features: Int
+  eps: Float
+  gamma: Tensor
+  beta: Tensor
+
+batchnorm1d_init(num_features: Int, eps: Float = 0.00001) -> BatchNorm1d
+  BatchNorm1d(num_features, eps, ones([num_features]), zeros([num_features]))
+
+batchnorm1d_forward(bn: BatchNorm1d, tape: GradTape, x_id: Int) -> LayerOut
+  sg = tape.param(bn.gamma)
+  sb = sg.tape.param(bn.beta)
+  so = sb.tape.batch_norm1d(x_id, sg.id, sb.id, bn.eps)
+  LayerOut(so.tape, so.id, [sg.id, sb.id])
+
+batchnorm1d_params(bn: BatchNorm1d) -> List[Tensor] = [bn.gamma, bn.beta]
+
+batchnorm1d_update(bn: BatchNorm1d, params: List[Tensor]) -> BatchNorm1d
+  BatchNorm1d(bn.num_features, bn.eps, params[0], params[1])
+
+batchnorm1d_state_dict(bn: BatchNorm1d, prefix: String) -> List[(String, Tensor)]
+  [(prefix + ".gamma", bn.gamma), (prefix + ".beta", bn.beta)]
+
+class SwiGLU
+  dim: Int
+  hidden_dim: Int
+  w_gate: Linear
+  w_up: Linear
+  w_down: Linear
+
+swiglu_init(dim: Int, hidden_dim: Int, seed: Int = 250, has_bias: Bool = false) -> SwiGLU
+  wg = linear_init(dim, hidden_dim, seed + 1, has_bias)
+  wu = linear_init(dim, hidden_dim, seed + 2, has_bias)
+  wd = linear_init(hidden_dim, dim, seed + 3, has_bias)
+  SwiGLU(dim, hidden_dim, wg, wu, wd)
+
+swiglu_forward(ffn: SwiGLU, tape: GradTape, x_id: Int) -> LayerOut
+  rg = linear_forward(ffn.w_gate, tape, x_id)
+  ru = linear_forward(ffn.w_up, rg.tape, x_id)
+  sg = ru.tape.swiglu(rg.out, ru.out)
+  rd = linear_forward(ffn.w_down, sg.tape, sg.id)
+  pids = list_compact(rg.param_ids + ru.param_ids + rd.param_ids)
+  LayerOut(rd.tape, rd.out, pids)
+
+swiglu_params(ffn: SwiGLU) -> List[Tensor]
+  list_compact(linear_params(ffn.w_gate) + linear_params(ffn.w_up) + linear_params(ffn.w_down))
+
+swiglu_update(ffn: SwiGLU, params: List[Tensor]) -> SwiGLU
+  ng = len(linear_params(ffn.w_gate))
+  nu = len(linear_params(ffn.w_up))
+  nd = len(linear_params(ffn.w_down))
+  wg = linear_update(ffn.w_gate, params[0:ng])
+  wu = linear_update(ffn.w_up, params[ng:ng + nu])
+  wd = linear_update(ffn.w_down, params[ng + nu:ng + nu + nd])
+  SwiGLU(ffn.dim, ffn.hidden_dim, wg, wu, wd)
+
+swiglu_state_dict(ffn: SwiGLU, prefix: String) -> List[(String, Tensor)]
+  list_compact(
+    linear_state_dict(ffn.w_gate, prefix + ".w_gate")
+    + linear_state_dict(ffn.w_up, prefix + ".w_up")
+    + linear_state_dict(ffn.w_down, prefix + ".w_down")
+  )
+
+class GRUCell
+  input_dim: Int
+  hidden_dim: Int
+  w_ih: Tensor
+  b_ih: Tensor
+  w_hh: Tensor
+  b_hh: Tensor
+
+gru_cell_init(input_dim: Int, hidden_dim: Int, seed: Int = 350) -> GRUCell
+  w_ih = xavier_seeded([input_dim, 3 * hidden_dim], input_dim, hidden_dim, seed + 1)
+  b_ih = zeros([3 * hidden_dim])
+  w_hh = xavier_seeded([hidden_dim, 3 * hidden_dim], hidden_dim, hidden_dim, seed + 2)
+  b_hh = zeros([3 * hidden_dim])
+  GRUCell(input_dim, hidden_dim, w_ih, b_ih, w_hh, b_hh)
+
+private
+gru_cell_step(tape: GradTape, x_id: Int, h_id: Int, w_ih_id: Int, b_ih_id: Int, w_hh_id: Int, b_hh_id: Int, hidden_dim: Int) -> LayerOut
+  h = hidden_dim
+  s_gi0 = tape.matmul(x_id, w_ih_id)
+  s_gi = s_gi0.tape.add(s_gi0.id, b_ih_id)
+  s_gh0 = s_gi.tape.matmul(h_id, w_hh_id)
+  s_gh = s_gh0.tape.add(s_gh0.id, b_hh_id)
+
+  s_ir = s_gh.tape.slice_axis(s_gi.id, -1, 0, h)
+  s_iz = s_ir.tape.slice_axis(s_gi.id, -1, h, 2 * h)
+  s_in = s_iz.tape.slice_axis(s_gi.id, -1, 2 * h, 3 * h)
+
+  s_hr = s_in.tape.slice_axis(s_gh.id, -1, 0, h)
+  s_hz = s_hr.tape.slice_axis(s_gh.id, -1, h, 2 * h)
+  s_hn = s_hz.tape.slice_axis(s_gh.id, -1, 2 * h, 3 * h)
+
+  s_r_pre = s_hn.tape.add(s_ir.id, s_hr.id)
+  s_r = s_r_pre.tape.sigmoid(s_r_pre.id)
+
+  s_z_pre = s_r.tape.add(s_iz.id, s_hz.id)
+  s_z = s_z_pre.tape.sigmoid(s_z_pre.id)
+
+  s_rhn = s_z.tape.mul(s_r.id, s_hn.id)
+  s_n_pre = s_rhn.tape.add(s_in.id, s_rhn.id)
+  s_n = s_n_pre.tape.tanh(s_n_pre.id)
+
+  s_nz = s_n.tape.neg(s_z.id)
+  s_omz = s_nz.tape.add_scalar(s_nz.id, 1.0)
+  s_t1 = s_omz.tape.mul(s_omz.id, s_n.id)
+  s_t2 = s_t1.tape.mul(s_z.id, h_id)
+  s_h = s_t2.tape.add(s_t1.id, s_t2.id)
+  LayerOut(s_h.tape, s_h.id, [])
+
+public
+gru_cell_forward(cell: GRUCell, tape: GradTape, x_id: Int, h_id: Int) -> LayerOut
+  sw_ih = tape.param(cell.w_ih)
+  sb_ih = sw_ih.tape.param(cell.b_ih)
+  sw_hh = sb_ih.tape.param(cell.w_hh)
+  sb_hh = sw_hh.tape.param(cell.b_hh)
+  step = gru_cell_step(sb_hh.tape, x_id, h_id, sw_ih.id, sb_ih.id, sw_hh.id, sb_hh.id, cell.hidden_dim)
+  LayerOut(step.tape, step.out, [sw_ih.id, sb_ih.id, sw_hh.id, sb_hh.id])
+
+gru_cell_params(cell: GRUCell) -> List[Tensor] = [cell.w_ih, cell.b_ih, cell.w_hh, cell.b_hh]
+
+gru_cell_update(cell: GRUCell, params: List[Tensor]) -> GRUCell
+  GRUCell(cell.input_dim, cell.hidden_dim, params[0], params[1], params[2], params[3])
+
+gru_cell_state_dict(cell: GRUCell, prefix: String) -> List[(String, Tensor)]
+  [
+    (prefix + ".w_ih", cell.w_ih),
+    (prefix + ".b_ih", cell.b_ih),
+    (prefix + ".w_hh", cell.w_hh),
+    (prefix + ".b_hh", cell.b_hh)
+  ]
+
+class GRU
+  input_dim: Int
+  hidden_dim: Int
+  cell: GRUCell
+
+gru_init(input_dim: Int, hidden_dim: Int, seed: Int = 350) -> GRU
+  GRU(input_dim, hidden_dim, gru_cell_init(input_dim, hidden_dim, seed))
+
+gru_forward(gru: GRU, tape: GradTape, x_id: Int, h0_id: Int = -1) -> LayerOut
+  xv = tape.value_of(x_id)
+  if len(xv.shape) != 2 or xv.shape[1] != gru.input_dim
+    abort("GRU expects input of shape [seq_len, input_dim]")
+  seq_len = xv.shape[0]
+  if seq_len <= 0
+    abort("GRU sequence length must be positive")
+  sw_ih = tape.param(gru.cell.w_ih)
+  sb_ih = sw_ih.tape.param(gru.cell.b_ih)
+  sw_hh = sb_ih.tape.param(gru.cell.w_hh)
+  sb_hh = sw_hh.tape.param(gru.cell.b_hh)
+  mut t = sb_hh.tape
+  mut h_cur = h0_id
+  if h_cur < 0
+    sh0 = t.const(zeros([1, gru.hidden_dim]))
+    t = sh0.tape
+    h_cur = sh0.id
+  mut out_id = -1
+  mut s = 0
+  while s < seq_len
+    s_xt = t.slice_axis(x_id, 0, s, s + 1)
+    step = gru_cell_step(s_xt.tape, s_xt.id, h_cur, sw_ih.id, sb_ih.id, sw_hh.id, sb_hh.id, gru.hidden_dim)
+    t = step.tape
+    h_cur = step.out
+    if s == 0
+      out_id = h_cur
+    else
+      s_cat = t.concat(out_id, h_cur, 0)
+      t = s_cat.tape
+      out_id = s_cat.id
+    s = s + 1
+  LayerOut(t, out_id, [sw_ih.id, sb_ih.id, sw_hh.id, sb_hh.id])
+
+gru_params(gru: GRU) -> List[Tensor] = gru_cell_params(gru.cell)
+
+gru_update(gru: GRU, params: List[Tensor]) -> GRU
+  GRU(gru.input_dim, gru.hidden_dim, gru_cell_update(gru.cell, params))
+
+gru_state_dict(gru: GRU, prefix: String) -> List[(String, Tensor)]
+  gru_cell_state_dict(gru.cell, prefix)

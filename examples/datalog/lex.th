@@ -1,0 +1,116 @@
+from integers import ParseInt, ParsedInt, InvalidInt, parse as parse_int
+
+export Token, Lexed, tokenize
+
+class Token
+  kind: String
+  text: String
+  number: Int
+  line: Int
+
+class Lexed
+  tokens: List[Token]
+  errors: List[String]
+  last_line: Int
+
+space_byte(value: Int) -> Bool = value == 32 or value == 9 or value == 13 or value == 10
+
+digit_byte(value: Int) -> Bool = value >= 48 and value <= 57
+
+upper_byte(value: Int) -> Bool = value >= 65 and value <= 90
+
+lower_byte(value: Int) -> Bool = value >= 97 and value <= 122
+
+ident_start(value: Int) -> Bool = upper_byte(value) or lower_byte(value) or value == 95
+
+ident_continue(value: Int) -> Bool = ident_start(value) or digit_byte(value)
+
+ident_end(text: String, index: Int) -> Int
+  if index == len(text) or not ident_continue(byte_at(text, index)) then index else ident_end(text, index + 1)
+
+digit_end(text: String, index: Int) -> Int
+  if index == len(text) or not digit_byte(byte_at(text, index)) then index else digit_end(text, index + 1)
+
+line_end(text: String, index: Int) -> Int
+  if index == len(text) or byte_at(text, index) == 10 then index else line_end(text, index + 1)
+
+escape_byte(value: Int) -> Int
+  if value == 110 then 10 else if value == 116 then 9 else if value == 114 then 13 else value
+
+finish_string(text: String, index: Int, line: Int, acc: String, tokens: List[Token], errors: List[String]) -> Lexed
+  if index >= len(text)
+    Lexed(tokens, ["line " + number_text(line) + ": unterminated string"] + errors, line)
+  else
+    code = byte_at(text, index)
+    if code == 34
+      lex_from(text, index + 1, line, [Token("str", acc, 0, line)] + tokens, errors)
+    else
+      if code == 10
+        finish_string(text, index + 1, line + 1, acc + "\n", tokens, errors)
+      else
+        if code != 92
+          finish_string(text, index + 1, line, acc + text[index:index + 1], tokens, errors)
+        else
+          if index + 1 >= len(text)
+            Lexed(tokens, ["line " + number_text(line) + ": unterminated string escape"] + errors, line)
+          else
+            finish_string(text, index + 2, line, acc + byte_text(escape_byte(byte_at(text, index + 1))), tokens, errors)
+
+push_number(text: String, start: Int, end: Int, line: Int, negative: Bool, tokens: List[Token], errors: List[String]) -> Lexed
+  raw = if negative then "-" + text[start:end] else text[start:end]
+  match parse_int(raw)
+    InvalidInt(message)
+      lex_from(text, end, line, tokens, ["line " + number_text(line) + ": " + message] + errors)
+    ParsedInt(value)
+      lex_from(text, end, line, [Token("num", raw, value, line)] + tokens, errors)
+
+lex_from(text: String, index: Int, line: Int, tokens: List[Token], errors: List[String]) -> Lexed
+  if index >= len(text)
+    Lexed(tokens, errors, line)
+  else
+    code = byte_at(text, index)
+    if code == 10
+      lex_from(text, index + 1, line + 1, tokens, errors)
+    elif space_byte(code)
+      lex_from(text, index + 1, line, tokens, errors)
+    elif code == 37 or code == 35
+      lex_from(text, line_end(text, index), line, tokens, errors)
+    elif code == 47 and index + 1 < len(text) and byte_at(text, index + 1) == 47
+      lex_from(text, line_end(text, index), line, tokens, errors)
+    elif code == 34
+      finish_string(text, index + 1, line, "", tokens, errors)
+    elif code == 40
+      lex_from(text, index + 1, line, [Token("lparen", "(", 0, line)] + tokens, errors)
+    elif code == 41
+      lex_from(text, index + 1, line, [Token("rparen", ")", 0, line)] + tokens, errors)
+    elif code == 91
+      lex_from(text, index + 1, line, [Token("lbrack", "[", 0, line)] + tokens, errors)
+    elif code == 93
+      lex_from(text, index + 1, line, [Token("rbrack", "]", 0, line)] + tokens, errors)
+    elif code == 44
+      lex_from(text, index + 1, line, [Token("comma", ",", 0, line)] + tokens, errors)
+    elif code == 46
+      lex_from(text, index + 1, line, [Token("dot", ".", 0, line)] + tokens, errors)
+    elif code == 124
+      lex_from(text, index + 1, line, [Token("pipe", "|", 0, line)] + tokens, errors)
+    elif code == 58 and index + 1 < len(text) and byte_at(text, index + 1) == 45
+      lex_from(text, index + 2, line, [Token("if", ":-", 0, line)] + tokens, errors)
+    elif code == 63 and index + 1 < len(text) and byte_at(text, index + 1) == 45
+      lex_from(text, index + 2, line, [Token("query", "?-", 0, line)] + tokens, errors)
+    elif code == 45 and index + 1 < len(text) and digit_byte(byte_at(text, index + 1))
+      end = digit_end(text, index + 1)
+      push_number(text, index + 1, end, line, true, tokens, errors)
+    elif digit_byte(code)
+      end = digit_end(text, index)
+      push_number(text, index, end, line, false, tokens, errors)
+    elif ident_start(code)
+      end = ident_end(text, index)
+      word = text[index:end]
+      kind = if upper_byte(code) or code == 95 then "var" else "name"
+      lex_from(text, end, line, [Token(kind, word, 0, line)] + tokens, errors)
+    else
+      lex_from(text, index + 1, line, tokens, ["line " + number_text(line) + ": unexpected character"] + errors)
+
+tokenize(text: String) -> Lexed
+  lexed = lex_from(text, 0, 1, [], [])
+  Lexed(list_compact(list_reverse(lexed.tokens)), list_reverse(lexed.errors), lexed.last_line)

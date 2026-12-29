@@ -1,0 +1,392 @@
+import math
+from math import FLOAT_EPSILON, dot, euclidean_norm
+
+private
+require_same_vector_length(left: List[Float], right: List[Float]) -> Int
+  if len(left) != len(right)
+    abort("vector lengths differ")
+  else
+    len(left)
+
+vector_binary_element(left: Float, right: Float, operation: Int, scalar: Float) -> Float
+  if operation == 0
+    left + right
+  else
+    if operation == 1
+      left - right
+    else
+      if operation == 2
+        left * right
+      else
+        if operation == 3
+          left * scalar
+        else
+          left / scalar
+
+vector_build(left: List[Float], right: List[Float], operation: Int, scalar: Float, start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      [vector_binary_element(left[start], right[start], operation, scalar)]
+    else
+      left_count = count / 2
+      vector_build(left, right, operation, scalar, start, left_count) + vector_build(left, right, operation, scalar, start + left_count, count - left_count)
+
+public
+vector_add(left: List[Float], right: List[Float]) -> List[Float]
+  count = require_same_vector_length(left, right)
+  vector_build(left, right, 0, 0.0, 0, count)
+
+vector_subtract(left: List[Float], right: List[Float]) -> List[Float]
+  count = require_same_vector_length(left, right)
+  vector_build(left, right, 1, 0.0, 0, count)
+
+vector_scale(values: List[Float], scalar: Float) -> List[Float]
+  vector_build(values, values, 3, scalar, 0, len(values))
+
+hadamard_product(left: List[Float], right: List[Float]) -> List[Float]
+  count = require_same_vector_length(left, right)
+  vector_build(left, right, 2, 0.0, 0, count)
+
+euclidean_distance(left: List[Float], right: List[Float]) -> Float
+  euclidean_norm(vector_subtract(left, right))
+
+normalize_vector(values: List[Float]) -> List[Float]
+  length_value = euclidean_norm(values)
+  if length_value == 0.0
+    abort("cannot normalize the zero vector")
+  else
+    vector_build(values, values, 4, length_value, 0, len(values))
+
+cosine_similarity(left: List[Float], right: List[Float]) -> Float
+  checked = require_same_vector_length(left, right)
+  dot(normalize_vector(left), normalize_vector(right))
+
+private
+require_rows_width(rows: List[List[Float]], width: Int) -> Int
+  if len(rows) == 0
+    width
+  else
+    if len(head(rows)) != width
+      abort("matrix rows have different lengths")
+    else
+      require_rows_width(tail(rows), width)
+
+matrix_width(matrix: List[List[Float]]) -> Int
+  if len(matrix) == 0
+    abort("matrix needs at least one row")
+  else
+    width = len(head(matrix))
+    if width == 0
+      abort("matrix rows cannot be empty")
+    else
+      require_rows_width(tail(matrix), width)
+
+matrix_column(rows: List[List[Float]], column: Int) -> List[Float]
+  matrix_column_range(rows, column, 0, len(rows))
+
+matrix_column_range(rows: List[List[Float]], column: Int, start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      [rows[start][column]]
+    else
+      left_count = count / 2
+      matrix_column_range(rows, column, start, left_count) + matrix_column_range(rows, column, start + left_count, count - left_count)
+
+matrix_columns(matrix: List[List[Float]], column: Int, width: Int) -> List[List[Float]]
+  matrix_columns_range(matrix, column, width, 0, width - column)
+
+matrix_columns_range(matrix: List[List[Float]], column: Int, width: Int, start: Int, count: Int) -> List[List[Float]]
+  if count == 0
+    []
+  else
+    if count == 1
+      [matrix_column(matrix, column + start)]
+    else
+      left_count = count / 2
+      matrix_columns_range(matrix, column, width, start, left_count) + matrix_columns_range(matrix, column, width, start + left_count, count - left_count)
+
+public
+matrix_transpose(matrix: List[List[Float]]) -> List[List[Float]]
+  width = matrix_width(matrix)
+  matrix_columns(matrix, 0, width)
+
+private
+matrix_add_rows(left: List[List[Float]], right: List[List[Float]]) -> List[List[Float]]
+  matrix_add_rows_range(left, right, 0, len(left))
+
+matrix_add_rows_range(left: List[List[Float]], right: List[List[Float]], start: Int, count: Int) -> List[List[Float]]
+  if count == 0
+    []
+  else
+    if count == 1
+      [vector_add(left[start], right[start])]
+    else
+      left_count = count / 2
+      matrix_add_rows_range(left, right, start, left_count) + matrix_add_rows_range(left, right, start + left_count, count - left_count)
+
+public
+matrix_add(left: List[List[Float]], right: List[List[Float]]) -> List[List[Float]]
+  left_width = matrix_width(left)
+  right_width = matrix_width(right)
+  if len(left) != len(right) or left_width != right_width
+    abort("matrix dimensions differ")
+  else
+    matrix_add_rows(left, right)
+
+private
+matrix_scale_rows(matrix: List[List[Float]], scalar: Float) -> List[List[Float]]
+  matrix_scale_rows_range(matrix, scalar, 0, len(matrix))
+
+matrix_scale_rows_range(matrix: List[List[Float]], scalar: Float, start: Int, count: Int) -> List[List[Float]]
+  if count == 0
+    []
+  else
+    if count == 1
+      [vector_scale(matrix[start], scalar)]
+    else
+      left_count = count / 2
+      matrix_scale_rows_range(matrix, scalar, start, left_count) + matrix_scale_rows_range(matrix, scalar, start + left_count, count - left_count)
+
+public
+matrix_scale(matrix: List[List[Float]], scalar: Float) -> List[List[Float]]
+  width = matrix_width(matrix)
+  matrix_scale_rows(matrix, scalar)
+
+private
+row_times_columns(row: List[Float], columns: List[List[Float]]) -> List[Float]
+  row_times_columns_range(row, columns, 0, len(columns))
+
+row_times_columns_range(row: List[Float], columns: List[List[Float]], start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      [dot(row, columns[start])]
+    else
+      left_count = count / 2
+      row_times_columns_range(row, columns, start, left_count) + row_times_columns_range(row, columns, start + left_count, count - left_count)
+
+matrix_times_columns(rows: List[List[Float]], columns: List[List[Float]]) -> List[List[Float]]
+  matrix_times_columns_range(rows, columns, 0, len(rows))
+
+matrix_times_columns_range(rows: List[List[Float]], columns: List[List[Float]], start: Int, count: Int) -> List[List[Float]]
+  if count == 0
+    []
+  else
+    if count == 1
+      [row_times_columns(rows[start], columns)]
+    else
+      left_count = count / 2
+      matrix_times_columns_range(rows, columns, start, left_count) + matrix_times_columns_range(rows, columns, start + left_count, count - left_count)
+
+public
+matrix_multiply(left: List[List[Float]], right: List[List[Float]]) -> List[List[Float]]
+  left_width = matrix_width(left)
+  right_width = matrix_width(right)
+  if left_width != len(right)
+    abort("matrix inner dimensions differ")
+  else
+    matrix_times_columns(left, matrix_transpose(right))
+
+matrix_vector_multiply(matrix: List[List[Float]], vector: List[Float]) -> List[Float]
+  width = matrix_width(matrix)
+  if width != len(vector)
+    abort("matrix and vector dimensions differ")
+  else
+    row_times_vector(matrix, vector)
+
+private
+row_times_vector(rows: List[List[Float]], vector: List[Float]) -> List[Float]
+  row_times_vector_range(rows, vector, 0, len(rows))
+
+row_times_vector_range(rows: List[List[Float]], vector: List[Float], start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      [dot(rows[start], vector)]
+    else
+      left_count = count / 2
+      row_times_vector_range(rows, vector, start, left_count) + row_times_vector_range(rows, vector, start + left_count, count - left_count)
+
+identity_row(size: Int, row: Int, column: Int) -> List[Float]
+  identity_row_range(row, column, size - column)
+
+identity_row_range(row: Int, start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      if row == start
+        [1.0]
+      else
+        [0.0]
+    else
+      left_count = count / 2
+      identity_row_range(row, start, left_count) + identity_row_range(row, start + left_count, count - left_count)
+
+
+identity_rows(size: Int, row: Int) -> List[List[Float]]
+  identity_rows_range(size, row, 0, size - row)
+
+identity_rows_range(size: Int, row: Int, start: Int, count: Int) -> List[List[Float]]
+  if count == 0
+    []
+  else
+    if count == 1
+      [identity_row(size, row + start, 0)]
+    else
+      left_count = count / 2
+      identity_rows_range(size, row, start, left_count) + identity_rows_range(size, row, start + left_count, count - left_count)
+
+public
+identity_matrix(size: Int) -> List[List[Float]]
+  if size <= 0
+    abort("identity_matrix() size must be positive")
+  else
+    identity_rows(size, 0)
+
+private
+matrix_trace_at(matrix: List[List[Float]], index: Int, total: Float) -> Float
+  if len(matrix) == 0
+    total
+  else
+    row = head(matrix)
+    matrix_trace_at(tail(matrix), index + 1, total + row[index])
+
+public
+matrix_trace(matrix: List[List[Float]]) -> Float
+  width = matrix_width(matrix)
+  if width != len(matrix)
+    abort("matrix_trace() needs a square matrix")
+  else
+    matrix_trace_at(matrix, 0, 0.0)
+
+private
+remove_vector_index(values: List[Float], index: Int) -> List[Float]
+  values[:index] + values[index + 1:]
+
+remove_matrix_column(rows: List[List[Float]], column: Int) -> List[List[Float]]
+  if len(rows) == 0
+    []
+  else
+    [remove_vector_index(head(rows), column)] + remove_matrix_column(tail(rows), column)
+
+// Partial-pivot Gaussian elimination performs cubic scalar work. Persistent
+// rows add indexing overhead, but no recursive minor expansion remains.
+determinant_pivot(matrix: List[List[Float]], column: Int, row: Int, best: Int) -> Int
+  if row == len(matrix)
+    best
+  else
+    if abs_float(matrix[row][column]) > abs_float(matrix[best][column])
+      determinant_pivot(matrix, column, row + 1, row)
+    else
+      determinant_pivot(matrix, column, row + 1, best)
+
+determinant_row(row: List[Float], pivot: List[Float], column: Int, factor: Float, start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      if start <= column
+        [0.0]
+      else
+        [row[start] - factor * pivot[start]]
+    else
+      left_count = count / 2
+      determinant_row(row, pivot, column, factor, start, left_count) + determinant_row(row, pivot, column, factor, start + left_count, count - left_count)
+
+determinant_rows(matrix: List[List[Float]], column: Int, pivot_index: Int, start: Int, count: Int) -> List[List[Float]]
+  if count == 0
+    []
+  else
+    if count == 1
+      if start < column
+        [matrix[start]]
+      else
+        pivot = matrix[pivot_index]
+        if start == column
+          [pivot]
+        else
+          row = determinant_source_row(matrix, start, column, pivot_index)
+          factor = row[column] / pivot[column]
+          [determinant_row(row, pivot, column, factor, 0, len(row))]
+    else
+      left_count = count / 2
+      determinant_rows(matrix, column, pivot_index, start, left_count) + determinant_rows(matrix, column, pivot_index, start + left_count, count - left_count)
+
+determinant_source_row(matrix: List[List[Float]], row: Int, column: Int, pivot_index: Int) -> List[Float]
+  if row == pivot_index
+    matrix[column]
+  else
+    matrix[row]
+
+determinant_eliminate(matrix: List[List[Float]], column: Int, product: Float) -> Float
+  if column == len(matrix)
+    product
+  else
+    pivot_index = determinant_pivot(matrix, column, column + 1, column)
+    pivot = matrix[pivot_index][column]
+    if pivot == 0.0
+      0.0
+    else
+      next_matrix = determinant_rows(matrix, column, pivot_index, 0, len(matrix))
+      if pivot_index == column
+        determinant_eliminate(next_matrix, column + 1, product * pivot)
+      else
+        determinant_eliminate(next_matrix, column + 1, -product * pivot)
+
+public
+matrix_determinant(matrix: List[List[Float]]) -> Float
+  width = matrix_width(matrix)
+  if width != len(matrix)
+    abort("matrix_determinant() needs a square matrix")
+  else
+    determinant_eliminate(matrix, 0, 1.0)
+
+matrix_inverse_2x2(matrix: List[List[Float]]) -> List[List[Float]]
+  width = matrix_width(matrix)
+  if len(matrix) != 2 or width != 2
+    abort("matrix_inverse_2x2() needs a 2 by 2 matrix")
+  else
+    determinant = matrix_determinant(matrix)
+    if determinant == 0.0
+      abort("matrix is singular")
+    else
+      scale = 1.0 / determinant
+      first = head(matrix)
+      second = head(tail(matrix))
+      [[second[1] * scale, (0.0 - first[1]) * scale], [(0.0 - second[0]) * scale, first[0] * scale]]
+
+private
+orthogonalize(vector: List[Float], basis: List[List[Float]]) -> List[Float]
+  if len(basis) == 0
+    vector
+  else
+    direction = head(basis)
+    denominator = dot(direction, direction)
+    projection = vector_scale(direction, dot(vector, direction) / denominator)
+    orthogonalize(vector_subtract(vector, projection), tail(basis))
+
+gram_schmidt_vectors(vectors: List[List[Float]], basis: List[List[Float]]) -> List[List[Float]]
+  if len(vectors) == 0
+    basis
+  else
+    orthogonal = orthogonalize(head(vectors), basis)
+    if euclidean_norm(orthogonal) <= FLOAT_EPSILON
+      abort("gram_schmidt() vectors are linearly dependent")
+    else
+      normalized = normalize_vector(orthogonal)
+      gram_schmidt_vectors(tail(vectors), basis + [normalized])
+
+public
+gram_schmidt(vectors: List[List[Float]]) -> List[List[Float]]
+  if len(vectors) == 0
+    abort("gram_schmidt() needs at least one vector")
+  else
+    width = matrix_width(vectors)
+    gram_schmidt_vectors(vectors, [])

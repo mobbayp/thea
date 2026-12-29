@@ -1,0 +1,132 @@
+// Host code, two GPU kernels, and CPU verification in one Thea file.
+import metal
+from option import Result, Ok, Err
+
+multiply(thread: metal.Thread, args: metal.Bindings) -> Unit
+  side = metal.int_arg(0)
+  row = thread.y
+  column = thread.x
+  if row < side and column < side
+    mut value = 0.0
+    mut inner = 0
+    while inner < side
+      left = metal.load_f32(0, row * side + inner)
+      right = metal.load_f32(1, inner * side + column)
+      value = value + left * right
+      inner = inner + 1
+    metal.store_f32(2, row * side + column, value)
+  unit
+
+checksum(thread: metal.Thread, args: metal.Bindings) -> Unit
+  lane = thread.local_x
+  metal.shared_store_f32(lane, metal.load_f32(0, lane))
+  metal.barrier()
+  mut stride = thread.threads_x / 2
+  while stride > 0
+    if lane < stride
+      left = metal.shared_load_f32(lane)
+      right = metal.shared_load_f32(lane + stride)
+      metal.shared_store_f32(lane, left + right)
+    metal.barrier()
+    stride = stride / 2
+  if lane == 0
+    metal.store_f32(1, 0, metal.shared_load_f32(0))
+  unit
+
+run() -> Result[Unit, String]
+  side = 16
+  count = side * side
+  mut left_data = buffer()
+  mut right_data = buffer()
+  mut index = 0
+  while index < count
+    left_data = buffer_push(left_data, Float(index % 19 - 9) / 8.0)
+    right_data = buffer_push(right_data, Float(index % 13 - 6) / 4.0)
+    index = index + 1
+
+  left_values = Array(freeze(left_data))
+  right_values = Array(freeze(right_data))
+  dev = metal.open()?
+  defer dev.close()
+  left = match metal.f32_from_array(dev, left_values)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer left.free()
+  right = match metal.f32_from_array(dev, right_values)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer right.free()
+  kernel = match metal.load_kernel(dev, metal.kernel(multiply))
+    Ok(k)
+      k
+    Err(error)
+      return Err(error)
+  defer kernel.free()
+  reduction = match metal.load_kernel(dev, metal.kernel(checksum))
+    Ok(k)
+      k
+    Err(error)
+      return Err(error)
+  defer reduction.free()
+  product = match metal.f32_zeros(dev, count)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer product.free()
+  total = match metal.f32_zeros(dev, 1)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer total.free()
+
+  match metal.launch_groups(dev, kernel, 2, 2, 1, 8, 8, 1, [left.raw(), right.raw(), product.raw()], [side])
+    Ok(_)
+      unit
+    Err(error)
+      return Err(error)
+  match metal.launch_groups(dev, reduction, 1, 1, 1, count, 1, 1, [product.raw(), total.raw()], [], [], count * 4)
+    Ok(_)
+      unit
+    Err(error)
+      return Err(error)
+
+  actual = match metal.to_f32_array(product)
+    Ok(a)
+      a
+    Err(error)
+      return Err(error)
+  actual_total = match metal.to_f32_array(total)
+    Ok(a)
+      a
+    Err(error)
+      return Err(error)
+  mut expected_total = 0.0
+  mut row = 0
+  while row < side
+    mut column = 0
+    while column < side
+      mut expected = 0.0
+      mut inner = 0
+      while inner < side
+        expected = expected + left_values[row * side + inner] * right_values[inner * side + column]
+        inner = inner + 1
+      if abs_float(actual[row * side + column] - expected) > 0.00001
+        return Err("Metal matrix product differs from the CPU")
+      expected_total = expected_total + expected
+      column = column + 1
+    row = row + 1
+  if abs_float(actual_total[0] - expected_total) > 0.00001
+    return Err("Metal shared-memory reduction differs from the CPU")
+
+  print("Metal compute: 16x16 matrix product and shared reduction verified")
+  Ok(unit)
+
+match run()
+  Ok(_) => unit
+  Err(error) => abort(error)

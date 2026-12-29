@@ -1,0 +1,265 @@
+// Comprehensive Tier 1 language ergonomics test (Native ARM64, TBC2 VM, C11 Bridge):
+// - Hardware CPU Float -> Int builtins (`trunc_int`, `floor_int`, `ceil_int`, `round_int`)
+//   including `no_alloc` / `no_block` and first-class callables
+// - Hex integer literals (`0x...`, `0X...`, `_` separators, top-level constants, match, byte packing)
+// - Mixed positional + named arguments across functions, methods, generics, and constructors
+// - Default field values on `class`, `layout class`, and generic `class[T]` + `.with(...)`
+// - Concise inline lambdas (`||`, `|x|`, typed, multiline block, named-arg callback)
+// - `defer` (normal exit, early return, loop break/continue, LIFO order)
+// - `must_use` / `@must_use` on `class`, `type`, functions, and class methods
+
+check(cond: Bool, msg: String) -> Unit
+  if not cond
+    abort("FAIL: " + msg)
+  unit
+
+// 1. Hex integer literals at top level (with and without `_` separators)
+HEX_PNG_MAGIC = 0x89504E47
+HEX_DARK_BG = 0x09_09_0F
+HEX_FF = 0xFF
+HEX_UPPER = 0X1A_2B
+HEX_ALL_ONES = 0xFFFFFFFFFFFFFFFF
+
+// 2. Float -> Int builtins in `no_alloc` + `no_block` functions
+no_alloc no_block pack_f2i(x: Float) -> Int
+  trunc_int(x) * 1000 + floor_int(x) * 100 + ceil_int(x) * 10 + round_int(x)
+
+apply_f2i(fn: (Float) -> Int, x: Float) -> Int
+  fn(x)
+
+test_float_to_int() -> Unit
+  check(trunc_int(3.9) == 3, "trunc_int(3.9)")
+  check(trunc_int(-3.9) == -3, "trunc_int(-3.9)")
+  check(trunc_int(0.0) == 0 and trunc_int(-0.0) == 0, "trunc_int(+-0.0)")
+  check(floor_int(3.9) == 3 and floor_int(-3.1) == -4, "floor_int")
+  check(floor_int(-3.0) == -3, "floor_int(-3.0)")
+  check(ceil_int(3.1) == 4 and ceil_int(-3.9) == -3, "ceil_int")
+  check(ceil_int(3.0) == 3, "ceil_int(3.0)")
+  // Ties away from zero for round_int
+  check(round_int(0.5) == 1 and round_int(-0.5) == -1, "round_int(+-0.5)")
+  check(round_int(2.5) == 3 and round_int(-2.5) == -3, "round_int(+-2.5)")
+  check(round_int(2.49) == 2 and round_int(-2.49) == -2, "round_int(+-2.49)")
+  // Exact boundary: INT64_MIN = -9223372036854775808.0
+  min_f = -9223372036854775808.0
+  check(trunc_int(min_f) == -9223372036854775808, "trunc_int(INT64_MIN)")
+  check(floor_int(min_f) == -9223372036854775808, "floor_int(INT64_MIN)")
+  check(ceil_int(min_f) == -9223372036854775808, "ceil_int(INT64_MIN)")
+  check(round_int(min_f) == -9223372036854775808, "round_int(INT64_MIN)")
+  // Large positive representable double: 2^53 = 9007199254740992
+  check(trunc_int(9007199254740992.0) == 9007199254740992, "trunc_int(2^53)")
+  // no_alloc + no_block usage
+  check(pack_f2i(-2.6) == -2000 + (-300) + (-20) + (-3), "no_alloc no_block pack_f2i(-2.6)")
+  check(pack_f2i(2.5) == 2000 + 200 + 30 + 3, "no_alloc no_block pack_f2i(2.5)")
+  // First-class function values
+  f_tr = trunc_int
+  f_fl = floor_int
+  f_cl = ceil_int
+  f_rd = round_int
+  check(apply_f2i(f_tr, -1.9) == -1, "first-class trunc_int")
+  check(apply_f2i(f_fl, -1.1) == -2, "first-class floor_int")
+  check(apply_f2i(f_cl, 1.1) == 2, "first-class ceil_int")
+  check(apply_f2i(f_rd, -2.5) == -3, "first-class round_int")
+  unit
+
+test_hex_literals() -> Unit
+  check(HEX_PNG_MAGIC == 2303741511, "PNG magic hex")
+  check(HEX_DARK_BG == 592143, "0x09_09_0F")
+  check(HEX_FF == 255, "0xFF")
+  check(HEX_UPPER == 6699, "0X1A_2B")
+  check(HEX_ALL_ONES == -1, "0xFFFFFFFFFFFFFFFF == -1")
+  r = (HEX_DARK_BG >> 16) & 0xFF
+  g = (HEX_DARK_BG >> 8) & 0xFF
+  b = HEX_DARK_BG & 0xFF
+  check(r == 9 and g == 9 and b == 15, "hex byte unpack")
+  packed = (0x09 << 16) | (0x09 << 8) | 0x0F
+  check(packed == HEX_DARK_BG, "hex byte pack")
+  tag = match HEX_FF
+    0x00
+      0
+    0xFF
+      1
+    _
+      2
+  check(tag == 1, "hex literal in match pattern")
+  unit
+
+// 3. Default class field values (normal class, layout class, generic class) + mixed positional/named + .with(...)
+class StyleCfg
+  bg: Int = 0x09090F
+  fg: Int = 0xF4F4F5
+  radius: Float = 12.0
+  border_w: Float = 1.0
+  elevated: Bool = true
+  label: String = "card"
+
+  summary(self, prefix: String = "[", suffix: String = "]") -> String
+    prefix + self.label + suffix
+
+layout class CompactVec
+  x: Int = 10
+  y: Int = 20
+  z: Int = 30
+
+class TaggedBox[T]
+  value: T
+  tag: String = "default"
+  weight: Int = 1
+
+mix_fn(a: Int, b: Int = 10, c: Int = 100, d: Int = 1000) -> Int
+  a + b + c + d
+
+mix_generic[T](item: T, wrap: (T) -> Int, bias: Int = 5) -> Int
+  wrap(item) + bias
+
+test_defaults_and_mixed_args() -> Unit
+  // 0-arg, partial positional, named-only, mixed positional+named on normal class
+  s0 = StyleCfg()
+  check(s0.bg == 0x09090F and s0.fg == 0xF4F4F5 and s0.radius == 12.0 and s0.elevated and s0.label == "card", "StyleCfg() 0-arg")
+  s1 = StyleCfg(0x111111)
+  check(s1.bg == 0x111111 and s1.fg == 0xF4F4F5 and s1.radius == 12.0, "StyleCfg partial positional")
+  s2 = StyleCfg(radius = 20.0, label = "pill")
+  check(s2.bg == 0x09090F and s2.radius == 20.0 and s2.label == "pill" and s2.elevated, "StyleCfg named-only")
+  s3 = StyleCfg(0x222222, label = "island", elevated = false)
+  check(s3.bg == 0x222222 and s3.fg == 0xF4F4F5 and not s3.elevated and s3.label == "island", "StyleCfg mixed pos+named")
+  s4 = s3.with(radius = 28.0, border_w = 2.0)
+  check(s4.bg == 0x222222 and s4.radius == 28.0 and s4.border_w == 2.0 and s4.label == "island", "normal class .with(...)")
+  check(s3.summary("<", suffix = ">") == "<island>", "method mixed positional+named + defaults")
+  check(s3.summary(suffix = "!") == "[island!", "method named-only + default")
+
+  // Layout class defaults + positional + named + mixed + .with(...)
+  v0 = CompactVec()
+  check(v0.x == 10 and v0.y == 20 and v0.z == 30, "layout class 0-arg")
+  v1 = CompactVec(1)
+  check(v1.x == 1 and v1.y == 20 and v1.z == 30, "layout class partial positional")
+  v2 = CompactVec(z = 99)
+  check(v2.x == 10 and v2.y == 20 and v2.z == 99, "layout class named-only")
+  v3 = CompactVec(5, z = 50)
+  check(v3.x == 5 and v3.y == 20 and v3.z == 50, "layout class mixed pos+named")
+  v4 = v3.with(y = 25)
+  check(v4.x == 5 and v4.y == 25 and v4.z == 50, "layout class .with(...)")
+
+  // Generic class defaults + mixed positional+named + .with(...)
+  b1 = TaggedBox(42)
+  check(b1.value == 42 and b1.tag == "default" and b1.weight == 1, "generic class partial positional")
+  b2 = TaggedBox("hi", weight = 7)
+  check(b2.value == "hi" and b2.tag == "default" and b2.weight == 7, "generic class mixed pos+named")
+  b3 = b2.with(tag = "custom")
+  check(b3.value == "hi" and b3.tag == "custom" and b3.weight == 7, "generic class .with(...)")
+
+  // Mixed positional + named on functions, generic functions, and pipelines
+  check(mix_fn(1, d = 2000) == 2111, "fn mixed pos+named")
+  check(mix_fn(1, 2, d = 3000) == 3103, "fn 2 pos + named")
+  check((5 |> mix_fn(c = 200)) == 1215, "pipeline + named arg")
+  check(mix_generic(6, wrap = |n: Int| n * 7) == 47, "generic fn mixed pos+named + inline lambda")
+  check(mix_generic(6, |n: Int| n * 7, bias = 10) == 52, "generic fn 2 pos + named")
+  unit
+
+// 4. Concise inline lambdas
+test_inline_lambdas() -> Unit
+  zero = || 42
+  double = |x: Int| x * 2
+  add = |a: Int, b: Int| -> Int a + b
+  base = 100
+  capture = |k: Int|
+    step = k + base
+    step * 2
+  check(zero() == 42, "0-arg lambda ||")
+  check(double(21) == 42, "1-arg lambda |x|")
+  check(add(19, 23) == 42, "typed 2-arg lambda")
+  check(capture(5) == 210, "multiline capturing lambda")
+  unit
+
+// 5. `defer` (normal exit, early return, loop break/continue, LIFO)
+mut defer_trace: Int = 0
+
+defer_normal() -> Unit
+  defer defer_trace = defer_trace * 10 + 1
+  defer
+    defer_trace = defer_trace * 10 + 2
+  defer_trace = defer_trace * 10 + 9
+  unit
+
+defer_early(flag: Bool) -> Int
+  defer defer_trace = defer_trace * 10 + 3
+  defer defer_trace = defer_trace * 10 + 4
+  if flag
+    defer_trace = defer_trace * 10 + 8
+    return 7
+  defer_trace = defer_trace * 10 + 5
+  8
+
+test_defer() -> Unit
+  defer_trace = 0
+  defer_normal()
+  check(defer_trace == 921, "defer normal exit LIFO order")
+  defer_trace = 0
+  r = defer_early(true)
+  check(r == 7 and defer_trace == 843, "defer early return LIFO order")
+  mut seq: List[Int] = []
+  for i in 0..4
+    defer seq = seq + [100 + i]
+    if i == 1
+      seq = seq + [1]
+      continue
+    if i == 2
+      seq = seq + [2]
+      break
+    seq = seq + [i]
+  // i=0: push 0, defer 100; i=1: push 1, defer 101 (continue); i=2: push 2, defer 102 (break)
+  check(seq == [0, 100, 1, 101, 2, 102], "defer in loop with continue & break")
+  unit
+
+// 6. `must_use` and `@must_use` positive paths (bound, returned, `_ = ...`)
+must_use class TokenBuf
+  count: Int = 0
+
+  must_use push(self, delta: Int) -> TokenBuf
+    TokenBuf(self.count + delta)
+
+@must_use
+class Handle
+  id: Int = 1
+
+@must_use
+type Outcome
+  Done(v: Int)
+
+@must_use
+make_code(x: Int) -> Int
+  x + 1
+
+must_use id_must[T](v: T) -> T
+  v
+
+test_must_use_positive() -> Unit
+  mut tb = TokenBuf()
+  tb = tb.push(3)
+  tb = tb.push(4)
+  check(tb.count == 7, "must_use class + must_use method")
+  h = Handle(id = 9)
+  check(h.id == 9, "@must_use class with default field")
+  o = Done(42)
+  ov = match o
+    Done(v)
+      v
+  check(ov == 42, "@must_use type")
+  c = make_code(41)
+  check(c == 42, "@must_use fn")
+  g = id_must(99)
+  check(g == 99, "must_use generic fn")
+  // Explicit discard with `_ = ...` MUST be accepted
+  _ = TokenBuf(1)
+  _ = tb.push(1)
+  _ = Handle()
+  _ = Done(1)
+  _ = make_code(1)
+  _ = id_must(1)
+  unit
+
+test_float_to_int()
+test_hex_literals()
+test_defaults_and_mixed_args()
+test_inline_lambdas()
+test_defer()
+test_must_use_positive()
+print("UI_ERGONOMICS_LANG_OK")

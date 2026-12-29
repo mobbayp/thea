@@ -1,0 +1,35 @@
+// Safety queries must traverse ordinary helpers in the Metal package too.
+from thea.compiler.codegen.device.metal.compute_analysis import compute_collective_function
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import NumberType, FunctionType
+from thea.language.source_location import Span
+
+site() -> Span = Span("collective-analysis.thea", 1, 1, 1, 1)
+call(name: String) -> IrStmt
+  value_type = FunctionType([], NumberType())
+  IrExprStmt(IrCall(IrName(name, value_type, site()), [], NumberType(), site()), NumberType(), site())
+helper(name: String, targets: List[String]) -> IrStmt
+  mut body = []
+  for target in targets
+    body = body + [call(target)]
+  IrFunction(name, [], body, FunctionType([], NumberType()), false, site())
+
+main() -> Int
+  package = helper("@module:metal:future_helper", ["@module:metal:barrier"])
+  print(compute_collective_function("@module:metal:future_helper", [package], []))
+  cycle = [helper("first", ["second"]), helper("second", ["first"])]
+  print(not compute_collective_function("first", cycle, []))
+  print(compute_collective_function("first", [helper("first", ["second"]), helper("second", ["first", "@module:metal:simd_sum_f32"])], []))
+  mut chain = [helper("leaf", ["@module:metal:barrier"])]
+  mut previous = "leaf"
+  mut index = 0
+  while index < 150
+    name = "chain" + number_text(index)
+    chain = chain + [helper(name, [previous, previous])]
+    previous = name
+    index = index + 1
+  print(compute_collective_function(previous, chain, []))
+  0
+
+main()
+0

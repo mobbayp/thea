@@ -1,0 +1,169 @@
+// Explicit native storage with one owning capability and scoped borrows.
+// Link owned_buffer.c as an ordinary native adapter. No address is exported.
+
+public
+opaque class OwnedBuffer
+  token: U64
+
+  length(self) -> Int = owned_length(self.token)
+  at(self, index: Int) -> U8 = owned_read(self.token, index)
+  set(self, index: Int, value: U8) -> Unit = owned_write(self.token, index, value)
+  fill(self, value: U8) -> Unit = owned_fill(self.token, value)
+  bytes(self) -> String = owned_bytes(self.token)
+
+opaque class BufferSlice
+  token: U64
+
+  length(self) -> Int = owned_length(self.token)
+  at(self, index: Int) -> U8 = owned_read(self.token, index)
+  bytes(self) -> String = owned_bytes(self.token)
+
+opaque class MutableBufferSlice
+  token: U64
+
+  length(self) -> Int = owned_length(self.token)
+  at(self, index: Int) -> U8 = owned_read(self.token, index)
+  set(self, index: Int, value: U8) -> Unit = owned_write(self.token, index, value)
+  fill(self, value: U8) -> Unit = owned_fill(self.token, value)
+  bytes(self) -> String = owned_bytes(self.token)
+
+class BufferStats
+  live_buffers: Int
+  live_bytes: Int
+  live_borrows: Int
+
+private
+owned_status(code: Int) -> Unit
+  if code == -2
+    abort("owned buffer index or value is out of bounds")
+  if code == -3
+    abort("owned buffer access conflicts with an active borrow")
+  if code == -4
+    abort("owned buffer slice is read-only")
+  if code < 0
+    abort("owned buffer capability is outside its lifetime")
+  ()
+
+owned_length(token: U64) -> Int
+  count = c_call_i64("thea_owned_length", "u", token)
+  checked = owned_status(count)
+  count
+
+owned_read(token: U64, index: Int) -> U8
+  value = c_call_i64("thea_owned_read", "ui", token, index)
+  checked = owned_status(value)
+  U8(value)
+
+owned_write(token: U64, index: Int, value: U8) -> Unit
+  owned_status(c_call_i64("thea_owned_write", "uii", token, index, Int(value)))
+
+owned_fill(token: U64, value: U8) -> Unit
+  owned_status(c_call_i64("thea_owned_fill", "ui", token, Int(value)))
+
+owned_bytes(token: U64) -> String
+  count = owned_length(token)
+  address = c_call_u64("thea_owned_snapshot", "u", token)
+  if address == U64(0)
+    abort("owned buffer copy failed or conflicts with an active mutable borrow")
+  result = c_copy_string(address, count)
+  released = c_call_void("free", "p", address)
+  result
+
+public
+buffer_stats() -> BufferStats
+  buffers = c_call_i64("thea_owned_stats", "i", 0)
+  bytes = c_call_i64("thea_owned_stats", "i", 1)
+  borrows = c_call_i64("thea_owned_stats", "i", 2)
+  BufferStats(buffers, bytes, borrows)
+
+private
+allocate_token(count: Int) -> U64
+  if count < 0
+    abort("owned buffer length cannot be negative")
+  token = c_call_u64("thea_owned_open", "i", count)
+  if token == U64(0)
+    abort("owned buffer allocation failed")
+  token
+
+public
+with_buffer[R](count: Int, body: (OwnedBuffer) -> R) -> R
+  token = allocate_token(count)
+  result = body(OwnedBuffer(token))
+  closed = owned_status(c_call_i64("thea_owned_close", "u", token))
+  result
+
+with_slice[R](owner: OwnedBuffer, start: Int, count: Int, body: (BufferSlice) -> R) -> R
+  token = c_call_u64("thea_owned_borrow", "uiii", owner.token, start, count, 0)
+  if token == U64(0)
+    abort("owned buffer borrow rejected: invalid range, lifetime, or conflicting borrow")
+  result = body(BufferSlice(token))
+  ended = owned_status(c_call_i64("thea_owned_end", "u", token))
+  result
+
+with_mut_slice[R](owner: OwnedBuffer, start: Int, count: Int, body: (MutableBufferSlice) -> R) -> R
+  token = c_call_u64("thea_owned_borrow", "uiii", owner.token, start, count, 1)
+  if token == U64(0)
+    abort("owned buffer mutable borrow rejected: invalid range, lifetime, or conflicting borrow")
+  result = body(MutableBufferSlice(token))
+  ended = owned_status(c_call_i64("thea_owned_end", "u", token))
+  result
+
+// Child scopes preserve the parent access mode. A mutable parent's token
+// cannot be used while its child holds the writer position, even if empty.
+with_subslice[R](parent: BufferSlice, start: Int, count: Int, body: (BufferSlice) -> R) -> R
+  token = c_call_u64("thea_owned_reborrow", "uiii", parent.token, start, count, 0)
+  if token == U64(0)
+    abort("owned buffer subslice borrow rejected: invalid parent range, lifetime, or conflicting borrow")
+  result = body(BufferSlice(token))
+  ended = owned_status(c_call_i64("thea_owned_end", "u", token))
+  result
+
+with_mut_subslice[R](parent: MutableBufferSlice, start: Int, count: Int, body: (MutableBufferSlice) -> R) -> R
+  token = c_call_u64("thea_owned_reborrow", "uiii", parent.token, start, count, 1)
+  if token == U64(0)
+    abort("owned buffer mutable subslice borrow rejected: invalid parent range, lifetime, or conflicting borrow")
+  result = body(MutableBufferSlice(token))
+  ended = owned_status(c_call_i64("thea_owned_end", "u", token))
+  result
+
+// These two capabilities are affine locals, unlike the aliasable callback
+// parameters above. Their private drops are inserted by the checked frontend.
+opaque class UniqueBuffer
+  token: U64
+
+  length(self) -> Int = owned_length(self.token)
+  at(self, index: Int) -> U8 = owned_read(self.token, index)
+  set(self, index: Int, value: U8) -> Unit = owned_write(self.token, index, value)
+  fill(self, value: U8) -> Unit = owned_fill(self.token, value)
+  bytes(self) -> String = owned_bytes(self.token)
+
+class ReadBorrow
+  token: U64
+
+  length(self) -> Int = owned_length(self.token)
+  at(self, index: Int) -> U8 = owned_read(self.token, index)
+  bytes(self) -> String = owned_bytes(self.token)
+
+// A compiler predating the ownership pass must not open an untracked buffer.
+// The pass redirects a checked binding to unique_open, never this fallback.
+unique_buffer(count: Int) -> UniqueBuffer
+  abort("unique_buffer requires a compiler with lexical ownership support")
+
+private
+unique_open(count: Int) -> UniqueBuffer = UniqueBuffer(allocate_token(count))
+
+public
+move_buffer(owner: UniqueBuffer) -> UniqueBuffer = owner
+
+borrow_buffer(owner: UniqueBuffer, start: Int, count: Int) -> ReadBorrow
+  token = c_call_u64("thea_owned_borrow", "uiii", owner.token, start, count, 0)
+  if token == U64(0)
+    abort("owned buffer borrow rejected: invalid range, lifetime, or conflicting borrow")
+  ReadBorrow(token)
+
+private
+unique_drop(owner: UniqueBuffer) -> Unit
+  owned_status(c_call_i64("thea_owned_close", "u", owner.token))
+
+borrow_drop(view: ReadBorrow) -> Unit
+  owned_status(c_call_i64("thea_owned_end", "u", view.token))

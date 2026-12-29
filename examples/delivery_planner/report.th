@@ -1,0 +1,36 @@
+import format
+from bytes import ByteBuffer, byte_buffer
+from model import Stop, Trip, Schedule
+
+export render_schedule, render_errors
+
+stop_names(stops: List[Stop], output: ByteBuffer) -> ByteBuffer
+  if len(stops) == 0
+    output.append(" -> depot")
+  else
+    stop_names(tail(stops), output.append(" -> ").append(head(stops).id))
+
+trip_lines(trips: List[Trip], index: Int, capacity: Int, output: ByteBuffer) -> ByteBuffer
+  if len(trips) == 0
+    output
+  else
+    trip = head(trips)
+    title = "Trip " + number_text(index) + " | load " + number_text(trip.units) + "/" + number_text(capacity)
+    totals = " | " + format.decimal(trip.after, 1) + " km | saved " + format.decimal(trip.before - trip.after, 1) + " km\n"
+    line = stop_names(trip.stops, output.append(title + totals + "depot")).append("\n")
+    trip_lines(tail(trips), index + 1, capacity, line)
+
+render_schedule(plan: Schedule, count: Int, capacity: Int) -> String
+  header = "Delivery plan\nDeliveries: " + number_text(count) + "\nUnits: " + number_text(plan.units) + "\nTrips: " + number_text(len(plan.trips)) + "\n"
+  distances = "Before: " + format.decimal(plan.before, 1) + " km\nAfter: " + format.decimal(plan.after, 1) + " km\nSaved: " + format.decimal(plan.before - plan.after, 1) + " km\n"
+  cost = "Cost: " + format.money(plan.after * 25 + len(plan.trips) * 500, "$") + "\n\n"
+  trip_lines(plan.trips, 1, capacity, byte_buffer().append(header).append(distances).append(cost)).finish()
+
+error_lines(errors: List[String], output: ByteBuffer) -> String
+  if len(errors) == 0
+    output.finish()
+  else
+    error_lines(tail(errors), output.append(head(errors)).append("\n"))
+
+render_errors(errors: List[String]) -> String
+  error_lines(errors, byte_buffer())

@@ -1,0 +1,198 @@
+from syntax import MicaType
+from syntax import MicaExpr, MicaIntExpr, MicaBoolExpr, MicaStringExpr, MicaNameExpr, MicaUnaryExpr, MicaBinaryExpr, MicaCallExpr
+from syntax import MicaStmt, MicaLetStmt, MicaSetStmt, MicaPrintStmt, MicaIfStmt, MicaWhileStmt, MicaReturnStmt, MicaExprStmt
+from syntax import MicaParam, MicaFunction, MicaProgram
+
+export Instruction, CompiledFunction, CompiledMica, compile_mica
+
+class Instruction
+  kind: String
+  text: String
+  operand: Int
+  line: Int
+
+class CompiledFunction
+  name: String
+  arity: Int
+  local_count: Int
+  result: MicaType
+  code: List[Instruction]
+
+class CompiledMica
+  functions: List[CompiledFunction]
+  errors: List[String]
+
+class Slot
+  name: String
+  index: Int
+
+class CompileState
+  code: List[Instruction]
+  slots: List[Slot]
+  next_slot: Int
+  next_label: Int
+
+class ResolvedCode
+  code: List[Instruction]
+  errors: List[String]
+
+emit(state: CompileState, instruction: Instruction) -> CompileState
+  state.with(code = state.code + [instruction])
+
+find_slot(slots: List[Slot], name: String) -> Int
+  if len(slots) == 0
+    -1
+  elif head(slots).name == name
+    head(slots).index
+  else
+    find_slot(tail(slots), name)
+
+compile_expressions(values: List[MicaExpr], state: CompileState) -> CompileState
+  if len(values) == 0
+    state
+  else
+    compile_expressions(tail(values), compile_expr(head(values), state))
+
+compile_short_and(left: MicaExpr, right: MicaExpr, line: Int, state: CompileState) -> CompileState
+  false_label = state.next_label
+  end_label = state.next_label + 1
+  seeded = state.with(next_label = state.next_label + 2)
+  left_done = compile_expr(left, seeded)
+  branch = emit(left_done, Instruction("jump-false", "", false_label, line))
+  right_done = compile_expr(right, branch)
+  skip_false = emit(right_done, Instruction("jump", "", end_label, line))
+  false_mark = emit(skip_false, Instruction("label", "", false_label, line))
+  false_value = emit(false_mark, Instruction("bool", "", 0, line))
+  emit(false_value, Instruction("label", "", end_label, line))
+
+compile_short_or(left: MicaExpr, right: MicaExpr, line: Int, state: CompileState) -> CompileState
+  right_label = state.next_label
+  end_label = state.next_label + 1
+  seeded = state.with(next_label = state.next_label + 2)
+  left_done = compile_expr(left, seeded)
+  branch = emit(left_done, Instruction("jump-false", "", right_label, line))
+  true_value = emit(branch, Instruction("bool", "", 1, line))
+  skip_right = emit(true_value, Instruction("jump", "", end_label, line))
+  right_mark = emit(skip_right, Instruction("label", "", right_label, line))
+  right_done = compile_expr(right, right_mark)
+  emit(right_done, Instruction("label", "", end_label, line))
+
+compile_expr(expr: MicaExpr, state: CompileState) -> CompileState
+  match expr
+    MicaIntExpr(value, line)
+      emit(state, Instruction("int", "", value, line))
+    MicaBoolExpr(value, line)
+      emit(state, Instruction("bool", "", if value then 1 else 0, line))
+    MicaStringExpr(value, line)
+      emit(state, Instruction("string", value, 0, line))
+    MicaNameExpr(name, line)
+      emit(state, Instruction("load", name, find_slot(state.slots, name), line))
+    MicaUnaryExpr(operator, operand, line)
+      emit(compile_expr(operand, state), Instruction("unary", operator, 0, line))
+    MicaBinaryExpr(operator, left, right, line)
+      if operator == "&&"
+        compile_short_and(left, right, line, state)
+      elif operator == "||"
+        compile_short_or(left, right, line, state)
+      else
+        right_done = compile_expr(right, compile_expr(left, state))
+        emit(right_done, Instruction("binary", operator, 0, line))
+    MicaCallExpr(name, args, line)
+      args_done = compile_expressions(args, state)
+      emit(args_done, Instruction("call", name, len(args), line))
+
+compile_statement(statement: MicaStmt, state: CompileState) -> CompileState
+  match statement
+    MicaLetStmt(name, declared, value, line)
+      value_done = compile_expr(value, state)
+      slot = value_done.next_slot
+      stored = emit(value_done, Instruction("store", name, slot, line))
+      stored.with(slots = [Slot(name, slot)] + state.slots, next_slot = slot + 1)
+    MicaSetStmt(name, value, line)
+      value_done = compile_expr(value, state)
+      emit(value_done, Instruction("store", name, find_slot(state.slots, name), line))
+    MicaPrintStmt(value, line)
+      emit(compile_expr(value, state), Instruction("print", "", 0, line))
+    MicaIfStmt(condition, consequent, alternative, line)
+      else_label = state.next_label
+      end_label = state.next_label + 1
+      seeded = state.with(next_label = state.next_label + 2)
+      condition_done = compile_expr(condition, seeded)
+      branch = emit(condition_done, Instruction("jump-false", "", else_label, line))
+      then_done = compile_block(consequent, branch)
+      skip_else = emit(then_done, Instruction("jump", "", end_label, line))
+      else_mark = emit(skip_else, Instruction("label", "", else_label, line))
+      else_start = else_mark.with(slots = state.slots)
+      else_done = compile_block(alternative, else_start)
+      end_mark = emit(else_done, Instruction("label", "", end_label, line))
+      end_mark.with(slots = state.slots)
+    MicaWhileStmt(condition, body, line)
+      start_label = state.next_label
+      end_label = state.next_label + 1
+      seeded = state.with(next_label = state.next_label + 2)
+      start_mark = emit(seeded, Instruction("label", "", start_label, line))
+      condition_done = compile_expr(condition, start_mark)
+      branch = emit(condition_done, Instruction("jump-false", "", end_label, line))
+      body_done = compile_block(body, branch)
+      repeat = emit(body_done, Instruction("jump", "", start_label, line))
+      end_mark = emit(repeat, Instruction("label", "", end_label, line))
+      end_mark.with(slots = state.slots)
+    MicaReturnStmt(value, line)
+      emit(compile_expr(value, state), Instruction("return", "", 0, line))
+    MicaExprStmt(value, line)
+      emit(compile_expr(value, state), Instruction("pop", "", 0, line))
+
+compile_block(statements: List[MicaStmt], state: CompileState) -> CompileState
+  if len(statements) == 0
+    state
+  else
+    compile_block(tail(statements), compile_statement(head(statements), state))
+
+parameter_slots(parameters: List[MicaParam], index: Int, reversed: List[Slot]) -> List[Slot]
+  if len(parameters) == 0
+    list_reverse(reversed)
+  else
+    parameter_slots(tail(parameters), index + 1, [Slot(head(parameters).name, index)] + reversed)
+
+find_label(code: List[Instruction], label: Int, index: Int) -> Int
+  if len(code) == 0
+    -1
+  elif head(code).kind == "label" and head(code).operand == label
+    index
+  else
+    find_label(tail(code), label, index + 1)
+
+resolve_instructions(all: List[Instruction], rest: List[Instruction], reversed: List[Instruction], errors: List[String]) -> ResolvedCode
+  if len(rest) == 0
+    ResolvedCode(list_reverse(reversed), errors)
+  else
+    instruction = head(rest)
+    if instruction.kind == "jump" or instruction.kind == "jump-false"
+      target = find_label(all, instruction.operand, 0)
+      if target < 0
+        resolve_instructions(all, tail(rest), [instruction] + reversed, errors + ["line " + number_text(instruction.line) + ": compiler lost label " + number_text(instruction.operand)])
+      else
+        resolve_instructions(all, tail(rest), [instruction.with(operand = target)] + reversed, errors)
+    else
+      resolve_instructions(all, tail(rest), [instruction] + reversed, errors)
+
+compile_function(function: MicaFunction) -> CompiledFunctionResult
+  slots = parameter_slots(function.parameters, 0, [])
+  initial = CompileState([], slots, len(slots), 0)
+  lowered = compile_block(function.body, initial)
+  resolved = resolve_instructions(lowered.code, lowered.code, [], [])
+  CompiledFunctionResult(CompiledFunction(function.name, len(function.parameters), lowered.next_slot, function.result, resolved.code), resolved.errors)
+
+class CompiledFunctionResult
+  value: CompiledFunction
+  errors: List[String]
+
+compile_functions(values: List[MicaFunction], reversed: List[CompiledFunction], errors: List[String]) -> CompiledMica
+  if len(values) == 0
+    CompiledMica(list_reverse(reversed), errors)
+  else
+    compiled = compile_function(head(values))
+    compile_functions(tail(values), [compiled.value] + reversed, errors + compiled.errors)
+
+compile_mica(program: MicaProgram) -> CompiledMica
+  compile_functions(program.functions, [], program.errors)

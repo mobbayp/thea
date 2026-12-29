@@ -1,0 +1,480 @@
+// Single-sequence causal grouped-query attention for Mind's packed projections.
+// Q, K, V stay on the GPU. A plan owns reusable scratch and a shared phase
+// table. Reuse one plan serially across layers on the same CUDA context.
+import cuda
+from memory import typed_buffer as tb
+from option import Result, Ok, Err
+from thorch.tensor import tensor_from_array
+from thorch.cuda_ops import CudaContext, CudaTensor, cuda_upload, cuda_free
+
+private
+// Use split halves in the rotary prefix. Channels after it pass through.
+rotate_projection(t: cuda.Thread) -> Unit
+  count = cuda.int_arg(0)
+  width = cuda.int_arg(1)
+  dim = cuda.int_arg(2)
+  rotary = cuda.int_arg(3)
+  offset = cuda.int_arg(4)
+  inverse = cuda.int_arg(5)
+  append_kv = cuda.int_arg(6)
+  i = t.x
+  if i < count
+    // Fuse the raw V append with the rotary K write. The query projection
+    // and noncached paths always write to the start of their destinations.
+    dst = if append_kv == 1 then offset * width + i else i
+    if append_kv == 1
+      cuda.store_f32(4, dst, cuda.load_f32(3, i))
+    channel = i % dim
+    half = rotary / 2
+    if channel < half
+      phase = (offset + i / width) * rotary + 2 * channel
+      c = cuda.load_f32(1, phase)
+      raw_sn = cuda.load_f32(1, phase + 1)
+      sn = if inverse == 0 then raw_sn else 0.0 - raw_sn
+      a = cuda.load_f32(0, i)
+      b = cuda.load_f32(0, i + half)
+      cuda.store_f32(2, dst, a * c - b * sn)
+      cuda.store_f32(2, dst + half, a * sn + b * c)
+    if channel >= rotary
+      cuda.store_f32(2, dst, cuda.load_f32(0, i))
+  unit
+
+// One block per query token and query head. A lane computes one score in
+// the tile, then accumulates one output channel. A block shares 2 KiB
+// of on-chip scratch for the scores and probabilities. Only valid past and current keys participate, even for a
+// partial tile. The running maximum rescales both sums before each new tile.
+causal_gqa(t: cuda.Thread) -> Unit
+  hq = cuda.int_arg(0)
+  hkv = cuda.int_arg(1)
+  scale = cuda.float_arg(0)
+  dim = t.threads_x
+  lane = t.local_x
+  row = t.group_x
+  base = row * dim
+  limit = cuda.int_arg(2) + row / hq + 1
+  kh = (row % hq) / (hq / hkv)
+  mut peak = 0.0
+  mut mass = 0.0
+  mut value = 0.0
+  mut tile = 0
+  while tile < limit
+    width = if limit - tile < dim then limit - tile else dim
+    if lane < width
+      key = ((tile + lane) * hkv + kh) * dim
+      mut dot = 0.0
+      mut d = 0
+      while d < dim
+        dot = dot + cuda.load_f32(0, base + d) * cuda.load_f32(1, key + d)
+        d = d + 1
+      cuda.shared_store_f64(256, lane, dot * scale)
+    cuda.barrier()
+    mut next_peak = if tile == 0 then cuda.shared_load_f64(256, 0) else peak
+    mut j = 0
+    while j < width
+      score = cuda.shared_load_f64(256, j)
+      if score > next_peak
+        next_peak = score
+      j = j + 1
+    // All lanes must finish reading the scores before replacing them.
+    cuda.barrier()
+    if lane < width
+      weight = cuda.fast_exp(cuda.shared_load_f64(256, lane) - next_peak)
+      cuda.shared_store_f64(256, lane, weight)
+    cuda.barrier()
+    keep = if tile == 0 then 0.0 else cuda.fast_exp(peak - next_peak)
+    mass = mass * keep
+    value = value * keep
+    mut k = 0
+    while k < width
+      w = cuda.shared_load_f64(256, k)
+      mass = mass + w
+      value = value + w * cuda.load_f32(2, ((tile + k) * hkv + kh) * dim + lane)
+      k = k + 1
+    cuda.barrier()
+    peak = next_peak
+    tile = tile + dim
+  cuda.store_f32(3, base + lane, value / mass)
+  if lane == 0
+    cuda.store_f64(4, row * 3, peak)
+    cuda.store_f64(4, row * 3 + 1, 1.0 / mass)
+  unit
+
+// Reconstruct probabilities from peak and reciprocal mass for each query.
+// The softmax derivative subtracts delta = dot(dout, out) from each dP.
+// Keep only these three scalars per row for the second gather.
+gqa_dq(t: cuda.Thread) -> Unit
+  hq = cuda.int_arg(0)
+  hkv = cuda.int_arg(1)
+  scale = cuda.float_arg(0)
+  dim = t.threads_x
+  lane = t.local_x
+  row = t.group_x
+  base = row * dim
+  limit = row / hq + 1
+  kh = (row % hq) / (hq / hkv)
+  peak = cuda.load_f64(5, row * 3)
+  inv_mass = cuda.load_f64(5, row * 3 + 1)
+  if lane == 0
+    mut delta = 0.0
+    mut c = 0
+    while c < dim
+      delta = delta + cuda.load_f32(3, base + c) * cuda.load_f32(4, base + c)
+      c = c + 1
+    cuda.store_f64(5, row * 3 + 2, delta)
+    cuda.shared_store_f64(256, 0, delta)
+  cuda.barrier()
+  center = cuda.shared_load_f64(256, 0)
+  cuda.barrier()
+  mut tile = 0
+  mut dq = 0.0
+  while tile < limit
+    width = if limit - tile < dim then limit - tile else dim
+    if lane < width
+      key = ((tile + lane) * hkv + kh) * dim
+      mut dot = 0.0
+      mut dp = 0.0
+      mut d = 0
+      while d < dim
+        dot = dot + cuda.load_f32(0, base + d) * cuda.load_f32(1, key + d)
+        dp = dp + cuda.load_f32(3, base + d) * cuda.load_f32(2, key + d)
+        d = d + 1
+      p = cuda.fast_exp(dot * scale - peak) * inv_mass
+      cuda.shared_store_f64(256, lane, p * (dp - center) * scale)
+    cuda.barrier()
+    mut j = 0
+    while j < width
+      ki = ((tile + j) * hkv + kh) * dim
+      dq = dq + cuda.shared_load_f64(256, j) * cuda.load_f32(1, ki + lane)
+      j = j + 1
+    cuda.barrier()
+    tile = tile + dim
+  cuda.store_f32(6, base + lane, dq)
+  unit
+
+// One block owns each KV token and head. Gather all visible queries in
+// token then head order, including every head in the group, without atomics.
+gqa_dkv(t: cuda.Thread) -> Unit
+  hq = cuda.int_arg(0)
+  hkv = cuda.int_arg(1)
+  seq = cuda.int_arg(2)
+  scale = cuda.float_arg(0)
+  dim = t.threads_x
+  lane = t.local_x
+  row = t.group_x
+  base = row * dim
+  group = hq / hkv
+  token = row / hkv
+  first_head = (row % hkv) * group
+  limit = (seq - token) * group
+  mut tile = 0
+  mut dk = 0.0
+  mut dv = 0.0
+  while tile < limit
+    width = if limit - tile < dim then limit - tile else dim
+    if lane < width
+      index = tile + lane
+      query = (token + index / group) * hq + first_head + index % group
+      qi = query * dim
+      mut dot = 0.0
+      mut dp = 0.0
+      mut d = 0
+      while d < dim
+        dot = dot + cuda.load_f32(0, qi + d) * cuda.load_f32(1, base + d)
+        dp = dp + cuda.load_f32(3, qi + d) * cuda.load_f32(2, base + d)
+        d = d + 1
+      peak = cuda.load_f64(4, query * 3)
+      inv_mass = cuda.load_f64(4, query * 3 + 1)
+      center = cuda.load_f64(4, query * 3 + 2)
+      p = cuda.fast_exp(dot * scale - peak) * inv_mass
+      cuda.shared_store_f64(512, lane, p * (dp - center) * scale)
+      cuda.shared_store_f64(512, 256 + lane, p)
+    cuda.barrier()
+    mut j = 0
+    while j < width
+      pos = tile + j
+      src = ((token + pos / group) * hq + first_head + pos % group) * dim + lane
+      dk = dk + cuda.shared_load_f64(512, j) * cuda.load_f32(0, src)
+      dv = dv + cuda.shared_load_f64(512, 256 + j) * cuda.load_f32(3, src)
+      j = j + 1
+    cuda.barrier()
+    tile = tile + dim
+  cuda.store_f32(5, base + lane, dk)
+  cuda.store_f32(6, base + lane, dv)
+  unit
+
+public
+cuda_attention_ptx() -> List[String]
+  [cuda.ptx(rotate_projection), cuda.ptx(causal_gqa), cuda.ptx(gqa_dq), cuda.ptx(gqa_dkv)]
+
+opaque class CudaAttention
+  ctx: CudaContext
+  max_seq: Int
+  hq: Int
+  hkv: Int
+  dim: Int
+  rotary: Int
+  phases: CudaTensor
+  rotated_q: cuda.Buffer
+  rotated_k: cuda.Buffer
+  stats: cuda.Buffer
+  rotate: cuda.Kernel
+  attend: cuda.Kernel
+  grad_q: cuda.Kernel
+  grad_kv: cuda.Kernel
+
+private
+// Build once in Float so angle reduction stays accurate at long positions.
+// The table is shared by all query and KV heads and all forward calls.
+phase_table(ctx: CudaContext, count: Int, rotary: Int, theta: Float) -> Result[CudaTensor, String]
+  half = rotary / 2
+  mut freqs: List[Float] = []
+  for d in 0..half
+    freqs = freqs + [1.0 / pow(theta, Float(d) / Float(half))]
+  inv = Array(freqs)
+  // Use flat storage with constant-time writes and indexing. Converting a
+  // long chain of appended pairs to Array can be quadratic on Linux.
+  fill(table: tb.Buffer[Float]) -> List[Float]
+    for pos in 0..count
+      base = pos * rotary
+      for d in 0..half
+        angle = Float(pos) * inv[d]
+        i = base + d * 2
+        table.set(i, cos(angle))
+        table.set(i + 1, sin(angle))
+    table.snapshot()
+  values = tb.with_buffer(count * rotary, 0.0, fill)
+  cuda_upload(ctx, tensor_from_array([count, rotary], Array(values)))
+
+public
+cuda_attention_open(ctx: CudaContext, max_seq: Int, q_heads: Int, kv_heads: Int, head_dim: Int, theta: Float = 100000.0, rot_dim: Int = 0) -> Result[CudaAttention, String]
+  if max_seq <= 0 or q_heads <= 0 or kv_heads <= 0 or q_heads % kv_heads != 0
+    return Err("CUDA attention needs positive sizes and query heads divisible by KV heads")
+  rotary = if rot_dim == 0 then head_dim else rot_dim
+  if head_dim <= 0 or head_dim > 256 or rotary <= 0 or rotary > head_dim or rotary % 2 != 0
+    return Err("CUDA attention needs head_dim in 1..256 and an even rotary prefix")
+  if not (theta > 0.0 and theta - theta == 0.0)
+    return Err("CUDA attention needs finite positive theta")
+  // The CUDA bridge packs each launch dimension in 20 bits.
+  if max_seq > 1048575 / q_heads
+    return Err("CUDA attention exceeds the block grid limit")
+  dev = ctx.dev
+  phases = match phase_table(ctx, max_seq, rotary, theta)
+    Ok(p)
+      p
+    Err(e)
+      return Err(e)
+  mut scratch: List[cuda.Buffer] = []
+  for spec in [(q_heads * head_dim, "f32"), (kv_heads * head_dim, "f32"), (q_heads * 3, "f64")]
+    match cuda.alloc(dev, max_seq * spec.0, spec.1)
+      Ok(b)
+        scratch = scratch + [b]
+        unit
+      Err(e)
+        for buf in scratch
+          cuda.close_buffer(dev, buf)
+        cuda_free(ctx, phases)
+        return Err(e)
+  mut kernels: List[cuda.Kernel] = []
+  for module in [cuda.kernel(rotate_projection), cuda.kernel(causal_gqa), cuda.kernel(gqa_dq), cuda.kernel(gqa_dkv)]
+    match cuda.load_kernel(dev, module)
+      Ok(k)
+        kernels = kernels + [k]
+        unit
+      Err(e)
+        for k in kernels
+          cuda.close_kernel(dev, k)
+        for buf in scratch
+          cuda.close_buffer(dev, buf)
+        cuda_free(ctx, phases)
+        return Err("loading " + cuda.kernel_name(module) + " failed " + e)
+  Ok(CudaAttention(ctx, max_seq, q_heads, kv_heads, head_dim, rotary, phases, scratch[0], scratch[1], scratch[2], kernels[0], kernels[1], kernels[2], kernels[3]))
+
+cuda_attention_close(a: CudaAttention) -> Unit
+  cuda.close_buffer(a.ctx.dev, a.stats)
+  cuda.close_buffer(a.ctx.dev, a.rotated_k)
+  cuda.close_buffer(a.ctx.dev, a.rotated_q)
+  cuda_free(a.ctx, a.phases)
+  cuda.close_kernel(a.ctx.dev, a.grad_kv)
+  cuda.close_kernel(a.ctx.dev, a.grad_q)
+  cuda.close_kernel(a.ctx.dev, a.attend)
+  cuda.close_kernel(a.ctx.dev, a.rotate)
+
+private
+matches_projection(t: CudaTensor, seq: Int, width: Int) -> Bool
+  len(t.shape) == 2 and t.shape[0] == seq and t.shape[1] == width and t.numel == seq * width
+
+public
+// Scoped, serial KV storage. Each layer has an independent committed length.
+// Rewinding hides the suffix until it has been completely overwritten.
+class CudaAttentionCache
+  plan: CudaAttention
+  capacity: Int
+  keys_values: List[cuda.Buffer]
+  lengths: tb.Buffer[Int]
+
+cuda_attention_with_cache(a: CudaAttention, layers: Int, capacity: Int, body: (CudaAttentionCache) -> Result[List[Int], String]) -> Result[List[Int], String]
+  if layers <= 0 or capacity <= 0 or capacity > a.max_seq
+    return Err("invalid CUDA attention cache dimensions")
+  dev = a.ctx.dev
+  mut buffers: List[cuda.Buffer] = []
+  for layer in 0..layers
+    for kind in 0..2
+      match cuda.alloc(dev, capacity * a.hkv * a.dim, "f32")
+        Ok(b)
+          buffers = buffers + [b]
+          unit
+        Err(e)
+          for buf in buffers
+            cuda.close_buffer(dev, buf)
+          return Err(e)
+  storage = buffers
+  run(lengths: tb.Buffer[Int]) -> Result[List[Int], String]
+    match body(CudaAttentionCache(a, capacity, storage, lengths))
+      Ok(xs)
+        Ok(xs)
+      Err(e)
+        Err(e)
+  result = tb.with_buffer(layers, 0, run)
+  for buf in storage
+    cuda.close_buffer(dev, buf)
+  result
+
+cuda_attention_cache_len(cache: CudaAttentionCache) -> Int
+  mut used = cache.capacity
+  for i in 0..cache.lengths.length()
+    n = cache.lengths.at(i)
+    if n < used
+      used = n
+  used
+
+cuda_attention_cache_rewind(cache: CudaAttentionCache, n: Int) -> Result[Unit, String]
+  if n < 0 or n > cuda_attention_cache_len(cache)
+    return Err("CUDA attention cache cannot skip unwritten tokens")
+  cache.lengths.fill(n)
+  Ok(unit)
+
+cuda_attention_cached(cache: CudaAttentionCache, layer: Int, q: CudaTensor, k: CudaTensor, v: CudaTensor) -> Result[CudaTensor, String]
+  if layer < 0 or layer >= cache.lengths.length()
+    return Err("invalid CUDA attention cache layer")
+  prefix = cache.lengths.at(layer)
+  if len(q.shape) != 2 or q.shape[0] > cache.capacity - prefix
+    return Err("CUDA attention cache capacity exceeded")
+  keys = cache.keys_values[2 * layer]
+  values = cache.keys_values[2 * layer + 1]
+  match attention_impl(cache.plan, q, k, v, prefix, keys, values, true)
+    Err(e)
+      Err(e)
+    Ok(out)
+      cache.lengths.set(layer, prefix + q.shape[0])
+      Ok(out)
+
+// start_pos offsets RoPE only. The passed sequence contains the full visible
+// prefix. Inputs are borrowed and the returned tensor belongs to the caller.
+cuda_attention_forward(a: CudaAttention, q: CudaTensor, k: CudaTensor, v: CudaTensor, start_pos: Int = 0) -> Result[CudaTensor, String]
+  attention_impl(a, q, k, v, start_pos, a.rotated_k, v.buf, false)
+
+private
+attention_impl(a: CudaAttention, q: CudaTensor, k: CudaTensor, v: CudaTensor, start_pos: Int, keys: cuda.Buffer, values: cuda.Buffer, cached: Bool) -> Result[CudaTensor, String]
+  if len(q.shape) != 2
+    return Err("CUDA attention requires packed [tokens, heads * head_dim] projections")
+  seq = q.shape[0]
+  if seq <= 0 or seq > a.max_seq or start_pos < 0 or start_pos > a.max_seq - seq
+    return Err("CUDA attention sequence exceeds phase table")
+  if not matches_projection(q, seq, a.hq * a.dim) or not matches_projection(k, seq, a.hkv * a.dim) or not matches_projection(v, seq, a.hkv * a.dim)
+    return Err("CUDA attention projection shape mismatch")
+  dev = a.ctx.dev
+  for pair in [(q, a.rotated_q, 0), (k, keys, if cached then 1 else 0)]
+    x = pair.0
+    grid = cuda.dim3((x.numel + 255) / 256, 1, 1)
+    match cuda.launch(dev, a.rotate, grid, cuda.dim3(256, 1, 1), [x.buf, a.phases.buf, pair.1, v.buf, values], [x.numel, x.shape[1], a.dim, a.rotary, start_pos, 0, pair.2])
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+  out = match cuda.alloc(dev, q.numel, "f32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  prefix = if cached then start_pos else 0
+  buffers = [a.rotated_q, keys, values, out, a.stats]
+  match cuda.launch_with_floats(dev, a.attend, cuda.dim3(seq * a.hq, 1, 1), cuda.dim3(a.dim, 1, 1), buffers, [a.hq, a.hkv, prefix], [1.0 / sqrt(Float(a.dim))])
+    Ok(_)
+      Ok(CudaTensor(out, q.shape, q.numel))
+    Err(e)
+      cuda.close_buffer(dev, out)
+      Err(e)
+
+public
+// Each successful backward call returns three caller-owned tensors.
+class CudaAttentionGrad
+  dq: CudaTensor
+  dk: CudaTensor
+  dv: CudaTensor
+
+cuda_attention_free_grad(ctx: CudaContext, g: CudaAttentionGrad) -> Unit
+  cuda_free(ctx, g.dv)
+  cuda_free(ctx, g.dk)
+  cuda_free(ctx, g.dq)
+
+private
+launch_backward(a: CudaAttention, out: CudaTensor, v: CudaTensor, dout: CudaTensor, g: CudaAttentionGrad, start_pos: Int) -> Result[Unit, String]
+  dev = a.ctx.dev
+  block = cuda.dim3(a.dim, 1, 1)
+  scale = 1.0 / sqrt(Float(a.dim))
+  inputs = [a.rotated_q, a.rotated_k, v.buf, dout.buf]
+  q_buffers = inputs + [out.buf, a.stats, g.dq.buf]
+  match cuda.launch_with_floats(dev, a.grad_q, cuda.dim3(out.numel / a.dim, 1, 1), block, q_buffers, [a.hq, a.hkv], [scale])
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  kv_buffers = inputs + [a.stats, g.dk.buf, g.dv.buf]
+  match cuda.launch_with_floats(dev, a.grad_kv, cuda.dim3(v.numel / a.dim, 1, 1), block, kv_buffers, [a.hq, a.hkv, out.shape[0]], [scale])
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  // R^T maps the gradients back to the input basis. A single thread owns
+  // both halves of each pair, so this transpose rotation is safe in place.
+  for x in [g.dq, g.dk]
+    grid = cuda.dim3((x.numel + 255) / 256, 1, 1)
+    match cuda.launch(dev, a.rotate, grid, cuda.dim3(256, 1, 1), [x.buf, a.phases.buf, x.buf, x.buf, x.buf], [x.numel, x.shape[1], a.dim, a.rotary, start_pos, 1, 0])
+      Ok(_)
+        unit
+      Err(e)
+        return Err(e)
+  Ok(unit)
+
+public
+// Borrow all projections and the upstream gradient. Recompute the output
+// and normalization stats so a plan can be reused between forward and
+// backward, without retaining an attention matrix or a per-layer tape.
+cuda_attention_backward(a: CudaAttention, q: CudaTensor, k: CudaTensor, v: CudaTensor, dout: CudaTensor, start_pos: Int = 0) -> Result[CudaAttentionGrad, String]
+  if len(q.shape) != 2 or not matches_projection(dout, q.shape[0], a.hq * a.dim)
+    return Err("CUDA attention upstream gradient shape mismatch")
+  out = match cuda_attention_forward(a, q, k, v, start_pos)
+    Ok(t)
+      t
+    Err(e)
+      return Err(e)
+  mut gradients: List[CudaTensor] = []
+  for x in [q, k, v]
+    match cuda.alloc(a.ctx.dev, x.numel, "f32")
+      Ok(b)
+        gradients = gradients + [CudaTensor(b, x.shape, x.numel)]
+        unit
+      Err(e)
+        for tensor in gradients
+          cuda_free(a.ctx, tensor)
+        cuda_free(a.ctx, out)
+        return Err(e)
+  g = CudaAttentionGrad(gradients[0], gradients[1], gradients[2])
+  result = launch_backward(a, out, v, dout, g, start_pos)
+  cuda_free(a.ctx, out)
+  match result
+    Ok(_)
+      Ok(g)
+    Err(e)
+      cuda_attention_free_grad(a.ctx, g)
+      Err(e)

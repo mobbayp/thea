@@ -1,0 +1,4439 @@
+from thea.compiler.parsing.lexer import lex, LexOk, LexError
+from thea.compiler.parsing.parser import parse_source
+from thea.compiler.parsing.parse_results import ParseOk, ParseError
+from thea.compiler.parsing.expression_parser import expr_span
+from thea.compiler.parsing.module_loader import is_stdlib_root, is_shipped_library_dir, module_project_directory, project_import_roots, load_program, resolve_module_path, resolve_shipped_module_file, module_file_exists, ModuleLoaded, ModuleLoadError, ModuleReceipt, ModuleExport, module_visibility
+from thea.compiler.parsing.module_loader import strip_thea_suffix, module_identity, module_symbol, module_export_symbol, requested_namespace_alias, virtual_stdlib_exports, is_module_child_symbol, module_child_path
+from thea.compiler.parsing.module_loader import imports_bare_arena, is_shipped_module_spelling
+from thea.compiler.analysis.checker_statement import typecheck_program_with_visibility
+from thea.compiler.analysis.checker_expression import checked_expr_type, checked_expr_span
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.type_system import type_text, prune_type, TypeState, TypeNode, NominalType, AppliedNominalType, ListType, ArrayType, StringType, NumberType, FloatType, BoolType, FunctionType
+from thea.language.program.syntax import *
+from thea.language.program.tokens import *
+from thea.language.program.library_layout import shipped_module_names
+from thea.language.source_location import Diagnostic, Span, diagnostic_utf8_width
+from strings import split, trim, trim_right, starts_with, ends_with, contains, join, find, rfind, replace
+from bytes import byte_buffer
+from option import Optional, Some, None, Result, Ok, Err
+from json import JsonValue, JsonNull, JsonBool, JsonNumber, JsonString, JsonArray, JsonObject, JsonField, parse, stringify, from_int, get
+from process import run_process, run_bounded, ProcessSpec
+import io
+import os
+
+// Process environment, paths and temporary files
+
+stdio_set_binary() -> Unit
+  c_call_void("thea_sys_stdio_set_binary", "")
+  unit
+
+stdio_write(fd: Int, text: String) -> Int
+  if len(text) == 0
+    0
+  else
+    c_call_i64("thea_sys_stdio_write", "ISi", I32(fd), text, len(text))
+
+stdio_read_exact(count: Int) -> String
+  if count <= 0
+    ""
+  else
+    buf = c_call_ptr("thea_sys_stdio_read_exact", "i", count)
+    st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+    out = if st < 0 then "" else c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    out
+
+stdio_read_line() -> Optional[String]
+  buf = c_call_ptr("thea_sys_stdio_read_line", "")
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if st > 0
+    out = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Some(out)
+  else
+    c_call_void("thea_sys_buf_free", "p", buf)
+    None()
+
+current_pid() -> Int
+  c_call_i64("thea_sys_getpid", "")
+
+hex_nibble(v: Int) -> String
+  "0123456789abcdef"[v:v + 1]
+
+random_hex_nonce() -> String
+  raw = os.random_bytes(8)
+  mut sb = byte_buffer()
+  mut i = 0
+  n = len(raw)
+  while i < n
+    b = byte_at(raw, i)
+    sb = sb.append(hex_nibble(b / 16))
+    sb = sb.append(hex_nibble(b % 16))
+    i = i + 1
+  sb.finish()
+
+make_private_temp_dir(prefix: String) -> String
+  match io.make_temp_dir(prefix)
+    Ok(d) => d
+    Err(_)
+      d = tooling_temp_dir() + "/" + prefix + number_text(current_pid()) + "-" + random_hex_nonce()
+      _ = io.mkdir_all(d)
+      d
+
+read_file_opt(path: String) -> Optional[String]
+  got = host_read_file(path)
+  if len(got) == 1 then Some(head(got)) else None()
+
+remove_file_quiet(path: String) -> Unit
+  if path != ""
+    _ = io.remove(path)
+    unit
+  unit
+
+has_nul_byte(s: String) -> Bool
+  mut i = 0
+  n = len(s)
+  while i < n
+    if byte_at(s, i) == 0
+      return true
+    i = i + 1
+  false
+
+is_ascii_alpha(b: Int) -> Bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+env_get(name: String) -> String
+  if name == "" or has_nul_byte(name)
+    return ""
+  buf = c_call_ptr("thea_sys_env_get", "s", name)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  out = if st > 0 then c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf)) else ""
+  c_call_void("thea_sys_buf_free", "p", buf)
+  out
+
+strip_trailing_sep(p: String) -> String
+  mut s = trim_right(p)
+  while len(s) > 1 and (ends_with(s, "/") or ends_with(s, "\\"))
+    if len(s) == 3 and is_ascii_alpha(byte_at(s, 0)) and byte_at(s, 1) == 58
+      return s
+    s = s[:len(s) - 1]
+  s
+
+join_child_path(dir: String, name: String) -> String
+  if dir == ""
+    name
+  elif ends_with(dir, "/") or ends_with(dir, "\\")
+    dir + name
+  else
+    dir + "/" + name
+
+tooling_temp_dir() -> String
+  e1 = env_get("TMPDIR")
+  if e1 != ""
+    d1 = strip_trailing_sep(e1)
+    if io.is_dir(d1)
+      return d1
+  e2 = env_get("TEMP")
+  if e2 != ""
+    d2 = strip_trailing_sep(e2)
+    if io.is_dir(d2)
+      return d2
+  e3 = env_get("TMP")
+  if e3 != ""
+    d3 = strip_trailing_sep(e3)
+    if io.is_dir(d3)
+      return d3
+  t = io.temp_dir()
+  if t != "" then strip_trailing_sep(t) else "/tmp"
+
+path_exists(path: String) -> Bool
+  path != "" and not has_nul_byte(path) and Int(c_call_i32("thea_sys_path_access", "sI", path, I32(0))) == 0
+
+path_is_executable(path: String) -> Bool
+  path != "" and not has_nul_byte(path) and Int(c_call_i32("thea_sys_path_access", "sI", path, I32(1))) == 0
+
+path_is_writable(path: String) -> Bool
+  path != "" and not has_nul_byte(path) and Int(c_call_i32("thea_sys_path_access", "sI", path, I32(2))) == 0
+
+path_realpath(path: String) -> String
+  if path == "" or has_nul_byte(path)
+    path
+  else
+    buf = c_call_ptr("thea_sys_realpath", "s", path)
+    st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+    out = if st == 0 then c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf)) else path
+    c_call_void("thea_sys_buf_free", "p", buf)
+    out
+
+parent_dir(path: String) -> String
+  norm = replace(path, "\\", "/")
+  slash = rfind(norm, "/")
+  if slash < 0
+    "."
+  elif slash == 0
+    "/"
+  else
+    norm[:slash]
+
+count_thea_files_recursive(dir: String) -> Int
+  if dir == "" or has_nul_byte(dir) or not io.is_dir(dir)
+    return 0
+  len(collect_thea_files_recursive(strip_trailing_sep(dir), false))
+
+first_library_root_entry(spec: String) -> String
+  mut i = 0
+  n = len(spec)
+  while i < n
+    if byte_at(spec, i) == 58
+      is_win_drive = i == 1 and ((byte_at(spec, 0) >= 65 and byte_at(spec, 0) <= 90) or (byte_at(spec, 0) >= 97 and byte_at(spec, 0) <= 122)) and (n <= 2 or byte_at(spec, 2) == 47 or byte_at(spec, 2) == 92)
+      if not is_win_drive
+        return spec[:i]
+    i = i + 1
+  spec
+
+resolve_shipped_lib_dir(library_root: String) -> String
+  if is_shipped_library_dir(library_root)
+    return library_root
+  primary = first_library_root_entry(library_root)
+  if is_shipped_library_dir(primary)
+    primary
+  else
+    sib = parent_dir(primary) + "/library"
+    if is_shipped_library_dir(sib) then sib else primary
+
+class BuiltinDoc
+  found: Bool
+  sig: String
+  doc: String
+
+builtin_doc_lookup(name: String) -> BuiltinDoc
+  if name == "print"
+    BuiltinDoc(true, "builtin print(value: Any) -> Unit", "Writes a human-readable representation of `value` followed by a newline to stdout.")
+  elif name == "len"
+    BuiltinDoc(true, "builtin len(collection: String | List[T] | Array[T]) -> Int", "Returns the byte length of a `String` or element count of a `List` / `Array`.")
+  elif name == "head"
+    BuiltinDoc(true, "builtin head(items: List[T]) -> T", "Returns the first element of a non-empty `List[T]`.")
+  elif name == "tail"
+    BuiltinDoc(true, "builtin tail(items: List[T]) -> List[T]", "Returns a `List[T]` containing all elements after the first.")
+  elif name == "list_reverse"
+    BuiltinDoc(true, "builtin list_reverse(items: List[T]) -> List[T]", "Returns a new `List[T]` with elements in reverse order.")
+  elif name == "list_compact"
+    BuiltinDoc(true, "builtin list_compact(items: List[T]) -> List[T]", "Compacts internal list storage into a contiguous list.")
+  elif name == "arguments"
+    BuiltinDoc(true, "builtin arguments() -> List[String]", "Returns command-line arguments passed to the program (excluding argv[0]).")
+  elif name == "read_file"
+    BuiltinDoc(true, "builtin read_file(path: String) -> String", "Reads the entire file at `path` as a `String`, aborting on error.")
+  elif name == "write_file"
+    BuiltinDoc(true, "builtin write_file(path: String, text: String) -> Int", "Writes `text` to `path` and returns the number of bytes written.")
+  elif name == "host_read_file"
+    BuiltinDoc(true, "builtin host_read_file(path: String) -> List[String]", "Recoverably reads `path`; returns `[contents]` on success or `[error]` on failure.")
+  elif name == "host_write_file"
+    BuiltinDoc(true, "builtin host_write_file(path: String, text: String) -> Int", "Recoverably writes `text` to `path`; returns byte count >= 0 or negative error code.")
+  elif name == "parse_number"
+    BuiltinDoc(true, "builtin parse_number(text: String) -> Int", "Parses a decimal integer `String` into an `Int`.")
+  elif name == "parse_float"
+    BuiltinDoc(true, "builtin parse_float(text: String) -> Float", "Parses a floating-point `String` into a `Float`.")
+  elif name == "number_text"
+    BuiltinDoc(true, "builtin number_text(value: Int) -> String", "Formats an `Int` as a base-10 `String`.")
+  elif name == "float_text"
+    BuiltinDoc(true, "builtin float_text(value: Float) -> String", "Formats a `Float` as a decimal `String`.")
+  elif name == "byte_at"
+    BuiltinDoc(true, "builtin byte_at(text: String, index: Int) -> Int", "Returns the unsigned byte value (0..255) at `index` in `text`.")
+  elif name == "byte_code"
+    BuiltinDoc(true, "builtin byte_code(ch: String) -> Int", "Returns the byte code of the first byte of `ch`.")
+  elif name == "byte_text"
+    BuiltinDoc(true, "builtin byte_text(code: Int) -> String", "Returns a single-byte `String` with byte value `code`.")
+  elif name == "abort"
+    BuiltinDoc(true, "builtin abort(message: String) -> Never", "Prints `message` to stderr and terminates the process with a non-zero exit code.")
+  elif name == "exit"
+    BuiltinDoc(true, "builtin exit(code: Int) -> Never", "Terminates the process immediately with exit status `code`.")
+  elif name == "unit"
+    BuiltinDoc(true, "builtin unit: Unit", "The sole value of type `Unit`.")
+  elif name == "sqrt" or name == "sin" or name == "cos" or name == "tan" or name == "exp" or name == "ln" or name == "floor" or name == "ceil" or name == "round" or name == "abs_float"
+    BuiltinDoc(true, "builtin " + name + "(x: Float) -> Float", "Standard IEEE-754 floating-point math function.")
+  elif name == "pow" or name == "atan2" or name == "hypot"
+    BuiltinDoc(true, "builtin " + name + "(a: Float, b: Float) -> Float", "Standard IEEE-754 two-argument floating-point math function.")
+  elif name == "Array"
+    BuiltinDoc(true, "builtin Array(elements: List[T]) -> Array[T]", "Constructs a contiguous mutable `Array[T]` from elements.")
+  elif name == "array_filled"
+    BuiltinDoc(true, "builtin array_filled(count: Int, value: T) -> Array[T]", "Creates an `Array[T]` of length `count` filled with `value`.")
+  elif name == "array_set"
+    BuiltinDoc(true, "builtin array_set(arr: Array[T], index: Int, value: T) -> Unit", "Sets `arr[index] = value` in place.")
+  elif name == "array_matmul"
+    BuiltinDoc(true, "builtin array_matmul(a: Array[Float], b: Array[Float], m: Int, k: Int, n: Int) -> Array[Float]", "Computes dense matrix multiplication of `(m x k)` and `(k x n)` row-major arrays.")
+  elif name == "Int" or name == "Float" or name == "Bool" or name == "String" or name == "Byte" or name == "U8" or name == "U16" or name == "U32" or name == "U64" or name == "I8" or name == "I16" or name == "I32" or name == "I64" or name == "List"
+    BuiltinDoc(true, "type " + name, "Core Thea built-in type `" + name + "`.")
+  else
+    BuiltinDoc(false, "", "")
+
+// Shared declaration formatting for doc and LSP
+
+format_type_refs(items: List[TypeRefNode], sep: String) -> String
+  mut out = ""
+  mut first = true
+  for item in items
+    if not first
+      out = out + sep
+    first = false
+    out = out + format_type_ref(item)
+  out
+
+format_const_args(items: List[Int]) -> String
+  mut out = ""
+  for item in items
+    out = out + ", " + number_text(item)
+  out
+
+format_type_ref(tr: TypeRefNode) -> String
+  match tr
+    NamedTypeRefNode(name, args, const_args, sp)
+      if len(args) == 0 and len(const_args) == 0
+        name
+      else
+        name + "[" + format_type_refs(args, ", ") + format_const_args(const_args) + "]"
+    FunctionTypeRefNode(params, result, sp)
+      "(" + format_type_refs(params, ", ") + ") -> " + format_type_ref(result)
+
+format_opt_type_ref(opt: OptionalTypeRef) -> String
+  match opt
+    NoTypeRef()
+      ""
+    SomeTypeRef(tr)
+      format_type_ref(tr)
+
+has_default_expr(opt: OptionalExpr) -> Bool
+  match opt
+    NoExpr()
+      false
+    SomeExpr(e)
+      true
+
+format_params(params: List[ParameterNode]) -> String
+  mut out = ""
+  mut first = true
+  for p in params
+    if not first
+      out = out + ", "
+    first = false
+    ty = format_opt_type_ref(p.type_ref)
+    has_def = has_default_expr(p.default_value)
+    out = out + p.name + (if ty != "" then ": " + ty else "") + (if has_def then " = ..." else "")
+  out
+
+format_fn_sig(name: String, type_params: List[String], params: List[ParameterNode], result: OptionalTypeRef) -> String
+  tparams = if len(type_params) > 0 then "[" + join(type_params, ", ") + "]" else ""
+  ret = format_opt_type_ref(result)
+  name + tparams + "(" + format_params(params) + ")" + (if ret != "" then " -> " + ret else "")
+
+// Formatter
+
+is_space_byte(b: Int) -> Bool = b == 32 or b == 9
+
+count_indent_spaces(line: String) -> Int
+  mut i = 0
+  mut cols = 0
+  while i < len(line) and is_space_byte(byte_at(line, i))
+    cols = cols + (if byte_at(line, i) == 9 then 2 else 1)
+    i = i + 1
+  cols
+
+skip_leading_ws(line: String) -> String
+  mut i = 0
+  while i < len(line) and is_space_byte(byte_at(line, i))
+    i = i + 1
+  line[i:]
+
+repeat_spaces(n: Int) -> String
+  mut out = ""
+  mut i = 0
+  while i < n
+    out = out + " "
+    i = i + 1
+  out
+
+is_ascii_ident_byte(b: Int) -> Bool
+  b == 95 or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+
+trim_line_end(line: String) -> String
+  mut end = len(line)
+  while end > 0
+    b = byte_at(line, end - 1)
+    if b == 32 or b == 9 or b == 13
+      end = end - 1
+    else
+      break
+  line[:end]
+
+normalize_code_spacing(code: String) -> String
+  // Preserves string literals, f-string literal text/format specifiers/nested
+  // strings, and trailing // comments verbatim; normalizes redundant internal
+  // spaces and `,` spacing only in active code regions.
+  mut out = byte_buffer()
+  mut i = 0
+  n = len(code)
+  mut in_dq = false
+  mut in_sq = false
+  mut in_eq = false
+  mut in_fstring = false
+  mut in_fspec = false
+  mut fdepths: List[Int] = []
+  mut prev_space = false
+  mut prev_ident = false
+  while i < n
+    b = byte_at(code, i)
+    if in_dq
+      out = out.append(code[i:i + 1])
+      if b == 92 and i + 1 < n
+        out = out.append(code[i + 1:i + 2])
+        i = i + 2
+      else
+        if b == 34
+          in_dq = false
+        i = i + 1
+      prev_space = false
+      prev_ident = false
+      unit
+    elif in_sq
+      out = out.append(code[i:i + 1])
+      if b == 92 and i + 1 < n
+        out = out.append(code[i + 1:i + 2])
+        i = i + 2
+      else
+        if b == 39
+          in_sq = false
+        i = i + 1
+      prev_space = false
+      prev_ident = false
+      unit
+    elif in_eq
+      if b == 92 and i + 1 < n
+        out = out.append(code[i:i + 2])
+        if byte_at(code, i + 1) == 34
+          in_eq = false
+        i = i + 2
+      else
+        out = out.append(code[i:i + 1])
+        i = i + 1
+      prev_space = false
+      prev_ident = false
+      unit
+    elif in_fspec
+      out = out.append(code[i:i + 1])
+      if b == 125
+        in_fspec = false
+        if len(fdepths) > 0
+          fdepths = tail(fdepths)
+        in_fstring = true
+      i = i + 1
+      prev_space = false
+      prev_ident = false
+      unit
+    elif in_fstring
+      if b == 92 and i + 1 < n
+        out = out.append(code[i:i + 2])
+        i = i + 2
+      elif b == 123 and i + 1 < n and byte_at(code, i + 1) == 123
+        out = out.append("{{")
+        i = i + 2
+      elif b == 125 and i + 1 < n and byte_at(code, i + 1) == 125
+        out = out.append("}}")
+        i = i + 2
+      elif b == 123
+        out = out.append("{")
+        fdepths = [0] + fdepths
+        in_fstring = false
+        i = i + 1
+      elif b == 34
+        out = out.append("\"")
+        in_fstring = false
+        i = i + 1
+      else
+        out = out.append(code[i:i + 1])
+        i = i + 1
+      prev_space = false
+      prev_ident = false
+      unit
+    elif b == 47 and i + 1 < n and byte_at(code, i + 1) == 47 and len(fdepths) == 0
+      // Comment to end of line: preserve verbatim (trimmed right).
+      out = out.append(trim_line_end(code[i:]))
+      i = n
+      unit
+    elif b == 102 and not prev_ident and i + 1 < n and byte_at(code, i + 1) == 34
+      out = out.append("f\"")
+      in_fstring = true
+      prev_space = false
+      prev_ident = false
+      i = i + 2
+      unit
+    elif b == 34
+      in_dq = true
+      out = out.append("\"")
+      prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    elif b == 39 and len(fdepths) > 0
+      in_sq = true
+      out = out.append("'")
+      prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    elif b == 92 and len(fdepths) > 0 and i + 1 < n and byte_at(code, i + 1) == 34
+      in_eq = true
+      out = out.append("\\\"")
+      prev_space = false
+      prev_ident = false
+      i = i + 2
+      unit
+    elif len(fdepths) > 0 and (b == 40 or b == 91 or b == 123)
+      fdepths = [head(fdepths) + 1] + tail(fdepths)
+      out = out.append(code[i:i + 1])
+      prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    elif len(fdepths) > 0 and (b == 41 or b == 93)
+      if head(fdepths) > 0
+        fdepths = [head(fdepths) - 1] + tail(fdepths)
+      out = out.append(code[i:i + 1])
+      prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    elif len(fdepths) > 0 and b == 58 and head(fdepths) == 0
+      out = out.append(":")
+      in_fspec = true
+      prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    elif len(fdepths) > 0 and b == 125
+      out = out.append("}")
+      if head(fdepths) == 0
+        fdepths = tail(fdepths)
+        in_fstring = true
+      else
+        fdepths = [head(fdepths) - 1] + tail(fdepths)
+      prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    elif b == 32 or b == 9
+      if not prev_space
+        out = out.append(" ")
+        prev_space = true
+      prev_ident = false
+      i = i + 1
+      unit
+    elif b == 44
+      out = out.append(",")
+      if i + 1 < n and byte_at(code, i + 1) != 32 and byte_at(code, i + 1) != 9 and byte_at(code, i + 1) != 41 and byte_at(code, i + 1) != 93 and byte_at(code, i + 1) != 125
+        out = out.append(" ")
+        prev_space = true
+      else
+        prev_space = false
+      prev_ident = false
+      i = i + 1
+      unit
+    else
+      out = out.append(code[i:i + 1])
+      prev_space = false
+      prev_ident = is_ascii_ident_byte(b)
+      i = i + 1
+      unit
+  trim_line_end(out.finish())
+
+format_thea_source(source: String, path: String) -> Result[String, String]
+  // Validate input parses first so fmt never corrupts syntactically broken files.
+  match parse_source(source, path)
+    ParseError(diag)
+      Err(diag.span.location() + ": " + diag.message)
+    ParseOk(prog)
+      lines = split(source, "\n")
+      mut out = byte_buffer()
+      mut blank_run = 0
+      mut started = false
+      for raw in lines
+        trimmed = trim_line_end(raw)
+        if len(trimmed) == 0
+          if started and blank_run < 2
+            out = out.append("\n")
+            blank_run = blank_run + 1
+          unit
+        else
+          started = true
+          blank_run = 0
+          ind = count_indent_spaces(trimmed)
+          body = skip_leading_ws(trimmed)
+          norm = if starts_with(body, "//") then body else normalize_code_spacing(body)
+          out = out.append(repeat_spaces(ind) + norm + "\n")
+          unit
+      raw_formatted = out.finish()
+      mut end_idx = len(raw_formatted)
+      while end_idx > 0 and byte_at(raw_formatted, end_idx - 1) == 10
+        end_idx = end_idx - 1
+      formatted = if end_idx > 0 then raw_formatted[:end_idx] + "\n" else ""
+      // Verify formatted result still parses cleanly!
+      match parse_source(formatted, path)
+        ParseOk(reparsed)
+          Ok(formatted)
+        ParseError(diag)
+          Ok(source)
+
+expand_thea_paths(raw_paths: List[String]) -> List[String]
+  mut out: List[String] = []
+  for p in raw_paths
+    if io.is_dir(p)
+      for sub in collect_thea_files_recursive(strip_trailing_sep(p), true)
+        out = out + [sub]
+    else
+      out = out + [p]
+  out
+
+cmd_fmt(args: List[String]) -> Int
+  mut check_only = false
+  mut write_in_place = false
+  mut raw_files: List[String] = []
+  mut stop_flags = false
+  for a in args
+    if not stop_flags and a == "--"
+      stop_flags = true
+      unit
+    elif not stop_flags and a == "--check"
+      check_only = true
+      unit
+    elif not stop_flags and (a == "--write" or a == "-w")
+      write_in_place = true
+      unit
+    elif not stop_flags and starts_with(a, "-")
+      stdio_write(2, "fmt error: unknown option '" + a + "'\n")
+      return 1
+    else
+      raw_files = raw_files + [a]
+      unit
+  if len(raw_files) == 0
+    stdio_write(2, "usage: thea fmt [--check|--write] <paths...>\n")
+    return 1
+  files = expand_thea_paths(raw_files)
+  if len(files) == 0
+    return 0
+  mut exit_code = 0
+  for path in files
+    match read_file_opt(path)
+      None()
+        stdio_write(2, "fmt error: cannot read '" + path + "'\n")
+        exit_code = 1
+        unit
+      Some(src)
+        match format_thea_source(src, path)
+          Err(msg)
+            stdio_write(2, "fmt error: " + msg + "\n")
+            exit_code = 1
+            unit
+          Ok(formatted)
+            if check_only
+              if formatted != src
+                print("would reformat: " + path)
+                exit_code = 1
+              unit
+            elif write_in_place
+              if formatted != src
+                w = host_write_file(path, formatted)
+                if w != len(formatted)
+                  stdio_write(2, "fmt error: failed writing '" + path + "'\n")
+                  exit_code = 1
+              unit
+            else
+              stdio_write(1, formatted)
+              unit
+  exit_code
+
+// Linter
+
+class LintWarning
+  span: Span
+  rule: String
+  message: String
+
+str_in(x: String, items: List[String]) -> Bool
+  mut found = false
+  for item in items
+    if item == x
+      found = true
+  found
+
+collect_expr_list_refs(elems: List[Expr], acc: List[String]) -> List[String]
+  if len(elems) == 0 then acc else collect_expr_list_refs(tail(elems), collect_expr_refs(head(elems), acc))
+
+collect_call_arg_refs(args: List[CallArg], acc: List[String]) -> List[String]
+  if len(args) == 0
+    acc
+  else
+    next_acc = match_call_arg_refs(head(args), acc)
+    collect_call_arg_refs(tail(args), next_acc)
+
+match_call_arg_refs(a: CallArg, acc: List[String]) -> List[String]
+  match a
+    PositionalArg(v, s)
+      collect_expr_refs(v, acc)
+    NamedArg(n, v, s)
+      collect_expr_refs(v, acc)
+
+collect_map_entry_refs(entries: List[MapEntryNode], acc: List[String]) -> List[String]
+  if len(entries) == 0
+    acc
+  else
+    en = head(entries)
+    collect_map_entry_refs(tail(entries), collect_expr_refs(en.value, collect_expr_refs(en.key, acc)))
+
+collect_expr_refs(expr: Expr, acc: List[String]) -> List[String]
+  match expr
+    NameExpr(name, sp)
+      [name] + acc
+    UnaryExpr(op, right, sp)
+      collect_expr_refs(right, acc)
+    BinaryExpr(op, left, right, sp)
+      collect_expr_refs(right, collect_expr_refs(left, acc))
+    CallExpr(callee, args, sp)
+      collect_call_arg_refs(args, collect_expr_refs(callee, acc))
+    MemberExpr(target, name, sp)
+      refs = collect_expr_refs(target, acc)
+      match target
+        MemberExpr(inner, member, _)
+          root = expr_ident_name(inner)
+          if root == "" then refs else [root + "." + member] + refs
+        _
+          refs
+    IndexExpr(target, index, sp)
+      collect_expr_refs(index, collect_expr_refs(target, acc))
+    SliceExpr(target, st, en, sp)
+      match_opt_expr_refs(en, match_opt_expr_refs(st, collect_expr_refs(target, acc)))
+    ConditionalExpr(c, y, n, sp)
+      collect_expr_refs(n, collect_expr_refs(y, collect_expr_refs(c, acc)))
+    TypeAssertExpr(v, tr, sp)
+      collect_expr_refs(v, acc)
+    ListExpr(elems, sp)
+      collect_expr_list_refs(elems, acc)
+    FStringExpr(parts, sp)
+      collect_expr_list_refs(parts, acc)
+    LambdaExpr(params, res, body, sp)
+      collect_stmts_refs(body, acc)
+    TryExpr(v, sp)
+      collect_expr_refs(v, acc)
+    MapLiteralExpr(entries, sp)
+      collect_map_entry_refs(entries, acc)
+    SetLiteralExpr(elems, sp)
+      collect_expr_list_refs(elems, acc)
+    NumberExpr(v, sp)
+      acc
+    FloatExpr(t, sp)
+      acc
+    BoolExpr(v, sp)
+      acc
+    StringExpr(t, sp)
+      acc
+
+match_opt_expr_refs(opt: OptionalExpr, acc: List[String]) -> List[String]
+  match opt
+    NoExpr()
+      acc
+    SomeExpr(e)
+      collect_expr_refs(e, acc)
+
+collect_stmts_refs(stmts: List[Stmt], acc: List[String]) -> List[String]
+  if len(stmts) == 0 then acc else collect_stmts_refs(tail(stmts), collect_stmt_refs(head(stmts), acc))
+
+collect_pattern_list_refs(pats: List[PatternNode], acc: List[String]) -> List[String]
+  mut cur = acc
+  for p in pats
+    cur = collect_pattern_refs(p, cur)
+  cur
+
+collect_qualified_refs(name: String, acc: List[String]) -> List[String]
+  mut cur = [name] + acc
+  mut dot = rfind(name, ".")
+  while dot > 0
+    cur = [name[:dot]] + cur
+    dot = rfind(name[:dot], ".")
+  cur
+
+collect_pattern_refs(pat: PatternNode, acc: List[String]) -> List[String]
+  match pat
+    VariantPattern(name, args, sp)
+      collect_pattern_list_refs(args, collect_qualified_refs(name, acc))
+    TuplePattern(elems, sp)
+      collect_pattern_list_refs(elems, acc)
+    OrPattern(alts, sp)
+      collect_pattern_list_refs(alts, acc)
+    LiteralPattern(val, sp)
+      collect_expr_refs(val, acc)
+    RangePattern(low, high, inc, sp)
+      collect_expr_refs(high, collect_expr_refs(low, acc))
+    _
+      acc
+
+collect_arms_refs(arms: List[MatchArmNode], acc: List[String]) -> List[String]
+  if len(arms) == 0
+    acc
+  else
+    arm = head(arms)
+    after_pat = collect_pattern_refs(arm.pattern, acc)
+    collect_arms_refs(tail(arms), collect_stmts_refs(arm.body, match_opt_expr_refs(arm.guard, after_pat)))
+
+collect_methods_refs(methods: List[ClassMethodNode], acc: List[String]) -> List[String]
+  if len(methods) == 0 then acc else collect_methods_refs(tail(methods), collect_stmts_refs(head(methods).body, acc))
+
+collect_stmt_refs(st: Stmt, acc: List[String]) -> List[String]
+  match st
+    BindStmt(name, val, sp)
+      collect_expr_refs(val, acc)
+    MutBindStmt(name, val, sp)
+      collect_expr_refs(val, acc)
+    AssignStmt(name, val, sp)
+      [name] + collect_expr_refs(val, acc)
+    TupleBindStmt(names, val, sp)
+      collect_expr_refs(val, acc)
+    ExprStmt(val, sp)
+      collect_expr_refs(val, acc)
+    ReturnStmt(opt, sp)
+      match_opt_expr_refs(opt, acc)
+    IfStmt(cond, yes, no, el, sp)
+      collect_stmts_refs(no, collect_stmts_refs(yes, collect_expr_refs(cond, acc)))
+    WhileStmt(cond, body, sp)
+      collect_stmts_refs(body, collect_expr_refs(cond, acc))
+    ForStmt(name, seq, body, sp)
+      collect_stmts_refs(body, collect_expr_refs(seq, acc))
+    MatchStmt(target, arms, sp)
+      collect_arms_refs(arms, collect_expr_refs(target, acc))
+    FunctionStmt(name, params, res, body, sp)
+      collect_stmts_refs(body, acc)
+    GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+      collect_stmts_refs(body, acc)
+    ClassStmt(name, fields, methods, lay, sp)
+      collect_methods_refs(methods, acc)
+    GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+      collect_methods_refs(methods, acc)
+    MethodStmt(own, name, params, res, body, priv, sp)
+      collect_stmts_refs(body, acc)
+    ImplStmt(tp, bd, tn, tgt, methods, sp)
+      collect_methods_refs(methods, acc)
+    TypeStmt(n, v, l, sp)
+      acc
+    TypeAliasStmt(n, tp, tr, sp)
+      acc
+    GenericTypeStmt(n, tp, bd, v, l, sp)
+      acc
+    BreakStmt(sp)
+      acc
+    ContinueStmt(sp)
+      acc
+    TraitStmt(n, m, sp)
+      acc
+
+expr_ident_name(expr: Expr) -> String
+  match expr
+    NameExpr(name, sp)
+      name
+    _
+      ""
+
+lint_methods_list(methods: List[ClassMethodNode], warnings: List[LintWarning]) -> List[LintWarning]
+  if len(methods) == 0
+    warnings
+  else
+    m = head(methods)
+    lint_methods_list(tail(methods), lint_function_body(m.body, param_names_list(m.params), warnings))
+
+lint_arms_list(arms: List[MatchArmNode], locals: List[String], mutable_names: List[String], cur: List[LintWarning]) -> List[LintWarning]
+  if len(arms) == 0 then cur else lint_arms_list(tail(arms), locals, mutable_names, lint_block(head(arms).body, locals, mutable_names, cur))
+
+lint_call_args_expr(args: List[CallArg], out: List[LintWarning]) -> List[LintWarning]
+  if len(args) == 0
+    out
+  else
+    next_out = match_lint_call_arg(head(args), out)
+    lint_call_args_expr(tail(args), next_out)
+
+match_lint_call_arg(a: CallArg, out: List[LintWarning]) -> List[LintWarning]
+  match a
+    PositionalArg(v, s)
+      lint_expr(v, out)
+    NamedArg(n, v, s)
+      lint_expr(v, out)
+
+lint_expr_list(elems: List[Expr], out: List[LintWarning]) -> List[LintWarning]
+  mut cur = out
+  for e in elems
+    cur = lint_expr(e, cur)
+  cur
+
+lint_map_entries(entries: List[MapEntryNode], out: List[LintWarning]) -> List[LintWarning]
+  mut cur = out
+  for en in entries
+    cur = lint_expr(en.value, lint_expr(en.key, cur))
+  cur
+
+lint_expr(expr: Expr, out: List[LintWarning]) -> List[LintWarning]
+  match expr
+    BinaryExpr(op, left, right, sp)
+      mut cur = lint_expr(right, lint_expr(left, out))
+      if op == TOKEN_EQUAL_EQUAL or op == TOKEN_NOT_EQUAL or op == TOKEN_LESS or op == TOKEN_GREATER
+        lhs_name = expr_ident_name(left)
+        rhs_name = expr_ident_name(right)
+        if lhs_name != "" and lhs_name == rhs_name
+          cur = cur + [LintWarning(sp, "self-comparison", "comparing '" + lhs_name + "' to itself")]
+      if op == TOKEN_EQUAL_EQUAL or op == TOKEN_NOT_EQUAL
+        lb = is_bool_literal(left)
+        rb = is_bool_literal(right)
+        if lb >= 0 or rb >= 0
+          cur = cur + [LintWarning(sp, "redundant-bool", "redundant boolean comparison with literal true/false")]
+      cur
+    UnaryExpr(op, right, sp)
+      lint_expr(right, out)
+    CallExpr(callee, args, sp)
+      lint_call_args_expr(args, lint_expr(callee, out))
+    MemberExpr(target, name, sp)
+      lint_expr(target, out)
+    IndexExpr(target, index, sp)
+      lint_expr(index, lint_expr(target, out))
+    SliceExpr(target, st, en, sp)
+      mut cur = lint_expr(target, out)
+      match st
+        SomeExpr(se)
+          cur = lint_expr(se, cur)
+        NoExpr()
+          unit
+      match en
+        SomeExpr(ee)
+          cur = lint_expr(ee, cur)
+        NoExpr()
+          unit
+      cur
+    ConditionalExpr(c, y, n, sp)
+      lint_expr(n, lint_expr(y, lint_expr(c, out)))
+    TypeAssertExpr(v, tr, sp)
+      lint_expr(v, out)
+    ListExpr(elems, sp)
+      lint_expr_list(elems, out)
+    FStringExpr(parts, sp)
+      lint_expr_list(parts, out)
+    LambdaExpr(params, res, body, sp)
+      lint_function_body(body, param_names_list(params), out)
+    TryExpr(v, sp)
+      lint_expr(v, out)
+    MapLiteralExpr(entries, sp)
+      lint_map_entries(entries, out)
+    SetLiteralExpr(elems, sp)
+      lint_expr_list(elems, out)
+    _
+      out
+
+is_bool_literal(expr: Expr) -> Int
+  match expr
+    BoolExpr(flag, sp)
+      if flag == 0 then 0 else 1
+    _
+      -1
+
+stmt_span_of(st: Stmt) -> Span
+  match st
+    BindStmt(n, v, sp)
+      sp
+    FunctionStmt(n, p, r, b, sp)
+      sp
+    ExprStmt(v, sp)
+      sp
+    IfStmt(c, y, n, el, sp)
+      sp
+    TypeStmt(n, v, l, sp)
+      sp
+    ClassStmt(n, f, m, l, sp)
+      sp
+    MethodStmt(o, n, p, r, b, pv, sp)
+      sp
+    MatchStmt(t, a, sp)
+      sp
+    MutBindStmt(n, v, sp)
+      sp
+    AssignStmt(n, v, sp)
+      sp
+    ForStmt(n, s, b, sp)
+      sp
+    WhileStmt(c, b, sp)
+      sp
+    TypeAliasStmt(n, tp, tr, sp)
+      sp
+    GenericTypeStmt(n, tp, bd, v, l, sp)
+      sp
+    GenericFunctionStmt(n, tp, bd, p, r, b, sp)
+      sp
+    GenericClassStmt(n, tp, bd, f, m, l, sp)
+      sp
+    TupleBindStmt(ns, v, sp)
+      sp
+    ReturnStmt(o, sp)
+      sp
+    BreakStmt(sp)
+      sp
+    ContinueStmt(sp)
+      sp
+    TraitStmt(n, m, sp)
+      sp
+    ImplStmt(tp, bd, tn, tgt, m, sp)
+      sp
+
+collect_type_ref_names(tr: TypeRefNode, acc: List[String]) -> List[String]
+  match tr
+    NamedTypeRefNode(name, args, const_args, sp)
+      mut cur = collect_qualified_refs(name, acc)
+      for a in args
+        cur = collect_type_ref_names(a, cur)
+      cur
+    FunctionTypeRefNode(params, result, sp)
+      mut cur = collect_type_ref_names(result, acc)
+      for p in params
+        cur = collect_type_ref_names(p, cur)
+      cur
+
+collect_opt_type_ref_names(opt: OptionalTypeRef, acc: List[String]) -> List[String]
+  match opt
+    NoTypeRef()
+      acc
+    SomeTypeRef(tr)
+      collect_type_ref_names(tr, acc)
+
+collect_params_type_names(params: List[ParameterNode], acc: List[String]) -> List[String]
+  mut cur = acc
+  for p in params
+    cur = collect_opt_type_ref_names(p.type_ref, cur)
+  cur
+
+collect_expr_type_names(expr: Expr, acc: List[String]) -> List[String]
+  match expr
+    TypeAssertExpr(v, tr, sp)
+      collect_type_ref_names(tr, collect_expr_type_names(v, acc))
+    LambdaExpr(params, res, body, sp)
+      collect_stmts_type_names(body, collect_opt_type_ref_names(res, collect_params_type_names(params, acc)))
+    UnaryExpr(op, r, sp)
+      collect_expr_type_names(r, acc)
+    BinaryExpr(op, l, r, sp)
+      collect_expr_type_names(r, collect_expr_type_names(l, acc))
+    CallExpr(callee, args, sp)
+      mut cur = collect_expr_type_names(callee, acc)
+      for a in args
+        match a
+          PositionalArg(v, s)
+            cur = collect_expr_type_names(v, cur)
+          NamedArg(n, v, s)
+            cur = collect_expr_type_names(v, cur)
+      cur
+    MemberExpr(t, n, sp)
+      collect_expr_type_names(t, acc)
+    IndexExpr(t, i, sp)
+      collect_expr_type_names(i, collect_expr_type_names(t, acc))
+    ConditionalExpr(c, y, n, sp)
+      collect_expr_type_names(n, collect_expr_type_names(y, collect_expr_type_names(c, acc)))
+    ListExpr(elems, sp)
+      mut cur = acc
+      for e in elems
+        cur = collect_expr_type_names(e, cur)
+      cur
+    FStringExpr(parts, sp)
+      mut cur = acc
+      for e in parts
+        cur = collect_expr_type_names(e, cur)
+      cur
+    _
+      acc
+
+collect_stmts_type_names(stmts: List[Stmt], acc: List[String]) -> List[String]
+  mut cur = acc
+  for st in stmts
+    match st
+      BindStmt(n, v, sp)
+        cur = collect_expr_type_names(v, cur)
+      MutBindStmt(n, v, sp)
+        cur = collect_expr_type_names(v, cur)
+      AssignStmt(n, v, sp)
+        cur = collect_expr_type_names(v, cur)
+      TupleBindStmt(ns, v, sp)
+        cur = collect_expr_type_names(v, cur)
+      ExprStmt(v, sp)
+        cur = collect_expr_type_names(v, cur)
+      ReturnStmt(opt, sp)
+        match opt
+          SomeExpr(e)
+            cur = collect_expr_type_names(e, cur)
+          NoExpr()
+            unit
+      IfStmt(c, y, n, el, sp)
+        cur = collect_stmts_type_names(n, collect_stmts_type_names(y, collect_expr_type_names(c, cur)))
+      WhileStmt(c, b, sp)
+        cur = collect_stmts_type_names(b, collect_expr_type_names(c, cur))
+      ForStmt(n, s, b, sp)
+        cur = collect_stmts_type_names(b, collect_expr_type_names(s, cur))
+      MatchStmt(t, arms, sp)
+        cur = collect_expr_type_names(t, cur)
+        for arm in arms
+          cur = collect_stmts_type_names(arm.body, cur)
+      FunctionStmt(n, params, res, body, sp)
+        cur = collect_stmts_type_names(body, collect_opt_type_ref_names(res, collect_params_type_names(params, cur)))
+      GenericFunctionStmt(n, tp, bd, params, res, body, sp)
+        cur = collect_stmts_type_names(body, collect_opt_type_ref_names(res, collect_params_type_names(params, cur)))
+      ClassStmt(n, fields, methods, lay, sp)
+        for f in fields
+          cur = collect_type_ref_names(f.type_ref, cur)
+        for m in methods
+          cur = collect_stmts_type_names(m.body, collect_opt_type_ref_names(m.result, collect_params_type_names(m.params, cur)))
+      GenericClassStmt(n, tp, bd, fields, methods, lay, sp)
+        for f in fields
+          cur = collect_type_ref_names(f.type_ref, cur)
+        for m in methods
+          cur = collect_stmts_type_names(m.body, collect_opt_type_ref_names(m.result, collect_params_type_names(m.params, cur)))
+      MethodStmt(o, n, params, res, body, pv, sp)
+        cur = collect_stmts_type_names(body, collect_opt_type_ref_names(res, collect_params_type_names(params, cur)))
+      TypeStmt(n, variants, lay, sp)
+        for v in variants
+          for f in v.fields
+            cur = collect_type_ref_names(f.type_ref, cur)
+      GenericTypeStmt(n, tp, bd, variants, lay, sp)
+        for v in variants
+          for f in v.fields
+            cur = collect_type_ref_names(f.type_ref, cur)
+      TypeAliasStmt(n, tp, tr, sp)
+        cur = collect_type_ref_names(tr, cur)
+      TraitStmt(n, methods, sp)
+        for m in methods
+          cur = collect_opt_type_ref_names(m.result, collect_params_type_names(m.params, cur))
+      ImplStmt(tp, bd, tn, tgt, methods, sp)
+        cur = collect_type_ref_names(tgt, [tn] + cur)
+        for m in methods
+          cur = collect_stmts_type_names(m.body, collect_opt_type_ref_names(m.result, collect_params_type_names(m.params, cur)))
+      _
+        unit
+  cur
+
+lint_function_body(body: List[Stmt], outer_names: List[String], out: List[LintWarning]) -> List[LintWarning]
+  lint_block(body, outer_names, [], out)
+
+lint_block(body: List[Stmt], outer_names: List[String], outer_mutable: List[String], out: List[LintWarning]) -> List[LintWarning]
+  refs = collect_stmts_refs(body, [])
+  mut mutable_names = outer_mutable
+  mut cur = out
+  mut locals: List[String] = outer_names
+  mut terminated = false
+  mut warned_unreachable = false
+  for st in body
+    if terminated and not warned_unreachable
+      cur = cur + [LintWarning(stmt_span_of(st), "unreachable-code", "unreachable statement after return, break, or continue")]
+      warned_unreachable = true
+    match st
+      BindStmt(name, val, sp)
+        cur = lint_expr(val, cur)
+        // A plain '=' is parsed as a binding even for reassignment. Match
+        // the checker by resolving an existing mutable local as a write.
+        if str_in(name, mutable_names)
+          continue
+        if len(name) > 0 and name[0] != "_"
+          if str_in(name, locals)
+            cur = cur + [LintWarning(sp, "shadowed-local", "binding '" + name + "' shadows an outer name")]
+          if not str_in(name, refs)
+            cur = cur + [LintWarning(sp, "unused-local", "local variable '" + name + "' is never used")]
+        locals = [name] + locals
+        unit
+      MutBindStmt(name, val, sp)
+        cur = lint_expr(val, cur)
+        mutable_names = [name] + mutable_names
+        if len(name) > 0 and name[0] != "_"
+          if str_in(name, locals)
+            cur = cur + [LintWarning(sp, "shadowed-local", "mutable binding '" + name + "' shadows an outer name")]
+          if not str_in(name, refs)
+            cur = cur + [LintWarning(sp, "unused-local", "mutable variable '" + name + "' is never used")]
+        locals = [name] + locals
+        unit
+      TupleBindStmt(ns, val, sp)
+        cur = lint_expr(val, cur)
+        for nm in ns
+          if len(nm) > 0 and nm[0] != "_" and not str_in(nm, refs)
+            cur = cur + [LintWarning(sp, "unused-local", "tuple binding '" + nm + "' is never used")]
+          locals = [nm] + locals
+        unit
+      IfStmt(cond, yes, no, el, sp)
+        cur = lint_expr(cond, cur)
+        bl = is_bool_literal(cond)
+        if bl >= 0
+          cur = cur + [LintWarning(sp, "constant-condition", "if condition is always " + (if bl == 1 then "true" else "false"))]
+        cur = lint_block(yes, locals, mutable_names, cur)
+        cur = lint_block(no, locals, mutable_names, cur)
+        unit
+      WhileStmt(cond, wbody, sp)
+        cur = lint_expr(cond, cur)
+        if is_bool_literal(cond) == 0
+          cur = cur + [LintWarning(sp, "constant-condition", "while condition is always false (unreachable loop)")]
+        cur = lint_block(wbody, locals, mutable_names, cur)
+        unit
+      ForStmt(name, seq, fbody, sp)
+        cur = lint_expr(seq, cur)
+        cur = lint_block(fbody, [name] + locals, mutable_names, cur)
+        unit
+      MatchStmt(target, arms, sp)
+        cur = lint_arms_list(arms, locals, mutable_names, lint_expr(target, cur))
+        unit
+      ExprStmt(val, sp)
+        cur = lint_expr(val, cur)
+        unit
+      AssignStmt(name, val, sp)
+        cur = lint_expr(val, cur)
+        unit
+      ReturnStmt(opt, sp)
+        match opt
+          SomeExpr(e)
+            cur = lint_expr(e, cur)
+          NoExpr()
+            unit
+        terminated = true
+        unit
+      BreakStmt(sp)
+        terminated = true
+        unit
+      ContinueStmt(sp)
+        terminated = true
+        unit
+      _
+        unit
+  cur
+
+param_names_list(params: List[ParameterNode]) -> List[String]
+  mut out: List[String] = []
+  for p in params
+    out = out + [p.name]
+  out
+
+lint_program(prog: ProgramNode) -> List[LintWarning]
+  mut warnings: List[LintWarning] = []
+  all_refs = collect_stmts_refs(prog.statements, []) + collect_stmts_type_names(prog.statements, [])
+  mut exported: List[String] = []
+  for ex in prog.exports
+    exported = exported + [ex.name]
+  for imp in prog.imports
+    if imp.module == "gpu" or starts_with(imp.module, "gpu.") or imp.module == "stdlib.gpu" or imp.module == "thea.gpu"
+      warnings = warnings + [LintWarning(imp.span, "explicit-gpu-import", "prefer explicit vendor GPU import ('import metal', 'import cuda', or 'import hip') instead of generic 'import gpu'")]
+    match imp.mode
+      ImportNames(names)
+        for nm in names
+          if not imp.reexport and nm.source != "*" and not str_in(nm.local, all_refs) and not str_in(nm.local, exported)
+            warnings = warnings + [LintWarning(nm.span, "unused-import", "imported name '" + nm.local + "' is never used")]
+        unit
+      ImportNamespace(local)
+        // In a mixed import, only the byte arena can be referenced as "arena".
+        linear = local == "" and not imp.reexport and is_shipped_module_spelling(imp.module, "memory.arena") and imports_bare_arena(prog.imports)
+        alias = if linear then "memory.arena" else requested_namespace_alias(imp.module, local)
+        used = str_in(alias, all_refs) or (local == "" and str_in(imp.module, all_refs))
+        if not is_stdlib_root(imp.module) and not used and not str_in(alias, exported)
+          warnings = warnings + [LintWarning(imp.span, "unused-import", "imported module '" + imp.module + "' (as '" + alias + "') is never used")]
+        unit
+  // Check functions, methods & top-level expressions
+  for st in prog.statements
+    match st
+      FunctionStmt(name, params, res, body, sp)
+        warnings = lint_function_body(body, param_names_list(params), warnings)
+        unit
+      GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+        warnings = lint_function_body(body, param_names_list(params), warnings)
+        unit
+      ClassStmt(name, fields, methods, lay, sp)
+        warnings = lint_methods_list(methods, warnings)
+        unit
+      GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+        warnings = lint_methods_list(methods, warnings)
+        unit
+      MethodStmt(o, n, params, res, body, pv, sp)
+        warnings = lint_function_body(body, param_names_list(params), warnings)
+        unit
+      ImplStmt(tp, bd, tn, tgt, methods, sp)
+        warnings = lint_methods_list(methods, warnings)
+        unit
+      BindStmt(n, v, sp)
+        warnings = lint_expr(v, warnings)
+        unit
+      MutBindStmt(n, v, sp)
+        warnings = lint_expr(v, warnings)
+        unit
+      ExprStmt(v, sp)
+        warnings = lint_expr(v, warnings)
+        unit
+      _
+        unit
+  warnings
+
+lint_diag_json(file: String, sp: Span, severity: String, rule: String, message: String) -> JsonValue
+  JsonObject([JsonField("file", JsonString(file)), JsonField("line", from_int(sp.start_line)), JsonField("column", from_int(sp.start_col)), JsonField("endLine", from_int(sp.end_line)), JsonField("endColumn", from_int(sp.end_col)), JsonField("severity", JsonString(severity)), JsonField("rule", JsonString(rule)), JsonField("message", JsonString(message))])
+
+// A relative path from below the manifest needs its parent directories.
+tool_entry_path(path: String) -> String
+  if starts_with(path, "/") or module_project_directory(path) != ""
+    return path
+  absolute = path_realpath(path)
+  if module_project_directory(absolute) == "" then path else absolute
+
+check_missing_imports(prog: ProgramNode, file_path: String, library_root: String) -> List[Diagnostic]
+  mut missing: List[Diagnostic] = []
+  shipped_dir = resolve_shipped_lib_dir(library_root)
+  for imp in prog.imports
+    if not is_stdlib_root(imp.module)
+      cand1 = resolve_module_path(file_path, imp.module, library_root)
+      cand2 = resolve_shipped_module_file(shipped_dir, imp.module)
+      if not module_file_exists(cand1) and not module_file_exists(cand2)
+        missing = missing + [Diagnostic("cannot find module '" + imp.module + "'", imp.span)]
+  missing
+
+cmd_lint(args: List[String], library_root: String) -> Int
+  mut json_mode = false
+  mut raw_files: List[String] = []
+  mut stop_flags = false
+  for a in args
+    if not stop_flags and a == "--"
+      stop_flags = true
+      unit
+    elif not stop_flags and a == "--json"
+      json_mode = true
+      unit
+    elif not stop_flags and starts_with(a, "-")
+      stdio_write(2, "lint error: unknown option '" + a + "'\n")
+      return 1
+    else
+      raw_files = raw_files + [a]
+      unit
+  if len(raw_files) == 0
+    stdio_write(2, "usage: thea lint [--json] <files...>\n")
+    return 1
+  files = expand_thea_paths(raw_files)
+  mut exit_code = 0
+  mut json_diags: List[JsonValue] = []
+  mut json_files: List[JsonValue] = []
+  mut warn_count = 0
+  mut err_count = 0
+  for path in files
+    json_files = json_files + [JsonString(path)]
+    match read_file_opt(path)
+      None()
+        if json_mode
+          json_diags = json_diags + [lint_diag_json(path, Span(path, 1, 1, 1, 1), "error", "io", "cannot read '" + path + "'")]
+          err_count = err_count + 1
+        else
+          stdio_write(2, "lint error: cannot read '" + path + "'\n")
+        exit_code = 1
+        unit
+      Some(src)
+        match parse_source(src, path)
+          ParseError(diag)
+            if json_mode
+              json_diags = json_diags + [lint_diag_json(path, diag.span, "error", "parse", diag.message)]
+              err_count = err_count + 1
+            else
+              print(diag.span.location() + ": error[parse]: " + diag.message)
+            exit_code = 1
+            unit
+          ParseOk(prog)
+            warnings = lint_program(prog)
+            for w in warnings
+              if json_mode
+                json_diags = json_diags + [lint_diag_json(path, w.span, "warning", w.rule, w.message)]
+                warn_count = warn_count + 1
+              else
+                print(w.span.location() + ": warning[" + w.rule + "]: " + w.message)
+            entry = tool_entry_path(path)
+            missing_imps = check_missing_imports(prog, entry, library_root)
+            if len(missing_imps) > 0
+              for err in missing_imps
+                if json_mode
+                  json_diags = json_diags + [lint_diag_json(path, err.span, "error", "module", err.message)]
+                  err_count = err_count + 1
+                else
+                  print(err.span.location() + ": error[module]: " + err.message)
+              exit_code = 1
+              unit
+            else
+              // Also run real typecheck
+              match load_program(entry, library_root)
+                ModuleLoadError(err)
+                  if json_mode
+                    json_diags = json_diags + [lint_diag_json(path, err.span, "error", "module", err.message)]
+                    err_count = err_count + 1
+                  else
+                    print(err.span.location() + ": error[module]: " + err.message)
+                  exit_code = 1
+                  unit
+                ModuleLoaded(stmts, exports, loaded)
+                  match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+                    CheckOk(chk)
+                      unit
+                    CheckError(err)
+                      if json_mode
+                        json_diags = json_diags + [lint_diag_json(path, err.span, "error", "typecheck", err.message)]
+                        err_count = err_count + 1
+                      else
+                        print(err.span.location() + ": error[typecheck]: " + err.message)
+                      exit_code = 1
+                      unit
+                    CheckErrors(errs)
+                      for err in errs
+                        if json_mode
+                          json_diags = json_diags + [lint_diag_json(path, err.span, "error", "typecheck", err.message)]
+                          err_count = err_count + 1
+                        else
+                          print(err.span.location() + ": error[typecheck]: " + err.message)
+                      exit_code = 1
+                      unit
+              unit
+            unit
+  if json_mode
+    report = JsonObject([JsonField("files", JsonArray(json_files)), JsonField("diagnostics", JsonArray(json_diags)), JsonField("warningCount", from_int(warn_count)), JsonField("errorCount", from_int(err_count))])
+    match stringify(report)
+      Ok(s)
+        print(s)
+      Err(e)
+        stdio_write(2, "lint json error: " + e.message + "\n")
+        return 1
+  exit_code
+
+// Documentation
+
+strip_comment_prefix(line: String) -> String
+  if starts_with(line, "///")
+    trim(line[3:])
+  else
+    trim(line[2:])
+
+extract_doc_comment(lines: List[String], decl_line: Int) -> String
+  // decl_line is 1-based; walk backwards over contiguous leading `//` or `///` lines.
+  mut idx = decl_line - 2
+  mut collected: List[String] = []
+  mut stop = false
+  while idx >= 0 and not stop
+    line = trim(lines[idx])
+    if starts_with(line, "//")
+      collected = [strip_comment_prefix(line)] + collected
+      idx = idx - 1
+      unit
+    else
+      stop = true
+      unit
+  // If a `///` doc comment sits immediately above a `public`/`private` section
+  // header directly preceding this declaration, attach it cleanly.
+  if len(collected) == 0 and decl_line >= 3
+    prev_line = trim(lines[decl_line - 2])
+    if prev_line == "public" or prev_line == "private"
+      mut didx = decl_line - 3
+      mut dstop = false
+      while didx >= 0 and not dstop
+        dline = trim(lines[didx])
+        if starts_with(dline, "///")
+          collected = [trim(dline[3:])] + collected
+          didx = didx - 1
+          unit
+        else
+          dstop = true
+          unit
+  join(collected, "\n")
+
+is_exported_name(name: String, exports: List[ExportNode]) -> Bool
+  if len(exports) == 0
+    len(name) == 0 or name[0] != "_"
+  else
+    mut found = false
+    for ex in exports
+      if ex.name == name
+        found = true
+    found
+
+is_opaque_name(name: String, exports: List[ExportNode]) -> Bool
+  for ex in exports
+    if ex.name == name
+      return ex.opaque
+  false
+
+doc_format_class(header: String, doc: String, fields: List[FieldNode], methods: List[ClassMethodNode], hidden: Bool) -> String
+  mut out = byte_buffer()
+  out = out.append("## `" + (if hidden then "opaque " else "") + header + "`\n\n")
+  if doc != ""
+    out = out.append(doc + "\n\n")
+  for f in fields
+    if not hidden and not f.is_private
+      out = out.append("- `" + f.name + ": " + format_type_ref(f.type_ref) + "`\n")
+  for m in methods
+    if not m.is_private
+      out = out.append("- `method " + format_fn_sig(m.name, [], m.params, m.result) + "`\n")
+  out = out.append("\n")
+  out.finish()
+
+doc_format_type(name: String, suffix: String, doc: String, variants: List[VariantNode], exports: List[ExportNode]) -> String
+  mut out = byte_buffer()
+  hidden = is_opaque_name(name, exports)
+  out = out.append("## `" + (if hidden then "opaque " else "") + "type " + name + suffix + "`\n\n")
+  if doc != ""
+    out = out.append(doc + "\n\n")
+  for v in variants
+    if hidden or not is_exported_name(v.name, exports)
+      continue
+    mut fs = ""
+    mut first = true
+    for f in v.fields
+      if not first
+        fs = fs + ", "
+      first = false
+      fs = fs + f.name + ": " + format_type_ref(f.type_ref)
+    out = out.append("- `" + v.name + "(" + fs + ")`\n")
+  out = out.append("\n")
+  out.finish()
+
+doc_format_trait(name: String, doc: String, methods: List[TraitMethodNode]) -> String
+  mut out = byte_buffer()
+  out = out.append("## `trait " + name + "`\n\n")
+  if doc != ""
+    out = out.append(doc + "\n\n")
+  for m in methods
+    out = out.append("- `" + format_fn_sig(m.name, [], m.params, m.result) + "`\n")
+  out = out.append("\n")
+  out.finish()
+
+doc_format_binding(name: String, header: String, sp: Span, lines: List[String], exports: List[ExportNode]) -> String
+  if len(exports) == 0 or not is_exported_name(name, exports)
+    return ""
+  doc = extract_doc_comment(lines, sp.start_line)
+  "## `" + header + "`\n\n" + (if doc != "" then doc + "\n\n" else "")
+
+doc_format_stmt(st: Stmt, lines: List[String], exports: List[ExportNode]) -> String
+  match st
+    FunctionStmt(name, params, res, body, sp)
+      if is_exported_name(name, exports)
+        doc = extract_doc_comment(lines, sp.start_line)
+        "## `fn " + format_fn_sig(name, [], params, res) + "`\n\n" + (if doc != "" then doc + "\n\n" else "")
+      else
+        ""
+    GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+      if is_exported_name(name, exports)
+        doc = extract_doc_comment(lines, sp.start_line)
+        "## `fn " + format_fn_sig(name, tp, params, res) + "`\n\n" + (if doc != "" then doc + "\n\n" else "")
+      else
+        ""
+    ClassStmt(name, fields, methods, lay, sp)
+      if is_exported_name(name, exports) then doc_format_class("class " + name, extract_doc_comment(lines, sp.start_line), fields, methods, is_opaque_name(name, exports)) else ""
+    GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+      if is_exported_name(name, exports) then doc_format_class("class " + name + "[" + join(tp, ", ") + "]", extract_doc_comment(lines, sp.start_line), fields, methods, is_opaque_name(name, exports)) else ""
+    TypeStmt(name, variants, lay, sp)
+      if is_exported_name(name, exports) then doc_format_type(name, "", extract_doc_comment(lines, sp.start_line), variants, exports) else ""
+    TraitStmt(name, methods, sp)
+      if is_exported_name(name, exports) then doc_format_trait(name, extract_doc_comment(lines, sp.start_line), methods) else ""
+    BindStmt(n, v, sp)
+      doc_format_binding(n, "val " + n, sp, lines, exports)
+    MutBindStmt(n, v, sp)
+      doc_format_binding(n, "mut " + n, sp, lines, exports)
+    AssignStmt(n, v, sp)
+      ""
+    TupleBindStmt(ns, v, sp)
+      ""
+    ExprStmt(v, sp)
+      ""
+    IfStmt(c, y, n, el, sp)
+      ""
+    WhileStmt(c, b, sp)
+      ""
+    ForStmt(n, s, b, sp)
+      ""
+    MatchStmt(t, a, sp)
+      ""
+    MethodStmt(o, n, p, r, b, pv, sp)
+      ""
+    TypeAliasStmt(n, tp, tr, sp)
+      suffix = if len(tp) > 0 then "[" + join(tp, ", ") + "]" else ""
+      doc_format_binding(n, "type " + n + suffix + " = " + format_type_ref(tr), sp, lines, exports)
+    GenericTypeStmt(n, tp, bd, v, l, sp)
+      if is_exported_name(n, exports) then doc_format_type(n, "[" + join(tp, ", ") + "]", extract_doc_comment(lines, sp.start_line), v, exports) else ""
+    ReturnStmt(o, sp)
+      ""
+    BreakStmt(sp)
+      ""
+    ContinueStmt(sp)
+      ""
+    ImplStmt(tp, bd, tn, tgt, m, sp)
+      ""
+
+generate_markdown_doc(path: String, source: String, prog: ProgramNode, library_root: String) -> Result[String, String]
+  lines = split(source, "\n")
+  mut out = byte_buffer()
+  out = out.append("# Module `" + path + "`\n\n")
+  // Resolve forwarding aliases and reject manifests that contradict a
+  // private section using the same rules as the compiler.
+  mut forwarding = false
+  for imp in prog.imports
+    if imp.reexport
+      forwarding = true
+  if forwarding or len(prog.sections) > 0
+    match load_program(tool_entry_path(path), library_root)
+      ModuleLoadError(diag)
+        return Err(diag.span.location() + ": " + diag.message)
+      ModuleLoaded(stmts, exports, loaded)
+        if forwarding
+          out = out.append("## Re-exports\n\n")
+          for ex in exports
+            if len(prog.exports) == 0 or not is_exported_name(ex.public_name, prog.exports)
+              out = out.append("- `" + (if ex.opaque_owner != "" then "opaque " else "") + ex.public_name + "`\n")
+          out = out.append("\n")
+    // No implicit local declarations in a forwarding or private-only file.
+    if len(prog.exports) == 0
+      return Ok(out.finish())
+  for st in prog.statements
+    piece = doc_format_stmt(st, lines, prog.exports)
+    if piece != ""
+      out = out.append(piece)
+  Ok(out.finish())
+
+cmd_doc(args: List[String], library_root: String) -> Int
+  mut out_path = ""
+  mut files: List[String] = []
+  mut i = 0
+  mut stop_flags = false
+  while i < len(args)
+    a = args[i]
+    if not stop_flags and a == "--"
+      stop_flags = true
+      i = i + 1
+      unit
+    elif not stop_flags and (a == "-o" or a == "--output")
+      if i + 1 >= len(args) or args[i + 1] == ""
+        stdio_write(2, "doc error: " + a + " requires an output path\n")
+        return 1
+      out_path = args[i + 1]
+      i = i + 2
+      unit
+    elif not stop_flags and starts_with(a, "-")
+      stdio_write(2, "doc error: unknown option '" + a + "'\n")
+      return 1
+    else
+      files = files + [a]
+      i = i + 1
+      unit
+  if len(files) == 0
+    stdio_write(2, "usage: thea doc <files...> [-o output.md]\n")
+    return 1
+  mut combined = byte_buffer()
+  for path in files
+    match read_file_opt(path)
+      None()
+        stdio_write(2, "doc error: cannot read '" + path + "'\n")
+        return 1
+      Some(src)
+        match parse_source(src, path)
+          ParseError(diag)
+            stdio_write(2, "doc error: " + diag.span.location() + ": " + diag.message + "\n")
+            return 1
+          ParseOk(prog)
+            match generate_markdown_doc(path, src, prog, library_root)
+              Err(msg)
+                stdio_write(2, "doc error: " + msg + "\n")
+                return 1
+              Ok(md)
+                combined = combined.append(md)
+                unit
+  text = combined.finish()
+  if out_path != ""
+    w = host_write_file(out_path, text)
+    if w != len(text)
+      stdio_write(2, "doc error: failed writing '" + out_path + "'\n")
+      return 1
+    print("Wrote documentation to " + out_path)
+    unit
+  else
+    stdio_write(1, text)
+    unit
+  0
+
+// REPL
+
+is_repl_import(line: String) -> Bool
+  starts_with(line, "import ") or starts_with(line, "from ")
+
+is_repl_decl(line: String, block: String) -> Bool
+  if starts_with(line, "public") or starts_with(line, "private")
+    header = trim(head(split(line, "//")))
+    if header == "public" or header == "private"
+      return true
+  if starts_with(line, "opaque ")
+    return is_repl_decl(trim(line[7:]), block)
+  if starts_with(line, "class ") or starts_with(line, "type ") or starts_with(line, "trait ") or starts_with(line, "impl ") or starts_with(line, "export ") or starts_with(line, "mut ") or starts_with(line, "async ")
+    true
+  elif contains(line, "(") and (contains(line, ") ->") or contains(line, ") ="))
+    true
+  elif contains(block, "\n") and len(line) > 0 and (is_ascii_alpha(byte_at(line, 0)) or byte_at(line, 0) == 95) and contains(line, "(") and contains(line, ")") and repl_unclosed_brackets(line) == 0 and not starts_with(line, "if ") and not starts_with(line, "while ") and not starts_with(line, "for ") and not starts_with(line, "match ") and not starts_with(line, "print(")
+    true
+  else
+    false
+
+is_repl_binding(line: String) -> Bool
+  // Simple `name = expr` or `name: Type = expr` (not `==`, `!=`, `<=`, `>=`)
+  mut i = 0
+  n = len(line)
+  mut eq = -1
+  while i < n and eq < 0
+    b = byte_at(line, i)
+    if b == 34
+      i = n
+    elif b == 61
+      prev = if i > 0 then byte_at(line, i - 1) else 0
+      nxt = if i + 1 < n then byte_at(line, i + 1) else 0
+      if prev != 61 and prev != 33 and prev != 60 and prev != 62 and nxt != 61
+        eq = i
+      i = i + 1
+    else
+      i = i + 1
+  if eq <= 0
+    false
+  else
+    raw_lhs = trim(line[:eq])
+    colon = find(raw_lhs, ":")
+    lhs = trim(if colon > 0 then raw_lhs[:colon] else raw_lhs)
+    lhs != "" and not contains(lhs, " ") and not contains(lhs, "(") and not starts_with(lhs, "if") and not starts_with(lhs, "while")
+
+is_repl_block_start(line: String) -> Bool
+  if starts_with(line, "opaque ")
+    return is_repl_block_start(trim(line[7:]))
+  if ends_with(line, ":")
+    true
+  elif starts_with(line, "class ") or starts_with(line, "type ") or starts_with(line, "trait ") or starts_with(line, "impl ") or starts_with(line, "while ") or starts_with(line, "for ") or starts_with(line, "match ") or starts_with(line, "async ")
+    true
+  elif starts_with(line, "if ") and not contains(line, " then ")
+    true
+  elif not contains(line, "=") and (contains(line, ") ->") or (contains(line, "(") and contains(line, ":") and ends_with(line, ")")))
+    true
+  else
+    false
+
+is_repl_cont_line(cont: String) -> Bool
+  if len(cont) == 0
+    false
+  elif byte_at(cont, 0) == 32 or byte_at(cont, 0) == 9
+    true
+  else
+    t = trim(cont)
+    starts_with(t, "elif ") or t == "else" or starts_with(t, "else:")
+
+repl_infer_type(imports: List[String], decls: List[String], expr_text: String, library_root: String, tmp_base: String, step: Int) -> String
+  src_file = tmp_base + "-type-" + number_text(step) + ".th"
+  mut prog = byte_buffer()
+  for im in imports
+    prog = prog.append(im + "\n")
+  for dl in decls
+    prog = prog.append(dl + "\n")
+  prog = prog.append("__repl_type_probe = " + expr_text + "\n")
+  host_write_file(src_file, prog.finish())
+  mut out = ""
+  match load_program(src_file, library_root)
+    ModuleLoadError(err)
+      out = "error: " + err.message
+    ModuleLoaded(stmts, exports, loaded)
+      match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+        CheckError(err)
+          out = "error: " + err.message
+        CheckErrors(errs)
+          out = "error: " + head(errs).message
+        CheckOk(chk)
+          match chk
+            CheckedProgram(checked_stmts, state)
+              for st in checked_stmts
+                match st
+                  CheckedBind(name, val, vt, sp)
+                    if name == "__repl_type_probe"
+                      out = lsp_clean_type_str(type_text(prune_type(vt, state), state))
+                  _
+                    unit
+  remove_file_quiet(src_file)
+  if out == "" then "Unit" else out
+
+repl_lookup_doc(imports: List[String], decls: List[String], target_name: String, library_root: String, tmp_base: String, step: Int) -> String
+  mut found = ""
+  // 1. Check session decls
+  decl_src = join(decls, "\n")
+  if decl_src != ""
+    match parse_source(decl_src, "<repl>")
+      ParseOk(prog)
+        for sym in lsp_collect_all_symbols(decl_src, prog)
+          if sym.name == target_name and found == ""
+            found = sym.detail + (if sym.doc != "" then "\n" + sym.doc else "")
+      ParseError(e)
+        unit
+  // 2. Check imported modules
+  if found == "" and len(imports) > 0
+    src_file = tmp_base + "-doc-" + number_text(step) + ".th"
+    mut prog = byte_buffer()
+    for im in imports
+      prog = prog.append(im + "\n")
+    prog = prog.append("_repl_doc_probe = 0\n")
+    host_write_file(src_file, prog.finish())
+    match load_program(src_file, library_root)
+      ModuleLoaded(stmts, exports, loaded)
+        for receipt in loaded
+          if receipt.path != src_file and found == ""
+            match parse_source(receipt.contents, receipt.path)
+              ParseOk(rprog)
+                for rsym in lsp_collect_all_symbols(receipt.contents, rprog)
+                  if rsym.name == target_name and found == ""
+                    found = rsym.detail + (if rsym.doc != "" then "\n" + rsym.doc else "")
+              ParseError(e)
+                unit
+      ModuleLoadError(e)
+        unit
+    remove_file_quiet(src_file)
+    unit
+  // 3. Builtins
+  if found == ""
+    bdoc = builtin_doc_lookup(target_name)
+    if bdoc.found
+      found = bdoc.sig + "\n" + bdoc.doc
+  if found == "" then "no documentation found for '" + target_name + "'" else found
+
+repl_split_loaded_file(src: String) -> (List[String], List[String])
+  lines = split(src, "\n")
+  mut file_imports: List[String] = []
+  mut body_lines: List[String] = []
+  for raw in lines
+    t = trim(raw)
+    is_top = len(raw) > 0 and byte_at(raw, 0) != 32 and byte_at(raw, 0) != 9
+    if is_top and (starts_with(t, "import ") or starts_with(t, "from "))
+      file_imports = file_imports + [t]
+    elif is_top and starts_with(t, "export ")
+      unit
+    else
+      body_lines = body_lines + [raw]
+  body = trim_right(join(body_lines, "\n"))
+  decls = if body == "" then [] else [body]
+  (file_imports, decls)
+
+repl_strip_cr(s: String) -> String
+  if len(s) > 0 and byte_at(s, len(s) - 1) == 13 then s[:len(s) - 1] else s
+
+repl_leading_cols_and_body(line: String) -> (Int, String)
+  mut i = 0
+  mut cols = 0
+  n = len(line)
+  while i < n
+    b = byte_at(line, i)
+    if b == 32
+      cols = cols + 1
+      i = i + 1
+    elif b == 9
+      cols = ((cols / 4) + 1) * 4
+      i = i + 1
+    else
+      break
+  (cols, line[i:])
+
+repl_dedent_block(raw_block: String) -> String
+  lines = split(raw_block, "\n")
+  if len(lines) == 0
+    return ""
+  mut first_cols = -1
+  for ln in lines
+    c = repl_strip_cr(ln)
+    if trim(c) != "" and first_cols < 0
+      pair = repl_leading_cols_and_body(c)
+      first_cols = pair.0
+  if first_cols < 0
+    first_cols = 0
+  mut out_lines: List[String] = []
+  for ln in lines
+    c = repl_strip_cr(ln)
+    if trim(c) == ""
+      out_lines = out_lines + [""]
+    else
+      pair = repl_leading_cols_and_body(c)
+      rel = if pair.0 > first_cols then pair.0 - first_cols else 0
+      out_lines = out_lines + [repeat_spaces(rel) + pair.1]
+  join(out_lines, "\n")
+
+repl_unclosed_brackets(text: String) -> Int
+  mut depth = 0
+  mut i = 0
+  n = len(text)
+  mut in_str = false
+  mut in_comment = false
+  while i < n
+    b = byte_at(text, i)
+    if in_comment
+      if b == 10
+        in_comment = false
+      i = i + 1
+    elif in_str
+      if b == 92 and i + 1 < n
+        i = i + 2
+      elif b == 34 or b == 10
+        in_str = false
+        i = i + 1
+      else
+        i = i + 1
+    elif b == 47 and i + 1 < n and byte_at(text, i + 1) == 47
+      in_comment = true
+      i = i + 2
+    elif b == 34
+      in_str = true
+      i = i + 1
+    elif b == 40 or b == 91 or b == 123
+      depth = depth + 1
+      i = i + 1
+    elif b == 41 or b == 93 or b == 125
+      if depth > 0
+        depth = depth - 1
+      i = i + 1
+    else
+      i = i + 1
+  depth
+
+repl_starts_with_closer(s: String) -> Bool
+  t = trim(s)
+  starts_with(t, ")") or starts_with(t, "]") or starts_with(t, "}")
+
+repl_is_value_expr(line: String, block: String) -> Bool
+  if starts_with(line, "print(") or starts_with(line, "for ") or starts_with(line, "while ") or starts_with(line, "defer ")
+    return false
+  match parse_source("__repl_val = " + block + "\n", "<repl>")
+    ParseOk(_)
+      true
+    ParseError(_)
+      false
+
+cmd_repl(thea_bin: String, library_root: String) -> Int
+  stdio_write(1, "Thea REPL (:help, :type <expr>, :doc <name>, :load <file>, :list, :reset, :quit)\n")
+  mut imports: List[String] = []
+  mut decls: List[String] = []
+  mut step = 0
+  mut pending_line: Optional[String] = None()
+  repl_dir = make_private_temp_dir("thea-repl-")
+  tmp_base = join_child_path(repl_dir, "step")
+  mut running = true
+  while running
+    mut next_line: Optional[String] = None()
+    match pending_line
+      Some(pl)
+        next_line = Some(pl)
+        pending_line = None()
+        unit
+      None()
+        stdio_write(1, "thea> ")
+        next_line = stdio_read_line()
+        unit
+    match next_line
+      None()
+        running = false
+        unit
+      Some(raw_line)
+        line = trim(raw_line)
+        if line == ""
+          unit
+        elif line == ":quit" or line == ":exit" or line == ":q"
+          running = false
+          unit
+        elif line == ":help" or line == ":h"
+          print(":help          show commands")
+          print(":type <expr>   show inferred type of expression")
+          print(":doc <name>    show signature and documentation")
+          print(":load <file>   load definitions from a .th or .thea file")
+          print(":list          show session definitions")
+          print(":reset         clear session state")
+          print(":quit          exit REPL")
+          unit
+        elif starts_with(line, ":type ") or starts_with(line, ":t ") or line == ":type" or line == ":t"
+          expr_src = trim(if starts_with(line, ":type ") then line[6:] elif starts_with(line, ":t ") then line[3:] else "")
+          if expr_src == ""
+            print("usage: :type <expr>")
+          else
+            step = step + 1
+            print(expr_src + " : " + repl_infer_type(imports, decls, expr_src, library_root, tmp_base, step))
+          unit
+        elif starts_with(line, ":doc ") or starts_with(line, ":d ") or line == ":doc" or line == ":d"
+          doc_target = trim(if starts_with(line, ":doc ") then line[5:] elif starts_with(line, ":d ") then line[3:] else "")
+          if doc_target == ""
+            print("usage: :doc <name>")
+          else
+            step = step + 1
+            print(repl_lookup_doc(imports, decls, doc_target, library_root, tmp_base, step))
+          unit
+        elif starts_with(line, ":load ") or starts_with(line, ":l ") or line == ":load" or line == ":l"
+          load_path = trim(if starts_with(line, ":load ") then line[6:] elif starts_with(line, ":l ") then line[3:] else "")
+          if load_path == ""
+            print("usage: :load <file>")
+          else
+            match read_file_opt(load_path)
+              None()
+                print("error: cannot read '" + load_path + "'")
+              Some(file_src)
+                match parse_source(file_src, load_path)
+                  ParseError(diag)
+                    print("error: " + diag.span.location() + ": " + diag.message)
+                  ParseOk(fprog)
+                    split_res = repl_split_loaded_file(file_src)
+                    cand_imports = imports + split_res.0
+                    cand_decls = decls + split_res.1
+                    step = step + 1
+                    src_file = tmp_base + "-load-" + number_text(step) + ".th"
+                    bin_file = tmp_base + "-load-" + number_text(step) + ".bin"
+                    mut prog = byte_buffer()
+                    for im in cand_imports
+                      prog = prog.append(im + "\n")
+                    for dl in cand_decls
+                      prog = prog.append(dl + "\n")
+                    host_write_file(src_file, prog.finish())
+                    eff_lib = buffer_library_root(library_root, path_realpath(load_path), "")
+                    match load_program(src_file, eff_lib)
+                      ModuleLoadError(err)
+                        print("error: " + err.message)
+                      ModuleLoaded(stmts, exports, loaded)
+                        match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+                          CheckError(err)
+                            print("error: " + err.message)
+                          CheckErrors(errs)
+                            print("error: " + head(errs).message)
+                          CheckOk(chk)
+                            imports = cand_imports
+                            decls = cand_decls
+                            print("loaded " + load_path)
+                    remove_file_quiet(src_file)
+                    remove_file_quiet(bin_file)
+                    unit
+          unit
+        elif line == ":reset"
+          imports = []
+          decls = []
+          print("(session cleared)")
+          unit
+        elif line == ":list"
+          for im in imports
+            print(im)
+          for dl in decls
+            print(dl)
+          unit
+        else
+          mut block = repl_strip_cr(raw_line)
+          // Continue multi-line bracketed expressions (indented lines or closing delimiter)
+          mut reading_brackets = repl_unclosed_brackets(block) > 0
+          while reading_brackets
+            stdio_write(1, "...   ")
+            match stdio_read_line()
+              None()
+                reading_brackets = false
+                unit
+              Some(cont_raw)
+                cont = repl_strip_cr(cont_raw)
+                if trim(cont) == ""
+                  reading_brackets = false
+                  unit
+                elif is_repl_cont_line(cont) or repl_starts_with_closer(cont)
+                  block = block + "\n" + cont
+                  if repl_unclosed_brackets(block) <= 0
+                    reading_brackets = false
+                  unit
+                else
+                  pending_line = Some(cont)
+                  reading_brackets = false
+                  unit
+          // Read indented continuation lines for multi-line blocks
+          if is_repl_block_start(line)
+            mut reading_block = true
+            while reading_block
+              stdio_write(1, "...   ")
+              match stdio_read_line()
+                None()
+                  reading_block = false
+                  unit
+                Some(cont_raw)
+                  cont = repl_strip_cr(cont_raw)
+                  if trim(cont) == ""
+                    reading_block = false
+                    unit
+                  elif is_repl_cont_line(cont)
+                    block = block + "\n" + cont
+                    unit
+                  else
+                    pending_line = Some(cont)
+                    reading_block = false
+                    unit
+          block = repl_dedent_block(block)
+          step = step + 1
+          src_file = tmp_base + "-" + number_text(step) + ".th"
+          is_win_repl = os.host_os() == "windows"
+          bin_file = tmp_base + "-" + number_text(step) + (if is_win_repl then ".exe" else ".bin")
+          is_imp = is_repl_import(line)
+          is_dec = is_repl_decl(line, block) or is_repl_binding(line)
+          mut prog = byte_buffer()
+          for im in imports
+            prog = prog.append(im + "\n")
+          if is_imp
+            prog = prog.append(block + "\n")
+          for dl in decls
+            prog = prog.append(dl + "\n")
+          if is_dec
+            prog = prog.append(block + "\n")
+          elif not is_imp
+            if repl_is_value_expr(line, block)
+              prog = prog.append("__repl_val = " + block + "\nprint(__repl_val)\n")
+            else
+              prog = prog.append(block + "\n")
+          code = prog.finish()
+          host_write_file(src_file, code)
+          comp = if ends_with(thea_bin, ".cmd") or ends_with(thea_bin, ".bat")
+            raw_comspec = env_get("COMSPEC")
+            comspec = if raw_comspec != "" then raw_comspec else "C:\\Windows\\System32\\cmd.exe"
+            run_process(comspec, ["/c", thea_bin, "build", src_file, "-o", bin_file, "--dev"])
+          else
+            run_process(thea_bin, ["build", src_file, "-o", bin_file, "--dev"])
+          if comp.exited and comp.exit_code == 0
+            if is_imp
+              imports = imports + [block]
+              unit
+            elif is_dec
+              decls = decls + [block]
+              unit
+            else
+              ex = run_process(bin_file, [])
+              unit
+          // Clean up temp files
+          remove_file_quiet(src_file)
+          remove_file_quiet(bin_file)
+          unit
+  _ = io.remove_all_force(repl_dir)
+  0
+
+// Toolchain diagnostics
+
+doctor_check_line(label: String, ok: Bool, detail: String) -> String
+  status = if ok then "[ok]     " else "[missing]"
+  status + " " + label + ": " + detail
+
+first_exec_path(candidates: List[String]) -> String
+  for c in candidates
+    if path_is_executable(c)
+      return c
+  if len(candidates) > 0 then head(candidates) else ""
+
+cmd_doctor(thea_bin: String, library_root: String, args: List[String]) -> Int
+  mut json_mode = false
+  for a in args
+    if a == "--json"
+      json_mode = true
+    else
+      stdio_write(2, "doctor error: unknown option '" + a + "'\n")
+      return 1
+  real_thea = path_realpath(thea_bin)
+  app_dir = parent_dir(real_thea)
+  thea_ok = path_is_executable(real_thea)
+
+  shipped_lib = path_realpath(resolve_shipped_lib_dir(library_root))
+  repo_root = parent_dir(shipped_lib)
+  host_os = os.host_os()
+  is_win = host_os == "windows"
+  is_linux = host_os == "linux"
+  host_build = if is_win then (repo_root + "/build/win") elif is_linux then (repo_root + "/build/linux") else (repo_root + "/build/mac")
+
+  compiler_candidates = if is_win then [host_build + "/thea-compiler.exe", app_dir + "/thea-compiler.exe", app_dir + "/thea-compiler", app_dir + "/thea-native-compiler"] else [host_build + "/thea-compiler", app_dir + "/thea-compiler", app_dir + "/thea-native-compiler"]
+  compiler_bin = first_exec_path(compiler_candidates)
+  compiler_ok = path_is_executable(compiler_bin)
+
+  tooling_candidates = if is_win then [host_build + "/thea-tooling.exe", app_dir + "/thea-tooling.exe", app_dir + "/thea-tooling"] else [host_build + "/thea-tooling", app_dir + "/thea-tooling"]
+  tooling_bin = first_exec_path(tooling_candidates)
+  tooling_ok = path_is_executable(tooling_bin)
+
+  fast_candidates = if is_win then [host_build + "/thea-fast-win.exe", app_dir + "/thea-fast-win.exe"] elif is_linux then [] else [app_dir + "/thea-fast-m6", host_build + "/thea-fast-m6"]
+  fast_bin = first_exec_path(fast_candidates)
+  fast_installed = path_is_executable(fast_bin)
+  // An absent runner is optional. A broken one is selected by default on macOS.
+  mut fast_error = ""
+  if host_os == "darwin" and fast_installed
+    probe = run_bounded(ProcessSpec(fast_bin, ["--probe"], [], true, "", ""), 5000, 4096, 4096)
+    if not probe.success()
+      reason = trim(probe.output.stderr)
+      fast_error = if reason == "" then "LLVM JIT probe failed" else reason
+  fast_ok = fast_installed and fast_error == ""
+
+  direct_candidates = if is_win then [app_dir + "/thea-direct-x64.exe", host_build + "/thea-direct-x64.exe"] elif is_linux then [app_dir + "/thea-direct-x64", host_build + "/thea-direct-x64"] else [app_dir + "/thea-direct-a64", host_build + "/thea-direct-a64"]
+  direct_bin = first_exec_path(direct_candidates)
+  direct_ok = path_is_executable(direct_bin)
+
+  // Release archives omit intermediate IR. Its absence does not affect toolchain health.
+  stage2_ir = parent_dir(compiler_bin) + "/stage2.ll"
+  self_hosted = compiler_ok and io.is_file(stage2_ir)
+
+  lib_exists = io.is_dir(shipped_lib)
+  mod_count = if lib_exists then count_thea_files_recursive(shipped_lib) else 0
+  lib_ok = lib_exists and mod_count > 0
+
+  env_cache = env_get("THEA_CACHE_DIR")
+  cache_dir = if env_cache != "" then strip_trailing_sep(env_cache) else (tooling_temp_dir() + "/thea-compiler-cache")
+  _ = io.mkdir_all(cache_dir)
+  probe_file = cache_dir + "/.doctor-probe-" + number_text(current_pid()) + "-" + random_hex_nonce()
+  probe_wr = host_write_file(probe_file, "ok\n")
+  if probe_wr >= 0
+    remove_file_quiet(probe_file)
+    unit
+  cache_ok = path_is_writable(cache_dir) and probe_wr >= 0
+
+  all_core_ok = thea_ok and compiler_ok and tooling_ok and lib_ok and cache_ok and fast_error == ""
+
+  if json_mode
+    report = JsonObject([
+      JsonField("healthy", JsonBool(all_core_ok)),
+      JsonField("theaLauncher", JsonObject([JsonField("path", JsonString(real_thea)), JsonField("ok", JsonBool(thea_ok))])),
+      JsonField("compiler", JsonObject([JsonField("path", JsonString(compiler_bin)), JsonField("ok", JsonBool(compiler_ok))])),
+      JsonField("toolingBinary", JsonObject([JsonField("path", JsonString(tooling_bin)), JsonField("ok", JsonBool(tooling_ok))])),
+      JsonField("fastJit", JsonObject([JsonField("path", JsonString(fast_bin)), JsonField("available", JsonBool(fast_ok)), JsonField("error", JsonString(fast_error))])),
+      JsonField("directBackend", JsonObject([JsonField("path", JsonString(direct_bin)), JsonField("available", JsonBool(direct_ok))])),
+      JsonField("selfHosted", JsonObject([JsonField("path", JsonString(stage2_ir)), JsonField("available", JsonBool(self_hosted))])),
+      JsonField("library", JsonObject([JsonField("root", JsonString(shipped_lib)), JsonField("moduleCount", from_int(mod_count)), JsonField("ok", JsonBool(lib_ok))])),
+      JsonField("cacheDir", JsonObject([JsonField("path", JsonString(cache_dir)), JsonField("writable", JsonBool(cache_ok))]))
+    ])
+    match stringify(report)
+      Ok(s)
+        print(s)
+      Err(e)
+        stdio_write(2, "doctor json error: " + e.message + "\n")
+        return 1
+  else
+    print("Thea Unified LLVM Toolchain Doctor")
+    print("==================================")
+    print(doctor_check_line("thea launcher", thea_ok, real_thea))
+    print(doctor_check_line("llvm compiler", compiler_ok, compiler_bin))
+    print(doctor_check_line("tooling binary", tooling_ok, tooling_bin))
+    if fast_error != ""
+      print("[failed]  fast lljit: " + fast_error + " (try thea run <file.th> --dev)")
+    else
+      print((if fast_ok then "[ok]     " else "[opt]    ") + " fast lljit: " + (if fast_ok then fast_bin else "not built (optional)"))
+    print((if direct_ok then "[ok]     " else "[opt]    ") + " direct-ir: " + (if direct_ok then direct_bin else "not built (optional)"))
+    print((if self_hosted then "[ok]     " else "[opt]    ") + " self-hosted IR: " + (if self_hosted then stage2_ir else "not installed"))
+    print(doctor_check_line("library root", lib_ok, shipped_lib + " (" + number_text(mod_count) + " modules)"))
+    print(doctor_check_line("cache dir", cache_ok, cache_dir + (if cache_ok then " (writable)" else " (not writable)")))
+    print("")
+    print("Overall status: " + (if all_core_ok then "HEALTHY" else "ISSUES DETECTED"))
+  if all_core_ok then 0 else 1
+
+// Language server (JSON-RPC over stdio)
+
+class LspDoc
+  uri: String
+  text: String
+
+class LspSymbol
+  name: String
+  kind: Int
+  detail: String
+  doc: String
+  span: Span
+  parent: String
+
+json_str_field(obj: JsonValue, key: String) -> String
+  match get(obj, key)
+    Some(val)
+      match val
+        JsonString(s)
+          s
+        _
+          ""
+    None()
+      ""
+
+// LSP positions use unsigned 31-bit integers, not general JSON numbers.
+lsp_coord(obj: JsonValue, key: String) -> Int
+  match get(obj, key)
+    Some(JsonNumber(lex))
+      if len(lex) == 0 or len(lex) > 10
+        return -1
+      mut n = 0
+      for i in 0..len(lex)
+        b = byte_at(lex, i)
+        if b < 48 or b > 57
+          return -1
+        n = n * 10 + (b - 48)
+      if n > 2147483647 then -1 else n
+    _
+      -1
+
+json_bool_field(obj: JsonValue, key: String, default_val: Bool) -> Bool
+  match get(obj, key)
+    Some(val)
+      match val
+        JsonBool(b)
+          b
+        _
+          default_val
+    None()
+      default_val
+
+lsp_send(payload: JsonValue) -> Unit
+  match stringify(payload)
+    Ok(body)
+      frame = "Content-Length: " + number_text(len(body)) + "\r\n\r\n" + body
+      stdio_write(1, frame)
+      unit
+    Err(err)
+      unit
+
+lsp_parse_content_length(raw: String) -> Int
+  s = trim(raw)
+  n = len(s)
+  if n == 0
+    return -1
+  mut acc = 0
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b < 48 or b > 57
+      return -1
+    d = b - 48
+    // Max allowed Content-Length is 268435456 (256 MiB); guard BEFORE multiplying by 10.
+    if acc > 26843545 or (acc == 26843545 and d > 6)
+      return -1
+    acc = acc * 10 + d
+    i = i + 1
+  acc
+
+ascii_ci_starts_with(s: String, lower_prefix: String) -> Bool
+  pn = len(lower_prefix)
+  if len(s) < pn
+    return false
+  mut i = 0
+  while i < pn
+    raw_b = byte_at(s, i)
+    b = if raw_b >= 65 and raw_b <= 90 then raw_b + 32 else raw_b
+    if b != byte_at(lower_prefix, i)
+      return false
+    i = i + 1
+  true
+
+lsp_read_message() -> Optional[String]
+  mut content_len = -1
+  mut bad_header = false
+  mut done = false
+  mut eof = false
+  while not done
+    match stdio_read_line()
+      None()
+        eof = true
+        done = true
+        unit
+      Some(raw)
+        line = trim(raw)
+        if line == ""
+          if content_len >= 0
+            done = true
+          unit
+        elif ascii_ci_starts_with(line, "content-length:")
+          parsed_len = lsp_parse_content_length(line[15:])
+          if parsed_len < 0
+            bad_header = true
+            done = true
+          else
+            content_len = parsed_len
+          unit
+        else
+          unit
+  if eof or bad_header or content_len < 0 or content_len > 268435456
+    None()
+  else
+    body = stdio_read_exact(content_len)
+    if len(body) < content_len then None() else Some(body)
+
+uri_hex_val(b: Int) -> Int
+  if b >= 48 and b <= 57
+    b - 48
+  elif b >= 65 and b <= 70
+    b - 55
+  elif b >= 97 and b <= 102
+    b - 87
+  else
+    -1
+
+uri_hex_char(n: Int) -> String
+  if n < 10 then byte_text(48 + n) else byte_text(55 + n)
+
+uri_percent_decode(s: String) -> String
+  mut out = byte_buffer()
+  mut i = 0
+  n = len(s)
+  while i < n
+    if byte_at(s, i) == 37 and i + 2 < n
+      hi = uri_hex_val(byte_at(s, i + 1))
+      lo = uri_hex_val(byte_at(s, i + 2))
+      if hi >= 0 and lo >= 0
+        out = out.append(byte_text(hi * 16 + lo))
+        i = i + 3
+      else
+        out = out.append("%")
+        i = i + 1
+    else
+      out = out.append(s[i:i + 1])
+      i = i + 1
+  out.finish()
+
+uri_is_safe_path_byte(b: Int) -> Bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 47 or b == 45 or b == 46 or b == 95 or b == 126 or b == 58
+
+uri_percent_encode_path(path: String) -> String
+  mut out = byte_buffer()
+  mut i = 0
+  n = len(path)
+  while i < n
+    b = byte_at(path, i)
+    if uri_is_safe_path_byte(b)
+      out = out.append(path[i:i + 1])
+    else
+      out = out.append("%" + uri_hex_char(b / 16) + uri_hex_char(b % 16))
+    i = i + 1
+  out.finish()
+
+uri_to_path(uri: String) -> String
+  if has_nul_byte(uri)
+    return ""
+  raw0 = if ascii_ci_starts_with(uri, "file://localhost/")
+    uri[16:]
+  elif starts_with(uri, "file://")
+    uri[7:]
+  else
+    uri
+  raw1 = uri_percent_decode(raw0)
+  if has_nul_byte(raw1)
+    return ""
+  // Normalize Windows drive URI file:///C:/... -> C:/... without stripping POSIX /a:b/...
+  if len(raw1) >= 3 and byte_at(raw1, 0) == 47 and is_ascii_alpha(byte_at(raw1, 1)) and byte_at(raw1, 2) == 58 and (len(raw1) == 3 or byte_at(raw1, 3) == 47 or byte_at(raw1, 3) == 92)
+    raw1[1:]
+  else
+    raw1
+
+path_to_uri(path: String) -> String
+  if has_nul_byte(path)
+    return ""
+  norm = replace(path, "\\", "/")
+  encoded = uri_percent_encode_path(norm)
+  if len(norm) >= 2 and is_ascii_alpha(byte_at(norm, 0)) and byte_at(norm, 1) == 58 and (len(norm) == 2 or byte_at(norm, 2) == 47)
+    "file:///" + encoded
+  elif starts_with(norm, "/")
+    "file://" + encoded
+  else
+    "file:///" + encoded
+
+buffer_library_root(library_root: String, doc_path: String, workspace_root: String) -> String
+  mut out = library_root
+  doc_dir = parent_dir(doc_path)
+  td = tooling_temp_dir()
+  if doc_dir != "" and doc_dir != "." and doc_dir != "/tmp" and doc_dir != td
+    out = out + ":" + doc_dir
+  // The editor checks an unsaved buffer in /tmp. Resolve it in the
+  // original document's project, even in a multi-project workspace.
+  project = module_project_directory(doc_path)
+  for root in project_import_roots(project)
+    if root != doc_dir
+      out = out + ":" + root
+  if project == "" and workspace_root != "" and workspace_root != doc_dir
+    out = out + ":" + workspace_root
+  out
+
+// Source spans and compiler JSON remain 1-based UTF-8 byte coordinates.
+lsp_line_size(line: String) -> Int
+  n = len(line)
+  if n > 0 and byte_at(line, n - 1) == 13 then n - 1 else n
+
+lsp_utf8_step(line: String, at: Int) -> Int
+  first = byte_at(line, at)
+  if first < 128
+    return 1
+  width = diagnostic_utf8_width(line, at, first)
+  if width == 0 then 1 else width
+
+lsp_utf16_col(lines: List[String], line0: Int, byte0: Int) -> Int
+  if line0 < 0 or line0 >= len(lines)
+    return 0
+  line = lines[line0]
+  n = lsp_line_size(line)
+  stop = if byte0 < n then byte0 else n
+  mut at = 0
+  mut units = 0
+  while at < stop
+    width = lsp_utf8_step(line, at)
+    if at + width > stop
+      return units
+    units = units + (if width == 4 then 2 else 1)
+    at = at + width
+  units
+
+lsp_byte_col(lines: List[String], line0: Int, units: Int) -> Int
+  if units < 0 or line0 < 0 or line0 >= len(lines)
+    return -1
+  line = lines[line0]
+  n = lsp_line_size(line)
+  mut at = 0
+  mut col = 0
+  while at < n and col < units
+    width = lsp_utf8_step(line, at)
+    col = col + (if width == 4 then 2 else 1)
+    if col > units
+      return -1 // A position inside a surrogate pair is not an edit boundary.
+    at = at + width
+  // An oversize character offset is interpreted as end-of-line by LSP.
+  at
+
+lsp_range(lines: List[String], sp: Span) -> JsonValue
+  sl = if sp.start_line > 0 then sp.start_line - 1 else 0
+  sb = if sp.start_col > 0 then sp.start_col - 1 else 0
+  el = if sp.end_line > 0 then sp.end_line - 1 else sl
+  eb = if sp.end_col > 0 then sp.end_col - 1 else sb + 1
+  sc = lsp_utf16_col(lines, sl, sb)
+  ec = lsp_utf16_col(lines, el, eb)
+  start_obj = JsonObject([JsonField("line", from_int(sl)), JsonField("character", from_int(sc))])
+  end_obj = JsonObject([JsonField("line", from_int(el)), JsonField("character", from_int(ec))])
+  JsonObject([JsonField("start", start_obj), JsonField("end", end_obj)])
+
+lsp_diag_json(lines: List[String], sp: Span, severity: Int, message: String) -> JsonValue
+  JsonObject([JsonField("range", lsp_range(lines, sp)), JsonField("severity", from_int(severity)), JsonField("source", JsonString("thea")), JsonField("message", JsonString(message))])
+
+lsp_collect_symbols(source: String, prog: ProgramNode) -> List[LspSymbol]
+  lines = split(source, "\n")
+  mut syms: List[LspSymbol] = []
+  for st in prog.statements
+    match st
+      FunctionStmt(name, params, res, body, sp)
+        syms = syms + [LspSymbol(name, 12, "fn " + format_fn_sig(name, [], params, res), extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+        syms = syms + [LspSymbol(name, 12, "fn " + format_fn_sig(name, tp, params, res), extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      ClassStmt(name, fields, methods, lay, sp)
+        syms = syms + [LspSymbol(name, 5, "class " + name, extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+        syms = syms + [LspSymbol(name, 5, "class " + name + "[" + join(tp, ", ") + "]", extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      TypeStmt(name, variants, lay, sp)
+        syms = syms + [LspSymbol(name, 10, "type " + name, extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      GenericTypeStmt(name, tp, bd, variants, lay, sp)
+        syms = syms + [LspSymbol(name, 10, "type " + name + "[" + join(tp, ", ") + "]", extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      TypeAliasStmt(name, tp, tr, sp)
+        tparams = if len(tp) > 0 then "[" + join(tp, ", ") + "]" else ""
+        syms = syms + [LspSymbol(name, 26, "type " + name + tparams + " = " + format_type_ref(tr), extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      TraitStmt(name, methods, sp)
+        syms = syms + [LspSymbol(name, 11, "trait " + name, extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      BindStmt(name, val, sp)
+        syms = syms + [LspSymbol(name, 13, "val " + name, extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      MutBindStmt(name, val, sp)
+        syms = syms + [LspSymbol(name, 13, "mut " + name, extract_doc_comment(lines, sp.start_line), sp, "")]
+        unit
+      MethodStmt(owner, name, params, res, body, priv, sp)
+        syms = syms + [LspSymbol(name, 6, "method " + owner + "." + format_fn_sig(name, [], params, res), extract_doc_comment(lines, sp.start_line), sp, owner)]
+        unit
+      _
+        unit
+  syms
+
+lsp_collect_all_symbols(source: String, prog: ProgramNode) -> List[LspSymbol]
+  lines = split(source, "\n")
+  mut syms: List[LspSymbol] = lsp_collect_symbols(source, prog)
+  for st in prog.statements
+    match st
+      ClassStmt(name, fields, methods, lay, sp)
+        for f in fields
+          syms = syms + [LspSymbol(f.name, 8, name + "." + f.name + ": " + format_type_ref(f.type_ref), extract_doc_comment(lines, f.span.start_line), f.span, name)]
+        for m in methods
+          syms = syms + [LspSymbol(m.name, 6, "method " + name + "." + format_fn_sig(m.name, [], m.params, m.result), extract_doc_comment(lines, m.span.start_line), m.span, name)]
+        unit
+      GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+        for f in fields
+          syms = syms + [LspSymbol(f.name, 8, name + "." + f.name + ": " + format_type_ref(f.type_ref), extract_doc_comment(lines, f.span.start_line), f.span, name)]
+        for m in methods
+          syms = syms + [LspSymbol(m.name, 6, "method " + name + "." + format_fn_sig(m.name, [], m.params, m.result), extract_doc_comment(lines, m.span.start_line), m.span, name)]
+        unit
+      TypeStmt(name, variants, lay, sp)
+        for v in variants
+          mut fs = ""
+          mut first = true
+          for f in v.fields
+            if not first
+              fs = fs + ", "
+            first = false
+            fs = fs + f.name + ": " + format_type_ref(f.type_ref)
+          syms = syms + [LspSymbol(v.name, 22, v.name + "(" + fs + ") -> " + name, extract_doc_comment(lines, v.span.start_line), v.span, name)]
+        unit
+      GenericTypeStmt(name, tp, bd, variants, lay, sp)
+        for v in variants
+          mut fs = ""
+          mut first = true
+          for f in v.fields
+            if not first
+              fs = fs + ", "
+            first = false
+            fs = fs + f.name + ": " + format_type_ref(f.type_ref)
+          syms = syms + [LspSymbol(v.name, 22, v.name + "(" + fs + ") -> " + name, extract_doc_comment(lines, v.span.start_line), v.span, name)]
+        unit
+      TraitStmt(name, methods, sp)
+        for m in methods
+          syms = syms + [LspSymbol(m.name, 6, "trait " + name + "." + format_fn_sig(m.name, [], m.params, m.result), extract_doc_comment(lines, m.span.start_line), m.span, name)]
+        unit
+      ImplStmt(tp, bd, tn, tgt, methods, sp)
+        tname = format_type_ref(tgt)
+        for m in methods
+          syms = syms + [LspSymbol(m.name, 6, "impl " + tn + " for " + tname + ": " + format_fn_sig(m.name, [], m.params, m.result), extract_doc_comment(lines, m.span.start_line), m.span, tn)]
+        unit
+      _
+        unit
+  syms
+
+is_ident_char(b: Int) -> Bool
+  b == 95 or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+
+word_at_position(text: String, line0: Int, col0: Int) -> String
+  lines = split(text, "\n")
+  if line0 < 0 or line0 >= len(lines)
+    ""
+  else
+    line = lines[line0]
+    n = len(line)
+    if n == 0
+      ""
+    else
+      mut pos = if col0 >= n then n - 1 else col0
+      if pos < 0
+        return ""
+      if not is_ident_char(byte_at(line, pos)) and pos > 0 and is_ident_char(byte_at(line, pos - 1))
+        pos = pos - 1
+      if not is_ident_char(byte_at(line, pos))
+        ""
+      else
+        mut start = pos
+        while start > 0 and is_ident_char(byte_at(line, start - 1))
+          start = start - 1
+        mut stop = pos + 1
+        while stop < n and is_ident_char(byte_at(line, stop))
+          stop = stop + 1
+        line[start:stop]
+
+lsp_dot_receiver_before(text: String, line0: Int, col0: Int) -> String
+  lines = split(text, "\n")
+  if line0 < 0 or line0 >= len(lines)
+    return ""
+  line = lines[line0]
+  mut pos = if col0 > len(line) then len(line) else col0
+  while pos > 0 and is_ident_char(byte_at(line, pos - 1))
+    pos = pos - 1
+  if pos == 0 or byte_at(line, pos - 1) != 46
+    return ""
+  dot_end = pos - 1
+  mut start = dot_end
+  while start > 0 and is_ident_char(byte_at(line, start - 1))
+    start = start - 1
+  line[start:dot_end]
+
+lsp_dot_receiver_at_word(text: String, line0: Int, col0: Int) -> String
+  lines = split(text, "\n")
+  if line0 < 0 or line0 >= len(lines)
+    return ""
+  line = lines[line0]
+  n = len(line)
+  if n == 0
+    return ""
+  mut pos = if col0 >= n then n - 1 else col0
+  if pos < 0
+    return ""
+  if not is_ident_char(byte_at(line, pos)) and pos > 0 and is_ident_char(byte_at(line, pos - 1))
+    pos = pos - 1
+  if not is_ident_char(byte_at(line, pos))
+    return ""
+  mut start = pos
+  while start > 0 and is_ident_char(byte_at(line, start - 1))
+    start = start - 1
+  if start == 0 or byte_at(line, start - 1) != 46
+    return ""
+  dot_end = start - 1
+  mut rstart = dot_end
+  while rstart > 0 and is_ident_char(byte_at(line, rstart - 1))
+    rstart = rstart - 1
+  line[rstart:dot_end]
+
+lsp_check_and_publish(uri: String, text: String, library_root: String, workspace_root: String) -> Unit
+  lines = split(text, "\n")
+  path = uri_to_path(uri)
+  eff_lib = buffer_library_root(library_root, path, workspace_root)
+  mut diags: List[JsonValue] = []
+  match parse_source(text, path)
+    ParseError(diag)
+      diags = [lsp_diag_json(lines, diag.span, 1, diag.message)]
+      unit
+    ParseOk(prog)
+      for w in lint_program(prog)
+        diags = diags + [lsp_diag_json(lines, w.span, 2, "[" + w.rule + "] " + w.message)]
+      missing_imps = check_missing_imports(prog, path, eff_lib)
+      if len(missing_imps) > 0
+        for merr in missing_imps
+          diags = diags + [lsp_diag_json(lines, merr.span, 1, merr.message)]
+        unit
+      else
+        tmp_dir = make_private_temp_dir("thea-lsp-check-")
+        tmp_path = join_child_path(tmp_dir, "buf.th")
+        host_write_file(tmp_path, text)
+        match load_program(tmp_path, eff_lib)
+          ModuleLoadError(err)
+            err_sp = if err.span.path == tmp_path or err.span.path == path then err.span else Span(path, 1, 1, 1, 1)
+            diags = diags + [lsp_diag_json(lines, err_sp, 1, err.message)]
+            unit
+          ModuleLoaded(stmts, exports, loaded)
+            match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+              CheckOk(chk)
+                unit
+              CheckError(err)
+                err_sp = if err.span.path == tmp_path or err.span.path == path then err.span else Span(path, 1, 1, 1, 1)
+                diags = diags + [lsp_diag_json(lines, err_sp, 1, err.message)]
+                unit
+              CheckErrors(errs)
+                for err in errs
+                  err_sp = if err.span.path == tmp_path or err.span.path == path then err.span else Span(path, 1, 1, 1, 1)
+                  diags = diags + [lsp_diag_json(lines, err_sp, 1, err.message)]
+                unit
+        _ = io.remove_all_force(tmp_dir)
+        unit
+  params = JsonObject([JsonField("uri", JsonString(uri)), JsonField("diagnostics", JsonArray(diags))])
+  lsp_send(JsonObject([JsonField("jsonrpc", JsonString("2.0")), JsonField("method", JsonString("textDocument/publishDiagnostics")), JsonField("params", params)]))
+  unit
+
+lsp_get_doc(docs: List[LspDoc], uri: String) -> String
+  mut found = ""
+  for d in docs
+    if d.uri == uri
+      found = d.text
+  found
+
+lsp_has_doc(docs: List[LspDoc], uri: String) -> Bool
+  mut found = false
+  for d in docs
+    if d.uri == uri
+      found = true
+  found
+
+lsp_set_doc(docs: List[LspDoc], uri: String, text: String) -> List[LspDoc]
+  mut out: List[LspDoc] = []
+  mut replaced = false
+  for d in docs
+    if d.uri == uri
+      out = out + [LspDoc(uri, text)]
+      replaced = true
+      unit
+    else
+      out = out + [d]
+      unit
+  if not replaced
+    out = out + [LspDoc(uri, text)]
+  out
+
+lsp_remove_doc(docs: List[LspDoc], uri: String) -> List[LspDoc]
+  mut out: List[LspDoc] = []
+  for d in docs
+    if d.uri != uri
+      out = out + [d]
+  out
+
+lsp_response(id_val: JsonValue, result: JsonValue) -> JsonValue
+  JsonObject([JsonField("jsonrpc", JsonString("2.0")), JsonField("id", id_val), JsonField("result", result)])
+
+lsp_error(id_val: JsonValue, code: Int, message: String) -> JsonValue
+  err_obj = JsonObject([JsonField("code", from_int(code)), JsonField("message", JsonString(message))])
+  JsonObject([JsonField("jsonrpc", JsonString("2.0")), JsonField("id", id_val), JsonField("error", err_obj)])
+
+json_opt_or_empty(opt: Optional[JsonValue]) -> JsonValue
+  match opt
+    Some(JsonObject(fields))
+      JsonObject(fields)
+    _
+      JsonObject([])
+
+lsp_max_end_line_stmts(stmts: List[Stmt], cur_max: Int) -> Int
+  mut mx = cur_max
+  for st in stmts
+    sp = stmt_span_of(st)
+    if sp.end_line > mx
+      mx = sp.end_line
+    match st
+      IfStmt(c, yes, no, el, isp)
+        mx = lsp_max_end_line_stmts(yes, mx)
+        mx = lsp_max_end_line_stmts(no, mx)
+      WhileStmt(c, body, wsp)
+        mx = lsp_max_end_line_stmts(body, mx)
+      ForStmt(n, s, body, fsp)
+        mx = lsp_max_end_line_stmts(body, mx)
+      MatchStmt(t, arms, msp)
+        for arm in arms
+          if arm.span.end_line > mx
+            mx = arm.span.end_line
+          mx = lsp_max_end_line_stmts(arm.body, mx)
+      _
+        unit
+  mx
+
+lsp_symbol_json(lines: List[String], name: String, detail: String, kind: Int, range_sp: Span, sel_sp: Span, children: List[JsonValue]) -> JsonValue
+  mut fields = [
+    JsonField("name", JsonString(name)),
+    JsonField("detail", JsonString(detail)),
+    JsonField("kind", from_int(kind)),
+    JsonField("range", lsp_range(lines, range_sp)),
+    JsonField("selectionRange", lsp_range(lines, sel_sp))
+  ]
+  if len(children) > 0
+    fields = fields + [JsonField("children", JsonArray(children))]
+  JsonObject(fields)
+
+lsp_handle_document_symbol(docs: List[LspDoc], params: JsonValue) -> JsonValue
+  mut sym_arr: List[JsonValue] = []
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonArray([])
+      text = lsp_get_doc(docs, uri)
+      lines = split(text, "\n")
+      match parse_source(text, uri_to_path(uri))
+        ParseOk(prog)
+          for st in prog.statements
+            match st
+              FunctionStmt(name, params_n, res, body, sp)
+                end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "fn " + format_fn_sig(name, [], params_n, res), 12, full_sp, sp, [])]
+              GenericFunctionStmt(name, tp, bd, params_n, res, body, sp)
+                end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "fn " + format_fn_sig(name, tp, params_n, res), 12, full_sp, sp, [])]
+              ClassStmt(name, fields, methods, lay, sp)
+                mut ch: List[JsonValue] = []
+                mut end_ln = sp.end_line
+                for f in fields
+                  if f.span.end_line > end_ln
+                    end_ln = f.span.end_line
+                  ch = ch + [lsp_symbol_json(lines, f.name, format_type_ref(f.type_ref), 8, f.span, f.span, [])]
+                for m in methods
+                  m_end = lsp_max_end_line_stmts(m.body, m.span.end_line)
+                  if m_end > end_ln
+                    end_ln = m_end
+                  m_full = Span(m.span.path, m.span.start_line, m.span.start_col, m_end, if m_end == m.span.end_line then m.span.end_col else 999)
+                  ch = ch + [lsp_symbol_json(lines, m.name, "fn " + format_fn_sig(m.name, [], m.params, m.result), 6, m_full, m.span, [])]
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "class " + name, 5, full_sp, sp, ch)]
+              GenericClassStmt(name, tp, bd, fields, methods, lay, sp)
+                mut ch: List[JsonValue] = []
+                mut end_ln = sp.end_line
+                for f in fields
+                  if f.span.end_line > end_ln
+                    end_ln = f.span.end_line
+                  ch = ch + [lsp_symbol_json(lines, f.name, format_type_ref(f.type_ref), 8, f.span, f.span, [])]
+                for m in methods
+                  m_end = lsp_max_end_line_stmts(m.body, m.span.end_line)
+                  if m_end > end_ln
+                    end_ln = m_end
+                  m_full = Span(m.span.path, m.span.start_line, m.span.start_col, m_end, if m_end == m.span.end_line then m.span.end_col else 999)
+                  ch = ch + [lsp_symbol_json(lines, m.name, "fn " + format_fn_sig(m.name, [], m.params, m.result), 6, m_full, m.span, [])]
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "class " + name + "[" + join(tp, ", ") + "]", 5, full_sp, sp, ch)]
+              TypeStmt(name, variants, lay, sp)
+                mut ch: List[JsonValue] = []
+                mut end_ln = sp.end_line
+                for v in variants
+                  if v.span.end_line > end_ln
+                    end_ln = v.span.end_line
+                  ch = ch + [lsp_symbol_json(lines, v.name, "variant " + v.name, 22, v.span, v.span, [])]
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "type " + name, 10, full_sp, sp, ch)]
+              GenericTypeStmt(name, tp, bd, variants, lay, sp)
+                mut ch: List[JsonValue] = []
+                mut end_ln = sp.end_line
+                for v in variants
+                  if v.span.end_line > end_ln
+                    end_ln = v.span.end_line
+                  ch = ch + [lsp_symbol_json(lines, v.name, "variant " + v.name, 22, v.span, v.span, [])]
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "type " + name + "[" + join(tp, ", ") + "]", 10, full_sp, sp, ch)]
+              TypeAliasStmt(name, tp, tr, sp)
+                tparams = if len(tp) > 0 then "[" + join(tp, ", ") + "]" else ""
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "type " + name + tparams + " = " + format_type_ref(tr), 26, sp, sp, [])]
+              TraitStmt(name, methods, sp)
+                mut ch: List[JsonValue] = []
+                mut end_ln = sp.end_line
+                for m in methods
+                  m_end = lsp_max_end_line_stmts(m.body, m.span.end_line)
+                  if m_end > end_ln
+                    end_ln = m_end
+                  m_full = Span(m.span.path, m.span.start_line, m.span.start_col, m_end, if m_end == m.span.end_line then m.span.end_col else 999)
+                  ch = ch + [lsp_symbol_json(lines, m.name, "fn " + format_fn_sig(m.name, [], m.params, m.result), 6, m_full, m.span, [])]
+                full_sp = Span(sp.path, sp.start_line, sp.start_col, end_ln, if end_ln == sp.end_line then sp.end_col else 999)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "trait " + name, 11, full_sp, sp, ch)]
+              BindStmt(name, val, sp)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "val " + name, 13, sp, sp, [])]
+              MutBindStmt(name, val, sp)
+                sym_arr = sym_arr + [lsp_symbol_json(lines, name, "mut " + name, 13, sp, sp, [])]
+              _
+                unit
+          unit
+        ParseError(e)
+          unit
+    None()
+      unit
+  JsonArray(sym_arr)
+
+class LspExprHit
+  found: Bool
+  width: Int
+  label: String
+
+lsp_span_contains(sp: Span, line1: Int, col1: Int) -> Bool
+  if sp.start_line <= 0
+    false
+  elif line1 < sp.start_line or line1 > sp.end_line
+    false
+  elif line1 == sp.start_line and col1 < sp.start_col
+    false
+  elif line1 == sp.end_line and sp.end_col >= sp.start_col and col1 > sp.end_col
+    false
+  else
+    true
+
+lsp_span_width(sp: Span) -> Int
+  if sp.end_line > sp.start_line
+    (sp.end_line - sp.start_line) * 10000 + sp.end_col
+  elif sp.end_col >= sp.start_col
+    sp.end_col - sp.start_col + 1
+  else
+    1
+
+lsp_pick_hit(best: LspExprHit, sp: Span, target_path: String, label: String, line1: Int, col1: Int) -> LspExprHit
+  if (target_path != "" and sp.path != target_path) or not lsp_span_contains(sp, line1, col1)
+    best
+  else
+    w = lsp_span_width(sp)
+    if not best.found or w <= best.width
+      LspExprHit(true, w, label)
+    else
+      best
+
+lsp_clean_type_str(raw: String) -> String
+  // Strip internal `@module:pkg:` prefixes for readable hover display.
+  mut out = byte_buffer()
+  mut i = 0
+  n = len(raw)
+  while i < n
+    if i + 8 <= n and raw[i:i + 8] == "@module:"
+      mut j = i + 8
+      while j < n and byte_at(raw, j) != 58
+        j = j + 1
+      i = if j < n then j + 1 else j
+    else
+      out = out.append(raw[i:i + 1])
+      i = i + 1
+  out.finish()
+
+lsp_expr_hover(expr: CheckedExpr, state: TypeState, target_path: String, line1: Int, col1: Int, best: LspExprHit) -> LspExprHit
+  sp = checked_expr_span(expr)
+  vt = checked_expr_type(expr)
+  lbl = lsp_clean_type_str(type_text(prune_type(vt, state), state))
+  mut cur = lsp_pick_hit(best, sp, target_path, lbl, line1, col1)
+  match expr
+    CheckedUnary(op, r, t, s)
+      lsp_expr_hover(r, state, target_path, line1, col1, cur)
+    CheckedBinary(op, l, r, t, s)
+      cur = lsp_expr_hover(l, state, target_path, line1, col1, cur)
+      lsp_expr_hover(r, state, target_path, line1, col1, cur)
+    CheckedCall(callee, args, t, s)
+      cur = lsp_expr_hover(callee, state, target_path, line1, col1, cur)
+      for a in args
+        cur = lsp_expr_hover(a, state, target_path, line1, col1, cur)
+      cur
+    CheckedList(elems, t, s)
+      for e in elems
+        cur = lsp_expr_hover(e, state, target_path, line1, col1, cur)
+      cur
+    CheckedFieldAccess(target, idx, fname, lay, t, s)
+      lsp_expr_hover(target, state, target_path, line1, col1, cur)
+    CheckedIndex(target, idx, t, s)
+      cur = lsp_expr_hover(target, state, target_path, line1, col1, cur)
+      lsp_expr_hover(idx, state, target_path, line1, col1, cur)
+    CheckedSlice(target, st, en, t, s)
+      cur = lsp_expr_hover(target, state, target_path, line1, col1, cur)
+      match st
+        SomeCheckedExpr(se)
+          cur = lsp_expr_hover(se, state, target_path, line1, col1, cur)
+        NoCheckedExpr()
+          unit
+      match en
+        SomeCheckedExpr(ee)
+          cur = lsp_expr_hover(ee, state, target_path, line1, col1, cur)
+        NoCheckedExpr()
+          unit
+      cur
+    CheckedConditional(c, y, n, t, s)
+      cur = lsp_expr_hover(c, state, target_path, line1, col1, cur)
+      cur = lsp_expr_hover(y, state, target_path, line1, col1, cur)
+      lsp_expr_hover(n, state, target_path, line1, col1, cur)
+    CheckedRecordBuild(base, tn, nm, fns, vals, lay, t, s)
+      match base
+        SomeCheckedExpr(be)
+          cur = lsp_expr_hover(be, state, target_path, line1, col1, cur)
+        NoCheckedExpr()
+          unit
+      for nv in vals
+        cur = lsp_expr_hover(nv.value, state, target_path, line1, col1, cur)
+      cur
+    CheckedBlockExpr(body, t, s)
+      lsp_stmts_hover(body, state, target_path, line1, col1, cur)
+    _
+      cur
+
+lsp_stmts_hover(stmts: List[CheckedStmt], state: TypeState, target_path: String, line1: Int, col1: Int, best: LspExprHit) -> LspExprHit
+  mut cur = best
+  for st in stmts
+    match st
+      CheckedBind(name, val, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_pick_hit(cur, sp, target_path, name + ": " + lsp_clean_type_str(type_text(prune_type(vt, state), state)), line1, col1)
+          cur = lsp_expr_hover(val, state, target_path, line1, col1, cur)
+      CheckedMutBind(name, val, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_pick_hit(cur, sp, target_path, "mut " + name + ": " + lsp_clean_type_str(type_text(prune_type(vt, state), state)), line1, col1)
+          cur = lsp_expr_hover(val, state, target_path, line1, col1, cur)
+      CheckedAssign(name, val, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_pick_hit(cur, sp, target_path, name + ": " + lsp_clean_type_str(type_text(prune_type(vt, state), state)), line1, col1)
+          cur = lsp_expr_hover(val, state, target_path, line1, col1, cur)
+      CheckedExprStmt(val, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_expr_hover(val, state, target_path, line1, col1, cur)
+      CheckedFunction(name, params, body, vt, fn_no_alloc, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_pick_hit(cur, sp, target_path, lsp_clean_type_str(type_text(prune_type(vt, state), state)), line1, col1)
+          cur = lsp_stmts_hover(body, state, target_path, line1, col1, cur)
+      CheckedIf(cond, body, alt, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_expr_hover(cond, state, target_path, line1, col1, cur)
+          cur = lsp_stmts_hover(body, state, target_path, line1, col1, cur)
+          cur = lsp_stmts_hover(alt, state, target_path, line1, col1, cur)
+      CheckedWhile(cond, body, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_expr_hover(cond, state, target_path, line1, col1, cur)
+          cur = lsp_stmts_hover(body, state, target_path, line1, col1, cur)
+      CheckedFor(name, seq, body, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_expr_hover(seq, state, target_path, line1, col1, cur)
+          cur = lsp_stmts_hover(body, state, target_path, line1, col1, cur)
+      CheckedMatch(target, arms, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_expr_hover(target, state, target_path, line1, col1, cur)
+          for arm in arms
+            cur = lsp_stmts_hover(arm.body, state, target_path, line1, col1, cur)
+      CheckedReturn(val, vt, sp)
+        if target_path == "" or sp.path == target_path
+          cur = lsp_expr_hover(val, state, target_path, line1, col1, cur)
+      _
+        unit
+  cur
+
+lsp_nominal_name(tn: TypeNode, state: TypeState) -> String
+  match prune_type(tn, state)
+    NominalType(name)
+      name
+    AppliedNominalType(name, args)
+      name
+    _
+      ""
+
+lsp_find_var_type_in_stmts(stmts: List[CheckedStmt], state: TypeState, target_path: String, target_name: String, line1: Int) -> String
+  mut found = ""
+  for st in stmts
+    match st
+      CheckedBind(bn, val, vt, sp)
+        if (target_path == "" or sp.path == target_path) and bn == target_name
+          nm = lsp_nominal_name(vt, state)
+          if nm != ""
+            found = nm
+      CheckedMutBind(bn, val, vt, sp)
+        if (target_path == "" or sp.path == target_path) and bn == target_name
+          nm = lsp_nominal_name(vt, state)
+          if nm != ""
+            found = nm
+      CheckedFor(fnm, seq, body, vt, sp)
+        if (target_path == "" or sp.path == target_path) and line1 >= sp.start_line
+          inner = lsp_find_var_type_in_stmts(body, state, target_path, target_name, line1)
+          if inner != ""
+            found = inner
+      CheckedIf(cond, body, alt, vt, sp)
+        if (target_path == "" or sp.path == target_path) and line1 >= sp.start_line
+          b1 = lsp_find_var_type_in_stmts(body, state, target_path, target_name, line1)
+          if b1 != ""
+            found = b1
+          b2 = lsp_find_var_type_in_stmts(alt, state, target_path, target_name, line1)
+          if b2 != ""
+            found = b2
+      CheckedWhile(cond, body, vt, sp)
+        if (target_path == "" or sp.path == target_path) and line1 >= sp.start_line
+          bw = lsp_find_var_type_in_stmts(body, state, target_path, target_name, line1)
+          if bw != ""
+            found = bw
+      CheckedMatch(target, arms, vt, sp)
+        if (target_path == "" or sp.path == target_path) and line1 >= sp.start_line
+          for arm in arms
+            ba = lsp_find_var_type_in_stmts(arm.body, state, target_path, target_name, line1)
+            if ba != ""
+              found = ba
+      CheckedFunction(fn_name, params, body, vt, fn_no_alloc, sp)
+        end_ln = if sp.end_line > sp.start_line then sp.end_line else 999999
+        if (target_path == "" or sp.path == target_path) and line1 >= sp.start_line and line1 <= end_ln
+          match prune_type(vt, state)
+            FunctionType(ptypes, ret)
+              mut i = 0
+              while i < len(params) and i < len(ptypes)
+                if params[i] == target_name
+                  nm = lsp_nominal_name(ptypes[i], state)
+                  if nm != ""
+                    found = nm
+                i = i + 1
+            _
+              unit
+          inner = lsp_find_var_type_in_stmts(body, state, target_path, target_name, line1)
+          if inner != ""
+            found = inner
+      _
+        unit
+  found
+
+lsp_find_binding_type_name(name: String, chk: CheckedProgram, target_path: String, line1: Int) -> String
+  match chk
+    CheckedProgram(stmts, state)
+      lsp_find_var_type_in_stmts(stmts, state, target_path, name, line1)
+
+lsp_module_header_doc(contents: String) -> String
+  lines = split(contents, "\n")
+  mut out: List[String] = []
+  mut i = 0
+  mut stop = false
+  while i < len(lines) and not stop
+    t = trim(lines[i])
+    if starts_with(t, "//")
+      out = out + [trim(t[2:])]
+      i = i + 1
+    else
+      stop = true
+  join(out, "\n")
+
+lsp_module_path(path: String, mod: String, library_root: String) -> String
+  candidate = resolve_module_path(path, mod, library_root)
+  if module_file_exists(candidate)
+    candidate
+  else
+    resolve_shipped_module_file(resolve_shipped_lib_dir(library_root), mod)
+
+lsp_find_receipt_for_alias(alias: String, prog: ProgramNode, loaded: List[ModuleReceipt], library_root: String) -> Optional[ModuleReceipt]
+  for imp in prog.imports
+    match imp.mode
+      ImportNamespace(a)
+        if requested_namespace_alias(imp.module, a) == alias
+          target = lsp_module_path(imp.span.path, imp.module, library_root)
+          for r in loaded
+            if r.path == target
+              return Some(r)
+      ImportNames(names)
+        for nm in names
+          if nm.local == alias or nm.source == "*"
+            name = if nm.source == "*" then alias else nm.source
+            // The virtual stdlib root has no receipt of its own.
+            target = if is_stdlib_root(imp.module) then resolve_shipped_module_file(resolve_shipped_lib_dir(library_root), name) else lsp_module_path(imp.span.path, imp.module, library_root)
+            for r in loaded
+              if r.path == target
+                if is_stdlib_root(imp.module)
+                  return Some(r)
+                symbol = module_export_symbol(name, r.exports)
+                if is_module_child_symbol(symbol)
+                  for child in loaded
+                    if child.path == module_child_path(symbol)
+                      return Some(child)
+  None()
+
+// Follow the symbol chosen by the module loader through any number of aliases.
+// A text search across dependencies can return unrelated or private helpers.
+lsp_imported_symbol(word: String, recv: String, receiver_type: String, line1: Int, prog: ProgramNode, loaded: List[ModuleReceipt], library_root: String) -> Optional[LspSymbol]
+  if len(loaded) == 0
+    return None()
+  mut symbol = ""
+  mut member = false
+  if recv != ""
+    match lsp_find_receipt_for_alias(recv, prog, loaded, library_root)
+      Some(receipt)
+        symbol = module_export_symbol(word, receipt.exports)
+      None()
+        symbol = receiver_type
+        member = true
+  else
+    for imp in prog.imports
+      match imp.mode
+        ImportNames(names)
+          for nm in names
+            if nm.local == word or nm.source == "*" or (line1 == imp.span.start_line and nm.source == word)
+              target = lsp_module_path(imp.span.path, imp.module, library_root)
+              for receipt in loaded
+                if receipt.path == target
+                  source = if nm.source == "*" then word else nm.source
+                  candidate = module_export_symbol(source, receipt.exports)
+                  if candidate != ""
+                    symbol = candidate
+        _
+          unit
+  if symbol == ""
+    return None()
+  root_dir = parent_dir(head(loaded).path)
+  for r in loaded
+    prefix = module_symbol(module_identity(r.path, root_dir, library_root), "")
+    if starts_with(symbol, prefix)
+      original = symbol[len(prefix):]
+      match parse_source(r.contents, r.path)
+        ParseOk(rprog)
+          for sym in lsp_collect_all_symbols(r.contents, rprog)
+            if member and sym.name == word and sym.parent == original
+              return Some(sym)
+            if not member and sym.name == original and (sym.parent == "" or sym.kind == 22)
+              return Some(sym)
+        ParseError(e)
+          unit
+  None()
+
+lsp_format_symbol_hover(sym: LspSymbol) -> String
+  "```thea\n" + sym.detail + "\n```" + (if sym.doc != "" then "\n\n" + sym.doc else "")
+
+lsp_find_local_vars_in_expr(expr: Expr, line1: Int) -> List[LspSymbol]
+  match expr
+    LambdaExpr(params, res, body, sp)
+      end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+      if line1 >= sp.start_line and line1 <= end_ln
+        mut out: List[LspSymbol] = []
+        for p in params
+          ty = format_opt_type_ref(p.type_ref)
+          out = out + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+        out + lsp_find_local_vars_in_stmts(body, line1)
+      else
+        []
+    UnaryExpr(op, r, sp)
+      lsp_find_local_vars_in_expr(r, line1)
+    BinaryExpr(op, l, r, sp)
+      lsp_find_local_vars_in_expr(l, line1) + lsp_find_local_vars_in_expr(r, line1)
+    CallExpr(callee, args, sp)
+      mut out = lsp_find_local_vars_in_expr(callee, line1)
+      for a in args
+        match a
+          PositionalArg(v, s)
+            out = out + lsp_find_local_vars_in_expr(v, line1)
+          NamedArg(n, v, s)
+            out = out + lsp_find_local_vars_in_expr(v, line1)
+      out
+    ConditionalExpr(c, y, n, sp)
+      lsp_find_local_vars_in_expr(c, line1) + lsp_find_local_vars_in_expr(y, line1) + lsp_find_local_vars_in_expr(n, line1)
+    ListExpr(elems, sp)
+      mut out: List[LspSymbol] = []
+      for e in elems
+        out = out + lsp_find_local_vars_in_expr(e, line1)
+      out
+    _
+      []
+
+lsp_find_local_vars_in_stmts(stmts: List[Stmt], line1: Int) -> List[LspSymbol]
+  mut out: List[LspSymbol] = []
+  for st in stmts
+    sp = stmt_span_of(st)
+    if sp.start_line <= line1
+      match st
+        BindStmt(name, val, bsp)
+          out = out + [LspSymbol(name, 13, "val " + name, "", bsp, "")] + lsp_find_local_vars_in_expr(val, line1)
+        MutBindStmt(name, val, bsp)
+          out = out + [LspSymbol(name, 13, "mut " + name, "", bsp, "")] + lsp_find_local_vars_in_expr(val, line1)
+        AssignStmt(name, val, bsp)
+          out = out + lsp_find_local_vars_in_expr(val, line1)
+        ExprStmt(val, esp)
+          out = out + lsp_find_local_vars_in_expr(val, line1)
+        ReturnStmt(opt, rsp)
+          match opt
+            SomeExpr(e)
+              out = out + lsp_find_local_vars_in_expr(e, line1)
+            NoExpr()
+              unit
+        TupleBindStmt(names, val, bsp)
+          for nm in names
+            out = out + [LspSymbol(nm, 13, "val " + nm, "", bsp, "")]
+          out = out + lsp_find_local_vars_in_expr(val, line1)
+        ForStmt(name, seq, body, fsp)
+          out = out + [LspSymbol(name, 13, "for " + name, "", fsp, "")]
+          out = out + lsp_find_local_vars_in_stmts(body, line1)
+        IfStmt(c, yes, no, el, isp)
+          out = out + lsp_find_local_vars_in_stmts(yes, line1)
+          out = out + lsp_find_local_vars_in_stmts(no, line1)
+        WhileStmt(c, body, wsp)
+          out = out + lsp_find_local_vars_in_stmts(body, line1)
+        MatchStmt(t, arms, msp)
+          for arm in arms
+            arm_end = lsp_max_end_line_stmts(arm.body, arm.span.end_line)
+            if line1 >= arm.span.start_line and line1 <= arm_end
+              for bn in pattern_bound_names(arm.pattern, [])
+                out = out + [LspSymbol(bn, 13, "pattern " + bn, "", arm.span, "")]
+              out = out + lsp_find_local_vars_in_stmts(arm.body, line1)
+        _
+          unit
+  out
+
+class LspEnclosingFn
+  found: Bool
+  span: Span
+  locals: List[LspSymbol]
+
+lsp_find_enclosing_fn(prog: ProgramNode, line1: Int) -> LspEnclosingFn
+  mut best = LspEnclosingFn(false, Span("", 0, 0, 0, 0), [])
+  for st in prog.statements
+    match st
+      FunctionStmt(name, params, res, body, sp)
+        end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+        if line1 >= sp.start_line and line1 <= end_ln
+          mut locs: List[LspSymbol] = []
+          for p in params
+            ty = format_opt_type_ref(p.type_ref)
+            locs = locs + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+          locs = locs + lsp_find_local_vars_in_stmts(body, line1)
+          best = LspEnclosingFn(true, Span(sp.path, sp.start_line, sp.start_col, end_ln, 999), locs)
+      GenericFunctionStmt(name, tp, bd, params, res, body, sp)
+        end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+        if line1 >= sp.start_line and line1 <= end_ln
+          mut locs: List[LspSymbol] = []
+          for p in params
+            ty = format_opt_type_ref(p.type_ref)
+            locs = locs + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+          locs = locs + lsp_find_local_vars_in_stmts(body, line1)
+          best = LspEnclosingFn(true, Span(sp.path, sp.start_line, sp.start_col, end_ln, 999), locs)
+      MethodStmt(owner, name, params, res, body, priv, sp)
+        end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+        if line1 >= sp.start_line and line1 <= end_ln
+          mut locs: List[LspSymbol] = []
+          for p in params
+            ty = format_opt_type_ref(p.type_ref)
+            locs = locs + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+          locs = locs + lsp_find_local_vars_in_stmts(body, line1)
+          best = LspEnclosingFn(true, Span(sp.path, sp.start_line, sp.start_col, end_ln, 999), locs)
+      ClassStmt(cname, fields, methods, lay, sp)
+        for m in methods
+          end_ln = lsp_max_end_line_stmts(m.body, m.span.end_line)
+          if line1 >= m.span.start_line and line1 <= end_ln
+            mut locs: List[LspSymbol] = []
+            for p in m.params
+              ty = format_opt_type_ref(p.type_ref)
+              locs = locs + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+            locs = locs + lsp_find_local_vars_in_stmts(m.body, line1)
+            best = LspEnclosingFn(true, Span(m.span.path, m.span.start_line, m.span.start_col, end_ln, 999), locs)
+      GenericClassStmt(cname, tp, bd, fields, methods, lay, sp)
+        for m in methods
+          end_ln = lsp_max_end_line_stmts(m.body, m.span.end_line)
+          if line1 >= m.span.start_line and line1 <= end_ln
+            mut locs: List[LspSymbol] = []
+            for p in m.params
+              ty = format_opt_type_ref(p.type_ref)
+              locs = locs + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+            locs = locs + lsp_find_local_vars_in_stmts(m.body, line1)
+            best = LspEnclosingFn(true, Span(m.span.path, m.span.start_line, m.span.start_col, end_ln, 999), locs)
+      ImplStmt(tp, bd, tn, tgt, methods, sp)
+        for m in methods
+          end_ln = lsp_max_end_line_stmts(m.body, m.span.end_line)
+          if line1 >= m.span.start_line and line1 <= end_ln
+            mut locs: List[LspSymbol] = []
+            for p in m.params
+              ty = format_opt_type_ref(p.type_ref)
+              locs = locs + [LspSymbol(p.name, 13, p.name + (if ty != "" then ": " + ty else ""), "", p.span, "")]
+            locs = locs + lsp_find_local_vars_in_stmts(m.body, line1)
+            best = LspEnclosingFn(true, Span(m.span.path, m.span.start_line, m.span.start_col, end_ln, 999), locs)
+      _
+        unit
+  best
+
+lsp_handle_hover(docs: List[LspDoc], params: JsonValue, library_root: String, workspace_root: String) -> JsonValue
+  mut hover_res = JsonNull()
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonNull()
+      text = lsp_get_doc(docs, uri)
+      lines = split(text, "\n")
+      path = uri_to_path(uri)
+      eff_lib = buffer_library_root(library_root, path, workspace_root)
+      match get(params, "position")
+        Some(pos)
+          line0 = lsp_coord(pos, "line")
+          col0 = lsp_byte_col(lines, line0, lsp_coord(pos, "character"))
+          if col0 < 0
+            return JsonNull()
+          word = word_at_position(text, line0, col0)
+          recv = lsp_dot_receiver_at_word(text, line0, col0)
+          mut md = ""
+          mut visibility = ""
+          mut parsed_prog: Optional[ProgramNode] = None()
+          match parse_source(text, path)
+            ParseOk(p)
+              parsed_prog = Some(p)
+            ParseError(e)
+              unit
+          // 1. Expression-level inferred type from live typechecker
+          tmp_dir = make_private_temp_dir("thea-lsp-hover-")
+          tmp_path = join_child_path(tmp_dir, "buf.th")
+          host_write_file(tmp_path, text)
+          mut loaded_receipts: List[ModuleReceipt] = []
+          mut receiver_type = ""
+          match load_program(tmp_path, eff_lib)
+            ModuleLoaded(stmts, exports, loaded)
+              loaded_receipts = loaded
+              match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+                CheckOk(chk)
+                  if recv != ""
+                    receiver_type = lsp_find_binding_type_name(recv, chk, tmp_path, line0 + 1)
+                  match chk
+                    CheckedProgram(checked_stmts, state)
+                      hit = lsp_stmts_hover(checked_stmts, state, tmp_path, line0 + 1, col0 + 1, LspExprHit(false, 0, ""))
+                      if hit.found
+                        md = "```thea\n" + hit.label + "\n```"
+                _
+                  unit
+            ModuleLoadError(e)
+              unit
+          _ = io.remove_all_force(tmp_dir)
+          // Check if `word` is shadowed by a local parameter/variable/closure/match binding.
+          mut is_local_var = false
+          mut local_detail = ""
+          if word != "" and recv == ""
+            match parsed_prog
+              Some(prog)
+                enc = lsp_find_enclosing_fn(prog, line0 + 1)
+                if enc.found
+                  for loc in enc.locals
+                    if loc.name == word
+                      is_local_var = true
+                      if loc.detail != ""
+                        local_detail = loc.detail
+              None()
+                unit
+          if is_local_var and md == "" and local_detail != ""
+            md = "```thea\n" + local_detail + "\n```"
+          // 2. Local declaration signature + doc comment (functions, methods, classes, types, traits)
+          if word != "" and not is_local_var
+            clean_recv_type = lsp_clean_type_str(receiver_type)
+            match parsed_prog
+              Some(prog)
+                for sym in lsp_collect_all_symbols(text, prog)
+                  if sym.name == word
+                    matched = if recv == ""
+                      sym.parent == "" or sym.kind == 22 or sym.span.start_line == line0 + 1
+                    else
+                      sym.parent != "" and (clean_recv_type == "" or sym.parent == clean_recv_type)
+                    if matched
+                      if md == "" or sym.kind != 13
+                        md = lsp_format_symbol_hover(sym)
+                      if len(prog.sections) > 0 and sym.parent == "" and sym.span.start_line == line0 + 1
+                        visible = len(prog.exports) > 0 and is_exported_name(sym.name, prog.exports)
+                        visibility = if visible then "Public" else "Private"
+                if word == "public" or word == "private"
+                  for section in prog.sections
+                    if section.span.start_line == line0 + 1
+                      md = if section.is_public then "Public declarations are available to other modules." else "Private declarations are available only in this module."
+                      visibility = ""
+                // Check if hovering on an import module alias
+                for imp in prog.imports
+                  if imp.span.start_line == line0 + 1 or (recv == "" and contains(imp.module, word))
+                    match lsp_find_receipt_for_alias(word, prog, loaded_receipts, eff_lib)
+                      Some(r)
+                        mdoc = lsp_module_header_doc(r.contents)
+                        md = "```thea\nmodule " + imp.module + "\n```" + (if mdoc != "" then "\n\n" + mdoc else "")
+                      None()
+                        unit
+              None()
+                unit
+          // 3. Imported signatures and docs, including renamed re-exports.
+          if word != "" and not is_local_var and (recv != "" or md == "" or not contains(md, "\n\n"))
+            match parsed_prog
+              Some(prog)
+                match lsp_imported_symbol(word, recv, receiver_type, line0 + 1, prog, loaded_receipts, eff_lib)
+                  Some(sym)
+                    if md == "" or sym.kind != 13
+                      md = lsp_format_symbol_hover(sym)
+                    if sym.parent == ""
+                      visibility = "Public"
+                  None()
+                    unit
+              None()
+                unit
+          // 4. Builtin hover fallback
+          if word != "" and md == ""
+            bdoc = builtin_doc_lookup(word)
+            if bdoc.found
+              md = "```thea\n" + bdoc.sig + "\n```\n\n" + bdoc.doc
+          if md != ""
+            if visibility != ""
+              md = md + "\n\n**" + visibility + "**"
+            hover_res = JsonObject([JsonField("contents", JsonObject([JsonField("kind", JsonString("markdown")), JsonField("value", JsonString(md))]))])
+        None()
+          unit
+    None()
+      unit
+  hover_res
+
+lsp_handle_definition(docs: List[LspDoc], params: JsonValue, library_root: String, workspace_root: String) -> JsonValue
+  mut def_res = JsonNull()
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonNull()
+      text = lsp_get_doc(docs, uri)
+      lines = split(text, "\n")
+      path = uri_to_path(uri)
+      eff_lib = buffer_library_root(library_root, path, workspace_root)
+      match get(params, "position")
+        Some(pos)
+          line0 = lsp_coord(pos, "line")
+          col0 = lsp_byte_col(lines, line0, lsp_coord(pos, "character"))
+          if col0 < 0
+            return JsonNull()
+          word = word_at_position(text, line0, col0)
+          recv = lsp_dot_receiver_at_word(text, line0, col0)
+          if word != ""
+            mut parsed_prog: Optional[ProgramNode] = None()
+            match parse_source(text, path)
+              ParseOk(prog)
+                parsed_prog = Some(prog)
+                // 1. Local variable / parameter inside enclosing function (when not after `.`)
+                if recv == ""
+                  enc = lsp_find_enclosing_fn(prog, line0 + 1)
+                  if enc.found
+                    for loc in enc.locals
+                      if loc.name == word
+                        def_res = JsonObject([JsonField("uri", JsonString(uri)), JsonField("range", lsp_range(lines, loc.span))])
+                // 2. Top-level & member symbols in current file (if not yet resolved)
+                match def_res
+                  JsonNull()
+                    for sym in lsp_collect_all_symbols(text, prog)
+                      if sym.name == word and (if recv == "" then (sym.parent == "" or sym.kind == 22 or sym.span.start_line == line0 + 1) else sym.parent != "")
+                        def_res = JsonObject([JsonField("uri", JsonString(uri)), JsonField("range", lsp_range(lines, sym.span))])
+                  _
+                    unit
+              ParseError(e)
+                unit
+            // 3. Cross-file go-to-definition across loaded imported modules & library/
+            match def_res
+              JsonNull()
+                tmp_dir = make_private_temp_dir("thea-lsp-def-")
+                tmp_path = join_child_path(tmp_dir, "buf.th")
+                host_write_file(tmp_path, text)
+                match load_program(tmp_path, eff_lib)
+                  ModuleLoaded(stmts, exports, loaded)
+                    match parsed_prog
+                      Some(prog)
+                        mut receiver_type = ""
+                        if recv != ""
+                          match lsp_find_receipt_for_alias(recv, prog, loaded, eff_lib)
+                            None()
+                              match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+                                CheckOk(chk)
+                                  receiver_type = lsp_find_binding_type_name(recv, chk, tmp_path, line0 + 1)
+                                _
+                                  unit
+                            Some(_)
+                              unit
+                        match lsp_imported_symbol(word, recv, receiver_type, line0 + 1, prog, loaded, eff_lib)
+                          Some(sym)
+                            for receipt in loaded
+                              if receipt.path == sym.span.path
+                                def_res = JsonObject([JsonField("uri", JsonString(path_to_uri(sym.span.path))), JsonField("range", lsp_range(split(receipt.contents, "\n"), sym.span))])
+                          None()
+                            unit
+                      None()
+                        unit
+                    // If still null and cursor is on `import ...` line, jump to module file top
+                    match def_res
+                      JsonNull()
+                        match parsed_prog
+                          Some(prog)
+                            for imp in prog.imports
+                              if imp.span.start_line == line0 + 1
+                                suffix = "/" + replace(imp.module, ".", "/")
+                                for receipt in loaded
+                                  if ends_with(strip_thea_suffix(receipt.path), suffix)
+                                    def_res = JsonObject([JsonField("uri", JsonString(path_to_uri(receipt.path))), JsonField("range", lsp_range([], Span(receipt.path, 1, 1, 1, 1)))])
+                          None()
+                            unit
+                      _
+                        unit
+                  ModuleLoadError(e)
+                    unit
+                _ = io.remove_all_force(tmp_dir)
+                unit
+              _
+                unit
+        None()
+          unit
+    None()
+      unit
+  def_res
+
+collect_thea_files_recursive(dir: String, prune_generated: Bool) -> List[String]
+  // Cycle-safe, iterative directory walker: uses lstat() on child entries so
+  // symlink loops can never cause infinite recursion or stack overflow, skips
+  // symlink escapes, and enforces explicit max_depth and max_entries bounds.
+  if dir == "" or has_nul_byte(dir) or not io.is_dir(dir)
+    return []
+  max_depth = 64
+  max_entries = 100000
+  mut stack_dirs: List[String] = [strip_trailing_sep(dir)]
+  mut stack_depths: List[Int] = [1]
+  mut acc: List[String] = []
+  mut visited = 0
+  while len(stack_dirs) > 0
+    cur_dir = head(stack_dirs)
+    cur_depth = head(stack_depths)
+    stack_dirs = tail(stack_dirs)
+    stack_depths = tail(stack_depths)
+    match io.list_dir(cur_dir)
+      Ok(entries)
+        mut sub_dirs: List[String] = []
+        for name in entries
+          if name == "" or name == "." or name == ".." or has_nul_byte(name)
+            continue
+          if visited >= max_entries
+            return list_reverse(acc)
+          visited = visited + 1
+          full = join_child_path(cur_dir, name)
+          match io.lstat(full)
+            Err(_)
+              unit
+            Ok(cst)
+              if cst.is_symlink
+                unit
+              elif cst.is_dir
+                skip = prune_generated and (name == ".git" or name == "build" or name == ".thea-cache" or name == "node_modules" or name == "bootstrap")
+                if not skip and cur_depth < max_depth
+                  sub_dirs = [full] + sub_dirs
+              elif cst.is_file and (ends_with(name, ".th") or ends_with(name, ".thea"))
+                acc = [full] + acc
+        for sd in sub_dirs
+          stack_dirs = [sd] + stack_dirs
+          stack_depths = [cur_depth + 1] + stack_depths
+      Err(_)
+        unit
+  list_reverse(acc)
+
+lsp_workspace_candidate_paths(root_dir: String, word: String) -> List[String]
+  if root_dir == "" or root_dir == "/" or not path_exists(root_dir)
+    return []
+  files = collect_thea_files_recursive(strip_trailing_sep(replace(root_dir, "\\", "/")), true)
+  if word == ""
+    return files
+  mut out: List[String] = []
+  for p in files
+    match read_file_opt(p)
+      Some(txt)
+        if contains(txt, word)
+          out = [p] + out
+      None()
+        unit
+  list_reverse(out)
+
+lsp_find_ident_spans(text: String, path: String, target_name: String) -> List[Span]
+  mut spans: List[Span] = []
+  match lex(text, path)
+    LexOk(tokens)
+      mut prev_dot = false
+      for tok in tokens
+        if tok.text == target_name and (tok.kind == TOKEN_NAME or prev_dot)
+          spans = [tok.span] + spans
+        prev_dot = tok.kind == TOKEN_DOT
+    LexError(err)
+      // Fallback line scan if file has an unclosed string while editing
+      lines = split(text, "\n")
+      mut li = 0
+      while li < len(lines)
+        line_str = lines[li]
+        mut ci = 0
+        n = len(line_str)
+        while ci < n
+          if is_ident_char(byte_at(line_str, ci))
+            mut end = ci + 1
+            while end < n and is_ident_char(byte_at(line_str, end))
+              end = end + 1
+            if line_str[ci:end] == target_name
+              spans = [Span(path, li + 1, ci + 1, li + 1, end + 1)] + spans
+            ci = end
+          else
+            ci = ci + 1
+        li = li + 1
+  list_reverse(spans)
+
+// Closed files carry only a path until the request consumes them. An open
+// buffer shadows the on-disk file even if ONLY the disk copy has a match.
+class LspSearchTarget
+  path: String
+  open_doc: Optional[LspDoc]
+
+lsp_workspace_targets(docs: List[LspDoc], current_uri: String, workspace_root: String, word: String) -> List[LspSearchTarget]
+  mut targets: List[LspSearchTarget] = []
+  mut open_paths: List[String] = []
+  for doc in docs
+    path = uri_to_path(doc.uri)
+    open_paths = [path] + open_paths
+    if contains(doc.text, word)
+      targets = [LspSearchTarget(path, Some(doc))] + targets
+  cur_path = if starts_with(current_uri, "file://") then uri_to_path(current_uri) else ""
+  root = if workspace_root != "" then workspace_root elif cur_path != "" then parent_dir(cur_path) else ""
+  for path in lsp_workspace_candidate_paths(root, word)
+    if path != "" and not str_in(path, open_paths)
+      targets = [LspSearchTarget(path, None())] + targets
+  list_reverse(targets)
+
+lsp_read_target(target: LspSearchTarget) -> LspDoc
+  match target.open_doc
+    Some(doc)
+      doc
+    None()
+      text = match read_file_opt(target.path)
+        Some(contents)
+          contents
+        None()
+          ""
+      LspDoc(path_to_uri(target.path), text)
+
+lsp_handle_references(docs: List[LspDoc], params: JsonValue, workspace_root: String) -> JsonValue
+  mut locs: List[JsonValue] = []
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonArray([])
+      text = lsp_get_doc(docs, uri)
+      lines = split(text, "\n")
+      path = uri_to_path(uri)
+      mut include_decl = true
+      match get(params, "context")
+        Some(ctx)
+          include_decl = json_bool_field(ctx, "includeDeclaration", true)
+        None()
+          unit
+      match get(params, "position")
+        Some(pos)
+          line0 = lsp_coord(pos, "line")
+          col0 = lsp_byte_col(lines, line0, lsp_coord(pos, "character"))
+          if col0 < 0
+            return JsonArray([])
+          word = word_at_position(text, line0, col0)
+          recv = lsp_dot_receiver_at_word(text, line0, col0)
+          if word != ""
+            mut is_local_scope = false
+            mut scope_span = Span("", 0, 0, 0, 0)
+            mut decl_line = -1
+            if recv == ""
+              match parse_source(text, path)
+                ParseOk(prog)
+                  enc = lsp_find_enclosing_fn(prog, line0 + 1)
+                  if enc.found
+                    for loc in enc.locals
+                      if loc.name == word
+                        is_local_scope = true
+                        scope_span = enc.span
+                        decl_line = loc.span.start_line
+                  if not is_local_scope
+                    for sym in lsp_collect_all_symbols(text, prog)
+                      if sym.name == word and decl_line < 0
+                        decl_line = sym.span.start_line
+                ParseError(e)
+                  unit
+            if is_local_scope
+              for sp in lsp_find_ident_spans(text, path, word)
+                if sp.start_line >= scope_span.start_line and sp.start_line <= scope_span.end_line
+                  if include_decl or sp.start_line != decl_line
+                    locs = [JsonObject([JsonField("uri", JsonString(uri)), JsonField("range", lsp_range(lines, sp))])] + locs
+            else
+              for target in lsp_workspace_targets(docs, uri, workspace_root, word)
+                doc = lsp_read_target(target)
+                spans = lsp_find_ident_spans(doc.text, target.path, word)
+                if len(spans) == 0
+                  continue
+                dlines = split(doc.text, "\n")
+                for sp in spans
+                  if include_decl or doc.uri != uri or sp.start_line != decl_line
+                    locs = [JsonObject([JsonField("uri", JsonString(doc.uri)), JsonField("range", lsp_range(dlines, sp))])] + locs
+        None()
+          unit
+    None()
+      unit
+  JsonArray(list_reverse(locs))
+
+lsp_is_valid_ident(name: String) -> Bool
+  n = len(name)
+  if n == 0
+    false
+  else
+    b0 = byte_at(name, 0)
+    if not (b0 == 95 or (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122))
+      false
+    else
+      mut ok = true
+      mut i = 1
+      while i < n
+        if not is_ident_char(byte_at(name, i))
+          ok = false
+        i = i + 1
+      ok
+
+lsp_handle_rename(docs: List[LspDoc], params: JsonValue, workspace_root: String) -> JsonValue
+  new_name = json_str_field(params, "newName")
+  if not lsp_is_valid_ident(new_name)
+    return JsonNull()
+  mut change_fields: List[JsonField] = []
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonNull()
+      text = lsp_get_doc(docs, uri)
+      lines = split(text, "\n")
+      path = uri_to_path(uri)
+      match get(params, "position")
+        Some(pos)
+          line0 = lsp_coord(pos, "line")
+          col0 = lsp_byte_col(lines, line0, lsp_coord(pos, "character"))
+          if col0 < 0
+            return JsonNull()
+          word = word_at_position(text, line0, col0)
+          recv = lsp_dot_receiver_at_word(text, line0, col0)
+          if word != ""
+            mut is_local_scope = false
+            mut scope_span = Span("", 0, 0, 0, 0)
+            if recv == ""
+              match parse_source(text, path)
+                ParseOk(prog)
+                  enc = lsp_find_enclosing_fn(prog, line0 + 1)
+                  if enc.found
+                    for loc in enc.locals
+                      if loc.name == word
+                        is_local_scope = true
+                        scope_span = enc.span
+                ParseError(e)
+                  unit
+            if is_local_scope
+              mut edits: List[JsonValue] = []
+              for sp in lsp_find_ident_spans(text, path, word)
+                if sp.start_line >= scope_span.start_line and sp.start_line <= scope_span.end_line
+                  edits = [JsonObject([JsonField("range", lsp_range(lines, sp)), JsonField("newText", JsonString(new_name))])] + edits
+              if len(edits) > 0
+                change_fields = [JsonField(uri, JsonArray(list_reverse(edits)))]
+            else
+              for target in lsp_workspace_targets(docs, uri, workspace_root, word)
+                doc = lsp_read_target(target)
+                spans = lsp_find_ident_spans(doc.text, target.path, word)
+                if len(spans) == 0
+                  continue
+                dlines = split(doc.text, "\n")
+                mut edits: List[JsonValue] = []
+                for sp in spans
+                  edits = [JsonObject([JsonField("range", lsp_range(dlines, sp)), JsonField("newText", JsonString(new_name))])] + edits
+                if len(edits) > 0
+                  change_fields = [JsonField(doc.uri, JsonArray(list_reverse(edits)))] + change_fields
+        None()
+          unit
+    None()
+      unit
+  JsonObject([JsonField("changes", JsonObject(list_reverse(change_fields)))])
+
+lsp_handle_formatting(docs: List[LspDoc], params: JsonValue) -> JsonValue
+  mut edits: List[JsonValue] = []
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonArray([])
+      text = lsp_get_doc(docs, uri)
+      path = uri_to_path(uri)
+      match format_thea_source(text, path)
+        Ok(formatted)
+          if formatted != text
+            lines = split(text, "\n")
+            last_line = if len(lines) > 0 then len(lines) - 1 else 0
+            raw_last = if len(lines) > 0 then lines[last_line] else ""
+            extra_cr = if len(raw_last) > 0 and byte_at(raw_last, len(raw_last) - 1) == 13 then 1 else 0
+            last_char = lsp_utf16_col(lines, last_line, len(raw_last)) + extra_cr
+            rg = JsonObject([
+              JsonField("start", JsonObject([JsonField("line", from_int(0)), JsonField("character", from_int(0))])),
+              JsonField("end", JsonObject([JsonField("line", from_int(last_line)), JsonField("character", from_int(last_char))]))
+            ])
+            edits = [JsonObject([JsonField("range", rg), JsonField("newText", JsonString(formatted))])]
+        Err(e)
+          unit
+    None()
+      unit
+  JsonArray(edits)
+
+lsp_type_member_completions(type_name: String, prog: ProgramNode, external: Bool) -> List[JsonValue]
+  mut items: List[JsonValue] = []
+  for st in prog.statements
+    match st
+      ClassStmt(cname, fields, methods, lay, sp)
+        if cname == type_name
+          for f in fields
+            if not f.is_private and not (external and is_opaque_name(cname, prog.exports))
+              items = items + [JsonObject([JsonField("label", JsonString(f.name)), JsonField("detail", JsonString(format_type_ref(f.type_ref))), JsonField("kind", from_int(5))])]
+          for m in methods
+            if not m.is_private
+              items = items + [JsonObject([JsonField("label", JsonString(m.name)), JsonField("detail", JsonString("fn " + format_fn_sig(m.name, [], m.params, m.result))), JsonField("kind", from_int(2))])]
+      GenericClassStmt(cname, tp, bd, fields, methods, lay, sp)
+        if cname == type_name
+          for f in fields
+            if not f.is_private and not (external and is_opaque_name(cname, prog.exports))
+              items = items + [JsonObject([JsonField("label", JsonString(f.name)), JsonField("detail", JsonString(format_type_ref(f.type_ref))), JsonField("kind", from_int(5))])]
+          for m in methods
+            if not m.is_private
+              items = items + [JsonObject([JsonField("label", JsonString(m.name)), JsonField("detail", JsonString("fn " + format_fn_sig(m.name, [], m.params, m.result))), JsonField("kind", from_int(2))])]
+      _
+        unit
+  items
+
+lsp_list_library_modules(shipped_root: String) -> List[String]
+  if shipped_root == "" or not path_exists(shipped_root)
+    []
+  else
+    norm_root = strip_trailing_sep(replace(shipped_root, "\\", "/"))
+    prefix = norm_root + "/"
+    mut mods: List[String] = []
+    for p in collect_thea_files_recursive(norm_root, false)
+      if starts_with(p, prefix)
+        rel = strip_thea_suffix(p[len(prefix):])
+        parts = split(rel, "/")
+        np = len(parts)
+        mod_name = if np >= 2 and parts[np - 1] == parts[np - 2] then join(parts[:np - 1], ".") else replace(rel, "/", ".")
+        if not str_in(mod_name, mods)
+          mods = mods + [mod_name]
+    // Keep legacy bare completions alongside domain-qualified imports.
+    for name in shipped_module_names()
+      if not str_in(name, mods) and module_file_exists(resolve_shipped_module_file(norm_root, name))
+        mods = mods + [name]
+    mods
+
+lsp_sanitize_incomplete_dot_line(text: String, line0: Int) -> String
+  lines = split(text, "\n")
+  if line0 < 0 or line0 >= len(lines)
+    text
+  else
+    mut out: List[String] = []
+    mut i = 0
+    while i < len(lines)
+      line_str = lines[i]
+      t = trim(line_str)
+      if i == line0 or ends_with(t, ".") or t == "import" or t == "from"
+        mut ind = 0
+        while ind < len(line_str) and is_space_byte(byte_at(line_str, ind))
+          ind = ind + 1
+        out = out + [repeat_spaces(ind) + "unit"]
+      else
+        out = out + [line_str]
+      i = i + 1
+    join(out, "\n")
+
+lsp_infer_ast_var_type(text: String, path: String, var_name: String, line1: Int) -> String
+  mut found = ""
+  match parse_source(text, path)
+    ParseOk(prog)
+      for st in prog.statements
+        match st
+          FunctionStmt(fn_name, params, res, body, sp)
+            end_ln = lsp_max_end_line_stmts(body, sp.end_line)
+            if line1 >= sp.start_line and line1 <= end_ln
+              for p in params
+                if p.name == var_name
+                  ty = format_opt_type_ref(p.type_ref)
+                  if ty != ""
+                    found = ty
+          _
+            unit
+    ParseError(e)
+      unit
+  found
+
+lsp_module_exports(path: String, mod: String, library_root: String) -> List[ModuleExport]
+  for part in split(mod, ".")
+    if not lsp_is_valid_ident(part)
+      return []
+  if is_stdlib_root(mod)
+    return virtual_stdlib_exports(resolve_shipped_lib_dir(library_root))
+  target = lsp_module_path(path, mod, library_root)
+  if not module_file_exists(target)
+    return []
+  match load_program(target, library_root)
+    ModuleLoaded(stmts, exports, receipts)
+      exports
+    ModuleLoadError(e)
+      []
+
+lsp_handle_completion(docs: List[LspDoc], params: JsonValue, library_root: String, workspace_root: String) -> JsonValue
+  mut items: List[JsonValue] = []
+  mut handled_special = false
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return JsonArray([])
+      text = lsp_get_doc(docs, uri)
+      lines = split(text, "\n")
+      path = uri_to_path(uri)
+      eff_lib = buffer_library_root(library_root, path, workspace_root)
+      shipped_lib = resolve_shipped_lib_dir(library_root)
+      match get(params, "position")
+        Some(pos)
+          line0 = lsp_coord(pos, "line")
+          col0 = lsp_byte_col(lines, line0, lsp_coord(pos, "character"))
+          if col0 < 0
+            return JsonArray([])
+          cur_line = if line0 >= 0 and line0 < len(lines) then lines[line0] else ""
+          before_cursor = trim(if col0 <= len(cur_line) then cur_line[:col0] else cur_line)
+          // 1. A partial import can be completed before the document parses.
+          mut words: List[String] = []
+          for word in split(replace(before_cursor, "\t", " "), " ")
+            if word != ""
+              words = words + [word]
+          if len(words) >= 3 and words[0] == "from" and (words[2] == "import" or words[2] == "export")
+            for ex in lsp_module_exports(path, words[1], eff_lib)
+              items = items + [JsonObject([JsonField("label", JsonString(ex.public_name)), JsonField("detail", JsonString("from " + words[1])), JsonField("kind", from_int(3))])]
+            handled_special = true
+          elif starts_with(before_cursor, "import ") or before_cursor == "import" or starts_with(before_cursor, "from ") or before_cursor == "from"
+            mods = lsp_list_library_modules(shipped_lib)
+            strip_stdlib = ends_with(before_cursor, "stdlib.") or contains(before_cursor, " stdlib.")
+            for m in mods
+              label = m
+              items = items + [JsonObject([JsonField("label", JsonString(label)), JsonField("detail", JsonString("library module")), JsonField("kind", from_int(9))])]
+              if not strip_stdlib and not starts_with(m, "stdlib.")
+                items = items + [JsonObject([JsonField("label", JsonString("stdlib." + m)), JsonField("detail", JsonString("shipped stdlib module")), JsonField("kind", from_int(9))])]
+            handled_special = true
+          else
+            recv = lsp_dot_receiver_before(text, line0, col0)
+            if recv != ""
+              // 2. Module namespace or class member completion
+              check_text = match parse_source(text, path)
+                ParseOk(p)
+                  text
+                ParseError(e)
+                  lsp_sanitize_incomplete_dot_line(text, line0)
+              mut parsed_prog: Optional[ProgramNode] = None()
+              match parse_source(check_text, path)
+                ParseOk(p)
+                  parsed_prog = Some(p)
+                ParseError(e)
+                  unit
+              tmp_dir = make_private_temp_dir("thea-lsp-cmp-")
+              tmp_path = join_child_path(tmp_dir, "buf.th")
+              host_write_file(tmp_path, check_text)
+              match load_program(tmp_path, eff_lib)
+                ModuleLoaded(stmts, exports, loaded)
+                  // Check if recv matches a loaded module alias or leaf name
+                  mut target_receipt: Optional[ModuleReceipt] = None()
+                  match parsed_prog
+                    Some(prog)
+                      target_receipt = lsp_find_receipt_for_alias(recv, prog, loaded, eff_lib)
+                    None()
+                      unit
+                  match target_receipt
+                    Some(receipt)
+                      for exp in receipt.exports
+                        items = items + [JsonObject([JsonField("label", JsonString(exp.public_name)), JsonField("detail", JsonString("module " + recv)), JsonField("kind", from_int(3))])]
+                      handled_special = true
+                    None()
+                      unit
+                  if not handled_special
+                    mut tname = ""
+                    match typecheck_program_with_visibility(ProgramNode([], [], stmts, []), module_visibility(loaded))
+                      CheckOk(chk)
+                        tname = lsp_find_binding_type_name(recv, chk, tmp_path, line0 + 1)
+                      _
+                        unit
+                    if tname == ""
+                      tname = lsp_infer_ast_var_type(check_text, path, recv, line0 + 1)
+                    if tname != ""
+                      match parsed_prog
+                        Some(p)
+                          items = items + lsp_type_member_completions(tname, p, false)
+                        None()
+                          unit
+                      for receipt in loaded
+                        prefix = module_symbol(module_identity(receipt.path, parent_dir(tmp_path), eff_lib), "")
+                        if receipt.path != tmp_path and (starts_with(tname, prefix) or not starts_with(tname, "@module:"))
+                          match parse_source(receipt.contents, receipt.path)
+                            ParseOk(rp)
+                              items = items + lsp_type_member_completions(lsp_clean_type_str(tname), rp, true)
+                            ParseError(e)
+                              unit
+                      if len(items) > 0
+                        handled_special = true
+                ModuleLoadError(e)
+                  unit
+              _ = io.remove_all_force(tmp_dir)
+              unit
+          // 3. General completion: locals, top-level symbols, imported names, keywords, builtins
+          if not handled_special
+            mut seen: List[String] = []
+            match parse_source(text, path)
+              ParseOk(prog)
+                enc = lsp_find_enclosing_fn(prog, line0 + 1)
+                if enc.found
+                  for loc in enc.locals
+                    if not str_in(loc.name, seen)
+                      items = items + [JsonObject([JsonField("label", JsonString(loc.name)), JsonField("detail", JsonString(loc.detail)), JsonField("kind", from_int(6))])]
+                      seen = seen + [loc.name]
+                for sym in lsp_collect_symbols(text, prog)
+                  if not str_in(sym.name, seen)
+                    items = items + [JsonObject([JsonField("label", JsonString(sym.name)), JsonField("detail", JsonString(sym.detail)), JsonField("kind", from_int(sym.kind))])]
+                    seen = seen + [sym.name]
+                for imp in prog.imports
+                  match imp.mode
+                    ImportNames(names)
+                      for nm in names
+                        if nm.source == "*"
+                          for ex in lsp_module_exports(path, imp.module, eff_lib)
+                            if not str_in(ex.public_name, seen)
+                              items = items + [JsonObject([JsonField("label", JsonString(ex.public_name)), JsonField("detail", JsonString("from " + imp.module)), JsonField("kind", from_int(3))])]
+                              seen = seen + [ex.public_name]
+                        elif not str_in(nm.local, seen)
+                          items = items + [JsonObject([JsonField("label", JsonString(nm.local)), JsonField("detail", JsonString("from " + imp.module)), JsonField("kind", from_int(3))])]
+                          seen = seen + [nm.local]
+                    ImportNamespace(local)
+                      alias = requested_namespace_alias(imp.module, local)
+                      if not str_in(alias, seen)
+                        items = items + [JsonObject([JsonField("label", JsonString(alias)), JsonField("detail", JsonString("import " + imp.module)), JsonField("kind", from_int(9))])]
+                        seen = seen + [alias]
+              ParseError(e)
+                unit
+            builtins = ["print", "len", "head", "tail", "list_reverse", "parse_number", "parse_float", "number_text", "float_text", "byte_at", "byte_code", "byte_text", "read_file", "write_file", "abort", "exit", "sqrt", "sin", "cos", "tan", "exp", "ln", "pow", "floor", "ceil", "round", "abs_float", "array_filled", "array_set", "array_matmul"]
+            for b in builtins
+              if not str_in(b, seen)
+                items = items + [JsonObject([JsonField("label", JsonString(b)), JsonField("detail", JsonString("builtin")), JsonField("kind", from_int(3))])]
+                seen = seen + [b]
+            kws = ["if", "elif", "else", "then", "while", "for", "in", "match", "class", "type", "trait", "impl", "import", "from", "as", "export", "opaque", "mut", "return", "break", "continue", "defer", "async", "await", "spawn", "true", "false", "unit", "and", "or", "not", "Int", "Float", "Bool", "String", "Byte", "U8", "U16", "U32", "U64", "I8", "I16", "I32", "I64", "List", "Array", "FixedArray", "HashMap", "HashSet", "Optional", "Result", "Some", "None", "Ok", "Err"]
+            section_kws = if count_indent_spaces(cur_line) == 0 then ["public", "private"] else []
+            for kw in kws + section_kws
+              if not str_in(kw, seen)
+                items = items + [JsonObject([JsonField("label", JsonString(kw)), JsonField("kind", from_int(14))])]
+                seen = seen + [kw]
+        None()
+          unit
+    None()
+      unit
+  JsonArray(items)
+
+lsp_handle_initialize() -> JsonValue
+  sync_opts = JsonObject([
+    JsonField("openClose", JsonBool(true)),
+    JsonField("change", from_int(2)),
+    JsonField("save", JsonObject([JsonField("includeText", JsonBool(true))]))
+  ])
+  caps = JsonObject([
+    JsonField("positionEncoding", JsonString("utf-16")),
+    JsonField("textDocumentSync", sync_opts),
+    JsonField("hoverProvider", JsonBool(true)),
+    JsonField("definitionProvider", JsonBool(true)),
+    JsonField("referencesProvider", JsonBool(true)),
+    JsonField("documentSymbolProvider", JsonBool(true)),
+    JsonField("documentFormattingProvider", JsonBool(true)),
+    JsonField("renameProvider", JsonBool(true)),
+    JsonField("completionProvider", JsonObject([JsonField("triggerCharacters", JsonArray([JsonString("."), JsonString(":"), JsonString(" ")]))]))
+  ])
+  info = JsonObject([JsonField("name", JsonString("thea-lsp")), JsonField("version", JsonString("2.0.0"))])
+  JsonObject([JsonField("capabilities", caps), JsonField("serverInfo", info)])
+
+lsp_reply_if_id(id_opt: Optional[JsonValue], result: JsonValue) -> Unit
+  match id_opt
+    Some(idv)
+      lsp_send(lsp_response(idv, result))
+    None()
+      unit
+
+lsp_reply_error_if_id(id_opt: Optional[JsonValue], code: Int, message: String) -> Unit
+  match id_opt
+    Some(idv)
+      lsp_send(lsp_error(idv, code, message))
+    None()
+      unit
+
+lsp_utf16_offset(text: String, line0: Int, units: Int) -> Int
+  if line0 < 0
+    return 0
+  n = len(text)
+  mut cur_line = 0
+  mut idx = 0
+  while cur_line < line0 and idx < n
+    if byte_at(text, idx) == 10
+      cur_line = cur_line + 1
+    idx = idx + 1
+  if cur_line < line0
+    return n
+  mut line_end = idx
+  while line_end < n and byte_at(text, line_end) != 10
+    line_end = line_end + 1
+  content_end = if line_end > idx and byte_at(text, line_end - 1) == 13 then line_end - 1 else line_end
+  if units <= 0
+    return idx
+  mut at = idx
+  mut col = 0
+  while at < content_end and col < units
+    w = lsp_utf8_step(text, at)
+    step = if at + w <= content_end then w else (content_end - at)
+    u = if step == 4 then 2 else 1
+    if col + u > units
+      return at
+    col = col + u
+    at = at + step
+  at
+
+lsp_apply_text_change(text: String, change: JsonValue) -> Optional[String]
+  match get(change, "text")
+    Some(JsonString(new_text))
+      match get(change, "range")
+        Some(JsonObject(rfields))
+          rg = JsonObject(rfields)
+          match get(rg, "start")
+            Some(st_pos)
+              match get(rg, "end")
+                Some(en_pos)
+                  sl = lsp_coord(st_pos, "line")
+                  sc = lsp_coord(st_pos, "character")
+                  el = lsp_coord(en_pos, "line")
+                  ec = lsp_coord(en_pos, "character")
+                  if sl < 0 or sc < 0 or el < 0 or ec < 0 or sl > el or (sl == el and sc > ec)
+                    None()
+                  else
+                    s_off = lsp_utf16_offset(text, sl, sc)
+                    e_off = lsp_utf16_offset(text, el, ec)
+                    end_clamped = if e_off < s_off then s_off else e_off
+                    Some(text[:s_off] + new_text + text[end_clamped:])
+                None()
+                  None()
+            None()
+              None()
+        Some(JsonNull())
+          Some(new_text)
+        None()
+          Some(new_text)
+        _
+          None()
+    _
+      None()
+
+lsp_handle_did_open(docs: List[LspDoc], params: JsonValue, library_root: String, workspace_root: String) -> List[LspDoc]
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == ""
+        return docs
+      text = json_str_field(td, "text")
+      next_docs = lsp_set_doc(docs, uri, text)
+      lsp_check_and_publish(uri, text, library_root, workspace_root)
+      next_docs
+    None()
+      docs
+
+lsp_handle_did_change(docs: List[LspDoc], params: JsonValue, library_root: String, workspace_root: String) -> List[LspDoc]
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == "" or not lsp_has_doc(docs, uri)
+        return docs
+      match get(params, "contentChanges")
+        Some(cc)
+          match cc
+            JsonArray(changes)
+              if len(changes) > 0
+                mut cur_text = lsp_get_doc(docs, uri)
+                mut applied = false
+                for ch in changes
+                  match lsp_apply_text_change(cur_text, ch)
+                    Some(updated)
+                      cur_text = updated
+                      applied = true
+                    None()
+                      unit
+                if applied
+                  next_docs = lsp_set_doc(docs, uri, cur_text)
+                  lsp_check_and_publish(uri, cur_text, library_root, workspace_root)
+                  next_docs
+                else
+                  docs
+              else
+                docs
+            _
+              docs
+        None()
+          docs
+    None()
+      docs
+
+lsp_handle_did_save(docs: List[LspDoc], params: JsonValue, library_root: String, workspace_root: String) -> List[LspDoc]
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == ""
+        return docs
+      text = match get(params, "text")
+        Some(JsonString(s))
+          s
+        _
+          if lsp_has_doc(docs, uri)
+            lsp_get_doc(docs, uri)
+          else
+            match read_file_opt(uri_to_path(uri))
+              Some(disk)
+                disk
+              None()
+                ""
+      next_docs = lsp_set_doc(docs, uri, text)
+      lsp_check_and_publish(uri, text, library_root, workspace_root)
+      next_docs
+    None()
+      docs
+
+lsp_handle_did_close(docs: List[LspDoc], params: JsonValue) -> List[LspDoc]
+  match get(params, "textDocument")
+    Some(td)
+      uri = json_str_field(td, "uri")
+      if uri == ""
+        return docs
+      clear_params = JsonObject([JsonField("uri", JsonString(uri)), JsonField("diagnostics", JsonArray([]))])
+      lsp_send(JsonObject([JsonField("jsonrpc", JsonString("2.0")), JsonField("method", JsonString("textDocument/publishDiagnostics")), JsonField("params", clear_params)]))
+      lsp_remove_doc(docs, uri)
+    None()
+      docs
+
+lsp_id_or_null(id_opt: Optional[JsonValue]) -> JsonValue
+  match id_opt
+    Some(v)
+      v
+    None()
+      JsonNull()
+
+lsp_has_key(obj: JsonValue, key: String) -> Bool
+  match get(obj, key)
+    Some(_)
+      true
+    None()
+      false
+
+cmd_lsp(library_root: String) -> Int
+  stdio_set_binary()
+  mut docs: List[LspDoc] = []
+  mut workspace_root = ""
+  mut is_shutdown = false
+  mut exit_code = 0
+  mut running = true
+  while running
+    match lsp_read_message()
+      None()
+        running = false
+        unit
+      Some(raw_json)
+        match parse(raw_json)
+          Err(err)
+            lsp_send(lsp_error(JsonNull(), -32700, "Parse error: " + err.message))
+            unit
+          Ok(msg)
+            match msg
+              JsonObject(_)
+                id_opt = get(msg, "id")
+                match get(msg, "method")
+                  None()
+                    if not (lsp_has_key(msg, "result") or lsp_has_key(msg, "error"))
+                      lsp_send(lsp_error(lsp_id_or_null(id_opt), -32600, "Invalid Request: missing method"))
+                    unit
+                  Some(JsonString(method))
+                    params = json_opt_or_empty(get(msg, "params"))
+                    if method == "exit"
+                      exit_code = if is_shutdown then 0 else 1
+                      running = false
+                      unit
+                    elif is_shutdown
+                      lsp_reply_error_if_id(id_opt, -32600, "Invalid Request: server is shutting down")
+                      unit
+                    elif method == "initialize"
+                      r_uri = json_str_field(params, "rootUri")
+                      r_path = json_str_field(params, "rootPath")
+                      if r_uri != ""
+                        workspace_root = uri_to_path(r_uri)
+                      elif r_path != "" and not has_nul_byte(r_path)
+                        workspace_root = r_path
+                      lsp_reply_if_id(id_opt, lsp_handle_initialize())
+                    elif method == "initialized"
+                      lsp_reply_if_id(id_opt, JsonNull())
+                    elif method == "shutdown"
+                      is_shutdown = true
+                      lsp_reply_if_id(id_opt, JsonNull())
+                    elif method == "textDocument/didOpen"
+                      docs = lsp_handle_did_open(docs, params, library_root, workspace_root)
+                      lsp_reply_if_id(id_opt, JsonNull())
+                    elif method == "textDocument/didChange"
+                      docs = lsp_handle_did_change(docs, params, library_root, workspace_root)
+                      lsp_reply_if_id(id_opt, JsonNull())
+                    elif method == "textDocument/didSave"
+                      docs = lsp_handle_did_save(docs, params, library_root, workspace_root)
+                      lsp_reply_if_id(id_opt, JsonNull())
+                    elif method == "textDocument/didClose"
+                      docs = lsp_handle_did_close(docs, params)
+                      lsp_reply_if_id(id_opt, JsonNull())
+                    elif method == "textDocument/documentSymbol"
+                      lsp_reply_if_id(id_opt, lsp_handle_document_symbol(docs, params))
+                    elif method == "textDocument/hover"
+                      lsp_reply_if_id(id_opt, lsp_handle_hover(docs, params, library_root, workspace_root))
+                    elif method == "textDocument/definition"
+                      lsp_reply_if_id(id_opt, lsp_handle_definition(docs, params, library_root, workspace_root))
+                    elif method == "textDocument/references"
+                      lsp_reply_if_id(id_opt, lsp_handle_references(docs, params, workspace_root))
+                    elif method == "textDocument/completion"
+                      lsp_reply_if_id(id_opt, lsp_handle_completion(docs, params, library_root, workspace_root))
+                    elif method == "textDocument/formatting"
+                      lsp_reply_if_id(id_opt, lsp_handle_formatting(docs, params))
+                    elif method == "textDocument/rename"
+                      lsp_reply_if_id(id_opt, lsp_handle_rename(docs, params, workspace_root))
+                    else
+                      lsp_reply_error_if_id(id_opt, -32601, "Method not found: " + method)
+                  _
+                    lsp_send(lsp_error(lsp_id_or_null(id_opt), -32600, "Invalid Request: method must be a string"))
+                    unit
+              _
+                lsp_send(lsp_error(JsonNull(), -32600, "Invalid Request"))
+                unit
+  exit_code
+
+// Command dispatch
+
+tooling_main(args: List[String]) -> Int
+  if len(args) < 3
+    abort("usage: thea-tooling <thea-bin> <library-root> <fmt|lint|doc|repl|lsp|doctor> [args...]")
+  thea_bin = args[0]
+  library_root = args[1]
+  cmd = args[2]
+  rest = args[3:]
+  if cmd == "fmt"
+    cmd_fmt(rest)
+  elif cmd == "lint"
+    cmd_lint(rest, library_root)
+  elif cmd == "doc"
+    cmd_doc(rest, library_root)
+  elif cmd == "repl"
+    cmd_repl(thea_bin, library_root)
+  elif cmd == "lsp"
+    cmd_lsp(library_root)
+  elif cmd == "doctor"
+    cmd_doctor(thea_bin, library_root, rest)
+  else
+    abort("unknown tooling subcommand '" + cmd + "'")
+
+exit(tooling_main(arguments()))

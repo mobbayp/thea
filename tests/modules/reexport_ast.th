@@ -1,0 +1,70 @@
+// Parser and persistent AST cache must agree about which imports publish
+// names. Otherwise a warm compile can give a different public interface.
+from thea.compiler.parsing.parser import parse_source
+from thea.compiler.parsing.parse_results import ParseOk, ParseError
+from thea.compiler.parsing.ast_cache import ast_hash_128_hex, encode_program_ast, decode_program_ast
+from thea.language.program.syntax import ProgramNode, ImportNamespace, ImportNames
+
+expect(value: Bool, message: String) -> Unit
+  if not value
+    abort(message)
+  unit
+
+check_interface(program: ProgramNode) -> Unit
+  expect(len(program.imports) == 4, "all import modes should be preserved")
+  expect(not program.imports[0].reexport and not program.imports[1].reexport, "ordinary imports must stay local")
+  expect(program.imports[2].reexport and program.imports[3].reexport, "forwarding import lost")
+  match program.imports[2].mode
+    ImportNames(items)
+      expect(len(items) == 2 and items[1].source == "pressure" and items[1].local == "p", "selective alias")
+      expect(items[1].span.start_line == 3 and items[1].span.start_col == 23, "alias source coordinates")
+    ImportNamespace(_)
+      abort("expected selective forwarding")
+  match program.imports[3].mode
+    ImportNames(items)
+      expect(len(items) == 1 and items[0].source == "*", "missing wildcard")
+    ImportNamespace(_)
+      abort("expected wildcard forwarding")
+  expect(len(program.exports) == 4, "unexpected visibility")
+  expect(program.exports[0].name == "visible" and program.exports[1].name == "Gas", "manifest and declaration order")
+  expect(program.exports[1].opaque and program.exports[1].span.start_line == 8, "opaque type coordinates")
+  expect(program.exports[2].name == "R" and program.exports[3].name == "read", "public binding and function")
+  expect(len(program.statements) == 6, "visibility markers must stay outside the executable statements")
+  sections = program.sections
+  expect(len(sections) == 4, "empty or repeated visibility section lost")
+  expect(sections[0].is_public and sections[0].span.start_line == 7 and sections[0].first_statement == 1, "first public section")
+  expect(not sections[1].is_public and sections[1].first_statement == 3, "private section")
+  expect(not sections[2].is_public and sections[2].first_statement == 4, "empty private section")
+  expect(sections[3].is_public and sections[3].first_statement == 4, "visibility resumed")
+
+round_trip(source: String) -> ProgramNode
+  path = "facade.thea"
+  hash = ast_hash_128_hex(source)
+  match parse_source(source, path)
+    ParseOk(program)
+      data = encode_program_ast(program, path, hash)
+      expect(data[:7] == "TAST06\n", "wrong AST format version")
+      cached = decode_program_ast(data, path, hash)
+      expect(len(cached) == 1, "cache miss on unchanged source")
+      expect(encode_program_ast(cached[0], path, hash) == data, "noncanonical AST cache")
+      expect(len(decode_program_ast("TAST05\n" + data[7:], path, hash)) == 0, "incompatible format accepted")
+      expect(len(decode_program_ast(data, path, hash + "x")) == 0, "wrong content hash accepted")
+      cached[0]
+    ParseError(error)
+      abort(error.message)
+
+check_cache() -> Unit
+  imports = "import own as local\nfrom helper import hidden\nfrom api export Temp, pressure as p\nfrom other export *\n"
+  first = "export visible\nbefore = 0\npublic // gas API\nopaque class Gas\n  n: Int\nR = 287\n"
+  rest = "private\nhelper = 12\nprivate\npublic\nread(g: Gas) -> Int = g.n\nvisible = 123\n"
+  check_interface(round_trip(imports + first + rest))
+  implicit = round_trip("local = 1\n")
+  expect(len(implicit.sections) == 0 and len(implicit.exports) == 0, "implicit legacy module")
+  for source in ["private\nlocal = 1\n", "local = 1\npublic", "private\n", "public\nprivate\nlocal = 1\n"]
+    sealed = round_trip(source)
+    expect(len(sealed.sections) > 0 and len(sealed.exports) == 0, "empty explicit interface must survive a cache hit")
+  names = round_trip("pub = 2\npublic: Int = 3\nprivate = 4\nresult(public: Int) -> Int\n  public\n")
+  expect(len(names.sections) == 0 and len(names.statements) == 4, "ordinary identifier parsed as a section")
+
+check_cache()
+print("ok  section visibility, empty interfaces, forwarding, opacity and coordinates survive the AST cache")

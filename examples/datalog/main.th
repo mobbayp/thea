@@ -1,0 +1,57 @@
+from io import read, write, FileRead, ReadError, FileWritten, WriteError
+from parse import load_program, parse_query_text
+from solve import run_program, Engine, MAX_ROUNDS, MAX_FACTS
+from render import render_engine
+
+attach_queries(program, extra)
+  if len(extra.errors) > 0
+    program.with(errors = program.errors + extra.errors)
+  else
+    if len(extra.queries) == 0 then program else program.with(queries = extra.queries)
+
+load_source(path: String) -> String
+  match read(path)
+    ReadError(failed, message)
+      abort("datalog input '" + failed + "': " + message)
+    FileRead(contents)
+      contents
+
+write_output(path: String, report: String) -> Int
+  match write(path, report)
+    WriteError(failed, message)
+      abort("datalog output '" + failed + "': " + message)
+    FileWritten(written)
+      print(report)
+      print("Saved " + number_text(written) + " bytes to " + path)
+      0
+
+run(input_path: String, query_text: String, output_path: String) -> Int
+  loaded = load_program(load_source(input_path))
+  program = if len(query_text) == 0 then loaded else attach_queries(loaded, parse_query_text(query_text))
+  if len(program.errors) > 0
+    print(render_engine(run_program(program, MAX_ROUNDS, MAX_FACTS)))
+    abort("datalog input rejected")
+  else
+    if len(program.queries) == 0
+      abort("datalog: add a ?- query to the file or pass one on the command line")
+    else
+      report = render_engine(run_program(program, MAX_ROUNDS, MAX_FACTS))
+      if len(output_path) == 0
+        print(report)
+        0
+      else
+        write_output(output_path, report)
+
+main(args: List[String]) -> Int
+  if len(args) == 1
+    run(args[0], "", "")
+  else
+    if len(args) == 2
+      run(args[0], args[1], "")
+    else
+      if len(args) == 3
+        run(args[0], args[1], args[2])
+      else
+        abort("usage: datalog INPUT [QUERY] [OUTPUT]")
+
+main(arguments())

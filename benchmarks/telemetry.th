@@ -1,0 +1,410 @@
+// Stream HTTP requests through JSON validation, LZ4, a durable KV log,
+// recovery, queries and a CSV export. Generation is included in total_ns.
+import arena
+import http_router as hr
+import json
+import compress
+import kv
+import csv
+import crypto
+import os
+import io
+from bytes import byte_buffer, chunked_buffer
+from option import Optional, Some, None, Result, Ok, Err
+
+N_EVENTS = 2000
+
+parse_uint_str(s: String) -> Int
+  n = len(s)
+  mut acc = 0
+  mut i = 0
+  while i < n
+    c = byte_at(s, i)
+    if c < 48 or c > 57
+      abort("invalid integer lexeme: " + s)
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  acc
+
+class TelemetryEvent
+  id: String
+  region: String
+  service: String
+  latency_us: Int
+  status: Int
+  bytes_out: Int
+
+parse_event_json(raw: String) -> TelemetryEvent
+  val = match json.parse(raw)
+    Ok(v) => v
+    Err(e) => abort("json.parse failed: " + e.message)
+  match val
+    json.JsonObject(fields)
+      mut id = ""
+      mut region = ""
+      mut service = ""
+      mut latency_us = -1
+      mut status = -1
+      mut bytes_out = -1
+      for f in fields
+        if f.key == "id"
+          match f.value
+            json.JsonString(s)
+              id = s
+            _
+              abort("bad id type")
+        elif f.key == "region"
+          match f.value
+            json.JsonString(s)
+              region = s
+            _
+              abort("bad region type")
+        elif f.key == "service"
+          match f.value
+            json.JsonString(s)
+              service = s
+            _
+              abort("bad service type")
+        elif f.key == "latency_us"
+          match f.value
+            json.JsonNumber(lex)
+              latency_us = parse_uint_str(lex)
+            _
+              abort("bad latency_us type")
+        elif f.key == "status"
+          match f.value
+            json.JsonNumber(lex)
+              status = parse_uint_str(lex)
+            _
+              abort("bad status type")
+        elif f.key == "bytes"
+          match f.value
+            json.JsonNumber(lex)
+              bytes_out = parse_uint_str(lex)
+            _
+              abort("bad bytes type")
+      if len(id) == 0 or latency_us < 0 or status < 0 or bytes_out < 0
+        abort("missing required JSON fields")
+      TelemetryEvent(id, region, service, latency_us, status, bytes_out)
+    _
+      abort("expected JSON object")
+
+region_index(r: String) -> Int
+  if r == "us-east"
+    0
+  elif r == "us-west"
+    1
+  elif r == "eu-west"
+    2
+  elif r == "ap-south"
+    3
+  else
+    abort("unknown region: " + r)
+
+service_index(s: String) -> Int
+  if s == "auth"
+    0
+  elif s == "billing"
+    1
+  elif s == "search"
+    2
+  elif s == "stream"
+    3
+  else
+    abort("unknown service: " + s)
+
+region_name(idx: Int) -> String
+  if idx == 0 then "us-east" elif idx == 1 then "us-west" elif idx == 2 then "eu-west" else "ap-south"
+
+service_name(idx: Int) -> String
+  if idx == 0 then "auth" elif idx == 1 then "billing" elif idx == 2 then "search" else "stream"
+
+format_event_response_json(ev: TelemetryEvent) -> String
+  mut bb = byte_buffer()
+  bb = bb.append("{\"id\":\"").append(ev.id)
+  bb = bb.append("\",\"region\":\"").append(ev.region)
+  bb = bb.append("\",\"service\":\"").append(ev.service)
+  bb = bb.append("\",\"latency_us\":").append(number_text(ev.latency_us))
+  bb = bb.append(",\"status\":").append(number_text(ev.status))
+  bb = bb.append(",\"bytes\":").append(number_text(ev.bytes_out))
+  bb = bb.append(",\"ok\":true}")
+  bb.finish()
+
+build_post_wire(i: Int) -> String
+  reg = region_name(i % 4)
+  svc = service_name((i / 4) % 4)
+  rec_id = "rec_" + number_text(10000 + i)
+  lat = 120 + ((i * 73 + 19) % 1880)
+  st = if (i % 17) == 0 then 500 else 200
+  bs = 512 + ((i * 131 + 7) % 4096)
+  node_num = "0" + number_text(i % 8)
+  mut jb = byte_buffer()
+  jb = jb.append("{\"id\":\"").append(rec_id)
+  jb = jb.append("\",\"region\":\"").append(reg)
+  jb = jb.append("\",\"service\":\"").append(svc)
+  jb = jb.append("\",\"latency_us\":").append(number_text(lat))
+  jb = jb.append(",\"status\":").append(number_text(st))
+  jb = jb.append(",\"bytes\":").append(number_text(bs))
+  jb = jb.append(",\"host\":\"node-").append(node_num).append(".").append(reg).append(".thea.internal")
+  jb = jb.append("\",\"trace\":\"tr-").append(number_text(10000 + i)).append("-").append(reg).append("-").append(svc)
+  jb = jb.append("\",\"msg\":\"telemetry event processed successfully; pipeline=ingest-v2; region=").append(reg)
+  jb = jb.append("; service=").append(svc).append("; status=ok; pool=primary; ")
+  jb = jb.append("pipeline=ingest-v2; region=").append(reg).append("; service=").append(svc)
+  jb = jb.append("; stage=validate_route_compress_wal; pipeline=ingest-v2; region=").append(reg)
+  jb = jb.append("; service=").append(svc).append("; stage=validate_route_compress_wal; status=ok; pool=primary\"}")
+  body = jb.finish()
+  mut hb = byte_buffer()
+  hb = hb.append("POST /v1/ingest/").append(reg).append("/").append(svc).append(" HTTP/1.1\r\n")
+  hb = hb.append("Host: telemetry.thea.dev\r\n")
+  hb = hb.append("User-Agent: thea-agent/2.0\r\n")
+  hb = hb.append("Content-Type: application/json\r\n")
+  hb = hb.append("Content-Length: ").append(number_text(len(body))).append("\r\n\r\n")
+  hb = hb.append(body)
+  hb.finish()
+
+build_get_wire(i: Int) -> String
+  rec_id = "rec_" + number_text(10000 + i)
+  mut hb = byte_buffer()
+  hb = hb.append("GET /v1/records/").append(rec_id).append(" HTTP/1.1\r\n")
+  hb = hb.append("Host: telemetry.thea.dev\r\n")
+  hb = hb.append("Accept: application/json\r\n\r\n")
+  hb.finish()
+
+// Only the lengths and bytes in these caller-owned buffers may outlive a
+// request. The database can resize or replace itself on any write.
+copy_out(buf: Array[U8], s: String) -> Int
+  n = len(s)
+  if n > len(buf)
+    abort("telemetry record exceeds buffer capacity")
+  mut i = 0
+  while i < n
+    array_write(buf, i, U8(byte_at(s, i)))
+    i += 1
+  n
+
+wal_path = match os.getenv("BENCH_WAL_PATH")
+  Some(v) => v
+  None() => abort("missing BENCH_WAL_PATH")
+
+csv_path = match os.getenv("BENCH_CSV_PATH")
+  Some(v) => v
+  None() => abort("missing BENCH_CSV_PATH")
+
+mut router = hr.router()
+_ = router.post("/v1/ingest/:region/:service", 1, "ingest")
+_ = router.get("/v1/records/:id", 2, "get_record")
+
+if io.exists(wal_path)
+  _ = io.remove(wal_path)
+
+// ============================================================================
+// Stage 1: HTTP/1.1 POST Ingest -> Radix Route -> JSON Parse -> LZ4 + xxh32 -> Disk WAL
+// ============================================================================
+t0 = os.monotonic_ns()
+
+mut expected_xxh = array_filled(N_EVENTS, U32(0))
+// Only the checksum array and scalar totals survive closing the writer.
+ingest_mark = arena.tlab_mark()
+mut db = match kv.open(wal_path)
+  Ok(s) => s
+  Err(e) => abort("kv.open stage1: " + e)
+
+mut raw_bytes_total = 0
+mut comp_bytes_total = 0
+lz4_ctx = compress.lz4_context_new()
+key_buf = array_filled(32, U8(0))
+value_buf = array_filled(1024, U8(0))
+mut i = 0
+while i < N_EVENTS
+  mut key_size = 0
+  mut value_size = 0
+  request_mark = arena.tlab_mark()
+  req = match hr.parse_request(build_post_wire(i))
+    Ok(r) => r
+    Err(e) => abort("parse POST: " + e)
+  match router.dispatch(req.method, req.path)
+    hr.RouteMatched(hid, _, params)
+      if hid != 1
+        abort("unexpected POST handler")
+      p_reg = match hr.param_get(params, "region")
+        Some(v) => v
+        None() => abort("missing region param")
+      p_svc = match hr.param_get(params, "service")
+        Some(v) => v
+        None() => abort("missing service param")
+      ev = parse_event_json(req.body)
+      if ev.region != p_reg or ev.service != p_svc
+        abort("route/payload mismatch")
+      raw_bytes_total = raw_bytes_total + len(req.body)
+      h32 = compress.xxh32(req.body)
+      array_write(expected_xxh, i, h32)
+      frame = compress.lz4_compress_frame_with_ctx(lz4_ctx, req.body)
+      comp_bytes_total = comp_bytes_total + len(frame)
+      key_size = copy_out(key_buf, ev.id)
+      value_size = copy_out(value_buf, frame)
+    _
+      abort("POST route miss")
+  arena.tlab_rewind(request_mark)
+  match db.put(byte_string(key_buf)[:key_size], byte_string(value_buf)[:value_size])
+    Ok(_) => unit
+    Err(e) => abort("kv.put: " + e)
+  i = i + 1
+
+match db.close()
+  Ok(_) => unit
+  Err(e) => abort("kv.close stage1: " + e)
+
+arena.tlab_rewind(ingest_mark)
+t1 = os.monotonic_ns()
+
+// ============================================================================
+// Stage 2: Crash-Recovery WAL Reopen -> HTTP/1.1 GET -> LZ4 Decompress + xxh32 -> HTTP JSON Resp
+// ============================================================================
+mut db2 = match kv.open(wal_path)
+  Ok(s) => s
+  Err(e) => abort("kv.open stage2: " + e)
+
+if db2.len() != N_EVENTS
+  abort("WAL reopen count mismatch: " + number_text(db2.len()))
+
+mut resp_hasher = crypto.sha256_new()
+mut resp_bytes_total = 0
+response_buf = array_filled(256, U8(0))
+i = 0
+while i < N_EVENTS
+  mut response_size = 0
+  query_mark = arena.tlab_mark()
+  req = match hr.parse_request(build_get_wire(i))
+    Ok(r) => r
+    Err(e) => abort("parse GET: " + e)
+  match router.dispatch(req.method, req.path)
+    hr.RouteMatched(hid, _, params)
+      if hid != 2
+        abort("unexpected GET handler")
+      rec_id = match hr.param_get(params, "id")
+        Some(v) => v
+        None() => abort("missing id param")
+      blob = match db2.get(rec_id)
+        Some(v) => v
+        None() => abort("missing record in reopened WAL: " + rec_id)
+      raw_json = match compress.lz4_decompress_frame(blob)
+        Ok(s) => s
+        Err(e) => abort("lz4 decompress: " + e)
+      if compress.xxh32(raw_json) != expected_xxh[i]
+        abort("xxh32 verification mismatch on " + rec_id)
+      ev = parse_event_json(raw_json)
+      resp_body = format_event_response_json(ev)
+      resp = hr.json_response(200, resp_body)
+      wire_resp = match resp.serialize()
+        Ok(s) => s
+        Err(e) => abort("serialize resp: " + e)
+      resp_bytes_total = resp_bytes_total + len(wire_resp)
+      response_size = copy_out(response_buf, wire_resp)
+    _
+      abort("GET route miss")
+  arena.tlab_rewind(query_mark)
+  resp_hasher.update(byte_string(response_buf)[:response_size])
+  i = i + 1
+
+resp_sha256 = resp_hasher.finalize()
+t2 = os.monotonic_ns()
+
+// ============================================================================
+// Stage 3: Full Batch Scan -> Per-(Region,Service) Aggregation -> RFC 4180 CSV Export
+// ============================================================================
+mut b_cnt = array_filled(16, 0)
+mut b_err = array_filled(16, 0)
+mut b_lat_sum = array_filled(16, 0)
+mut b_lat_min = array_filled(16, 999999999)
+mut b_lat_max = array_filled(16, 0)
+mut b_bytes_sum = array_filled(16, 0)
+
+i = 0
+while i < N_EVENTS
+  scan_mark = arena.tlab_mark()
+  rec_id = "rec_" + number_text(10000 + i)
+  blob = match db2.get(rec_id)
+    Some(v) => v
+    None() => abort("batch scan miss: " + rec_id)
+  raw_json = match compress.lz4_decompress_frame(blob)
+    Ok(s) => s
+    Err(e) => abort("batch lz4 decompress: " + e)
+  ev = parse_event_json(raw_json)
+  bidx = region_index(ev.region) * 4 + service_index(ev.service)
+  array_write(b_cnt, bidx, b_cnt[bidx] + 1)
+  if ev.status == 500
+    array_write(b_err, bidx, b_err[bidx] + 1)
+  array_write(b_lat_sum, bidx, b_lat_sum[bidx] + ev.latency_us)
+  if ev.latency_us < b_lat_min[bidx]
+    array_write(b_lat_min, bidx, ev.latency_us)
+  if ev.latency_us > b_lat_max[bidx]
+    array_write(b_lat_max, bidx, ev.latency_us)
+  array_write(b_bytes_sum, bidx, b_bytes_sum[bidx] + ev.bytes_out)
+  arena.tlab_rewind(scan_mark)
+  i = i + 1
+
+mut cw = csv.writer(csv.default_options())
+_ = match cw.write_row(["region", "service", "count", "errors", "sum_latency_us", "min_latency_us", "max_latency_us", "avg_latency_x100", "sum_bytes", "summary_note"])
+  Ok(_) => unit
+  Err(e) => abort(e.message)
+
+mut ri = 0
+while ri < 4
+  mut si = 0
+  while si < 4
+    bidx = ri * 4 + si
+    cnt = b_cnt[bidx]
+    avg_x100 = (b_lat_sum[bidx] * 100) / cnt
+    note = "region=" + region_name(ri) + ", \"svc=" + service_name(si) + "\""
+    _ = match cw.write_row([
+      region_name(ri),
+      service_name(si),
+      number_text(cnt),
+      number_text(b_err[bidx]),
+      number_text(b_lat_sum[bidx]),
+      number_text(b_lat_min[bidx]),
+      number_text(b_lat_max[bidx]),
+      number_text(avg_x100),
+      number_text(b_bytes_sum[bidx]),
+      note
+    ])
+      Ok(_) => unit
+      Err(e) => abort(e.message)
+    si = si + 1
+  ri = ri + 1
+
+csv_text = cw.finish()
+match io.write(csv_path, csv_text)
+  io.FileWritten(_) => unit
+  io.WriteError(_, msg) => abort("io.write csv: " + msg)
+
+csv_sha256 = crypto.sha256(csv_text)
+
+match db2.close()
+  Ok(_) => unit
+  Err(e) => abort("kv.close stage3: " + e)
+t3 = os.monotonic_ns()
+
+// Clean up WAL file outside timed region
+if io.exists(wal_path)
+  _ = io.remove(wal_path)
+
+s1_ns = t1 - t0
+s2_ns = t2 - t1
+s3_ns = t3 - t2
+tot_ns = t3 - t0
+combined_sha = crypto.sha256(resp_sha256 + ":" + csv_sha256)
+
+print(
+  "PIPELINE_RESULT stage1_ns=" + number_text(s1_ns) +
+  " stage2_ns=" + number_text(s2_ns) +
+  " stage3_ns=" + number_text(s3_ns) +
+  " total_ns=" + number_text(tot_ns) +
+  " raw_bytes=" + number_text(raw_bytes_total) +
+  " comp_bytes=" + number_text(comp_bytes_total) +
+  " resp_bytes=" + number_text(resp_bytes_total) +
+  " csv_bytes=" + number_text(len(csv_text)) +
+  " resp_sha256=" + resp_sha256 +
+  " csv_sha256=" + csv_sha256 +
+  " combined_sha256=" + combined_sha
+)

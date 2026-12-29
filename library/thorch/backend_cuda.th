@@ -1,0 +1,412 @@
+// Public CUDA backend. The model and attention modules depend only on
+// cuda_ops, keeping standalone Thorch independent of application code.
+import cuda
+from option import Result, Ok, Err, Optional, Some, None
+from thorch.tensor import Tensor, zeros, ones, xavier_seeded
+from memory import typed_buffer as mlp_tb
+from thorch.safetensors import decode_f64_le_bytes
+public from thorch.cuda_ops import CudaKernelSet, CudaContext, CudaTensor
+public from thorch.cuda_ops import compile_cuda_kernels, cuda_kernel_ptx_map
+public from thorch.cuda_ops import cuda_open, cuda_close, cuda_upload, cuda_download, cuda_free
+public from thorch.cuda_ops import cuda_add, cuda_sub, cuda_mul, cuda_scale, cuda_relu, cuda_relu_bwd
+public from thorch.cuda_ops import cuda_gelu, cuda_gelu_bwd, cuda_silu, cuda_swiglu
+public from thorch.cuda_ops import cuda_matmul, cuda_matmul_at_b, cuda_matmul_a_bt
+public from thorch.cuda_ops import cuda_rmsnorm, cuda_rmsnorm_bwd, cuda_layernorm, cuda_softmax
+public from thorch.cuda_ops import cuda_ce_loss_grad, cuda_embed_fwd, cuda_grad_scale, cuda_col_bias_add, cuda_col_sum
+public from thorch.cuda_ops import cuda_mse_grad, cuda_sgd_step, cuda_adamw_step
+public from thorch.cuda_reductions import CudaReductions, cuda_reductions_open, cuda_reductions_close, cuda_reductions_ptx, cuda_reduction_shape
+public from thorch.cuda_reductions import cuda_sum_axis, cuda_mean_axis, cuda_min_axis, cuda_max_axis, cuda_var_axis
+public from thorch.cuda_reductions import cuda_sum_axis_into, cuda_mean_axis_into, cuda_min_axis_into, cuda_max_axis_into, cuda_var_axis_into
+public from thorch.cuda_gpt import CudaMiniGPT
+public from thorch.cuda_gpt import CudaGptStepResult, cuda_gpt_init, cuda_gpt_train_step, cuda_gpt_forward, cuda_gpt_generate
+public from thorch.cuda_gpt import cuda_gpt_state_dict, cuda_gpt_load_state_dict, cuda_gpt_close, cuda_gpt_step
+public from thorch.cuda_gpt import cuda_gpt_initial_state, cuda_gpt_validate
+
+public
+class CudaMLP
+  ctx: CudaContext
+  in_dim: Int
+  hidden_dim: Int
+  out_dim: Int
+  use_relu: Bool
+  use_layernorm: Bool
+  ln_eps: Float
+  step: Int
+  w1: CudaTensor
+  b1: CudaTensor
+  ln_gamma: CudaTensor
+  ln_beta: CudaTensor
+  w2: CudaTensor
+  b2: CudaTensor
+  m_w1: CudaTensor
+  v_w1: CudaTensor
+  m_b1: CudaTensor
+  v_b1: CudaTensor
+  m_lg: CudaTensor
+  v_lg: CudaTensor
+  m_lb: CudaTensor
+  v_lb: CudaTensor
+  m_w2: CudaTensor
+  v_w2: CudaTensor
+  m_b2: CudaTensor
+  v_b2: CudaTensor
+  ln_backward: cuda.Kernel
+  squares: cuda.Kernel
+  sums: cuda.Buffer
+
+class CudaTrainStep
+  mlp: CudaMLP
+  loss: Float
+
+private
+// One block per example. First reduce x and dY * gamma, then the centered
+// variance and covariance. Reconstruct xhat even when gamma is zero.
+mlp_layernorm_backward(t: cuda.Thread) -> Unit
+  cols = cuda.int_arg(0)
+  inv_cols = cuda.float_arg(0)
+  eps = cuda.float_arg(1)
+  base = t.group_x * cols
+  lane = t.local_x
+  mut mean = 0.0
+  mut mean_grad = 0.0
+  mut inv = 0.0
+  mut projection = 0.0
+  mut phase = 0
+  while phase < 2
+    mut a = 0.0
+    mut b = 0.0
+    mut c = lane
+    while c < cols
+      x = cuda.load_f32(0, base + c) - mean
+      g = cuda.load_f32(1, c) * cuda.load_f32(2, base + c)
+      if phase == 0
+        a = a + x
+        b = b + g
+      else
+        a = a + x * x
+        b = b + g * x
+      c = c + 256
+    cuda.shared_store_f64(512, lane, a)
+    cuda.shared_store_f64(512, lane + 256, b)
+    cuda.barrier()
+    mut width = 128
+    while width > 0
+      if lane < width
+        left = cuda.shared_load_f64(512, lane) + cuda.shared_load_f64(512, lane + width)
+        right = cuda.shared_load_f64(512, lane + 256) + cuda.shared_load_f64(512, lane + 256 + width)
+        cuda.shared_store_f64(512, lane, left)
+        cuda.shared_store_f64(512, lane + 256, right)
+      cuda.barrier()
+      width = width / 2
+    a_mean = cuda.shared_load_f64(512, 0) * inv_cols
+    b_mean = cuda.shared_load_f64(512, 256) * inv_cols
+    cuda.barrier()
+    if phase == 0
+      mean = a_mean
+      mean_grad = b_mean
+    else
+      inv = 1.0 / sqrt(a_mean + eps)
+      projection = b_mean * inv
+    phase = phase + 1
+  mut j = lane
+  while j < cols
+    idx = base + j
+    xhat = (cuda.load_f32(0, idx) - mean) * inv
+    dy = cuda.load_f32(2, idx)
+    dg = dy * cuda.load_f32(1, j)
+    cuda.store_f32(3, idx, inv * (dg - mean_grad - xhat * projection))
+    cuda.store_f32(4, idx, dy * xhat)
+    j = j + 256
+  unit
+
+// The output slot holds the total squared prediction error for MSE.
+// The other slots hold squares of all active gradients for global clipping.
+mlp_sum_squares(t: cuda.Thread) -> Unit
+  count = cuda.int_arg(0)
+  slot = cuda.int_arg(1)
+  subtract = cuda.int_arg(2)
+  lane = t.local_x
+  mut i = lane
+  mut sum = 0.0
+  while i < count
+    mut v = cuda.load_f32(0, i)
+    if subtract == 1
+      v = v - cuda.load_f32(1, i)
+    sum = sum + v * v
+    i = i + 256
+  cuda.shared_store_f64(256, lane, sum)
+  cuda.barrier()
+  mut width = 128
+  while width > 0
+    if lane < width
+      value = cuda.shared_load_f64(256, lane) + cuda.shared_load_f64(256, lane + width)
+      cuda.shared_store_f64(256, lane, value)
+    cuda.barrier()
+    width = width / 2
+  if lane == 0
+    cuda.store_f64(2, slot, cuda.shared_load_f64(256, 0))
+  unit
+
+public
+cuda_mlp_ptx() -> List[String]
+  [cuda.ptx(mlp_layernorm_backward), cuda.ptx(mlp_sum_squares)]
+
+private
+mlp_free(ctx: CudaContext, tensors: List[CudaTensor]) -> Unit
+  for t in tensors
+    cuda_free(ctx, t)
+
+mlp_dimensions(d: Int, h: Int, o: Int, eps: Float) -> Bool
+  limit = 1048575 * 256
+  d > 0 and h > 0 and o > 0 and d <= limit / h and o <= limit / h and eps > 0.0 and eps - eps == 0.0
+
+public
+// The Metal checkpoint layout uses [input, output] matrices, with affine
+// LayerNorm parameters present even when normalization is disabled.
+cuda_mlp_from_tensors(
+    ctx: CudaContext, w1_t: Tensor, b1_t: Tensor, lg_t: Tensor, lb_t: Tensor,
+    w2_t: Tensor, b2_t: Tensor, use_relu: Bool = false,
+    use_layernorm: Bool = false, ln_eps: Float = 0.00001
+) -> Result[CudaMLP, String]
+  if len(w1_t.shape) != 2 or len(w2_t.shape) != 2
+    return Err("CUDA MLP weights must be matrices")
+  d = w1_t.shape[0]
+  h = w1_t.shape[1]
+  o = w2_t.shape[1]
+  if not mlp_dimensions(d, h, o, ln_eps)
+    return Err("invalid CUDA MLP dimensions or LayerNorm epsilon")
+  shapes = [[d, h], [h], [h], [h], [h, o], [o]]
+  items = [w1_t, b1_t, lg_t, lb_t, w2_t, b2_t]
+  for i in 0..6
+    t = items[i]
+    n = if len(shapes[i]) == 1 then shapes[i][0] else shapes[i][0] * shapes[i][1]
+    if t.shape != shapes[i] or t.numel != n or len(t.data) != n
+      return Err("CUDA MLP shape mismatch at parameter " + number_text(i))
+  mut state: List[CudaTensor] = []
+  for t in items
+    zero = zeros(t.shape)
+    for host in [t, zero, zero]
+      match cuda_upload(ctx, host)
+        Ok(p)
+          state = state + [p]
+          unit
+        Err(e)
+          mlp_free(ctx, state)
+          return Err(e)
+  mut kernels: List[cuda.Kernel] = []
+  for module in [cuda.kernel(mlp_layernorm_backward), cuda.kernel(mlp_sum_squares)]
+    match cuda.load_kernel(ctx.dev, module)
+      Ok(k)
+        kernels = kernels + [k]
+        unit
+      Err(e)
+        for k in kernels
+          cuda.close_kernel(ctx.dev, k)
+        mlp_free(ctx, state)
+        return Err(e)
+  sums = match cuda.alloc(ctx.dev, if use_layernorm then 7 else 5, "f64")
+    Ok(buf)
+      buf
+    Err(e)
+      for k in kernels
+        cuda.close_kernel(ctx.dev, k)
+      mlp_free(ctx, state)
+      return Err(e)
+  Ok(CudaMLP(ctx, d, h, o, use_relu, use_layernorm, ln_eps, 0,
+    state[0], state[3], state[6], state[9], state[12], state[15],
+    state[1], state[2], state[4], state[5], state[7], state[8], state[10], state[11],
+    state[13], state[14], state[16], state[17], kernels[0], kernels[1], sums))
+
+// Preserve the original CUDA default for existing callers.
+cuda_mlp_init(
+    ctx: CudaContext, in_dim: Int, hidden_dim: Int, out_dim: Int,
+    seed: Int = 42, use_relu: Bool = false, use_layernorm: Bool = false,
+    ln_eps: Float = 0.00001
+) -> Result[CudaMLP, String]
+  if not mlp_dimensions(in_dim, hidden_dim, out_dim, ln_eps)
+    return Err("invalid CUDA MLP dimensions or LayerNorm epsilon")
+  w1 = xavier_seeded([in_dim, hidden_dim], in_dim, hidden_dim, seed + 1)
+  w2 = xavier_seeded([hidden_dim, out_dim], hidden_dim, out_dim, seed + 2)
+  return cuda_mlp_from_tensors(ctx, w1, zeros([hidden_dim]), ones([hidden_dim]), zeros([hidden_dim]), w2, zeros([out_dim]), use_relu, use_layernorm, ln_eps)
+
+private
+mlp_names(prefix: String) -> List[String]
+  [prefix + ".w1", prefix + ".b1", prefix + ".ln.gamma", prefix + ".ln.beta", prefix + ".w2", prefix + ".b2"]
+
+mlp_parameters(m: CudaMLP) -> List[CudaTensor]
+  [m.w1, m.b1, m.ln_gamma, m.ln_beta, m.w2, m.b2]
+
+public
+cuda_mlp_state_dict(mlp: CudaMLP, prefix: String = "mlp") -> Result[List[(String, Tensor)], String]
+  names = mlp_names(prefix)
+  params = mlp_parameters(mlp)
+  mut items: List[(String, Tensor)] = []
+  for i in 0..6
+    value = cuda_download(mlp.ctx, params[i])?
+    items = items + [(names[i], value)]
+  Ok(items)
+
+// Parameter-only checkpoints carry no architecture flags. Match cuda_mlp_init
+// by default. Pass the original activation, normalization and epsilon to load
+// a non-default model. The restored optimizer starts with clean moments.
+cuda_mlp_from_state_dict(
+    ctx: CudaContext, items: List[(String, Tensor)], prefix: String = "mlp",
+    use_relu: Bool = false, use_layernorm: Bool = false, ln_eps: Float = 0.00001
+) -> Result[CudaMLP, String]
+  mut params: List[Tensor] = []
+  for name in mlp_names(prefix)
+    mut matches = 0
+    for item in items
+      if item.0 == name
+        params = params + [item.1]
+        matches = matches + 1
+    if matches != 1
+      return Err("expected exactly one CUDA MLP tensor named " + name)
+  cuda_mlp_from_tensors(ctx, params[0], params[1], params[2], params[3], params[4], params[5], use_relu, use_layernorm, ln_eps)
+
+cuda_mlp_close(mlp: CudaMLP) -> Unit
+  cuda.close_buffer(mlp.ctx.dev, mlp.sums)
+  cuda.close_kernel(mlp.ctx.dev, mlp.squares)
+  cuda.close_kernel(mlp.ctx.dev, mlp.ln_backward)
+  mlp_free(mlp.ctx, mlp_parameters(mlp))
+  mlp_free(mlp.ctx, [mlp.m_w1, mlp.v_w1, mlp.m_b1, mlp.v_b1, mlp.m_lg, mlp.v_lg,
+    mlp.m_lb, mlp.v_lb, mlp.m_w2, mlp.v_w2, mlp.m_b2, mlp.v_b2])
+
+private
+// Scope temporaries to one forward or training pass, including early errors.
+mlp_track(pool: mlp_tb.Buffer[List[CudaTensor]], value: CudaTensor) -> CudaTensor
+  pool.set(0, [value] + pool.at(0))
+  value
+
+class MlpPass
+  pre: CudaTensor
+  activated: CudaTensor
+  hidden: CudaTensor
+  output: CudaTensor
+
+mlp_eval(m: CudaMLP, x: CudaTensor, pool: mlp_tb.Buffer[List[CudaTensor]]) -> Result[MlpPass, String]
+  if len(x.shape) != 2 or x.shape[0] <= 0 or x.shape[1] != m.in_dim or x.shape[0] > 1048575 or x.numel != x.shape[0] * m.in_dim
+    return Err("CUDA MLP expects a nonempty [batch, in_dim] tensor within the grid limit")
+  ctx = m.ctx
+  first = mlp_track(pool, cuda_matmul(ctx, x, m.w1)?)
+  pre = mlp_track(pool, cuda_col_bias_add(ctx, first, m.b1)?)
+  act = if m.use_relu then cuda_relu(ctx, pre) else cuda_gelu(ctx, pre)
+  activated = mlp_track(pool, act?)
+  hidden = if m.use_layernorm
+    mlp_track(pool, cuda_layernorm(ctx, activated, m.ln_gamma, m.ln_beta, m.ln_eps)?)
+  else
+    activated
+  second = mlp_track(pool, cuda_matmul(ctx, hidden, m.w2)?)
+  output = mlp_track(pool, cuda_col_bias_add(ctx, second, m.b2)?)
+  Ok(MlpPass(pre, activated, hidden, output))
+
+public
+cuda_mlp_forward(mlp: CudaMLP, x: Tensor) -> Result[Tensor, String]
+  if len(x.shape) != 2 or x.shape[0] <= 0 or x.shape[1] != mlp.in_dim or len(x.data) != x.numel
+    return Err("cuda_mlp_forward expects [batch, in_dim] input")
+  run(pool: mlp_tb.Buffer[List[CudaTensor]]) -> Result[Tensor, String]
+    xg = mlp_track(pool, cuda_upload(mlp.ctx, x)?)
+    tape = mlp_eval(mlp, xg, pool)?
+    cuda_download(mlp.ctx, tape.output)
+  scoped(pool: mlp_tb.Buffer[List[CudaTensor]]) -> Result[Tensor, String]
+    result = run(pool)
+    mlp_free(mlp.ctx, pool.at(0))
+    result
+  empty: List[CudaTensor] = []
+  mlp_tb.with_buffer(1, empty, scoped)
+
+private
+mlp_backward(m: CudaMLP, x: CudaTensor, tape: MlpPass, dout: CudaTensor, pool: mlp_tb.Buffer[List[CudaTensor]]) -> Result[List[CudaTensor], String]
+  ctx = m.ctx
+  dw2 = mlp_track(pool, cuda_matmul_at_b(ctx, tape.hidden, dout)?)
+  db2 = mlp_track(pool, cuda_col_sum(ctx, dout)?)
+  dn = mlp_track(pool, cuda_matmul_a_bt(ctx, dout, m.w2)?)
+  mut dh = dn
+  mut affine: List[CudaTensor] = []
+  if m.use_layernorm
+    dx = mlp_track(pool, CudaTensor(cuda.alloc(ctx.dev, dn.numel, "f32")?, dn.shape, dn.numel))
+    terms = mlp_track(pool, CudaTensor(cuda.alloc(ctx.dev, dn.numel, "f32")?, dn.shape, dn.numel))
+    buffers = [tape.activated.buf, m.ln_gamma.buf, dn.buf, dx.buf, terms.buf]
+    args = [1.0 / Float(m.hidden_dim), m.ln_eps]
+    cuda.launch_with_floats(ctx.dev, m.ln_backward, cuda.dim3(x.shape[0], 1, 1), cuda.dim3(256, 1, 1), buffers, [m.hidden_dim], args)?
+    dh = dx
+    dlg = mlp_track(pool, cuda_col_sum(ctx, terms)?)
+    dlb = mlp_track(pool, cuda_col_sum(ctx, dn)?)
+    affine = [dlg, dlb]
+    unit
+  back = if m.use_relu then cuda_relu_bwd(ctx, tape.pre, dh) else cuda_gelu_bwd(ctx, tape.pre, dh)
+  dpre = mlp_track(pool, back?)
+  dw1 = mlp_track(pool, cuda_matmul_at_b(ctx, x, dpre)?)
+  db1 = mlp_track(pool, cuda_col_sum(ctx, dpre)?)
+  Ok([dw1, db1] + affine + [dw2, db2])
+
+mlp_squares(m: CudaMLP, x: CudaTensor, other: CudaTensor, difference: Int, slot: Int) -> Result[Unit, String]
+  cuda.launch(m.ctx.dev, m.squares, cuda.dim3(1, 1, 1), cuda.dim3(256, 1, 1),
+    [x.buf, other.buf, m.sums], [x.numel, slot, difference])
+
+// A single readback checks every active gradient before the first update.
+// Weight decay applies to the two matrices only, as on Metal.
+mlp_update(m: CudaMLP, grads: List[CudaTensor], ce_loss: Float, count: Int, lr: Float, decay: Float, clip: Float) -> Result[CudaTrainStep, String]
+  for i in 0..len(grads)
+    mlp_squares(m, grads[i], grads[i], 0, i + 1)?
+  cuda.sync(m.ctx.dev)?
+  values = decode_f64_le_bytes(cuda.download_bytes(m.ctx.dev, m.sums)?)
+  loss = if count == 0 then ce_loss else values[0] / Float(count)
+  mut ss = 0.0
+  for i in 1..len(values)
+    ss = ss + values[i]
+  if not (ss >= 0.0 and ss - ss == 0.0 and loss >= 0.0 and loss - loss == 0.0)
+    return Err("nonfinite CUDA MLP loss or gradients")
+  norm = sqrt(ss)
+  if clip > 0.0 and norm > clip
+    for g in grads
+      cuda_grad_scale(m.ctx, g, clip / (norm + 0.000001))?
+  params = mlp_parameters(m)
+  first = [m.m_w1, m.m_b1, m.m_lg, m.m_lb, m.m_w2, m.m_b2]
+  second = [m.v_w1, m.v_b1, m.v_lg, m.v_lb, m.v_w2, m.v_b2]
+  for i in 0..len(grads)
+    j = if m.use_layernorm or i < 2 then i else i + 2
+    wd = if j == 0 or j == 4 then decay else 0.0
+    cuda_adamw_step(m.ctx, params[j], grads[i], first[j], second[j], m.step + 1, lr, 0.9, 0.999, 0.00000001, wd)?
+  cuda.sync(m.ctx.dev)?
+  Ok(CudaTrainStep(m.with(step = m.step + 1), loss))
+
+mlp_train(m: CudaMLP, x: CudaTensor, target: Optional[CudaTensor], labels: List[Int], lr: Float, decay: Float, clip: Float) -> Result[CudaTrainStep, String]
+  if not (lr > 0.0 and lr - lr == 0.0 and decay >= 0.0 and decay - decay == 0.0 and clip >= 0.0 and clip - clip == 0.0)
+    return Err("invalid CUDA MLP learning rate, weight decay or gradient clipping threshold")
+  run(pool: mlp_tb.Buffer[List[CudaTensor]]) -> Result[CudaTrainStep, String]
+    tape = mlp_eval(m, x, pool)?
+    output = tape.output
+    match target
+      Some(y)
+        if y.shape != output.shape or y.numel != output.numel
+          return Err("CUDA MLP MSE target shape mismatch")
+        dout = mlp_track(pool, cuda_mse_grad(m.ctx, output, y)?)
+        mlp_squares(m, output, y, 1, 0)?
+        grads = mlp_backward(m, x, tape, dout, pool)?
+        mlp_update(m, grads, 0.0, output.numel, lr, decay, clip)
+      None()
+        ce = cuda_ce_loss_grad(m.ctx, output, labels)?
+        dout = mlp_track(pool, ce.0)
+        mlp_squares(m, dout, dout, 0, 0)?
+        grads = mlp_backward(m, x, tape, dout, pool)?
+        mlp_update(m, grads, ce.1, 0, lr, decay, clip)
+  scoped(pool: mlp_tb.Buffer[List[CudaTensor]]) -> Result[CudaTrainStep, String]
+    result = run(pool)
+    mlp_free(m.ctx, pool.at(0))
+    result
+  empty: List[CudaTensor] = []
+  mlp_tb.with_buffer(1, empty, scoped)
+
+public
+cuda_mlp_train_step_mse(
+    mlp: CudaMLP, x_gpu: CudaTensor, target_gpu: CudaTensor, lr: Float,
+    weight_decay: Float = 0.01, max_grad_norm: Float = 0.0
+) -> Result[CudaTrainStep, String]
+  mlp_train(mlp, x_gpu, Some(target_gpu), [], lr, weight_decay, max_grad_norm)
+
+cuda_mlp_train_step_ce(
+    mlp: CudaMLP, x_gpu: CudaTensor, targets: List[Int], lr: Float,
+    weight_decay: Float = 0.01, max_grad_norm: Float = 0.0
+) -> Result[CudaTrainStep, String]
+  mlp_train(mlp, x_gpu, None(), targets, lr, weight_decay, max_grad_norm)

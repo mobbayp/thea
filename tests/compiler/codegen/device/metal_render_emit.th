@@ -1,0 +1,29 @@
+// Independent typed-IR source emission keeps shader validation separate from
+// embedding and native host lowering.
+from thea.compiler.parsing.module_loader import *
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.checked_syntax import CheckError, CheckErrors, CheckOk
+from thea.compiler.ir.lower import lower_checked_program
+from thea.compiler.codegen.device.metal.render import emit_metal_render_shaders
+from thea.language.program.syntax import ProgramNode
+from thea.language.source_location import Span
+
+main(args: List[String]) -> Int
+  match load_program(args[0], args[2])
+    ModuleLoadError(error)
+      abort(error.message)
+    ModuleLoaded(statements, exports, loaded)
+      match typecheck_program_with_visibility(ProgramNode([], [], statements, []), module_visibility(loaded))
+        CheckError(error)
+          abort(error.span.location() + ": " + error.message)
+        CheckErrors(errors)
+          err = head(errors)
+          abort(err.span.location() + ": " + err.message)
+        CheckOk(checked)
+          ir = lower_checked_program(checked)
+          source = emit_metal_render_shaders(args[3], args[4], ir.statements, Span(args[0], 1, 1, 1, 1))
+          write_file(args[1], source)
+  0
+
+main(arguments())
+0

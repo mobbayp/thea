@@ -1,0 +1,331 @@
+// Backward passes for the FP32 activations used by CUDA transformer training.
+// The context outlives the plan. Returned tensors belong to the caller.
+import cuda
+from bytes import byte_buffer, encode_u32_le
+from collections.lists import sort
+from option import Result, Ok, Err
+from thorch.cuda_ops import CudaContext, CudaTensor
+
+private
+// Match the forward kernel's stable sigmoid, including large negative gates.
+swiglu_grad(t: cuda.Thread) -> Unit
+  i = t.x
+  count = cuda.int_arg(0)
+  if i < count
+    g = cuda.load_f32(0, i)
+    u = cuda.load_f32(1, i)
+    dy = cuda.load_f32(2, i)
+    ex = cuda.fast_exp(0.0 - abs_float(g))
+    sig = if g < 0.0 then ex / (1.0 + ex) else 1.0 / (1.0 + ex)
+    cuda.store_f32(3, i, dy * u * sig * (1.0 + g * (1.0 - sig)))
+    cuda.store_f32(4, i, dy * g * sig)
+  unit
+
+// One block owns a row. Reduce both statistics in the same traversal,
+// then write the input gradient and the reciprocal RMS for the gain pass.
+// Mode 0 only needs the reciprocal, mode 1 writes dx, mode 2 adds into dx.
+rms_backward_row(t: cuda.Thread) -> Unit
+  cols = cuda.int_arg(0)
+  mode = cuda.int_arg(1)
+  inv_cols = cuda.float_arg(0)
+  eps = cuda.float_arg(1)
+  base = t.group_x * cols
+  lane = t.local_x
+  width = t.threads_x
+  mut ss = 0.0
+  mut dot = 0.0
+  mut c = lane
+  while c < cols
+    x = cuda.load_f32(0, base + c)
+    ss = ss + x * x
+    if mode != 0
+      dot = dot + cuda.load_f32(2, base + c) * cuda.load_f32(1, c) * x
+    c = c + width
+  cuda.shared_store_f64(512, lane, ss)
+  cuda.shared_store_f64(512, lane + 256, dot)
+  cuda.barrier()
+  mut step = width / 2
+  while step > 0
+    if lane < step
+      sum = cuda.shared_load_f64(512, lane) + cuda.shared_load_f64(512, lane + step)
+      product = cuda.shared_load_f64(512, lane + 256) + cuda.shared_load_f64(512, lane + 256 + step)
+      cuda.shared_store_f64(512, lane, sum)
+      cuda.shared_store_f64(512, lane + 256, product)
+    cuda.barrier()
+    step = step / 2
+  inv = 1.0 / sqrt(cuda.shared_load_f64(512, 0) * inv_cols + eps)
+  if lane == 0
+    cuda.store_f64(4, t.group_x, inv)
+  if mode != 0
+    coeff = cuda.shared_load_f64(512, 256) * inv * inv * inv * inv_cols
+    mut j = lane
+    while j < cols
+      i = base + j
+      grad = cuda.load_f32(2, i) * cuda.load_f32(1, j) * inv - cuda.load_f32(0, i) * coeff
+      if mode == 2
+        cuda.store_f32(3, i, cuda.load_f32(3, i) + grad)
+      else
+        cuda.store_f32(3, i, grad)
+      j = j + width
+  unit
+
+// Eight warps reduce the rows for 32 adjacent gain channels. Tail lanes
+// contribute zero and participate in every barrier.
+rms_gain(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  lane = t.local_x
+  c = t.group_x * 32 + lane % 32
+  mut sum = 0.0
+  if c < cols
+    mut row = lane / 32
+    while row < rows
+      i = row * cols + c
+      sum = sum + cuda.load_f32(0, i) * cuda.load_f32(1, i) * cuda.load_f64(2, row)
+      row = row + 8
+  cuda.shared_store_f64(256, lane, sum)
+  cuda.barrier()
+  mut step = 128
+  while step >= 32
+    if lane < step
+      partial = cuda.shared_load_f64(256, lane) + cuda.shared_load_f64(256, lane + step)
+      cuda.shared_store_f64(256, lane, partial)
+    cuda.barrier()
+    step = step / 2
+  if lane < 32 and c < cols
+    cuda.store_f32(3, c, cuda.shared_load_f64(256, lane))
+  unit
+
+// Each (token, channel) has exactly one writer, even for repeated IDs.
+// Begin with the tied output projection gradient already present in total.
+embed_accumulate(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  groups = cuda.int_arg(2)
+  i = t.x
+  if i < groups * cols
+    header = rows + 3 * (i / cols)
+    token = cuda.load_u32(0, header)
+    mut pos = cuda.load_u32(0, header + 1)
+    stop = cuda.load_u32(0, header + 2)
+    channel = i % cols
+    dst = token * cols + channel
+    mut sum = cuda.load_f32(2, dst)
+    while pos < stop
+      row = cuda.load_u32(0, pos)
+      sum = sum + cuda.load_f32(1, row * cols + channel)
+      pos = pos + 1
+    cuda.store_f32(2, dst, sum)
+  unit
+
+public
+cuda_train_ops_ptx() -> List[String]
+  [cuda.ptx(swiglu_grad), cuda.ptx(rms_backward_row), cuda.ptx(rms_gain), cuda.ptx(embed_accumulate)]
+
+opaque class CudaTrainOps
+  dev: cuda.Device
+  swiglu: cuda.Kernel
+  backward: cuda.Kernel
+  gain: cuda.Kernel
+  embed: cuda.Kernel
+  inverses: cuda.Buffer
+  capacity: Int
+
+cuda_train_ops_open(ctx: CudaContext, rms_rows: Int = 256) -> Result[CudaTrainOps, String]
+  if rms_rows <= 0 or not fits_grid(rms_rows, 1)
+    return Err("CUDA RMS workspace needs a positive row count within the grid limit")
+  mut kernels: List[cuda.Kernel] = []
+  for module in [cuda.kernel(swiglu_grad), cuda.kernel(rms_backward_row), cuda.kernel(rms_gain), cuda.kernel(embed_accumulate)]
+    match cuda.load_kernel(ctx.dev, module)
+      Ok(k)
+        kernels = kernels + [k]
+        unit
+      Err(e)
+        for k in kernels
+          cuda.close_kernel(ctx.dev, k)
+        return Err("loading " + cuda.kernel_name(module) + " failed " + e)
+  inv = match cuda.alloc(ctx.dev, rms_rows, "f64")
+    Ok(buf)
+      buf
+    Err(e)
+      for k in kernels
+        cuda.close_kernel(ctx.dev, k)
+      return Err(e)
+  Ok(CudaTrainOps(ctx.dev, kernels[0], kernels[1], kernels[2], kernels[3], inv, rms_rows))
+
+cuda_train_ops_close(ops: CudaTrainOps) -> Unit
+  cuda.close_buffer(ops.dev, ops.inverses)
+  for k in [ops.embed, ops.gain, ops.backward, ops.swiglu]
+    cuda.close_kernel(ops.dev, k)
+
+private
+valid_shape(t: CudaTensor) -> Bool
+  if len(t.shape) == 0 or t.numel <= 0
+    return false
+  mut remaining = t.numel
+  for d in t.shape
+    if d <= 0 or remaining % d != 0
+      return false
+    remaining = remaining / d
+  remaining == 1
+
+matches(x: CudaTensor, y: CudaTensor) -> Bool
+  x.numel == y.numel and x.shape == y.shape
+
+// The launch bridge packs each dimension in 20 bits.
+fits_grid(count: Int, width: Int) -> Bool
+  count <= 1048575 * width
+
+public
+cuda_swiglu_bwd(ops: CudaTrainOps, gate: CudaTensor, up: CudaTensor, dy: CudaTensor) -> Result[(CudaTensor, CudaTensor), String]
+  if not valid_shape(gate) or not matches(gate, up) or not matches(gate, dy)
+    return Err("CUDA SwiGLU backward needs matching nonempty tensors")
+  n = gate.numel
+  if not fits_grid(n, 256)
+    return Err("CUDA SwiGLU backward exceeds the grid limit")
+  dev = ops.dev
+  dg = match cuda.alloc(dev, n, "f32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  du = match cuda.alloc(dev, n, "f32")
+    Ok(b)
+      b
+    Err(e)
+      cuda.close_buffer(dev, dg)
+      return Err(e)
+  grid = cuda.dim3((n + 255) / 256, 1, 1)
+  match cuda.launch(dev, ops.swiglu, grid, cuda.dim3(256, 1, 1), [gate.buf, up.buf, dy.buf, dg, du], [n])
+    Ok(_)
+      Ok((CudaTensor(dg, gate.shape, n), CudaTensor(du, gate.shape, n)))
+    Err(e)
+      cuda.close_buffer(dev, du)
+      cuda.close_buffer(dev, dg)
+      Err(e)
+
+private
+// All launches run in order on the default stream. The trainer reserves
+// one inverse per sequence position. Standalone calls may use larger inputs.
+rms_apply(ops: CudaTrainOps, x: CudaTensor, weight: CudaTensor, dy: CudaTensor, dx: CudaTensor, eps: Float, mode: Int) -> Result[CudaTensor, String]
+  if not valid_shape(x) or not matches(x, dy) or not matches(x, dx)
+    return Err("CUDA RMS gradients need matching nonempty tensors")
+  if not (eps > 0.0 and eps - eps == 0.0)
+    return Err("CUDA RMS gradients need finite positive epsilon")
+  cols = x.shape[len(x.shape) - 1]
+  rows = x.numel / cols
+  if not fits_grid(rows, 1) or not fits_grid(cols, 32)
+    return Err("CUDA RMS gradient exceeds the grid limit")
+  if mode != 0
+    if weight.shape != [cols] or weight.numel != cols
+      return Err("CUDA RMS gradient weight shape mismatch")
+    if cuda.same_buffer(dx.buf, x.buf) or cuda.same_buffer(dx.buf, weight.buf) or cuda.same_buffer(dx.buf, dy.buf)
+      return Err("CUDA RMS gradient destination aliases an input")
+  for t in [x, weight, dy, dx]
+    if t.numel > cuda.buffer_length(t.buf) / 4
+      return Err("CUDA RMS gradient buffer too small")
+  dev = ops.dev
+  temporary = rows > ops.capacity
+  inv = if temporary
+    cuda.alloc(dev, rows, "f64")?
+  else
+    ops.inverses
+  gain = match cuda.alloc(dev, cols, "f32")
+    Ok(b)
+      b
+    Err(e)
+      if temporary
+        cuda.close_buffer(dev, inv)
+      return Err(e)
+  width = if cols <= 32 then 32 elif cols <= 64 then 64 elif cols <= 128 then 128 else 256
+  inputs = [x.buf, weight.buf, dy.buf, dx.buf, inv]
+  first = cuda.launch_with_floats(dev, ops.backward, cuda.dim3(rows, 1, 1), cuda.dim3(width, 1, 1), inputs, [cols, mode], [1.0 / Float(cols), eps])
+  result = match first
+    Ok(_)
+      grid = cuda.dim3((cols + 31) / 32, 1, 1)
+      cuda.launch(dev, ops.gain, grid, cuda.dim3(256, 1, 1), [x.buf, dy.buf, inv, gain], [rows, cols])
+    Err(e)
+      Err(e)
+  if temporary
+    cuda.close_buffer(dev, inv)
+  match result
+    Ok(_)
+      Ok(CudaTensor(gain, [cols], cols))
+    Err(e)
+      cuda.close_buffer(dev, gain)
+      Err(e)
+
+public
+// Borrow inputs, overwrite (or accumulate into) the caller's separate dx,
+// and return a caller-owned gain gradient. Discard dx after a launch error.
+cuda_rms_backward_into(ops: CudaTrainOps, x: CudaTensor, weight: CudaTensor, dy: CudaTensor, dx: CudaTensor, eps: Float, add_residual: Bool = false) -> Result[CudaTensor, String]
+  rms_apply(ops, x, weight, dy, dx, eps, if add_residual then 2 else 1)
+
+cuda_rms_gain_grad(ops: CudaTrainOps, x: CudaTensor, dy: CudaTensor, eps: Float) -> Result[CudaTensor, String]
+  // The weight and output slots are unused in mode zero.
+  rms_apply(ops, x, x, dy, x, eps, 0)
+
+private
+// Sort by (token, sequence position) on the host. Each group owns a
+// contiguous slice of the position list, in input order. Upload u32 words
+// [positions..., (token, begin, end)...], independent of vocabulary size.
+embed_index(tokens: Array[Int]) -> (String, Int)
+  rows = len(tokens)
+  mut keys: List[Int] = buffer()
+  for i in 0..rows
+    keys = buffer_push(keys, tokens[i] * rows + i)
+  mut positions = byte_buffer()
+  mut headers = byte_buffer()
+  mut previous = -1
+  mut groups = 0
+  mut pos = 0
+  for key in list_compact(sort(freeze(keys)))
+    token = key / rows
+    if token != previous
+      if groups > 0
+        headers = headers.append(encode_u32_le(pos))
+      headers = headers.append(encode_u32_le(token))
+      headers = headers.append(encode_u32_le(pos))
+      previous = token
+      groups = groups + 1
+    positions = positions.append(encode_u32_le(key % rows))
+    pos = pos + 1
+  headers = headers.append(encode_u32_le(rows))
+  (positions.finish() + headers.finish(), groups)
+
+public
+cuda_embed_accumulate(ops: CudaTrainOps, total: CudaTensor, ids: List[Int], dx: CudaTensor) -> Result[Unit, String]
+  if len(total.shape) != 2 or not valid_shape(total)
+    return Err("CUDA embedding accumulation needs a nonempty [vocabulary, hidden] gradient")
+  rows = len(ids)
+  cols = total.shape[1]
+  if dx.shape != [rows, cols] or not valid_shape(dx) or cuda.same_buffer(total.buf, dx.buf)
+    return Err("CUDA embedding accumulation needs separate nonempty [tokens, hidden] inputs")
+  // With u32 tokens and at most 2^31 rows, token * rows + position fits Int.
+  if rows > 2147483648
+    return Err("CUDA embedding sequence exceeds the grouped index limit")
+  tokens = Array(ids)
+  for i in 0..rows
+    token = tokens[i]
+    if token < 0 or token >= total.shape[0] or token > 4294967295
+      return Err("CUDA embedding token out of range")
+  index = embed_index(tokens)
+  groups = index.1
+  if not fits_grid(groups * cols, 256)
+    return Err("CUDA embedding accumulation exceeds the grid limit")
+  dev = ops.dev
+  table = match cuda.alloc(dev, rows + groups * 3, "u32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  match cuda.upload_bytes(dev, table, index.0)
+    Ok(_)
+      unit
+    Err(e)
+      cuda.close_buffer(dev, table)
+      return Err(e)
+  grid = cuda.dim3((groups * cols + 255) / 256, 1, 1)
+  result = cuda.launch(dev, ops.embed, grid, cuda.dim3(256, 1, 1), [table, dx.buf, total.buf], [rows, cols, groups])
+  cuda.close_buffer(dev, table)
+  result

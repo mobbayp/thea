@@ -1,0 +1,607 @@
+// Pure-Thea binary NumPy .npy (v1.0/v2.0) and .npz (ZIP Store + CRC-32) I/O.
+// Zero Python dependencies; produces byte-exact IEEE-754 <f8 / <f4 archives
+// directly interoperable with Python's zipfile and numpy.load / numpy.save.
+
+from option import Result, Ok, Err
+import compress
+from bytes import byte_buffer, encode_u32_le
+from io import read, write, FileRead, ReadError, FileWritten, WriteError
+from memory.scalar_buffer import Buffer, with_floats
+from numthea.ndarray import NDArray, ndarray, contiguous_copy
+
+private
+// ============================================================================
+// Little-Endian Integer & Raw IEEE-754 Binary Helpers
+// ============================================================================
+
+npy_u16_le(v: Int) -> String
+  byte_text(v & 255) + byte_text((v >> 8) & 255)
+
+npy_read_u16_le(s: String, off: Int) -> Int
+  byte_at(s, off) | (byte_at(s, off + 1) << 8)
+
+npy_read_u32_le(s: String, off: Int) -> Int
+  byte_at(s, off) | (byte_at(s, off + 1) << 8) | (byte_at(s, off + 2) << 16) | (byte_at(s, off + 3) << 24)
+
+npy_read_i32_le(s: String, off: Int) -> Int
+  u = npy_read_u32_le(s, off)
+  if u >= 2147483648 then u - 4294967296 else u
+
+npy_read_i64_le(s: String, off: Int) -> Int
+  lo = npy_read_u32_le(s, off)
+  hi = npy_read_u32_le(s, off + 4)
+  (hi << 32) | lo
+
+npy_floats_to_f8_bytes(data: Array[Float]) -> String
+  n = len(data)
+  if n == 0
+    return ""
+  nbytes = n * 8
+  ptr = c_call_ptr("calloc", "uu", U64(n), U64(8))
+  if ptr == U64(0)
+    abort("io_npy: calloc failed while serializing <f8 payload")
+  _ = c_call_ptr("memcpy", "pfu", ptr, data, U64(nbytes))
+  out = c_copy_string(ptr, nbytes)
+  c_call_void("free", "p", ptr)
+  out
+
+npy_f8_bytes_to_floats(raw: String, count: Int) -> Array[Float]
+  if count == 0
+    return array_filled(0, 0.0)
+  nbytes = count * 8
+  ptr = c_call_ptr("calloc", "uu", U64(count), U64(8))
+  if ptr == U64(0)
+    abort("io_npy: calloc failed while decoding <f8 payload")
+  _ = c_call_ptr("memmove", "pSu", ptr, raw, U64(nbytes))
+  out = c_copy_floats(ptr, count)
+  c_call_void("free", "p", ptr)
+  out
+
+// Exact IEEE-754 binary64 -> binary32 conversion with round-to-nearest-even
+npy_f64_words_to_f32_word(lo32: Int, hi32: Int) -> Int
+  sign = (hi32 >> 31) & 1
+  exp64 = (hi32 >> 20) & 2047
+  frac_hi = hi32 & 1048575
+  frac_lo = lo32 & 4294967295
+  if exp64 == 2047
+    if frac_hi == 0 and frac_lo == 0
+      (sign << 31) | (255 << 23)
+    else
+      mant = ((frac_hi << 3) | ((frac_lo >> 29) & 7)) | 4194304
+      (sign << 31) | (255 << 23) | mant
+  elif exp64 == 0
+    sign << 31
+  else
+    mut exp32 = exp64 - 896
+    if exp32 >= 255
+      (sign << 31) | (255 << 23)
+    elif exp32 >= 1
+      mut mant23 = (frac_hi << 3) | ((frac_lo >> 29) & 7)
+      round_bit = (frac_lo >> 28) & 1
+      sticky = frac_lo & 268435455
+      if round_bit == 1 and (sticky != 0 or (mant23 & 1) == 1)
+        mant23 = mant23 + 1
+        if mant23 == 8388608
+          mant23 = 0
+          exp32 = exp32 + 1
+          ()
+        ()
+      if exp32 >= 255
+        (sign << 31) | (255 << 23)
+      else
+        (sign << 31) | (exp32 << 23) | mant23
+    else
+      shift = 1 - exp32
+      if shift > 24
+        sign << 31
+      else
+        sig24 = 8388608 | (frac_hi << 3) | ((frac_lo >> 29) & 7)
+        rem_lo = frac_lo & 536870911
+        mut shifted = sig24 >> shift
+        rb = (sig24 >> (shift - 1)) & 1
+        mask_below = if shift == 1 then 0 else ((1 << (shift - 1)) - 1)
+        st = (sig24 & mask_below) | rem_lo
+        if rb == 1 and (st != 0 or (shifted & 1) == 1)
+          shifted = shifted + 1
+        (sign << 31) | shifted
+
+// Exact IEEE-754 binary32 -> binary64 words (lo32, hi32)
+npy_f32_word_to_f64_words(bits32: Int) -> (Int, Int)
+  sign = (bits32 >> 31) & 1
+  exp32 = (bits32 >> 23) & 255
+  frac23 = bits32 & 8388607
+  if exp32 == 255
+    hi = (sign << 31) | (2047 << 20) | (frac23 >> 3)
+    lo = (frac23 & 7) << 29
+    (lo, hi)
+  elif exp32 == 0
+    if frac23 == 0
+      (0, sign << 31)
+    else
+      mut m = frac23
+      mut e = -126
+      while (m & 8388608) == 0
+        m = m << 1
+        e = e - 1
+      m = m & 8388607
+      exp64 = e + 1023
+      hi = (sign << 31) | (exp64 << 20) | (m >> 3)
+      lo = (m & 7) << 29
+      (lo, hi)
+  else
+    exp64 = exp32 + 896
+    hi = (sign << 31) | (exp64 << 20) | (frac23 >> 3)
+    lo = (frac23 & 7) << 29
+    (lo, hi)
+
+npy_floats_to_f4_bytes(data: Array[Float]) -> String
+  n = len(data)
+  if n == 0
+    return ""
+  ptr = c_call_ptr("thea_sys_f64_to_f32", "fi", data, n)
+  if ptr == U64(0)
+    abort("io_npy: f32 encode allocation failed")
+  raw = c_copy_string(ptr, n * 4)
+  c_call_void("free", "p", ptr)
+  raw
+
+npy_f4_bytes_to_floats(raw: String, count: Int) -> Array[Float]
+  if count == 0
+    return array_filled(0, 0.0)
+  ptr = c_call_ptr("thea_sys_f32_to_f64", "Si", raw, count)
+  if ptr == U64(0)
+    abort("io_npy: f32 decode allocation failed")
+  out = c_copy_floats(ptr, count)
+  c_call_void("free", "p", ptr)
+  out
+
+// ============================================================================
+// .npy Header Formatting & Parsing
+// ============================================================================
+
+npy_magic() -> String
+  byte_text(147) + "NUMPY"
+
+npy_shape_tuple(shape: List[Int]) -> String
+  n = len(shape)
+  if n == 0
+    "()"
+  elif n == 1
+    "(" + number_text(shape[0]) + ",)"
+  else
+    mut bb = byte_buffer().append("(")
+    mut i = 0
+    while i < n
+      if i > 0
+        bb = bb.append(", ")
+      bb = bb.append(number_text(shape[i]))
+      i += 1
+    bb.append(")").finish()
+
+npy_build_header(descr: String, shape: List[Int]) -> String
+  dict_str = "{'descr': '" + descr + "', 'fortran_order': False, 'shape': " + npy_shape_tuple(shape) + ", }"
+  // Pad header so (preamble_len + header_len) is a multiple of 64 bytes
+  // v1.0 preamble is 10 bytes (6 magic + 2 version + 2 header_len)
+  base_len = len(dict_str) + 1
+  if base_len <= 65535
+    rem = (10 + base_len) % 64
+    pad = if rem == 0 then 0 else 64 - rem
+    header_len = base_len + pad
+    mut spaces = byte_buffer()
+    mut p = 0
+    while p < pad
+      spaces = spaces.append(" ")
+      p += 1
+    header = dict_str + spaces.finish() + "\n"
+    npy_magic() + byte_text(1) + byte_text(0) + npy_u16_le(header_len) + header
+  else
+    rem = (12 + base_len) % 64
+    pad = if rem == 0 then 0 else 64 - rem
+    header_len = base_len + pad
+    mut spaces = byte_buffer()
+    mut p = 0
+    while p < pad
+      spaces = spaces.append(" ")
+      p += 1
+    header = dict_str + spaces.finish() + "\n"
+    npy_magic() + byte_text(2) + byte_text(0) + encode_u32_le(header_len) + header
+
+npy_is_space(b: Int) -> Bool
+  b == 32 or b == 9 or b == 10 or b == 13
+
+npy_skip_ws(s: String, start: Int) -> Int
+  n = len(s)
+  mut i = start
+  while i < n and npy_is_space(byte_at(s, i))
+    i += 1
+  i
+
+npy_find_key(header: String, key: String) -> Int
+  q1 = "'" + key + "'"
+  q2 = "\"" + key + "\""
+  n = len(header)
+  klen = len(q1)
+  mut i = 0
+  while i <= n - klen
+    sub_s = header[i:i + klen]
+    if sub_s == q1 or sub_s == q2
+      after = npy_skip_ws(header, i + klen)
+      if after < n and byte_at(header, after) == 58
+        return npy_skip_ws(header, after + 1)
+    i += 1
+  -1
+
+npy_parse_quoted_value(header: String, pos: Int) -> Result[String, String]
+  n = len(header)
+  if pos < 0 or pos >= n
+    return Err("io_npy: missing quoted header value")
+  q = byte_at(header, pos)
+  if q != 39 and q != 34
+    return Err("io_npy: expected quoted string in .npy header")
+  mut i = pos + 1
+  while i < n and byte_at(header, i) != q
+    i += 1
+  if i >= n
+    return Err("io_npy: unterminated quoted string in .npy header")
+  Ok(header[pos + 1:i])
+
+npy_parse_bool_value(header: String, pos: Int) -> Result[Bool, String]
+  n = len(header)
+  if pos < 0 or pos >= n
+    return Err("io_npy: missing fortran_order value")
+  if pos + 5 <= n and header[pos:pos + 5] == "False"
+    Ok(false)
+  elif pos + 4 <= n and header[pos:pos + 4] == "True"
+    Ok(true)
+  else
+    Err("io_npy: invalid fortran_order value in .npy header")
+
+npy_parse_nonneg_int(s: String) -> Result[Int, String]
+  n = len(s)
+  if n == 0
+    return Err("io_npy: empty integer in shape tuple")
+  mut acc = 0
+  mut i = 0
+  while i < n
+    d = byte_at(s, i) - 48
+    if d < 0 or d > 9
+      return Err("io_npy: invalid integer in shape tuple")
+    if acc > (9223372036854775807 - d) / 10
+      return Err("io_npy: dimension overflows Int in .npy header")
+    acc = acc * 10 + d
+    i += 1
+  Ok(acc)
+
+npy_parse_shape_tuple(header: String, pos: Int) -> Result[List[Int], String]
+  n = len(header)
+  if pos < 0 or pos >= n or byte_at(header, pos) != 40
+    return Err("io_npy: expected '(' for shape tuple in .npy header")
+  mut i = npy_skip_ws(header, pos + 1)
+  mut dims: List[Int] = []
+  while i < n and byte_at(header, i) != 41
+    start = i
+    while i < n and byte_at(header, i) >= 48 and byte_at(header, i) <= 57
+      i += 1
+    if i == start
+      return Err("io_npy: expected integer dimension in shape tuple")
+    d = match npy_parse_nonneg_int(header[start:i])
+      Ok(v)
+        v
+      Err(e)
+        return Err(e)
+    dims = [d] + dims
+    i = npy_skip_ws(header, i)
+    if i < n and byte_at(header, i) == 44
+      i = npy_skip_ws(header, i + 1)
+      ()
+    elif i < n and byte_at(header, i) != 41
+      return Err("io_npy: unexpected token in shape tuple")
+  if i >= n or byte_at(header, i) != 41
+    return Err("io_npy: unterminated shape tuple in .npy header")
+  Ok(list_compact(list_reverse(dims)))
+
+npy_fortran_strides(shape: List[Int]) -> List[Int]
+  n = len(shape)
+  mut out: List[Int] = []
+  mut stride = 1
+  mut i = 0
+  while i < n
+    out = [stride] + out
+    stride = stride * shape[i]
+    i += 1
+  list_compact(list_reverse(out))
+
+npy_shape_count(shape: List[Int]) -> Result[Int, String]
+  mut total = 1
+  mut i = 0
+  n = len(shape)
+  while i < n
+    d = shape[i]
+    if d < 0
+      return Err("io_npy: negative dimension in .npy shape")
+    if d == 0
+      total = 0
+      unit
+    elif total > 0 and d > 9223372036854775807 / total
+      return Err("io_npy: .npy shape element count overflows Int")
+    else
+      total = total * d
+      unit
+    i += 1
+  Ok(total)
+
+public
+encode_npy_bytes(arr: NDArray) -> String
+  c = contiguous_copy(arr)
+  header = npy_build_header("<f8", c.shape)
+  payload = npy_floats_to_f8_bytes(c.data)
+  header + payload
+
+encode_npy_f32_bytes(arr: NDArray) -> String
+  c = contiguous_copy(arr)
+  header = npy_build_header("<f4", c.shape)
+  payload = npy_floats_to_f4_bytes(c.data)
+  header + payload
+
+decode_npy_bytes(raw: String) -> Result[NDArray, String]
+  total_len = len(raw)
+  if total_len < 10
+    return Err("io_npy: file too short to be a valid .npy file")
+  if byte_at(raw, 0) != 147 or raw[1:6] != "NUMPY"
+    return Err("io_npy: invalid .npy magic header")
+  major = byte_at(raw, 6)
+  minor = byte_at(raw, 7)
+  if major != 1 and major != 2
+    return Err("io_npy: unsupported .npy version " + number_text(major) + "." + number_text(minor))
+  header_start = if major == 1 then 10 else 12
+  if total_len < header_start
+    return Err("io_npy: truncated .npy header length")
+  header_len = if major == 1 then npy_read_u16_le(raw, 8) else npy_read_u32_le(raw, 8)
+  header_end = header_start + header_len
+  if header_end > total_len
+    return Err("io_npy: truncated .npy header dictionary")
+  header = raw[header_start:header_end]
+
+  descr_pos = npy_find_key(header, "descr")
+  if descr_pos < 0
+    return Err("io_npy: missing 'descr' key in .npy header")
+  descr = match npy_parse_quoted_value(header, descr_pos)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+
+  fortran_pos = npy_find_key(header, "fortran_order")
+  if fortran_pos < 0
+    return Err("io_npy: missing 'fortran_order' key in .npy header")
+  fortran_order = match npy_parse_bool_value(header, fortran_pos)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+
+  shape_pos = npy_find_key(header, "shape")
+  if shape_pos < 0
+    return Err("io_npy: missing 'shape' key in .npy header")
+  shape = match npy_parse_shape_tuple(header, shape_pos)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+
+  elem_count = match npy_shape_count(shape)
+    Ok(cnt)
+      cnt
+    Err(e)
+      return Err(e)
+  payload_len = total_len - header_end
+  payload = raw[header_end:total_len]
+
+  elem_size = if descr == "<f8" or descr == "f8" or descr == "=f8" or descr == "<i8" or descr == "i8" or descr == "=i8"
+    8
+  elif descr == "<f4" or descr == "f4" or descr == "=f4" or descr == "<i4" or descr == "i4" or descr == "=i4"
+    4
+  else
+    return Err("io_npy: unsupported dtype '" + descr + "' (supported: <f8, <f4, <i8, <i4)")
+
+  if elem_count > 9223372036854775807 / elem_size
+    return Err("io_npy: .npy payload byte size overflows Int")
+  if payload_len != elem_count * elem_size
+    return Err("io_npy: payload size mismatch (expected " + number_text(elem_count * elem_size) + " bytes, got " + number_text(payload_len) + ")")
+
+  vals = if descr == "<f8" or descr == "f8" or descr == "=f8"
+    npy_f8_bytes_to_floats(payload, elem_count)
+  elif descr == "<f4" or descr == "f4" or descr == "=f4"
+    npy_f4_bytes_to_floats(payload, elem_count)
+  elif descr == "<i8" or descr == "i8" or descr == "=i8"
+    decode_i8(buf: Buffer[Float]) -> Array[Float]
+      mut i = 0
+      while i < elem_count
+        buf.set(i, Float(npy_read_i64_le(payload, i * 8)))
+        i += 1
+      Array(buf.snapshot())
+    with_floats(elem_count, 0.0, decode_i8)
+  else
+    decode_i4(buf: Buffer[Float]) -> Array[Float]
+      mut i = 0
+      while i < elem_count
+        buf.set(i, Float(npy_read_i32_le(payload, i * 4)))
+        i += 1
+      Array(buf.snapshot())
+    with_floats(elem_count, 0.0, decode_i4)
+
+  if fortran_order and len(shape) >= 2 and elem_count > 0
+    f_arr = NDArray(vals, shape, npy_fortran_strides(shape), 0)
+    Ok(contiguous_copy(f_arr))
+  else
+    Ok(ndarray(shape, vals))
+
+save_npy(path: String, arr: NDArray) -> Result[Unit, String]
+  bytes = encode_npy_bytes(arr)
+  match write(path, bytes)
+    FileWritten(_)
+      Ok(unit)
+    WriteError(_, msg)
+      Err("save_npy: " + msg)
+
+save_npy_f32(path: String, arr: NDArray) -> Result[Unit, String]
+  bytes = encode_npy_f32_bytes(arr)
+  match write(path, bytes)
+    FileWritten(_)
+      Ok(unit)
+    WriteError(_, msg)
+      Err("save_npy_f32: " + msg)
+
+load_npy(path: String) -> Result[NDArray, String]
+  match read(path)
+    ReadError(_, msg)
+      Err("load_npy: " + msg)
+    FileRead(raw)
+      decode_npy_bytes(raw)
+
+// ============================================================================
+// IEEE 802.3 CRC-32 & Uncompressed ZIP (.npz) Archive Read/Write
+// ============================================================================
+
+// Preserve the original one-argument NumThea API.
+crc32(data: String) -> Int = compress.crc32(data)
+
+private
+class ZipCentralEntry
+  name: String
+  crc: Int
+  size: Int
+  local_offset: Int
+
+npz_member_name(name: String) -> String
+  if len(name) >= 4 and name[len(name) - 4:] == ".npy"
+    name
+  else
+    name + ".npy"
+
+npz_strip_npy_suffix(name: String) -> String
+  if len(name) >= 4 and name[len(name) - 4:] == ".npy"
+    name[:len(name) - 4]
+  else
+    name
+
+public
+save_npz(path: String, items: List[(String, NDArray)]) -> Result[Unit, String]
+  entries = list_compact(items)
+  count = len(entries)
+  mut out = byte_buffer()
+  mut cd_entries: List[ZipCentralEntry] = []
+  mut offset = 0
+  mut i = 0
+  while i < count
+    item = entries[i]
+    fname = npz_member_name(item.0)
+    payload = encode_npy_bytes(item.1)
+    plen = len(payload)
+    sum_crc = crc32(payload)
+    nlen = len(fname)
+    // Local file header (30 bytes)
+    lfh = "PK" + byte_text(3) + byte_text(4) + npy_u16_le(20) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(0) + encode_u32_le(sum_crc) + encode_u32_le(plen) + encode_u32_le(plen) + npy_u16_le(nlen) + npy_u16_le(0)
+    out = out.append(lfh).append(fname).append(payload)
+    cd_entries = [ZipCentralEntry(fname, sum_crc, plen, offset)] + cd_entries
+    offset = offset + 30 + nlen + plen
+    i += 1
+
+  ordered_cd = list_compact(list_reverse(cd_entries))
+  cd_offset = offset
+  mut cd_size = 0
+  mut j = 0
+  while j < count
+    ent = ordered_cd[j]
+    nlen = len(ent.name)
+    // Central directory header (46 bytes)
+    cdh = "PK" + byte_text(1) + byte_text(2) + npy_u16_le(20) + npy_u16_le(20) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(0) + encode_u32_le(ent.crc) + encode_u32_le(ent.size) + encode_u32_le(ent.size) + npy_u16_le(nlen) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(0) + encode_u32_le(0) + encode_u32_le(ent.local_offset)
+    out = out.append(cdh).append(ent.name)
+    cd_size = cd_size + 46 + nlen
+    j += 1
+
+  // End of Central Directory (22 bytes)
+  eocd = "PK" + byte_text(5) + byte_text(6) + npy_u16_le(0) + npy_u16_le(0) + npy_u16_le(count) + npy_u16_le(count) + encode_u32_le(cd_size) + encode_u32_le(cd_offset) + npy_u16_le(0)
+  out = out.append(eocd)
+  match write(path, out.finish())
+    FileWritten(_)
+      Ok(unit)
+    WriteError(_, msg)
+      Err("save_npz: " + msg)
+
+load_npz(path: String) -> Result[List[(String, NDArray)], String]
+  raw = match read(path)
+    ReadError(_, msg)
+      return Err("load_npz: " + msg)
+    FileRead(data)
+      data
+  total_len = len(raw)
+  if total_len < 22
+    return Err("load_npz: file too short to be a valid .npz ZIP archive")
+  // Locate End of Central Directory signature (PK\x05\x06) scanning backwards
+  min_pos = if total_len > 65557 then total_len - 65557 else 0
+  mut eocd_pos = total_len - 22
+  mut found = false
+  while eocd_pos >= min_pos and not found
+    if byte_at(raw, eocd_pos) == 80 and byte_at(raw, eocd_pos + 1) == 75 and byte_at(raw, eocd_pos + 2) == 5 and byte_at(raw, eocd_pos + 3) == 6
+      found = true
+    else
+      eocd_pos -= 1
+  if not found
+    return Err("load_npz: missing ZIP End of Central Directory record")
+
+  entry_count = npy_read_u16_le(raw, eocd_pos + 10)
+  cd_size = npy_read_u32_le(raw, eocd_pos + 12)
+  cd_offset = npy_read_u32_le(raw, eocd_pos + 16)
+  if cd_offset + cd_size > total_len
+    return Err("load_npz: corrupt ZIP Central Directory bounds")
+
+  mut results: List[(String, NDArray)] = []
+  mut pos = cd_offset
+  mut idx = 0
+  while idx < entry_count
+    if pos + 46 > total_len
+      return Err("load_npz: truncated ZIP Central Directory header")
+    if byte_at(raw, pos) != 80 or byte_at(raw, pos + 1) != 75 or byte_at(raw, pos + 2) != 1 or byte_at(raw, pos + 3) != 2
+      return Err("load_npz: invalid ZIP Central Directory signature")
+    method = npy_read_u16_le(raw, pos + 10)
+    if method != 0
+      return Err("load_npz: unsupported ZIP compression method " + number_text(method) + " (expected STORE=0)")
+    expected_crc = npy_read_u32_le(raw, pos + 16)
+    comp_size = npy_read_u32_le(raw, pos + 20)
+    uncomp_size = npy_read_u32_le(raw, pos + 24)
+    if comp_size != uncomp_size
+      return Err("load_npz: stored entry size mismatch")
+    name_len = npy_read_u16_le(raw, pos + 28)
+    extra_len = npy_read_u16_le(raw, pos + 30)
+    comment_len = npy_read_u16_le(raw, pos + 32)
+    local_off = npy_read_u32_le(raw, pos + 42)
+    if pos + 46 + name_len + extra_len + comment_len > total_len
+      return Err("load_npz: truncated Central Directory metadata")
+    fname = raw[pos + 46:pos + 46 + name_len]
+    pos = pos + 46 + name_len + extra_len + comment_len
+
+    // Read local header and payload
+    if local_off + 30 > total_len
+      return Err("load_npz: truncated ZIP local file header")
+    if byte_at(raw, local_off) != 80 or byte_at(raw, local_off + 1) != 75 or byte_at(raw, local_off + 2) != 3 or byte_at(raw, local_off + 3) != 4
+      return Err("load_npz: invalid ZIP local file header signature")
+    l_name_len = npy_read_u16_le(raw, local_off + 26)
+    l_extra_len = npy_read_u16_le(raw, local_off + 28)
+    data_start = local_off + 30 + l_name_len + l_extra_len
+    data_end = data_start + uncomp_size
+    if data_end > total_len
+      return Err("load_npz: truncated ZIP entry payload for " + fname)
+    payload = raw[data_start:data_end]
+    actual_crc = crc32(payload)
+    if actual_crc != expected_crc
+      return Err("load_npz: CRC-32 mismatch for " + fname)
+    arr = match decode_npy_bytes(payload)
+      Ok(a)
+        a
+      Err(e)
+        return Err("load_npz(" + fname + "): " + e)
+    results = [(npz_strip_npy_suffix(fname), arr)] + results
+    idx += 1
+
+  Ok(list_compact(list_reverse(results)))

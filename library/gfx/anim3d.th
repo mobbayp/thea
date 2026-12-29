@@ -1,0 +1,363 @@
+// Pure-Thea 3D Keyframe Animation engine (glTF 2.0 animation model).
+// Supports STEP, LINEAR (with quaternion SLERP), and Hermite CUBICSPLINE interpolation
+// over translation, rotation, and scale channels, plus AnimClip, AnimPlayer, and
+// hierarchical parent -> child world-matrix evaluation.
+
+from gfx.math3d import Vec3, Quat, Mat4, vec3_zero, vec3_one, vec3_lerp, quat_identity, quat_normalize, quat_slerp, mat4_identity, mat4_mul, mat4_trs
+
+public
+type AnimInterp = Int
+ANIM_STEP = 0
+ANIM_LINEAR = 1
+ANIM_CUBICSPLINE = 2
+
+type AnimPath = Int
+ANIM_TRANSLATION = 0
+ANIM_ROTATION = 1
+ANIM_SCALE = 2
+
+class AnimChannel
+  target_node: Int
+  path: AnimPath
+  interp: AnimInterp
+  times: Array[Float]
+  values: Array[Float]
+
+class AnimClip
+  name: String
+  duration: Float
+  channels: List[AnimChannel]
+
+class AnimNode
+  name: String
+  parent: Int
+  translation: Vec3
+  rotation: Quat
+  scale: Vec3
+  has_matrix: Bool
+  rest_matrix: Mat4
+
+class AnimPlayer
+  clips: List[AnimClip]
+  active_clip: Int
+  time: Float
+  speed: Float
+  playing: Bool
+  looping: Bool
+
+anim_channel(target_node: Int, path: AnimPath, interp: AnimInterp, times: Array[Float], values: Array[Float]) -> AnimChannel
+  AnimChannel(target_node, path, interp, times, values)
+
+anim_clip(name: String, channels: List[AnimChannel]) -> AnimClip
+  mut max_t = 0.0
+  for ch in channels
+    n = len(ch.times)
+    if n > 0
+      t_last = ch.times[n - 1]
+      if t_last > max_t
+        max_t = t_last
+  AnimClip(name, max_t, channels)
+
+anim_node(name: String, parent: Int, translation: Vec3 = vec3_zero(), rotation: Quat = quat_identity(), scale: Vec3 = vec3_one()) -> AnimNode
+  AnimNode(name, parent, translation, rotation, scale, false, mat4_trs(translation, rotation, scale))
+
+anim_node_matrix(name: String, parent: Int, m: Mat4) -> AnimNode
+  AnimNode(name, parent, vec3_zero(), quat_identity(), vec3_one(), true, m)
+
+private
+anim_wrap_time(t: Float, dur: Float) -> Float
+  if dur <= 1.0e-12
+    0.0
+  else
+    wrapped = t - floor(t / dur) * dur
+    if wrapped < 0.0 then wrapped + dur else wrapped
+
+anim_clamp_time(t: Float, dur: Float) -> Float
+  if dur <= 0.0 or t <= 0.0
+    0.0
+  elif t >= dur
+    dur
+  else
+    t
+
+public
+anim_player_new(clips: List[AnimClip], active_clip: Int = 0, looping: Bool = true, speed: Float = 1.0, playing: Bool = true) -> AnimPlayer
+  ac = if len(clips) == 0 then 0 else if active_clip < 0 then 0 else if active_clip >= len(clips) then len(clips) - 1 else active_clip
+  AnimPlayer(clips, ac, 0.0, speed, playing, looping)
+
+anim_player_play(p: AnimPlayer) -> AnimPlayer
+  AnimPlayer(p.clips, p.active_clip, p.time, p.speed, true, p.looping)
+
+anim_player_pause(p: AnimPlayer) -> AnimPlayer
+  AnimPlayer(p.clips, p.active_clip, p.time, p.speed, false, p.looping)
+
+anim_player_set_looping(p: AnimPlayer, looping: Bool) -> AnimPlayer
+  AnimPlayer(p.clips, p.active_clip, p.time, p.speed, p.playing, looping)
+
+anim_player_set_speed(p: AnimPlayer, speed: Float) -> AnimPlayer
+  AnimPlayer(p.clips, p.active_clip, p.time, speed, p.playing, p.looping)
+
+anim_player_set_clip(p: AnimPlayer, clip_idx: Int, reset_time: Bool = true) -> AnimPlayer
+  n = len(p.clips)
+  ac = if n == 0 then 0 else if clip_idx < 0 then 0 else if clip_idx >= n then n - 1 else clip_idx
+  next_t = if reset_time then 0.0 else p.time
+  AnimPlayer(p.clips, ac, next_t, p.speed, p.playing, p.looping)
+
+anim_player_seek(p: AnimPlayer, time: Float) -> AnimPlayer
+  if len(p.clips) == 0 or p.active_clip < 0 or p.active_clip >= len(p.clips)
+    return AnimPlayer(p.clips, p.active_clip, 0.0, p.speed, p.playing, p.looping)
+  dur = p.clips[p.active_clip].duration
+  nt = if p.looping then anim_wrap_time(time, dur) else anim_clamp_time(time, dur)
+  AnimPlayer(p.clips, p.active_clip, nt, p.speed, p.playing, p.looping)
+
+anim_player_advance(p: AnimPlayer, dt: Float) -> AnimPlayer
+  if (not p.playing) or len(p.clips) == 0 or p.active_clip < 0 or p.active_clip >= len(p.clips)
+    return p
+  dur = p.clips[p.active_clip].duration
+  raw_t = p.time + dt * p.speed
+  if dur <= 1.0e-12
+    return AnimPlayer(p.clips, p.active_clip, 0.0, p.speed, if p.looping then p.playing else false, p.looping)
+  if p.looping
+    AnimPlayer(p.clips, p.active_clip, anim_wrap_time(raw_t, dur), p.speed, p.playing, true)
+  elif raw_t >= dur
+    AnimPlayer(p.clips, p.active_clip, dur, p.speed, false, false)
+  elif raw_t <= 0.0
+    AnimPlayer(p.clips, p.active_clip, 0.0, p.speed, false, false)
+  else
+    AnimPlayer(p.clips, p.active_clip, raw_t, p.speed, p.playing, false)
+
+private
+// --- Keyframe sampling helpers ---
+
+read_vec3_at(arr: Array[Float], elem_idx: Int) -> Vec3
+  base = elem_idx * 3
+  if base < 0 or base + 2 >= len(arr)
+    vec3_zero()
+  else
+    Vec3(arr[base], arr[base + 1], arr[base + 2])
+
+read_quat_at(arr: Array[Float], elem_idx: Int) -> Quat
+  base = elem_idx * 4
+  if base < 0 or base + 3 >= len(arr)
+    quat_identity()
+  else
+    Quat(arr[base], arr[base + 1], arr[base + 2], arr[base + 3])
+
+find_segment(times: Array[Float], t: Float) -> Int
+  k = len(times)
+  mut lo = 0
+  mut hi = k - 1
+  while lo + 1 < hi
+    mid = (lo + hi) / 2
+    if times[mid] <= t
+      lo = mid
+    else
+      hi = mid
+  lo
+
+public
+anim_sample_vec3(ch: AnimChannel, t: Float) -> Vec3
+  k = len(ch.times)
+  if k == 0
+    return if ch.path == ANIM_SCALE then vec3_one() else vec3_zero()
+  is_cubic = ch.interp == ANIM_CUBICSPLINE
+  if k == 1 or t <= ch.times[0]
+    return read_vec3_at(ch.values, if is_cubic then 1 else 0)
+  if t >= ch.times[k - 1]
+    return read_vec3_at(ch.values, if is_cubic then (k - 1) * 3 + 1 else k - 1)
+
+  idx = find_segment(ch.times, t)
+  t0 = ch.times[idx]
+  t1 = ch.times[idx + 1]
+  dt = t1 - t0
+  if ch.interp == ANIM_STEP or dt <= 1.0e-12
+    return read_vec3_at(ch.values, if is_cubic then idx * 3 + 1 else idx)
+
+  u = (t - t0) / dt
+  if is_cubic
+    vk = read_vec3_at(ch.values, idx * 3 + 1)
+    bk = read_vec3_at(ch.values, idx * 3 + 2)
+    anext = read_vec3_at(ch.values, (idx + 1) * 3)
+    vnext = read_vec3_at(ch.values, (idx + 1) * 3 + 1)
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = (u3 - 2.0 * u2 + u) * dt
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = (u3 - u2) * dt
+    Vec3(
+      h00 * vk.x + h10 * bk.x + h01 * vnext.x + h11 * anext.x,
+      h00 * vk.y + h10 * bk.y + h01 * vnext.y + h11 * anext.y,
+      h00 * vk.z + h10 * bk.z + h01 * vnext.z + h11 * anext.z
+    )
+  else
+    v0 = read_vec3_at(ch.values, idx)
+    v1 = read_vec3_at(ch.values, idx + 1)
+    vec3_lerp(v0, v1, u)
+
+anim_sample_quat(ch: AnimChannel, t: Float) -> Quat
+  k = len(ch.times)
+  if k == 0
+    return quat_identity()
+  is_cubic = ch.interp == ANIM_CUBICSPLINE
+  if k == 1 or t <= ch.times[0]
+    return quat_normalize(read_quat_at(ch.values, if is_cubic then 1 else 0))
+  if t >= ch.times[k - 1]
+    return quat_normalize(read_quat_at(ch.values, if is_cubic then (k - 1) * 3 + 1 else k - 1))
+
+  idx = find_segment(ch.times, t)
+  t0 = ch.times[idx]
+  t1 = ch.times[idx + 1]
+  dt = t1 - t0
+  if ch.interp == ANIM_STEP or dt <= 1.0e-12
+    return quat_normalize(read_quat_at(ch.values, if is_cubic then idx * 3 + 1 else idx))
+
+  u = (t - t0) / dt
+  if is_cubic
+    vk = read_quat_at(ch.values, idx * 3 + 1)
+    bk = read_quat_at(ch.values, idx * 3 + 2)
+    anext = read_quat_at(ch.values, (idx + 1) * 3)
+    vnext = read_quat_at(ch.values, (idx + 1) * 3 + 1)
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = (u3 - 2.0 * u2 + u) * dt
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = (u3 - u2) * dt
+    quat_normalize(Quat(
+      h00 * vk.x + h10 * bk.x + h01 * vnext.x + h11 * anext.x,
+      h00 * vk.y + h10 * bk.y + h01 * vnext.y + h11 * anext.y,
+      h00 * vk.z + h10 * bk.z + h01 * vnext.z + h11 * anext.z,
+      h00 * vk.w + h10 * bk.w + h01 * vnext.w + h11 * anext.w
+    ))
+  else
+    q0 = read_quat_at(ch.values, idx)
+    q1 = read_quat_at(ch.values, idx + 1)
+    quat_slerp(q0, q1, u)
+
+private
+// --- Hierarchical Node Transform Evaluation ---
+
+read_mat4_at(arr: Array[Float], idx: Int) -> Mat4
+  b = idx * 16
+  Mat4(
+    arr[b], arr[b + 1], arr[b + 2], arr[b + 3],
+    arr[b + 4], arr[b + 5], arr[b + 6], arr[b + 7],
+    arr[b + 8], arr[b + 9], arr[b + 10], arr[b + 11],
+    arr[b + 12], arr[b + 13], arr[b + 14], arr[b + 15]
+  )
+
+public
+anim_evaluate_local(clip: AnimClip, nodes: List[AnimNode], t: Float) -> List[Mat4]
+  n = len(nodes)
+  if n == 0
+    return []
+  mut trans = array_filled(n * 3, 0.0)
+  mut rots = array_filled(n * 4, 0.0)
+  mut scales = array_filled(n * 3, 1.0)
+  mut has_anim = array_filled(n, false)
+
+  mut i = 0
+  while i < n
+    nd = nodes[i]
+    tb = i * 3
+    trans[tb] = nd.translation.x
+    trans[tb + 1] = nd.translation.y
+    trans[tb + 2] = nd.translation.z
+    rb = i * 4
+    rots[rb] = nd.rotation.x
+    rots[rb + 1] = nd.rotation.y
+    rots[rb + 2] = nd.rotation.z
+    rots[rb + 3] = nd.rotation.w
+    scales[tb] = nd.scale.x
+    scales[tb + 1] = nd.scale.y
+    scales[tb + 2] = nd.scale.z
+    i = i + 1
+
+  for ch in clip.channels
+    ni = ch.target_node
+    if ni >= 0 and ni < n and len(ch.times) > 0
+      has_anim[ni] = true
+      if ch.path == ANIM_TRANSLATION
+        v = anim_sample_vec3(ch, t)
+        tb = ni * 3
+        trans[tb] = v.x
+        trans[tb + 1] = v.y
+        trans[tb + 2] = v.z
+      elif ch.path == ANIM_ROTATION
+        q = anim_sample_quat(ch, t)
+        rb = ni * 4
+        rots[rb] = q.x
+        rots[rb + 1] = q.y
+        rots[rb + 2] = q.z
+        rots[rb + 3] = q.w
+      elif ch.path == ANIM_SCALE
+        s = anim_sample_vec3(ch, t)
+        tb = ni * 3
+        scales[tb] = s.x
+        scales[tb + 1] = s.y
+        scales[tb + 2] = s.z
+
+  mut locals_rev: List[Mat4] = []
+  mut j = 0
+  while j < n
+    nd = nodes[j]
+    lm = if nd.has_matrix and not has_anim[j] then nd.rest_matrix else mat4_trs(read_vec3_at(trans, j), read_quat_at(rots, j), read_vec3_at(scales, j))
+    locals_rev = [lm] + locals_rev
+    j = j + 1
+  list_compact(list_reverse(locals_rev))
+
+anim_evaluate_nodes(clip: AnimClip, nodes: List[AnimNode], t: Float) -> List[Mat4]
+  n = len(nodes)
+  if n == 0
+    return []
+  locals = anim_evaluate_local(clip, nodes, t)
+  mut world = array_filled(n * 16, 0.0)
+  mut state = array_filled(n, 0) // 0=unvisited, 1=visiting (cycle guard), 2=done
+
+  mut i = 0
+  while i < n
+    if state[i] == 0
+      // Walk up ancestor chain iteratively until root or already-solved node
+      mut chain: List[Int] = []
+      mut cur = i
+      while cur >= 0 and cur < n and state[cur] == 0
+        state[cur] = 1
+        chain = [cur] + chain
+        cur = nodes[cur].parent
+      mut parent_m = if cur >= 0 and cur < n and state[cur] == 2 then read_mat4_at(world, cur) else mat4_identity()
+      for node_idx in chain
+        wm = mat4_mul(parent_m, locals[node_idx])
+        wb = node_idx * 16
+        world[wb] = wm.m0
+        world[wb + 1] = wm.m1
+        world[wb + 2] = wm.m2
+        world[wb + 3] = wm.m3
+        world[wb + 4] = wm.m4
+        world[wb + 5] = wm.m5
+        world[wb + 6] = wm.m6
+        world[wb + 7] = wm.m7
+        world[wb + 8] = wm.m8
+        world[wb + 9] = wm.m9
+        world[wb + 10] = wm.m10
+        world[wb + 11] = wm.m11
+        world[wb + 12] = wm.m12
+        world[wb + 13] = wm.m13
+        world[wb + 14] = wm.m14
+        world[wb + 15] = wm.m15
+        state[node_idx] = 2
+        parent_m = wm
+    i = i + 1
+
+  mut out_rev: List[Mat4] = []
+  mut k = 0
+  while k < n
+    out_rev = [read_mat4_at(world, k)] + out_rev
+    k = k + 1
+  list_compact(list_reverse(out_rev))
+
+anim_player_evaluate(player: AnimPlayer, nodes: List[AnimNode]) -> List[Mat4]
+  if len(player.clips) == 0 or player.active_clip < 0 or player.active_clip >= len(player.clips)
+    return anim_evaluate_nodes(AnimClip("rest", 0.0, []), nodes, 0.0)
+  clip = player.clips[player.active_clip]
+  anim_evaluate_nodes(clip, nodes, player.time)

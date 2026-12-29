@@ -1,0 +1,130 @@
+from thea.compiler.parsing.parse_results import *
+from thea.language.program.syntax import *
+from thea.language.program.tokens import *
+from thea.language.source_location import Diagnostic, Span
+
+first_kind(tokens: List[Token]) -> Int = head(tokens).kind
+
+first_text(tokens: List[Token]) -> String = head(tokens).text
+
+first_number(tokens: List[Token]) -> Int = head(tokens).number
+
+first_span(tokens: List[Token]) -> Span = head(tokens).span
+
+error_at(tokens, message)
+  token_span = first_span(tokens)
+  Diagnostic(message, token_span)
+
+expect_token(tokens, kind, what)
+  if first_kind(tokens) == kind
+    TokenParsed(head(tokens), tail(tokens))
+  else
+    TokenParseError(error_at(tokens, "expected " + what + ", got " + first_text(tokens)))
+
+expr_span(value)
+  match value
+    NumberExpr(number, value_span)
+      value_span
+    FloatExpr(text, value_span)
+      value_span
+    BoolExpr(flag, value_span)
+      value_span
+    StringExpr(text, value_span)
+      value_span
+    ListExpr(elements, value_span)
+      value_span
+    NameExpr(name, value_span)
+      value_span
+    UnaryExpr(op, right, value_span)
+      value_span
+    BinaryExpr(op, left, right, value_span)
+      value_span
+    CallExpr(callee, args, value_span)
+      value_span
+    MemberExpr(target, name, value_span)
+      value_span
+    IndexExpr(target, index, value_span)
+      value_span
+    SliceExpr(target, start, end, value_span)
+      value_span
+    ConditionalExpr(condition, consequent, alternative, value_span)
+      value_span
+    TypeAssertExpr(inner, type_ref, value_span)
+      value_span
+    FStringExpr(parts, value_span)
+      value_span
+    LambdaExpr(params, result, body, value_span)
+      value_span
+    TryExpr(inner, value_span)
+      value_span
+    MapLiteralExpr(entries, value_span)
+      value_span
+    SetLiteralExpr(elements, value_span)
+      value_span
+
+is_decimal_minimum_token(tokens)
+  if first_kind(tokens) != TOKEN_NUMBER
+    false
+  else
+    if first_number(tokens) != -9223372036854775807 - 1
+      false
+    else
+      decimal_token_digits(first_text(tokens), 0)
+
+decimal_token_digits(text, index)
+  if index == len(text)
+    true
+  else
+    code = byte_at(text, index)
+    code >= 48 and code <= 57 and decimal_token_digits(text, index + 1)
+
+normalized_unary_minus(right, operand_tokens, operator_span)
+  if is_decimal_minimum_token(operand_tokens) == false
+    UnaryExpr(TOKEN_MINUS, right, operator_span)
+  else
+    match right
+      NumberExpr(value, value_span)
+        literal_span = Span(operator_span.path, operator_span.start_line, operator_span.start_col, value_span.end_line, value_span.end_col)
+        NumberExpr(value, literal_span)
+      FloatExpr(value, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      BoolExpr(value, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      StringExpr(value, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      ListExpr(values, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      NameExpr(name, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      UnaryExpr(op, value, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      BinaryExpr(op, left, value, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      CallExpr(callee, args, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      MemberExpr(target, name, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      IndexExpr(target, index, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      SliceExpr(target, start, end, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      ConditionalExpr(condition, consequent, alternative, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      TypeAssertExpr(inner, type_ref, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      FStringExpr(parts, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      LambdaExpr(params, result, body, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      TryExpr(inner, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      MapLiteralExpr(entries, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+      SetLiteralExpr(elements, value_span)
+        UnaryExpr(TOKEN_MINUS, right, operator_span)
+
+inline_then(tokens)
+  first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "then"
+
+inline_elif(tokens)
+  first_kind(tokens) == TOKEN_NAME and first_text(tokens) == "elif"

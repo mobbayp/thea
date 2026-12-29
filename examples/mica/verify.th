@@ -1,0 +1,165 @@
+from compile import Instruction, CompiledFunction, CompiledMica
+
+export verify_mica_bytecode
+
+class WorkItem
+  pc: Int
+  height: Int
+
+class HeightAt
+  pc: Int
+  height: Int
+
+class QueueUpdate
+  queue: List[WorkItem]
+  heights: List[HeightAt]
+  errors: List[String]
+
+class FunctionVerification
+  errors: List[String]
+  visited: Int
+
+find_height(values: List[HeightAt], pc: Int) -> List[HeightAt]
+  if len(values) == 0
+    []
+  elif head(values).pc == pc
+    [head(values)]
+  else
+    find_height(tail(values), pc)
+
+find_function(functions: List[CompiledFunction], name: String) -> List[CompiledFunction]
+  if len(functions) == 0
+    []
+  elif head(functions).name == name
+    [head(functions)]
+  else
+    find_function(tail(functions), name)
+
+verification_error(function: CompiledFunction, line: Int, message: String) -> String
+  "line " + number_text(line) + ": bytecode " + function.name + ": " + message
+
+enqueue(function: CompiledFunction, queue: List[WorkItem], heights: List[HeightAt], pc: Int, height: Int, line: Int) -> QueueUpdate
+  if pc < 0 or pc >= len(function.code)
+    QueueUpdate(queue, heights, [verification_error(function, line, "control flow leaves the function at pc " + number_text(pc))])
+  elif height < 0
+    QueueUpdate(queue, heights, [verification_error(function, line, "negative stack height at pc " + number_text(pc))])
+  else
+    known = find_height(heights, pc)
+    if len(known) == 0
+      QueueUpdate(queue + [WorkItem(pc, height)], [HeightAt(pc, height)] + heights, [])
+    elif head(known).height != height
+      QueueUpdate(queue, heights, [verification_error(function, line, "inconsistent stack height at pc " + number_text(pc) + ": " + number_text(head(known).height) + " and " + number_text(height))])
+    else
+      QueueUpdate(queue, heights, [])
+
+required_stack(instruction: Instruction) -> Int
+  if instruction.kind == "store" or instruction.kind == "pop" or instruction.kind == "unary" or instruction.kind == "jump-false" or instruction.kind == "print" or instruction.kind == "return"
+    1
+  elif instruction.kind == "binary"
+    2
+  elif instruction.kind == "call"
+    instruction.operand
+  else
+    0
+
+stack_delta(instruction: Instruction) -> Int
+  if instruction.kind == "int" or instruction.kind == "bool" or instruction.kind == "string" or instruction.kind == "load"
+    1
+  elif instruction.kind == "store" or instruction.kind == "pop" or instruction.kind == "jump-false" or instruction.kind == "print"
+    -1
+  elif instruction.kind == "binary"
+    -1
+  elif instruction.kind == "call"
+    1 - instruction.operand
+  else
+    0
+
+ordinary_instruction(kind: String) -> Bool
+  kind == "label" or kind == "int" or kind == "bool" or kind == "string" or kind == "load" or kind == "store" or kind == "pop" or kind == "unary" or kind == "binary" or kind == "call" or kind == "print"
+
+instruction_errors(program: CompiledMica, function: CompiledFunction, instruction: Instruction, height: Int) -> List[String]
+  mut errors = []
+  needed = required_stack(instruction)
+  if height < needed
+    errors = errors + [verification_error(function, instruction.line, "stack underflow at " + instruction.kind)]
+  if instruction.kind == "load" or instruction.kind == "store"
+    if instruction.operand < 0 or instruction.operand >= function.local_count
+      errors = errors + [verification_error(function, instruction.line, "local index " + number_text(instruction.operand) + " is outside " + number_text(function.local_count) + " locals")]
+  if instruction.kind == "call"
+    target = find_function(program.functions, instruction.text)
+    if len(target) == 0
+      errors = errors + [verification_error(function, instruction.line, "call target " + instruction.text + " does not exist")]
+    elif head(target).arity != instruction.operand
+      errors = errors + [verification_error(function, instruction.line, "call target " + instruction.text + " expects " + number_text(head(target).arity) + " arguments, bytecode supplies " + number_text(instruction.operand))]
+  if instruction.kind == "jump" or instruction.kind == "jump-false"
+    if instruction.operand < 0 or instruction.operand >= len(function.code)
+      errors = errors + [verification_error(function, instruction.line, "jump target is outside the function")]
+    elif function.code[instruction.operand].kind != "label"
+      errors = errors + [verification_error(function, instruction.line, "jump target " + number_text(instruction.operand) + " is not a label")]
+  if not ordinary_instruction(instruction.kind) and instruction.kind != "jump" and instruction.kind != "jump-false" and instruction.kind != "return"
+    errors = errors + [verification_error(function, instruction.line, "unknown instruction " + instruction.kind)]
+  errors
+
+scan_unknown_instructions(function: CompiledFunction, index: Int, errors: List[String]) -> List[String]
+  if index >= len(function.code)
+    errors
+  else
+    instruction = function.code[index]
+    if not ordinary_instruction(instruction.kind) and instruction.kind != "jump" and instruction.kind != "jump-false" and instruction.kind != "return"
+      scan_unknown_instructions(function, index + 1, errors + [verification_error(function, instruction.line, "unknown instruction " + instruction.kind)])
+    else
+      scan_unknown_instructions(function, index + 1, errors)
+
+verify_function(program: CompiledMica, function: CompiledFunction) -> FunctionVerification
+  mut queue = [WorkItem(0, 0)]
+  mut heights = [HeightAt(0, 0)]
+  mut errors = scan_unknown_instructions(function, 0, [])
+  mut visited = 0
+  if len(function.code) == 0
+    errors = errors + [verification_error(function, 0, "function has no instructions")]
+    queue = []
+  if function.local_count < function.arity
+    errors = errors + [verification_error(function, 0, "function has fewer locals than parameters")]
+    queue = []
+  while len(queue) > 0 and len(errors) == 0
+    item = head(queue)
+    queue = tail(queue)
+    visited = visited + 1
+    instruction = function.code[item.pc]
+    current_errors = instruction_errors(program, function, instruction, item.height)
+    if len(current_errors) > 0
+      errors = errors + current_errors
+      ()
+    elif instruction.kind == "return"
+      if item.height != 1
+        errors = errors + [verification_error(function, instruction.line, "return needs exactly one stack value, found " + number_text(item.height))]
+    elif instruction.kind == "jump"
+      update = enqueue(function, queue, heights, instruction.operand, item.height, instruction.line)
+      queue = update.queue
+      heights = update.heights
+      errors = errors + update.errors
+      ()
+    elif instruction.kind == "jump-false"
+      target_update = enqueue(function, queue, heights, instruction.operand, item.height - 1, instruction.line)
+      queue = target_update.queue
+      heights = target_update.heights
+      errors = errors + target_update.errors
+      if len(errors) == 0
+        fallthrough = enqueue(function, queue, heights, item.pc + 1, item.height - 1, instruction.line)
+        queue = fallthrough.queue
+        heights = fallthrough.heights
+        errors = errors + fallthrough.errors
+    else
+      next = enqueue(function, queue, heights, item.pc + 1, item.height + stack_delta(instruction), instruction.line)
+      queue = next.queue
+      heights = next.heights
+      errors = errors + next.errors
+      ()
+  FunctionVerification(errors, visited)
+
+verify_mica_bytecode(program: CompiledMica) -> List[String]
+  mut errors = []
+  for function in program.functions
+    checked = verify_function(program, function)
+    errors = errors + checked.errors
+  errors

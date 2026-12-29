@@ -1,0 +1,151 @@
+// Pure-Thea UUID Generator & Parser (RFC 9562):
+// - UUID v4 via the platform entropy source
+// - Monotonic time-ordered UUID v7 (48-bit Unix ms + monotonic 12-bit sequence + CSPRNG)
+// - Canonical parsing, validation, and version inspection
+from option import Result, Ok, Err
+from bytes import byte_buffer
+import os
+import threads
+
+private
+uuid_v7_state = threads.shared_buffer(1, U64(0))
+
+HEX_LOWER = "0123456789abcdef"
+
+format_uuid_bytes(raw: String) -> String
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < 16
+    if i == 4 or i == 6 or i == 8 or i == 10
+      buf = buf.append("-")
+    b = byte_at(raw, i)
+    hi = (b >> 4) & 15
+    lo = b & 15
+    buf = buf.append(HEX_LOWER[hi:hi + 1]).append(HEX_LOWER[lo:lo + 1])
+    i += 1
+  buf.finish()
+
+hex_nibble(b: Int) -> Int
+  if b >= 48 and b <= 57
+    b - 48
+  elif b >= 97 and b <= 102
+    b - 87
+  elif b >= 65 and b <= 70
+    b - 55
+  else
+    -1
+
+public
+class Uuid
+  bytes: String
+
+  to_string(self) -> String = format_uuid_bytes(self.bytes)
+
+  version(self) -> Int = (byte_at(self.bytes, 6) >> 4) & 15
+
+  variant(self) -> Int
+    b8 = byte_at(self.bytes, 8)
+    if (b8 & 128) == 0
+      0
+    elif (b8 & 192) == 128
+      1
+    elif (b8 & 224) == 192
+      2
+    else
+      3
+
+uuid_v4_obj() -> Uuid
+  rnd = os.random_bytes(16)
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < 16
+    b = byte_at(rnd, i)
+    v = if i == 6
+      (b & 15) | 64
+    elif i == 8
+      (b & 63) | 128
+    else
+      b
+    buf = buf.append_byte(v)
+    i += 1
+  Uuid(buf.finish())
+
+uuid_v4() -> String = uuid_v4_obj().to_string()
+
+uuid_v7_obj() -> Uuid
+  rnd = os.random_bytes(10)
+  now_ms = os.now_unix_ms()
+  rand_seq = ((byte_at(rnd, 0) & 7) << 8) | byte_at(rnd, 1)
+  mut ts = 0
+  mut seq = 0
+  mut claimed = false
+  while not claimed
+    old_p = uuid_v7_state.load(0)
+    old_ts = Int(old_p >> 12)
+    old_seq = Int(old_p & U64(4095))
+    mut next_ts = old_ts
+    mut next_seq = old_seq + 1
+    if now_ms > old_ts
+      next_ts = now_ms
+      next_seq = rand_seq
+    elif next_seq >= 4096
+      next_ts = old_ts + 1
+      next_seq = 0
+    new_p = (U64(next_ts) << 12) | U64(next_seq)
+    if uuid_v7_state.compare_exchange(0, old_p, new_p) == old_p
+      ts = next_ts
+      seq = next_seq
+      claimed = true
+  b6 = 112 | ((seq >> 8) & 15)
+  b7 = seq & 255
+  b8 = 128 | (byte_at(rnd, 2) & 63)
+  mut buf = byte_buffer()
+  buf = buf.append_byte((ts >> 40) & 255)
+  buf = buf.append_byte((ts >> 32) & 255)
+  buf = buf.append_byte((ts >> 24) & 255)
+  buf = buf.append_byte((ts >> 16) & 255)
+  buf = buf.append_byte((ts >> 8) & 255)
+  buf = buf.append_byte(ts & 255)
+  buf = buf.append_byte(b6)
+  buf = buf.append_byte(b7)
+  buf = buf.append_byte(b8)
+  mut i = 3
+  while i < 10
+    buf = buf.append_byte(byte_at(rnd, i))
+    i += 1
+  Uuid(buf.finish())
+
+uuid_v7() -> String = uuid_v7_obj().to_string()
+
+uuid_parse(text: String) -> Result[Uuid, String]
+  if len(text) != 36
+    return Err("uuid_parse: expected 36-character canonical UUID")
+  if byte_at(text, 8) != 45 or byte_at(text, 13) != 45 or byte_at(text, 18) != 45 or byte_at(text, 23) != 45
+    return Err("uuid_parse: invalid hyphen positions")
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < 36
+    if i == 8 or i == 13 or i == 18 or i == 23
+      i += 1
+    else
+      hi = hex_nibble(byte_at(text, i))
+      lo = hex_nibble(byte_at(text, i + 1))
+      if hi < 0 or lo < 0
+        return Err("uuid_parse: invalid hex character")
+      buf = buf.append_byte((hi << 4) | lo)
+      i += 2
+  Ok(Uuid(buf.finish()))
+
+uuid_is_valid(text: String) -> Bool
+  match uuid_parse(text)
+    Ok(_)
+      true
+    Err(_)
+      false
+
+uuid_version(text: String) -> Result[Int, String]
+  match uuid_parse(text)
+    Ok(u)
+      Ok(u.version())
+    Err(e)
+      Err(e)

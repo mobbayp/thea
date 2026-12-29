@@ -1,0 +1,96 @@
+from option import Optional, Some, None
+
+private
+type HeapNodes[T]
+  EmptyHeap()
+  HeapBranch(value: T, left: HeapNodes[T], right: HeapNodes[T], rank: Int, count: Int)
+
+public
+// Persistent leftist min-heap. Comparator must be a pure strict weak order.
+// Duplicate order is unspecified. Meld/push/pop copy O(log n) nodes.
+opaque class Heap[T]
+  nodes: HeapNodes[T]
+  less: (T, T) -> Bool
+
+  length(self) -> Int = heap_count(self.nodes)
+  is_empty(self) -> Bool = heap_count(self.nodes) == 0
+  valid(self) -> Bool = heap_valid(self.nodes, self.less)
+  push(self, value: T) -> Heap[T]
+    empty = EmptyHeap()
+    Heap(heap_meld(self.nodes, HeapBranch(value, empty, empty, 1, 1), self.less), self.less)
+  peek(self) -> Optional[T]
+    match self.nodes
+      EmptyHeap()
+        None()
+      HeapBranch(value, left, right, rank, count)
+        Some(value)
+  pop(self) -> Optional[HeapItem[T]]
+    match self.nodes
+      EmptyHeap()
+        None()
+      HeapBranch(value, left, right, rank, count)
+        Some(HeapItem(value, Heap(heap_meld(left, right, self.less), self.less)))
+  merge(self, other: Heap[T]) -> Heap[T]
+    if self.less != other.less
+      abort("Heap merge requires the same comparator function")
+    Heap(heap_meld(self.nodes, other.nodes, self.less), self.less)
+
+class HeapItem[T]
+  value: T
+  rest: Heap[T]
+
+heap[T](values: List[T], less: (T, T) -> Bool) -> Heap[T]
+  mut result = Heap(EmptyHeap(), less)
+  for value in values
+    result = result.push(value)
+  result
+
+private
+heap_rank[T](nodes: HeapNodes[T]) -> Int
+  match nodes
+    EmptyHeap()
+      0
+    HeapBranch(value, left, right, rank, count)
+      rank
+
+heap_count[T](nodes: HeapNodes[T]) -> Int
+  match nodes
+    EmptyHeap()
+      0
+    HeapBranch(value, left, right, rank, count)
+      count
+
+heap_node[T](value: T, left: HeapNodes[T], right: HeapNodes[T]) -> HeapNodes[T]
+  count = 1 + heap_count(left) + heap_count(right)
+  if heap_rank(left) >= heap_rank(right)
+    HeapBranch(value, left, right, heap_rank(right) + 1, count)
+  else
+    HeapBranch(value, right, left, heap_rank(left) + 1, count)
+
+heap_meld[T](left: HeapNodes[T], right: HeapNodes[T], less: (T, T) -> Bool) -> HeapNodes[T]
+  match left
+    EmptyHeap()
+      right
+    HeapBranch(lv, ll, lr, lh, lc)
+      match right
+        EmptyHeap()
+          left
+        HeapBranch(rv, rl, rr, rh, rc)
+          if less(rv, lv)
+            heap_node(rv, rl, heap_meld(left, rr, less))
+          else
+            heap_node(lv, ll, heap_meld(lr, right, less))
+
+heap_child_valid[T](nodes: HeapNodes[T], parent: T, less: (T, T) -> Bool) -> Bool
+  match nodes
+    EmptyHeap()
+      true
+    HeapBranch(value, left, right, rank, count)
+      not less(value, parent) and heap_valid(nodes, less)
+
+heap_valid[T](nodes: HeapNodes[T], less: (T, T) -> Bool) -> Bool
+  match nodes
+    EmptyHeap()
+      true
+    HeapBranch(value, left, right, rank, count)
+      heap_rank(left) >= heap_rank(right) and rank == heap_rank(right) + 1 and count == 1 + heap_count(left) + heap_count(right) and heap_child_valid(left, value, less) and heap_child_valid(right, value, less)

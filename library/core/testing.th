@@ -1,0 +1,111 @@
+// Small fail-fast assertions for native test executables. A failing assertion
+// exits through abort so an ordinary test runner can use the process status.
+import strings
+import math
+import time
+import collections.lists as lists
+import option
+
+public
+assert_eq[T: Eq + Display](actual: T, expected: T, label: String = "assert_eq") -> Unit
+  if not actual.eq(expected)
+    abort(label + " expected " + expected.display() + ", got " + actual.display())
+  unit
+
+assert_near(actual: Float, expected: Float, tolerance: Float, label: String = "assert_near") -> Unit
+  if tolerance < 0.0 or not math.is_finite(tolerance)
+    abort(label + " needs a finite nonnegative absolute tolerance")
+  if not math.is_finite(actual) or not math.is_finite(expected) or abs_float(actual - expected) > tolerance
+    abort(label + " expected " + float_text(expected) + " +/- " + float_text(tolerance) + ", got " + float_text(actual))
+  unit
+
+assert_contains(text: String, part: String, label: String = "assert_contains") -> Unit
+  if not strings.contains(text, part)
+    abort(label + " missing substring " + part)
+  unit
+
+// A failed property reports the reproducible case index. The callback can
+// derive its own input or seed from the index.
+check_cases(count: Int, property: (Int) -> Bool, label: String = "check_cases") -> Unit
+  if count <= 0
+    abort(label + " needs a positive case count")
+  for i in 0..count
+    if not property(i)
+      abort(label + " failed at case " + number_text(i))
+  unit
+
+class Benchmark
+  iterations: Int
+  total_ns: Int
+  checksum: Int
+
+  ns_per_iteration(self) -> Float = Float(self.total_ns) / Float(self.iterations)
+
+// Includes call and checksum overhead. Use the returned checksum to keep the
+// measured work observable. Warmup contributes to the checksum and starts
+// at index zero. Only the timed loop contributes to total_ns.
+bench_ns(iterations: Int, work: (Int) -> Int, warmup: Int = 0) -> Benchmark
+  if iterations <= 0 or warmup < 0
+    abort("bench_ns needs positive iterations and nonnegative warmup")
+  mut checksum = 0
+  for i in 0..warmup
+    checksum = wrapping_add(checksum, work(i))
+  start = time.monotonic_ns()
+  for i in 0..iterations
+    checksum = wrapping_add(checksum, work(i))
+  Benchmark(iterations, time.monotonic_ns() - start, checksum)
+
+assert_ne[T: Eq + Display](actual: T, unexpected: T, label: String = "assert_ne") -> Unit
+  if actual.eq(unexpected)
+    abort(label + " unexpected value " + actual.display())
+  unit
+
+assert_true(actual: Bool, label: String = "assert_true") -> Unit
+  if not actual
+    abort(label + " expected true")
+  unit
+
+assert_false(actual: Bool, label: String = "assert_false") -> Unit
+  if actual
+    abort(label + " expected false")
+  unit
+
+assert_ok[T, E](actual: Result[T, E], label: String = "assert_ok") -> Unit
+  if not option.result_is_ok(actual)
+    abort(label + " expected Ok, got Err")
+  unit
+
+assert_err[T, E](actual: Result[T, E], label: String = "assert_err") -> Unit
+  if option.result_is_ok(actual)
+    abort(label + " expected Err, got Ok")
+  unit
+
+assert_some[T](actual: Optional[T], label: String = "assert_some") -> Unit
+  if not option.optional_is_some(actual)
+    abort(label + " expected Some, got None")
+  unit
+
+assert_none[T](actual: Optional[T], label: String = "assert_none") -> Unit
+  if option.optional_is_some(actual)
+    abort(label + " expected None, got Some")
+  unit
+
+// Time individual calls, including clock overhead. Return min, median (integer
+// midpoint), nearest-rank p95, max in ns, then the same checksum as bench_ns.
+bench_stats(iterations: Int, work: (Int) -> Int, warmup: Int = 0) -> (Int, Int, Int, Int, Int)
+  if iterations <= 0 or warmup < 0
+    abort("bench_stats needs positive iterations and nonnegative warmup")
+  mut checksum = 0
+  for i in 0..warmup
+    checksum = wrapping_add(checksum, work(i))
+  mut samples: List[Int] = []
+  for i in 0..iterations
+    start = time.monotonic_ns()
+    value = work(i)
+    elapsed = time.monotonic_ns() - start
+    checksum = wrapping_add(checksum, value)
+    samples = [elapsed] + samples
+  sorted = lists.sort(list_compact(samples))
+  lower = sorted[(iterations - 1) / 2]
+  median = lower + (sorted[iterations / 2] - lower) / 2
+  (sorted[0], median, sorted[iterations - 1 - iterations / 20], sorted[iterations - 1], checksum)

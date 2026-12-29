@@ -1,0 +1,1343 @@
+// Synchronous HTTP/1.1 client and server. request_plain, http_request,
+// request, get_https, http_request_follow, and default get all work over
+// http:// and https:// with zero extra linker flags using sys.c's dynamic OS
+// TLS backend. Legacy get_with_ca / get_with_limits use libcurl + http_adapter.c.
+import http_router as wire
+from url import ParsedUrl, parse as parse_http_url
+from option import Optional, Some, None, Result, Ok, Err
+from bytes import byte_buffer
+from strings import split, is_valid_utf8, trim, find, to_lower_unicode, to_upper_unicode
+from net import TcpStream, TcpListener, TlsStream, tcp_connect, tcp_listen, tls_connect
+from os import base64_encode
+
+public
+class Response
+  status: Int
+  body: String
+
+  success(self) -> Bool = self.status >= 200 and self.status < 300
+
+type HttpResult
+  HttpResponse(response: Response)
+  HttpError(code: Int, message: String)
+
+private
+class LongOption
+  key: Int
+  value: Int
+
+has_nul(text: String) -> Bool
+  mut index = 0
+  mut found = false
+  while index < len(text) and not found
+    found = byte_at(text, index) == 0
+    index = index + 1
+  found
+
+curl_error(code: Int) -> HttpResult
+  pointer = c_call_ptr("curl_easy_strerror", "I", I32(code))
+  message = if pointer == U64(0) then "libcurl request failed" else c_copy_string(pointer, Int(c_call_u64("strlen", "p", pointer)))
+  HttpError(code, message)
+
+configure(handle: U64, owned_url: U64, owned_ca: U64, sink: U64, timeout_ms: Int) -> Int
+  // CURLPROTO_HTTP | CURLPROTO_HTTPS = 3. These long-valued options also work
+  // with pre-7.85 curl; both initial and redirect protocols are restricted.
+  options = [LongOption(52, 1), LongOption(68, 5), LongOption(155, timeout_ms), LongOption(156, if timeout_ms < 5000 then timeout_ms else 5000), LongOption(99, 1), LongOption(64, 1), LongOption(81, 2), LongOption(181, 3), LongOption(182, 3)]
+  mut code = Int(c_call_i32("thea_http_buffer_attach", "pp", handle, sink))
+  if code == 0
+    // URL storage is C-owned until cleanup. A borrowed String scratch copy
+    // must never be retained by a foreign library after the FFI call returns.
+    code = Int(c_varargs_i32("curl_easy_setopt", "pI|p", handle, I32(10002), owned_url))
+    ()
+  if code == 0 and owned_ca != U64(0)
+    code = Int(c_varargs_i32("curl_easy_setopt", "pI|p", handle, I32(10065), owned_ca))
+    ()
+  for option in options
+    if code == 0
+      code = Int(c_varargs_i32("curl_easy_setopt", "pI|i", handle, I32(option.key), option.value))
+      ()
+  code
+
+perform(handle: U64, sink: U64, status_cell: U64) -> HttpResult
+  code = Int(c_call_i32("curl_easy_perform", "p", handle))
+  buffer_error = Int(c_call_i32("thea_http_buffer_error", "p", sink))
+  if buffer_error == 1
+    HttpError(-2, "HTTP response exceeds the body byte limit")
+  else
+    if buffer_error != 0
+      HttpError(-3, "cannot allocate HTTP response sink")
+    else
+      if code != 0
+        curl_error(code)
+      else
+        status_code = Int(c_varargs_i32("curl_easy_getinfo", "pI|p", handle, I32(2097154), status_cell))
+        if status_code != 0
+          curl_error(status_code)
+        else
+          status = Int(c_load_ptr(status_cell))
+          size = c_call_i64("thea_http_buffer_size", "p", sink)
+          pointer = c_call_ptr("thea_http_buffer_data", "p", sink)
+          // Copy before destroying the C sink. HTTP errors (4xx/5xx) are
+          // ordinary responses; transport, TLS and limit errors are HttpError.
+          HttpResponse(Response(status, c_copy_string(pointer, size)))
+
+curl_request(url: String, timeout_ms: Int, max_bytes: Int, ca_bundle: String) -> HttpResult
+  handle = c_call_ptr("curl_easy_init", "")
+  owned_url = c_call_ptr("strdup", "s", url)
+  owned_ca = if len(ca_bundle) == 0 then U64(0) else c_call_ptr("strdup", "s", ca_bundle)
+  sink = c_call_ptr("thea_http_buffer_new", "u", U64(max_bytes))
+  status_cell = c_call_ptr("calloc", "uu", U64(1), U64(8))
+  result = if handle == U64(0) or owned_url == U64(0) or sink == U64(0) or status_cell == U64(0) or (len(ca_bundle) > 0 and owned_ca == U64(0)) then HttpError(-3, "cannot allocate HTTP request resources") else configured_request(handle, owned_url, owned_ca, sink, status_cell, timeout_ms)
+  if handle != U64(0)
+    c_call_void("curl_easy_cleanup", "p", handle)
+  c_call_void("free", "p", owned_url)
+  c_call_void("free", "p", owned_ca)
+  c_call_void("thea_http_buffer_free", "p", sink)
+  c_call_void("free", "p", status_cell)
+  result
+
+configured_request(handle: U64, owned_url: U64, owned_ca: U64, sink: U64, status_cell: U64, timeout_ms: Int) -> HttpResult
+  code = configure(handle, owned_url, owned_ca, sink, timeout_ms)
+  if code == 0 then perform(handle, sink, status_cell) else curl_error(code)
+
+public
+get_with_ca(url: String, timeout_ms: Int, max_bytes: Int, ca_bundle: String) -> HttpResult
+  if len(url) == 0 or len(url) > 1048576 or has_nul(url) or len(ca_bundle) > 1048576 or has_nul(ca_bundle)
+    HttpError(-1, "HTTP URL must be nonempty; URL and CA path must be NUL-free and at most 1 MiB")
+  else
+    if timeout_ms < 1 or timeout_ms > 300000 or max_bytes < 0 or max_bytes > 67108864
+      HttpError(-1, "HTTP limits need 1..300000 ms and 0..67108864 body bytes")
+    else
+      initialized = Int(c_call_i32("curl_global_init", "i", 3))
+      if initialized != 0
+        HttpError(initialized, "cannot initialize libcurl")
+      else
+        result = curl_request(url, timeout_ms, max_bytes, ca_bundle)
+        c_call_void("curl_global_cleanup", "")
+        result
+
+// An empty CA path uses libcurl/system trust. A supplied CA bundle changes
+// trust roots while certificate-chain and hostname verification remain on.
+get_with_limits(url: String, timeout_ms: Int, max_bytes: Int) -> HttpResult
+  get_with_ca(url, timeout_ms, max_bytes, "")
+
+// Default zero-flag HTTP/HTTPS GET using built-in TCP + dynamic OS TLS
+// (no libcurl required). Follows up to 5 safe redirects, 10s timeout, 1 MiB cap.
+get(url: String) -> HttpResult
+  if len(url) == 0 or len(url) > 1048576 or has_nul(url)
+    HttpError(-1, "HTTP URL must be nonempty, NUL-free, and at most 1 MiB")
+  else
+    match http_request_follow("GET", url, [], "", 10000, "", 5, 1048576)
+      Ok(rep)
+        HttpResponse(Response(rep.status, rep.body))
+      Err(msg)
+        HttpError(-1, msg)
+
+// ============================================================================
+// Pure-Thea HTTP/1.1 Client & Server (TCP + TLS, Headers, Query, Chunked)
+// ============================================================================
+
+class HttpHeader
+  name: String
+  value: String
+
+class HttpRequest
+  method: String
+  path: String
+  query: String
+  headers: List[HttpHeader]
+  body: String
+
+class HttpReply
+  status: Int
+  reason: String
+  headers: List[HttpHeader]
+  body: String
+
+  success(self) -> Bool = self.status >= 200 and self.status < 300
+
+  header(self, name: String) -> Optional[String] = header_get(self.headers, name)
+
+class HttpAccepted
+  conn: TcpStream
+  request: HttpRequest
+
+http_status_reason(status: Int) -> String
+  if status == 200
+    "OK"
+  elif status == 201
+    "Created"
+  elif status == 204
+    "No Content"
+  elif status == 301
+    "Moved Permanently"
+  elif status == 302
+    "Found"
+  elif status == 303
+    "See Other"
+  elif status == 307
+    "Temporary Redirect"
+  elif status == 308
+    "Permanent Redirect"
+  elif status == 400
+    "Bad Request"
+  elif status == 401
+    "Unauthorized"
+  elif status == 403
+    "Forbidden"
+  elif status == 404
+    "Not Found"
+  elif status == 405
+    "Method Not Allowed"
+  elif status == 409
+    "Conflict"
+  elif status == 422
+    "Unprocessable Entity"
+  elif status == 429
+    "Too Many Requests"
+  elif status == 500
+    "Internal Server Error"
+  elif status == 502
+    "Bad Gateway"
+  elif status == 503
+    "Service Unavailable"
+  else
+    "Status"
+
+header_get(headers: List[HttpHeader], name: String) -> Optional[String]
+  want = http_ascii_lower(name)
+  for h in headers
+    if http_ascii_lower(h.name) == want
+      return Some(h.value)
+  None()
+
+private
+http_ascii_lower(text: String) -> String
+  n = len(text)
+  mut changed = false
+  mut i = 0
+  while i < n and not changed
+    b = byte_at(text, i)
+    if b >= 65 and b <= 90
+      changed = true
+    i += 1
+  if not changed
+    return text
+  mut out = byte_buffer()
+  mut j = 0
+  while j < n
+    b = byte_at(text, j)
+    out = out.append_byte(if b >= 65 and b <= 90 then b + 32 else b)
+    j += 1
+  out.finish()
+
+http_ascii_upper(text: String) -> String
+  n = len(text)
+  mut changed = false
+  mut i = 0
+  while i < n and not changed
+    b = byte_at(text, i)
+    if b >= 97 and b <= 122
+      changed = true
+    i += 1
+  if not changed
+    return text
+  mut out = byte_buffer()
+  mut j = 0
+  while j < n
+    b = byte_at(text, j)
+    out = out.append_byte(if b >= 97 and b <= 122 then b - 32 else b)
+    j += 1
+  out.finish()
+
+hex_digit_val(b: Int) -> Int
+  if b >= 48 and b <= 57
+    b - 48
+  elif b >= 65 and b <= 70
+    b - 55
+  elif b >= 97 and b <= 102
+    b - 87
+  else
+    -1
+
+public
+url_encode(text: String) -> String = wire.percent_encode(text)
+
+url_decode(text: String, plus_as_space: Bool = true) -> Result[String, String]
+  if plus_as_space then wire.percent_decode_query(text) else wire.percent_decode(text)
+
+private
+url_decode_lossy(text: String, plus_as_space: Bool = true) -> String
+  n = len(text)
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < n
+    b = byte_at(text, i)
+    if b == 43 and plus_as_space
+      buf = buf.append_byte(32)
+      i += 1
+    elif b == 37 and i + 2 < n
+      hi = hex_digit_val(byte_at(text, i + 1))
+      lo = hex_digit_val(byte_at(text, i + 2))
+      if hi >= 0 and lo >= 0
+        buf = buf.append_byte((hi << 4) | lo)
+        i += 3
+      else
+        buf = buf.append_byte(b)
+        i += 1
+    else
+      buf = buf.append_byte(b)
+      i += 1
+  buf.finish()
+
+public
+parse_query(query: String) -> List[(String, String)]
+  raw = if len(query) > 0 and byte_at(query, 0) == 63 then query[1:len(query)] else query
+  if len(raw) == 0
+    return []
+  mut out: List[(String, String)] = []
+  for part in split(raw, "&")
+    if len(part) > 0
+      eq = find(part, "=")
+      if eq >= 0
+        k = url_decode_lossy(part[0:eq], true)
+        v = url_decode_lossy(part[eq + 1:len(part)], true)
+        out = [(k, v)] + out
+      else
+        out = [(url_decode_lossy(part, true), "")] + out
+  list_reverse(out)
+
+encode_query(pairs: List[(String, String)]) -> String
+  mut buf = byte_buffer()
+  mut first = true
+  for kv in pairs
+    if not first
+      buf = buf.append("&")
+    first = false
+    buf = buf.append(url_encode(kv.0)).append("=").append(url_encode(kv.1))
+  buf.finish()
+
+private
+parse_hex_int(text: String) -> Int
+  s = trim(text)
+  if len(s) == 0
+    return -1
+  mut acc = 0
+  mut i = 0
+  while i < len(s)
+    b = byte_at(s, i)
+    if b == 59
+      return if i == 0 then -1 else acc
+    d = if b >= 48 and b <= 57 then b - 48 elif b >= 97 and b <= 102 then b - 87 elif b >= 65 and b <= 70 then b - 55 else -1
+    if d < 0
+      return -1
+    if acc > (9223372036854775807 - d) / 16
+      return -1
+    acc = acc * 16 + d
+    i = i + 1
+  acc
+
+parse_ascii_uint(text: String, max_val: Int) -> Optional[Int]
+  n = len(text)
+  if n == 0
+    return None()
+  mut acc = 0
+  mut i = 0
+  while i < n
+    b = byte_at(text, i)
+    if b < 48 or b > 57
+      return None()
+    d = b - 48
+    if acc > (max_val - d) / 10
+      return None()
+    acc = acc * 10 + d
+    i = i + 1
+  Some(acc)
+
+parse_header_lines(lines: List[String]) -> List[HttpHeader]
+  mut out: List[HttpHeader] = []
+  for ln in lines
+    if len(ln) > 0
+      colon = find(ln, ":")
+      if colon > 0
+        out = [HttpHeader(trim(ln[0:colon]), trim(ln[colon + 1:len(ln)]))] + out
+  list_reverse(out)
+
+// Use the strict router codec for both transports. Framing belongs to this
+// client, so callers cannot supply ambiguous lengths or transfer encodings.
+build_wire(method: String, u: ParsedUrl, headers: List[HttpHeader], body: String) -> Result[String, String]
+  mut fields: List[wire.Header] = []
+  mut host = false
+  mut conn = false
+  mut length = false
+  for h in headers
+    if not is_valid_utf8(h.name)
+      return Err("invalid HTTP header name")
+    key = http_ascii_lower(h.name)
+    if key == "transfer-encoding"
+      return Err("streamed request bodies are unsupported")
+    if key == "content-length"
+      if length or trim(h.value) != number_text(len(body))
+        return Err("invalid request Content-Length")
+      length = true
+    elif key == "host"
+      if host or len(trim(h.value)) == 0
+        return Err("duplicate or empty Host")
+      host = true
+    elif key == "connection"
+      if conn or http_ascii_lower(trim(h.value)) != "close"
+        return Err("HTTP client requires Connection close")
+      conn = true
+    fields = [wire.Header(h.name, h.value)] + fields
+  if not host
+    fields = [wire.Header("Host", u.authority())] + fields
+  if not conn
+    fields = [wire.Header("Connection", "close")] + fields
+  if not length and (len(body) > 0 or method == "POST" or method == "PUT" or method == "PATCH")
+    fields = [wire.Header("Content-Length", number_text(len(body)))] + fields
+  wire.serialize_request(wire.HttpRequest(method, u.target, "", "", "HTTP/1.1", list_reverse(fields), body, 0))
+
+public
+encode_request(method: String, url: String, headers: List[HttpHeader] = [], body: String = "") -> Result[String, String]
+  parsed = parse_http_url(url)?
+  build_wire(method, parsed, headers, body)
+
+decode_reply(raw: String, method: String = "GET") -> Result[HttpReply, String]
+  response = wire.parse_response_for(method, raw)?
+  if response.status < 200
+    return Err("interim responses and upgrades are unsupported")
+  mut headers: List[HttpHeader] = []
+  for h in response.headers
+    headers = [HttpHeader(h.name, h.value)] + headers
+  Ok(HttpReply(response.status, response.reason, list_reverse(headers), response.body))
+
+private
+// Incremental RFC 9112 chunked wire-framing scanner. Stops as soon as the
+// terminating `0[;ext]\r\n[trailers]\r\n` arrives without waiting for EOF.
+read_chunked_reply(read: (Int) -> Result[String, String], method: String, head_and_extra: String, body_start: Int, max_bytes: Int, limits: wire.HttpLimits) -> Result[HttpReply, String]
+  mut buf = byte_buffer().append(head_and_extra)
+  mut left = max_bytes - len(head_and_extra)
+  // States: 0=SIZE_LINE, 1=CHUNK_DATA, 2=TRAILER_LINE, 3=DONE, 4=DATA_CR, 5=DATA_LF
+  mut state = 0
+  mut sz_acc = 0
+  mut sz_digits = 0
+  mut sz_in_ext = false
+  mut sz_saw_cr = false
+  mut rem_data = 0
+  mut total_body = 0
+  mut chunks = 0
+  mut tr_line_len = 0
+  mut tr_saw_cr = false
+  mut tr_count = 0
+  mut slice = head_and_extra[body_start:len(head_and_extra)]
+  mut first = true
+  while state != 3
+    if not first
+      chunk = read(if left < 65536 then left + 1 else 65536)?
+      if len(chunk) == 0
+        return decode_reply(buf.finish(), method)
+      if len(chunk) > left
+        return Err("HTTP response exceeds wire byte limit")
+      buf = buf.append(chunk)
+      left -= len(chunk)
+      slice = chunk
+    first = false
+    n = len(slice)
+    mut idx = 0
+    while idx < n and state != 3
+      if state == 1
+        avail = n - idx
+        take = if avail < rem_data then avail else rem_data
+        rem_data -= take
+        idx += take
+        if rem_data == 0
+          state = 4
+      else
+        b = byte_at(slice, idx)
+        idx += 1
+        if state == 0
+          if sz_saw_cr
+            if b != 10
+              return Err("http_router.parse_request: illegal control byte in chunk size/extension line")
+            if sz_digits == 0
+              return Err("http_router.parse_request: missing hex chunk size")
+            sz_saw_cr = false
+            sz_in_ext = false
+            if sz_acc == 0
+              state = 2
+              tr_line_len = 0
+              tr_saw_cr = false
+              tr_count = 0
+            else
+              chunks += 1
+              if chunks > limits.max_chunks
+                return Err("http_router.parse_request: chunk count exceeds limit")
+              if sz_acc > limits.max_body_bytes - total_body
+                return Err("http_router.parse_request: chunked body exceeds max_body_bytes")
+              avail_rem = n - idx
+              if left <= limits.max_body_bytes + 2 and sz_acc + 2 > left + avail_rem
+                return Err("HTTP response exceeds wire byte limit")
+              total_body += sz_acc
+              rem_data = sz_acc
+              sz_acc = 0
+              sz_digits = 0
+              state = 1
+          elif b == 13
+            sz_saw_cr = true
+          elif b == 0 or b == 10 or (b < 32 and b != 9) or b == 127
+            return Err("http_router.parse_request: illegal control byte in chunk size/extension line")
+          elif sz_in_ext
+            unit
+          elif b == 59
+            if sz_digits == 0
+              return Err("http_router.parse_request: missing hex chunk size")
+            sz_in_ext = true
+          else
+            hv = hex_digit_val(b)
+            if hv < 0
+              return Err("http_router.parse_request: invalid hex digit in chunk size")
+            if hv > limits.max_body_bytes or sz_acc > (limits.max_body_bytes - hv) / 16
+              return Err("http_router.parse_request: chunk size exceeds limit")
+            sz_acc = sz_acc * 16 + hv
+            sz_digits += 1
+        elif state == 4
+          if b != 13
+            return Err("http_router.parse_request: missing CRLF after chunk payload")
+          state = 5
+        elif state == 5
+          if b != 10
+            return Err("http_router.parse_request: missing CRLF after chunk payload")
+          state = 0
+        elif state == 2
+          if tr_saw_cr
+            if b != 10
+              return Err("http_router.parse_request: malformed chunked trailer header")
+            tr_saw_cr = false
+            if tr_line_len == 0
+              state = 3
+            else
+              tr_count += 1
+              if tr_count > limits.max_headers
+                return Err("http_router.parse_request: too many chunked trailer headers")
+              tr_line_len = 0
+          elif b == 13
+            tr_saw_cr = true
+          elif b == 0 or b == 10 or (b < 32 and b != 9) or b == 127
+            return Err("http_router.parse_request: malformed chunked trailer header")
+          else
+            tr_line_len += 1
+  decode_reply(buf.finish(), method)
+
+public
+// The response cap includes framing. Decoded limits are independently
+// enforced by parse_response_for. Stop as soon as framed responses complete
+// (HEAD, 204, 304, Content-Length, Transfer-Encoding: chunked) and read until
+// EOF only for close-delimited bodies.
+read_reply(read: (Int) -> Result[String, String], method: String, max_bytes: Int) -> Result[HttpReply, String]
+  if max_bytes <= 0
+    return Err("invalid HTTP byte limit")
+  limits = wire.default_limits()
+  mut buf = byte_buffer()
+  mut left = max_bytes
+  mut total = 0
+  mut overlap = ""
+  mut hdr_end = -1
+  while hdr_end < 0
+    chunk = read(if left < 65536 then left + 1 else 65536)?
+    if len(chunk) == 0
+      return decode_reply(buf.finish(), method)
+    if len(chunk) > left
+      return Err("HTTP response exceeds wire byte limit")
+    window = overlap + chunk
+    rel = find(window, "\r\n\r\n")
+    if rel >= 0
+      hdr_end = (total - len(overlap)) + rel
+    buf = buf.append(chunk)
+    total += len(chunk)
+    left -= len(chunk)
+    if hdr_end < 0 and total >= limits.max_header_bytes + 4
+      return Err("http_router.parse_response: header block exceeds max_header_bytes")
+    wlen = len(window)
+    overlap = if wlen >= 3 then window[wlen - 3:wlen] else window
+  if hdr_end > limits.max_header_bytes
+    return Err("http_router.parse_response: header block exceeds max_header_bytes")
+  head_and_extra = buf.finish()
+  body_start = hdr_end + 4
+  head_bytes = head_and_extra[0:body_start]
+  head_resp = wire.parse_response_for("HEAD", head_bytes, limits)?
+  if head_resp.status < 200
+    return Err("interim responses and upgrades are unsupported")
+  if method == "HEAD" or head_resp.status == 204 or head_resp.status == 304
+    return decode_reply(head_bytes, method)
+  match head_resp.header("transfer-encoding")
+    Some(_te)
+      return read_chunked_reply(read, method, head_and_extra, body_start, max_bytes, limits)
+    None()
+      unit
+  match head_resp.header("content-length")
+    Some(cl_text)
+      cl_val = match parse_ascii_uint(cl_text, limits.max_body_bytes)
+        Some(v)
+          v
+        None()
+          return Err("http_router.parse_response: invalid Content-Length: decimal integer exceeds limit")
+      if cl_val > max_bytes - body_start
+        return Err("HTTP response exceeds wire byte limit")
+      need_total = body_start + cl_val
+      mut raw_buf = byte_buffer().append(head_and_extra)
+      mut cur_total = len(head_and_extra)
+      while cur_total < need_total
+        rem = need_total - cur_total
+        want = if rem < 65536 then rem else 65536
+        chunk = read(want)?
+        if len(chunk) == 0
+          return decode_reply(raw_buf.finish(), method)
+        if len(chunk) > left
+          return Err("HTTP response exceeds wire byte limit")
+        raw_buf = raw_buf.append(chunk)
+        cur_total += len(chunk)
+        left -= len(chunk)
+      return decode_reply(raw_buf.finish(), method)
+    None()
+      unit
+  mut raw_buf = byte_buffer().append(head_and_extra)
+  mut body_len = len(head_and_extra) - body_start
+  if body_len > limits.max_body_bytes
+    return Err("http_router.parse_response: close-delimited body exceeds max_body_bytes")
+  while true
+    chunk = read(if left < 65536 then left + 1 else 65536)?
+    if len(chunk) == 0
+      return decode_reply(raw_buf.finish(), method)
+    if len(chunk) > left
+      return Err("HTTP response exceeds wire byte limit")
+    raw_buf = raw_buf.append(chunk)
+    body_len += len(chunk)
+    left -= len(chunk)
+    if body_len > limits.max_body_bytes
+      return Err("http_router.parse_response: close-delimited body exceeds max_body_bytes")
+  Err("unreachable")
+
+private
+plain_exchange(u: ParsedUrl, method: String, request_bytes: String, timeout_ms: Int, max_bytes: Int) -> Result[HttpReply, String]
+  if u.is_tls
+    return Err("request_plain requires http://")
+  if timeout_ms <= 0 or timeout_ms > 2147483647 or max_bytes <= 0
+    return Err("invalid HTTP timeout or byte limit")
+  stream = tcp_connect(u.host, u.port, timeout_ms)?
+  result = match stream.write_all(request_bytes)
+    Err(e)
+      Err(e)
+    Ok(_sent)
+      read_reply(|n| stream.read(n, timeout_ms), method, max_bytes)
+  stream.close()
+  result
+
+public
+// Cleartext only. The timeout applies to connect and each read separately.
+// No automatic redirects. Use http_request / request for both http:// and https://.
+request_plain(method: String, url: String, headers: List[HttpHeader] = [], body: String = "", timeout_ms: Int = 10000, max_bytes: Int = 16777216) -> Result[HttpReply, String]
+  u = parse_http_url(url)?
+  request_bytes = build_wire(method, u, headers, body)?
+  plain_exchange(u, method, request_bytes, timeout_ms, max_bytes)
+
+http_request(method: String, url: String, headers: List[HttpHeader] = [], body: String = "", timeout_ms: Int = 10000, ca_bundle: String = "", max_bytes: Int = 16777216) -> Result[HttpReply, String]
+  u = parse_http_url(url)?
+  request_bytes = build_wire(method, u, headers, body)?
+  if not u.is_tls
+    return plain_exchange(u, method, request_bytes, timeout_ms, max_bytes)
+  if timeout_ms <= 0 or timeout_ms > 2147483647 or max_bytes <= 0 or has_nul(ca_bundle)
+    return Err("invalid HTTPS timeout, byte limit, or CA bundle")
+  stream = tls_connect(u.host, u.port, timeout_ms, ca_bundle)?
+  result = match stream.write_all(request_bytes)
+    Err(e)
+      Err(e)
+    Ok(_sent)
+      read_reply(|n| stream.read(n), method, max_bytes)
+  stream.close()
+  result
+
+request(method: String, url: String, headers: List[HttpHeader] = [], body: String = "", timeout_ms: Int = 10000, ca_bundle: String = "", max_bytes: Int = 16777216) -> Result[HttpReply, String]
+  http_request(method, url, headers, body, timeout_ms, ca_bundle, max_bytes)
+
+get_https(url: String, timeout_ms: Int = 10000, ca_bundle: String = "", max_bytes: Int = 16777216) -> Result[HttpReply, String]
+  http_request_follow("GET", url, [], "", timeout_ms, ca_bundle, 10, max_bytes)
+
+private
+read_http_request_from_conn(conn: TcpStream, timeout_ms: Int) -> Result[HttpRequest, String]
+  mut raw = ""
+  mut sep = -1
+  while sep < 0
+    match conn.read(16384, timeout_ms)
+      Err(e)
+        return Err(e)
+      Ok(chunk)
+        if len(chunk) == 0
+          return Err("connection closed before HTTP headers completed")
+        raw = raw + chunk
+        sep = find(raw, "\r\n\r\n")
+        if len(raw) > 1048576 and sep < 0
+          return Err("HTTP request headers exceed 1 MiB limit")
+  head_block = raw[0:sep]
+  mut body_buf = raw[sep + 4:len(raw)]
+  lines = split(head_block, "\r\n")
+  if len(lines) == 0
+    return Err("empty HTTP request line")
+  req_parts = split(head(lines), " ")
+  if len(req_parts) < 2
+    return Err("malformed HTTP request line")
+  method = req_parts[0]
+  raw_target = req_parts[1]
+  qpos = find(raw_target, "?")
+  path = if qpos >= 0 then raw_target[0:qpos] else raw_target
+  query = if qpos >= 0 then raw_target[qpos + 1:len(raw_target)] else ""
+  headers = parse_header_lines(tail(lines))
+  mut body = ""
+  match header_get(headers, "transfer-encoding")
+    Some(te)
+      if find(to_lower_unicode(te), "chunked") >= 0
+        mut out = byte_buffer()
+        mut rem = body_buf
+        mut done = false
+        while not done
+          mut crlf = find(rem, "\r\n")
+          while crlf < 0
+            match conn.read(16384, timeout_ms)
+              Err(e)
+                return Err(e)
+              Ok(chunk)
+                if len(chunk) == 0
+                  return Err("truncated chunked HTTP request body")
+                rem = rem + chunk
+                crlf = find(rem, "\r\n")
+          size_line = rem[0:crlf]
+          chunk_size = parse_hex_int(size_line)
+          if chunk_size < 0
+            return Err("invalid chunk size")
+          rem = rem[crlf + 2:len(rem)]
+          if chunk_size == 0
+            if len(rem) >= 2 and rem[0:2] == "\r\n"
+              done = true
+              unit
+            else
+              mut trailer_end = find("\r\n" + rem, "\r\n\r\n")
+              while trailer_end < 0
+                match conn.read(16384, timeout_ms)
+                  Err(e)
+                    return Err(e)
+                  Ok(chunk)
+                    if len(chunk) == 0
+                      return Err("truncated chunked HTTP request body")
+                    rem = rem + chunk
+                    trailer_end = find("\r\n" + rem, "\r\n\r\n")
+              done = true
+              unit
+          else
+            if chunk_size > 9223372036854775807 - 2
+              return Err("invalid chunk size")
+            need_bytes = chunk_size + 2
+            if len(rem) < need_bytes
+              match conn.read_exact(need_bytes - len(rem), timeout_ms)
+                Err(e)
+                  return Err(e)
+                Ok(more)
+                  rem = rem + more
+                  unit
+            if rem[chunk_size:chunk_size + 2] != "\r\n"
+              return Err("malformed chunked transfer encoding")
+            out = out.append(rem[0:chunk_size])
+            rem = rem[need_bytes:len(rem)]
+            unit
+        body = out.finish()
+        unit
+      else
+        body = body_buf
+        unit
+    None()
+      match header_get(headers, "content-length")
+        Some(cl_str)
+          need = match parse_ascii_uint(trim(cl_str), 9223372036854775807)
+            Some(v)
+              v
+            None()
+              return Err("invalid Content-Length header")
+          if need > len(body_buf)
+            match conn.read_exact(need - len(body_buf), timeout_ms)
+              Err(e)
+                return Err(e)
+              Ok(more)
+                body = body_buf + more
+                unit
+            unit
+          else
+            body = body_buf[0:need]
+            unit
+        None()
+          body = body_buf
+          unit
+  Ok(HttpRequest(method, path, query, headers, body))
+
+public
+class HttpServer
+  listener: TcpListener
+
+  local_port(self) -> Result[Int, String] = self.listener.local_port()
+
+  accept_request(self, timeout_ms: Int = 10000) -> Result[HttpAccepted, String]
+    match self.listener.accept(timeout_ms)
+      Err(e)
+        Err(e)
+      Ok(conn)
+        match read_http_request_from_conn(conn, timeout_ms)
+          Err(e)
+            conn.close()
+            Err(e)
+          Ok(req)
+            Ok(HttpAccepted(conn, req))
+
+  send_reply(self, conn: TcpStream, reply: HttpReply) -> Result[Unit, String]
+    reason = if len(reply.reason) > 0 then reply.reason else http_status_reason(reply.status)
+    mut buf = byte_buffer()
+    buf = buf.append("HTTP/1.1 ").append(number_text(reply.status)).append(" ").append(reason).append("\r\n")
+    mut has_cl = false
+    mut has_conn = false
+    for h in reply.headers
+      low = to_lower_unicode(h.name)
+      if low == "content-length"
+        has_cl = true
+      elif low == "connection"
+        has_conn = true
+      buf = buf.append(h.name).append(": ").append(h.value).append("\r\n")
+    if not has_cl
+      buf = buf.append("Content-Length: ").append(number_text(len(reply.body))).append("\r\n")
+    if not has_conn
+      buf = buf.append("Connection: close\r\n")
+    wire = buf.append("\r\n").append(reply.body).finish()
+    res = conn.write_all(wire)
+    conn.close()
+    match res
+      Err(e)
+        Err(e)
+      Ok(n)
+        Ok(unit)
+
+  close(self) -> Result[Unit, String] = self.listener.close()
+
+http_listen(host: String = "127.0.0.1", port: Int = 0) -> Result[HttpServer, String]
+  match tcp_listen(host, port, 128)
+    Err(e)
+      Err(e)
+    Ok(listener)
+      Ok(HttpServer(listener))
+
+// ============================================================================
+// RFC 6455 WebSocket Handshake & Framing (Pure Thea SHA-1 + Frame Codec)
+// ============================================================================
+
+WS_OP_CONT = 0
+WS_OP_TEXT = 1
+WS_OP_BINARY = 2
+WS_OP_CLOSE = 8
+WS_OP_PING = 9
+WS_OP_PONG = 10
+
+private
+u32_rotl(x: Int, n: Int) -> Int
+  v = x & 4294967295
+  ((v << n) | (v >> (32 - n))) & 4294967295
+
+u32_add(a: Int, b: Int) -> Int = (a + b) & 4294967295
+
+sha1_be32(word: Int) -> String
+  byte_text((word >> 24) & 255) + byte_text((word >> 16) & 255) + byte_text((word >> 8) & 255) + byte_text(word & 255)
+
+sha1_raw_bytes(data: String) -> String
+  orig_len = len(data)
+  bit_len = orig_len * 8
+  mut pad = byte_buffer().append(data).append_byte(128)
+  mut cur_len = orig_len + 1
+  while (cur_len % 64) != 56
+    pad = pad.append_byte(0)
+    cur_len += 1
+  // Append 64-bit big-endian bit length
+  pad = pad.append(sha1_be32((bit_len >> 32) & 4294967295)).append(sha1_be32(bit_len & 4294967295))
+  msg = pad.finish()
+  mut h0 = 1732584193
+  mut h1 = 4023233417
+  mut h2 = 2562383102
+  mut h3 = 271733878
+  mut h4 = 3285377520
+  mut off = 0
+  total = len(msg)
+  while off < total
+    mut w = array_filled(80, 0)
+    mut i = 0
+    while i < 16
+      p = off + i * 4
+      w[i] = (byte_at(msg, p) << 24) | (byte_at(msg, p + 1) << 16) | (byte_at(msg, p + 2) << 8) | byte_at(msg, p + 3)
+      i += 1
+    while i < 80
+      w[i] = u32_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+      i += 1
+    mut a = h0
+    mut b = h1
+    mut c = h2
+    mut d = h3
+    mut e = h4
+    i = 0
+    while i < 80
+      f = if i < 20
+        (b & c) | ((~b & 4294967295) & d)
+      elif i < 40
+        b ^ c ^ d
+      elif i < 60
+        (b & c) | (b & d) | (c & d)
+      else
+        b ^ c ^ d
+      k = if i < 20 then 1518500249 elif i < 40 then 1859775393 elif i < 60 then 2400959708 else 3395469782
+      temp = u32_add(u32_add(u32_add(u32_add(u32_rotl(a, 5), f), e), k), w[i])
+      e = d
+      d = c
+      c = u32_rotl(b, 30)
+      b = a
+      a = temp
+      i += 1
+    h0 = u32_add(h0, a)
+    h1 = u32_add(h1, b)
+    h2 = u32_add(h2, c)
+    h3 = u32_add(h3, d)
+    h4 = u32_add(h4, e)
+    off += 64
+  sha1_be32(h0) + sha1_be32(h1) + sha1_be32(h2) + sha1_be32(h3) + sha1_be32(h4)
+
+public
+ws_accept_key(client_key: String) -> String
+  base64_encode(sha1_raw_bytes(trim(client_key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+
+ws_client_handshake_request(host: String, path: String, key_b64: String) -> String
+  f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+ws_server_handshake_response(client_key: String) -> String
+  acc = ws_accept_key(client_key)
+  f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n"
+
+class WsFrame
+  fin: Bool
+  opcode: Int
+  masked: Bool
+  payload: String
+
+private
+ws_apply_mask(data: String, mask: List[Int]) -> String
+  n = len(data)
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < n
+    buf = buf.append_byte(byte_at(data, i) ^ mask[i % 4])
+    i += 1
+  buf.finish()
+
+public
+ws_encode_frame(opcode: Int, payload: String, fin: Bool = true, mask_key: List[Int] = []) -> String
+  b0 = (if fin then 128 else 0) | (opcode & 15)
+  masked = len(mask_key) == 4
+  mask_bit = if masked then 128 else 0
+  plen = len(payload)
+  mut buf = byte_buffer().append_byte(b0)
+  if plen < 126
+    buf = buf.append_byte(mask_bit | plen)
+  elif plen < 65536
+    buf = buf.append_byte(mask_bit | 126).append_byte((plen >> 8) & 255).append_byte(plen & 255)
+  else
+    buf = buf.append_byte(mask_bit | 127)
+    mut sh = 56
+    while sh >= 0
+      buf = buf.append_byte((plen >> sh) & 255)
+      sh -= 8
+  if masked
+    buf = buf.append_byte(mask_key[0]).append_byte(mask_key[1]).append_byte(mask_key[2]).append_byte(mask_key[3])
+    buf = buf.append(ws_apply_mask(payload, mask_key))
+  else
+    buf = buf.append(payload)
+  buf.finish()
+
+ws_decode_frame(raw: String) -> Result[(WsFrame, Int), String]
+  n = len(raw)
+  if n < 2
+    return Err("incomplete WebSocket frame header")
+  b0 = byte_at(raw, 0)
+  b1 = byte_at(raw, 1)
+  fin = (b0 & 128) != 0
+  opcode = b0 & 15
+  masked = (b1 & 128) != 0
+  mut plen = b1 & 127
+  mut off = 2
+  if plen == 126
+    if n < 4
+      return Err("incomplete WebSocket 16-bit length")
+    plen = (byte_at(raw, 2) << 8) | byte_at(raw, 3)
+    off = 4
+  elif plen == 127
+    if n < 10
+      return Err("incomplete WebSocket 64-bit length")
+    if byte_at(raw, 2) >= 128
+      return Err("invalid WebSocket 64-bit length")
+    plen = 0
+    mut k = 2
+    while k < 10
+      plen = (plen << 8) | byte_at(raw, k)
+      k += 1
+    off = 10
+  mut mask_key: List[Int] = []
+  if masked
+    if n < off + 4
+      return Err("incomplete WebSocket mask key")
+    mask_key = [byte_at(raw, off), byte_at(raw, off + 1), byte_at(raw, off + 2), byte_at(raw, off + 3)]
+    off += 4
+  if plen < 0 or plen > n - off
+    return Err("incomplete WebSocket payload")
+  body = raw[off:off + plen]
+  decoded = if masked then ws_apply_mask(body, mask_key) else body
+  Ok((WsFrame(fin, opcode, masked, decoded), off + plen))
+
+// ============================================================================
+// HTTP/2 (RFC 9113) Binary Framing Codec
+// ============================================================================
+
+H2_CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+H2_FRAME_DATA = 0
+H2_FRAME_HEADERS = 1
+H2_FRAME_SETTINGS = 4
+H2_FRAME_PING = 6
+H2_FRAME_GOAWAY = 7
+H2_FRAME_WINDOW_UPDATE = 8
+
+class H2Frame
+  frame_type: Int
+  flags: Int
+  stream_id: Int
+  payload: String
+
+h2_encode_frame(frame: H2Frame) -> String
+  plen = len(frame.payload)
+  sid = frame.stream_id & 2147483647
+  b1 = byte_buffer().append_byte((plen >> 16) & 255).append_byte((plen >> 8) & 255).append_byte(plen & 255).append_byte(frame.frame_type & 255).append_byte(frame.flags & 255)
+  b1.append_byte((sid >> 24) & 255).append_byte((sid >> 16) & 255).append_byte((sid >> 8) & 255).append_byte(sid & 255).append(frame.payload).finish()
+
+h2_decode_frame(raw: String) -> Result[(H2Frame, Int), String]
+  n = len(raw)
+  if n < 9
+    return Err("incomplete HTTP/2 frame header")
+  plen = (byte_at(raw, 0) << 16) | (byte_at(raw, 1) << 8) | byte_at(raw, 2)
+  ftype = byte_at(raw, 3)
+  flags = byte_at(raw, 4)
+  sid = ((byte_at(raw, 5) & 127) << 24) | (byte_at(raw, 6) << 16) | (byte_at(raw, 7) << 8) | byte_at(raw, 8)
+  if n < 9 + plen
+    return Err("incomplete HTTP/2 frame payload")
+  Ok((H2Frame(ftype, flags, sid, raw[9:9 + plen]), 9 + plen))
+
+private
+// ============================================================================
+// Response Helpers, Parameterized Router, Middleware & Redirect Following
+// ============================================================================
+
+with_default_header(headers: List[HttpHeader], name: String, value: String) -> List[HttpHeader]
+  match header_get(headers, name)
+    Some(_existing)
+      headers
+    None()
+      [HttpHeader(name, value)] + headers
+
+public
+reply_status(status: Int, body: String = "", headers: List[HttpHeader] = []) -> HttpReply
+  HttpReply(status, http_status_reason(status), headers, body)
+
+reply_text(status: Int, body: String, headers: List[HttpHeader] = []) -> HttpReply
+  hdrs = with_default_header(headers, "Content-Type", "text/plain; charset=utf-8")
+  HttpReply(status, http_status_reason(status), hdrs, body)
+
+reply_json(status: Int, json_body: String, headers: List[HttpHeader] = []) -> HttpReply
+  hdrs = with_default_header(headers, "Content-Type", "application/json; charset=utf-8")
+  HttpReply(status, http_status_reason(status), hdrs, json_body)
+
+reply_redirect(status: Int, location: String, headers: List[HttpHeader] = []) -> HttpReply
+  hdrs = [HttpHeader("Location", location)] + headers
+  HttpReply(status, http_status_reason(status), hdrs, "")
+
+class RouteContext
+  request: HttpRequest
+  params: List[(String, String)]
+
+  param(self, name: String) -> Optional[String]
+    for kv in self.params
+      if kv.0 == name
+        return Some(kv.1)
+    None()
+
+  query_param(self, name: String) -> Optional[String]
+    for kv in parse_query(self.request.query)
+      if kv.0 == name
+        return Some(kv.1)
+    None()
+
+  header(self, name: String) -> Optional[String]
+    header_get(self.request.headers, name)
+
+private
+split_path_segments(path: String) -> List[String]
+  mut out: List[String] = []
+  for seg in split(path, "/")
+    if len(seg) > 0
+      out = [seg] + out
+  list_reverse(out)
+
+join_segments(segs: List[String]) -> String
+  mut buf = byte_buffer()
+  mut first = true
+  for s in segs
+    if not first
+      buf = buf.append("/")
+    first = false
+    buf = buf.append(s)
+  buf.finish()
+
+match_route_pattern(pattern: String, req_path: String) -> Optional[List[(String, String)]]
+  p_segs = split_path_segments(pattern)
+  r_segs = split_path_segments(req_path)
+  np = len(p_segs)
+  nr = len(r_segs)
+  mut params: List[(String, String)] = []
+  mut i = 0
+  while i < np
+    ps = p_segs[i]
+    if ps == "*" and i == np - 1
+      rest = join_segments(r_segs[i:nr])
+      params = [("*", rest)] + params
+      return Some(list_reverse(params))
+    if i >= nr
+      return None()
+    rs = r_segs[i]
+    if len(ps) > 1 and byte_at(ps, 0) == 58
+      params = [(ps[1:len(ps)], url_decode_lossy(rs, false))] + params
+    elif ps != rs
+      return None()
+    i += 1
+  if np != nr
+    return None()
+  Some(list_reverse(params))
+
+public
+class RouteDef
+  method: String
+  pattern: String
+  handler: (RouteContext) -> HttpReply
+
+private
+not_found_handler(_ctx: RouteContext) -> HttpReply
+  reply_text(404, "Not Found")
+
+method_not_allowed_handler(_ctx: RouteContext) -> HttpReply
+  reply_text(405, "Method Not Allowed")
+
+apply_middlewares(mws: List[(RouteContext, (RouteContext) -> HttpReply) -> HttpReply], idx: Int, base: (RouteContext) -> HttpReply) -> (RouteContext) -> HttpReply
+  if idx >= len(mws)
+    base
+  else
+    mw = mws[idx]
+    next_fn = apply_middlewares(mws, idx + 1, base)
+    |ctx: RouteContext| mw(ctx, next_fn)
+
+public
+class Router
+  routes: List[RouteDef]
+  middlewares: List[(RouteContext, (RouteContext) -> HttpReply) -> HttpReply]
+
+  route(self, method: String, pattern: String, handler: (RouteContext) -> HttpReply) -> Router
+    Router(self.routes + [RouteDef(to_upper_unicode(method), pattern, handler)], self.middlewares)
+
+  get(self, pattern: String, handler: (RouteContext) -> HttpReply) -> Router
+    self.route("GET", pattern, handler)
+
+  post(self, pattern: String, handler: (RouteContext) -> HttpReply) -> Router
+    self.route("POST", pattern, handler)
+
+  put(self, pattern: String, handler: (RouteContext) -> HttpReply) -> Router
+    self.route("PUT", pattern, handler)
+
+  delete(self, pattern: String, handler: (RouteContext) -> HttpReply) -> Router
+    self.route("DELETE", pattern, handler)
+
+  use(self, mw: (RouteContext, (RouteContext) -> HttpReply) -> HttpReply) -> Router
+    Router(self.routes, self.middlewares + [mw])
+
+  handle(self, req: HttpRequest) -> HttpReply
+    req_method = to_upper_unicode(req.method)
+    mut matched_path = false
+    mut matched_params: List[(String, String)] = []
+    mut found_handler = not_found_handler
+    mut has_handler = false
+    for r in self.routes
+      if not has_handler
+        match match_route_pattern(r.pattern, req.path)
+          Some(params)
+            matched_path = true
+            if r.method == "*" or r.method == req_method
+              matched_params = params
+              found_handler = r.handler
+              has_handler = true
+          None()
+            unit
+    leaf = if has_handler then found_handler elif matched_path then method_not_allowed_handler else not_found_handler
+    ctx = RouteContext(req, matched_params)
+    chain = apply_middlewares(self.middlewares, 0, leaf)
+    chain(ctx)
+
+  serve_once(self, server: HttpServer, timeout_ms: Int = 10000) -> Result[Unit, String]
+    match server.accept_request(timeout_ms)
+      Err(e)
+        Err(e)
+      Ok(acc)
+        rep = self.handle(acc.request)
+        server.send_reply(acc.conn, rep)
+
+  serve_n(self, server: HttpServer, count: Int, timeout_ms: Int = 10000) -> Result[Unit, String]
+    mut i = 0
+    while i < count
+      match self.serve_once(server, timeout_ms)
+        Err(e)
+          return Err(e)
+        Ok(_u)
+          unit
+      i += 1
+    Ok(unit)
+
+router() -> Router
+  Router([], [])
+
+private
+// ============================================================================
+// Redirect-Following HTTP Client (301/302/303/307/308)
+// ============================================================================
+
+is_redirect_status(status: Int) -> Bool
+  status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+
+is_ascii_alpha(b: Int) -> Bool = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+is_scheme_char(b: Int) -> Bool
+  is_ascii_alpha(b) or (b >= 48 and b <= 57) or b == 43 or b == 45 or b == 46
+
+// Return the index of ':' if loc begins with a valid RFC 3986 scheme, else -1.
+redirect_scheme_colon(loc: String) -> Int
+  n = len(loc)
+  if n < 2 or not is_ascii_alpha(byte_at(loc, 0))
+    return -1
+  mut i = 1
+  while i < n
+    b = byte_at(loc, i)
+    if b == 58
+      return i
+    if not is_scheme_char(b)
+      return -1
+    i += 1
+  -1
+
+resolve_redirect_url(current_url: String, location: String) -> Result[String, String]
+  loc = trim(location)
+  if len(loc) == 0
+    return Err("empty redirect Location")
+  colon_pos = redirect_scheme_colon(loc)
+  if colon_pos > 0
+    scheme = http_ascii_lower(loc[0:colon_pos])
+    if (scheme == "http" or scheme == "https") and colon_pos + 2 < len(loc) and loc[colon_pos:colon_pos + 3] == "://"
+      return Ok(loc)
+    return Err("unsupported redirect URL scheme")
+  match parse_http_url(current_url)
+    Err(e)
+      Err(e)
+    Ok(cur)
+      scheme = if cur.is_tls then "https:" else "http:"
+      if len(loc) >= 2 and loc[0:2] == "//"
+        return Ok(scheme + loc)
+      origin = cur.origin()
+      if byte_at(loc, 0) == 47
+        return Ok(origin + loc)
+      qpos = find(cur.target, "?")
+      cur_path = if qpos >= 0 then cur.target[0:qpos] else cur.target
+      if byte_at(loc, 0) == 63
+        return Ok(origin + cur_path + loc)
+      if byte_at(loc, 0) == 35
+        return Ok(origin + cur.target + loc)
+      last_sl = rfind_slash(cur_path)
+      dir_prefix = if last_sl >= 0 then cur_path[0:last_sl + 1] else "/"
+      Ok(origin + dir_prefix + loc)
+
+rfind_slash(s: String) -> Int
+  mut i = len(s) - 1
+  while i >= 0
+    if byte_at(s, i) == 47
+      return i
+    i -= 1
+  -1
+
+same_origin(a: ParsedUrl, b: ParsedUrl) -> Bool
+  a.is_tls == b.is_tls and http_ascii_lower(a.host) == http_ascii_lower(b.host) and a.port == b.port
+
+redirect_headers(headers: List[HttpHeader], cross_origin: Bool, drop_body: Bool) -> List[HttpHeader]
+  mut out: List[HttpHeader] = []
+  for h in headers
+    low = http_ascii_lower(h.name)
+    sensitive = low == "authorization" or low == "cookie" or low == "host" or low == "proxy-authorization"
+    content = low == "content-length" or low == "content-type" or low == "content-encoding"
+    if not (cross_origin and sensitive) and not (drop_body and content)
+      out = [h] + out
+  list_reverse(out)
+
+public
+http_request_follow(method: String, url: String, headers: List[HttpHeader] = [], body: String = "", timeout_ms: Int = 10000, ca_bundle: String = "", max_redirects: Int = 10, max_bytes: Int = 16777216) -> Result[HttpReply, String]
+  if max_redirects < 0
+    return Err("max_redirects must be nonnegative")
+  mut cur_method = http_ascii_upper(method)
+  mut cur_url = url
+  mut cur_headers = headers
+  mut cur_body = body
+  mut hops = 0
+  while true
+    match http_request(cur_method, cur_url, cur_headers, cur_body, timeout_ms, ca_bundle, max_bytes)
+      Err(e)
+        return Err(e)
+      Ok(rep)
+        if not is_redirect_status(rep.status)
+          return Ok(rep)
+        if hops >= max_redirects
+          return Err("exceeded maximum redirects (" + number_text(max_redirects) + ")")
+        loc = match header_get(rep.headers, "location")
+          Some(v)
+            v
+          None()
+            return Err("redirect response missing Location header")
+        next_url = match resolve_redirect_url(cur_url, loc)
+          Ok(u)
+            u
+          Err(e)
+            return Err(e)
+        cur_parsed = match parse_http_url(cur_url)
+          Ok(p)
+            p
+          Err(e)
+            return Err(e)
+        next_parsed = match parse_http_url(next_url)
+          Ok(p)
+            p
+          Err(e)
+            return Err(e)
+        if cur_parsed.is_tls and not next_parsed.is_tls
+          return Err("refusing HTTPS to HTTP redirect")
+        drop_body = rep.status == 303 or ((rep.status == 301 or rep.status == 302) and cur_method == "POST")
+        cur_headers = redirect_headers(cur_headers, not same_origin(cur_parsed, next_parsed), drop_body)
+        if drop_body
+          if cur_method != "HEAD"
+            cur_method = "GET"
+          cur_body = ""
+        cur_url = next_url
+        hops += 1
+  Err("http_request_follow exited unexpectedly")

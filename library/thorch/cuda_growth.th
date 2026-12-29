@@ -1,0 +1,235 @@
+// Compactly supported radial basis functions over a frozen model's last
+// hidden states. One correction adds a single unit with a sparse output.
+// Stored centers are activations, not token sequences or training batches.
+import cuda
+from thorch.cuda_ops import CudaContext, CudaTensor
+from thorch.safetensors import encode_f64_le_bytes, decode_f64_le_bytes
+from os import sha256_bytes, monotonic_ns
+from io import exists, read_bounded, FileRead, ReadError, write, FileWritten, WriteError, rename, remove
+from option import Result, Ok, Err
+from bytes import byte_buffer
+
+private
+class RadialUnit
+  center: Array[Float]
+  target: Int
+  radius2: Float
+  gain: Float
+
+public
+opaque class Growth
+  width: Int
+  vocab: Int
+  budget: Int
+  units: List[RadialUnit]
+
+growth_size(g: Growth) -> Int = len(g.units)
+
+growth_new(width: Int, vocab: Int, budget: Int) -> Result[Growth, String]
+  if width < 1 or width > 65536 or vocab < 2 or vocab > 16777216 or budget < 1 or budget > 65536
+    return Err("invalid growth dimensions or budget")
+  if budget * (width + 3) > 8388608
+    return Err("growth budget exceeds 64 MiB")
+  Ok(Growth(width, vocab, budget, []))
+
+private
+valid_vector(values: Array[Float]) -> Bool
+  for i in 0..len(values)
+    if not (abs_float(values[i]) <= 1000000.0)
+      return false
+  true
+
+distance2(x: Array[Float], y: Array[Float]) -> Float
+  mut total = 0.0
+  for j in 0..len(x)
+    d = x[j] - y[j]
+    total = total + d * d
+  total
+
+public
+growth_scores(g: Growth, x: Array[Float], base: Array[Float]) -> Result[Array[Float], String]
+  if len(x) != g.width or len(base) != g.vocab or not valid_vector(x) or not valid_vector(base)
+    return Err("invalid growth features or logits")
+  if len(g.units) == 0
+    return Ok(base)
+  values = array_filled(g.vocab, 0.0)
+  for j in 0..len(base)
+    array_write(values, j, base[j])
+  for u in g.units
+    z = 1.0 - distance2(x, u.center) / u.radius2
+    if z > 0.0
+      array_write(values, u.target, values[u.target] + z * z * u.gain)
+  Ok(values)
+
+// The caller supplies a checked target. A correct answer is a no-op,
+// including when the budget is full. A new unit contributes exactly zero
+// at every prior center. No previous example is trained on or adjusted.
+growth_observe(g: Growth, x: Array[Float], base: Array[Float], verified: Int) -> Result[Growth, String]
+  if verified < 0 or verified >= g.vocab
+    return Err("verified target outside vocabulary")
+  scores = growth_scores(g, x, base)?
+  mut best = 0
+  for i in 1..g.vocab
+    if scores[i] > scores[best]
+      best = i
+  if best == verified
+    return Ok(g)
+  mut radius2 = Float(g.width) * 0.5
+  for u in g.units
+    d = distance2(x, u.center)
+    if d <= Float(g.width) * 0.0000000001
+      return Err("contradictory correction at an existing center")
+    if 0.9 * d < radius2
+      radius2 = 0.9 * d
+  if len(g.units) >= g.budget
+    return Err("growth budget reached")
+  gain = scores[best] - scores[verified] + 2.0
+  if not (gain > 0.0 and gain <= 10000000.0)
+    return Err("invalid correction margin")
+  Ok(g.with(units = g.units + [RadialUnit(x, verified, radius2, gain)]))
+
+private
+// Fixed-size records, no caller-controlled offsets. The base signature
+// covers the frozen checkpoint, configuration and matmul precision.
+payload(g: Growth) -> String
+  mut packed = byte_buffer()
+  for u in g.units
+    packed = packed.append(encode_f64_le_bytes(u.center))
+    packed = packed.append(encode_f64_le_bytes(Array([Float(u.target), u.radius2, u.gain])))
+  packed.finish()
+
+header(g: Growth, signature: String) -> String
+  "THEA-RBF/1 " + number_text(g.width) + " " + number_text(g.vocab) + "\n" + sha256_bytes(signature)
+
+public
+growth_save(g: Growth, signature: String, path: String) -> Result[Unit, String]
+  if len(signature) == 0 or len(path) == 0 or exists(path)
+    return Err("expected a frozen model signature and a new growth snapshot path")
+  data = header(g, signature) + payload(g)
+  contents = sha256_bytes(data) + data
+  tmp = path + ".partial-" + number_text(monotonic_ns())
+  match write(tmp, contents)
+    WriteError(_, e)
+      ignored = remove(tmp)
+      return Err(e)
+    FileWritten(size)
+      if size != len(contents)
+        ignored = remove(tmp)
+        return Err("incomplete growth snapshot")
+  match rename(tmp, path)
+    Err(e)
+      ignored = remove(tmp)
+      Err(e)
+    Ok(_)
+      Ok(unit)
+
+growth_load(width: Int, vocab: Int, budget: Int, signature: String, path: String) -> Result[Growth, String]
+  g = growth_new(width, vocab, budget)?
+  h = header(g, signature)
+  stride = 8 * (width + 3)
+  start = 32 + len(h)
+  raw = match read_bounded(path, start + budget * stride)
+    ReadError(_, e)
+      return Err(e)
+    FileRead(data)
+      data
+  if len(signature) == 0 or len(raw) < start or (len(raw) - start) % stride != 0
+    return Err("invalid growth snapshot size")
+  if raw[32:start] != h or sha256_bytes(raw[32:]) != raw[:32]
+    return Err("growth snapshot belongs to a different model or is damaged")
+  mut units: List[RadialUnit] = buffer()
+  for i in 0..((len(raw) - start) / stride)
+    pos = start + i * stride
+    end = pos + width * 8
+    key = decode_f64_le_bytes(raw[pos:end])
+    meta = decode_f64_le_bytes(raw[end:end+24])
+    if not valid_vector(key) or not (meta[0] >= 0.0 and meta[0] < Float(vocab) and meta[0] == floor(meta[0]))
+      return Err("invalid growth center or target")
+    if not (meta[1] > 0.0 and meta[1] <= Float(width) * 0.5 and meta[2] > 0.0 and meta[2] <= 10000000.0)
+      return Err("invalid growth radius or margin")
+    units = buffer_push(units, RadialUnit(key, trunc_to_int(meta[0]), meta[1], meta[2]))
+  Ok(g.with(units = freeze(units)))
+
+private
+// One block per token. Evaluate 128 radial units in parallel and use one
+// writer per row for sparse, deterministic additions to repeated targets.
+apply_radial(t: cuda.Thread) -> Unit
+  count = cuda.int_arg(0)
+  width = cuda.int_arg(1)
+  vocab = cuda.int_arg(2)
+  row = t.group_x
+  lane = t.local_x
+  mut tile = 0
+  while tile < count
+    index = tile + lane
+    mut add = 0.0
+    if index < count
+      offset = index * (width + 3)
+      mut dist = 0.0
+      mut j = 0
+      while j < width
+        diff = cuda.load_f32(0, row * width + j) - cuda.load_f64(1, offset + j)
+        dist = dist + diff * diff
+        j = j + 1
+      z = 1.0 - dist / cuda.load_f64(1, offset + width + 1)
+      if z > 0.0
+        add = z * z * cuda.load_f64(1, offset + width + 2)
+    cuda.shared_store_f64(128, lane, add)
+    cuda.barrier()
+    if lane == 0
+      mut k = 0
+      while k < 128 and tile + k < count
+        value = cuda.shared_load_f64(128, k)
+        if value > 0.0
+          target = trunc_to_int(cuda.load_f64(1, (tile + k) * (width + 3) + width))
+          dst = row * vocab + target
+          cuda.store_f32(2, dst, cuda.load_f32(2, dst) + value)
+        k = k + 1
+    cuda.barrier()
+    tile = tile + 128
+  unit
+
+public
+cuda_growth_ptx() -> String = cuda.ptx(apply_radial)
+
+class CudaGrowth
+  ctx: CudaContext
+  owner: cuda.Buffer
+  width: Int
+  vocab: Int
+  count: Int
+  records: cuda.Buffer
+  kernel: cuda.Kernel
+
+cuda_growth_open(ctx: CudaContext, embedding: CudaTensor, g: Growth) -> Result[CudaGrowth, String]
+  if embedding.shape != [g.vocab, g.width]
+    return Err("incompatible growth dimensions")
+  count = len(g.units)
+  k = cuda.load_kernel(ctx.dev, cuda.kernel(apply_radial))?
+  records = match cuda.alloc(ctx.dev, if count == 0 then 1 else count * (g.width + 3), "f64")
+    Err(e)
+      cuda.close_kernel(ctx.dev, k)
+      return Err(e)
+    Ok(r)
+      r
+  if count > 0
+    match cuda.upload_bytes(ctx.dev, records, payload(g))
+      Err(e)
+        cuda.close_buffer(ctx.dev, records)
+        cuda.close_kernel(ctx.dev, k)
+        return Err(e)
+      Ok(_)
+        unit
+  Ok(CudaGrowth(ctx, embedding.buf, g.width, g.vocab, count, records, k))
+
+cuda_growth_close(plan: CudaGrowth) -> Unit
+  cuda.close_buffer(plan.ctx.dev, plan.records)
+  cuda.close_kernel(plan.ctx.dev, plan.kernel)
+
+cuda_growth_apply(plan: CudaGrowth, embedding: CudaTensor, hidden: CudaTensor, logits: CudaTensor) -> Result[Unit, String]
+  if not cuda.same_buffer(plan.owner, embedding.buf) or len(hidden.shape) != 2 or hidden.shape[1] != plan.width or logits.shape != [hidden.shape[0], plan.vocab]
+    return Err("CUDA growth requires its original brain and compatible logits")
+  if plan.count == 0
+    return Ok(unit)
+  cuda.launch(plan.ctx.dev, plan.kernel, cuda.dim3(hidden.shape[0], 1, 1), cuda.dim3(128, 1, 1),
+    [hidden.buf, plan.records, logits.buf], [plan.count, plan.width, plan.vocab])

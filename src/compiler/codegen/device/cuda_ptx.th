@@ -1,0 +1,1667 @@
+// Shared internal compiler lowering for explicit vendor GPU packages
+// (`import cuda` -> PTX ISA 7.8, `import hip` -> HIP C++ / AMDGCN).
+// This module is compiler-internal; users always import `cuda` or `hip` explicitly.
+from thea.language.program.kernels import cuda_ptx_version
+from thea.compiler.analysis.kernel_check import KernelFunction, kernel_name, kernel_member
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.float_bits import native_float_bits
+from thea.language.program.tokens import *
+from thea.language.source_location import Span
+
+class GpuSlotInfo
+  slot: Int
+  dtype: String
+
+class GpuKernelSpec
+  vendor: String
+  short_name: String
+  thread_param: String
+  buffers: List[GpuSlotInfo]
+  int_args: List[Int]
+  float_args: List[Int]
+  shared_bytes: Int
+  real_type: String
+  fast_math: Bool
+
+gpu_short_name(full: String) -> String
+  mut last = 0
+  mut i = 0
+  while i < len(full)
+    if full[i] == ":" or full[i] == "."
+      last = i + 1
+    i = i + 1
+  if last < len(full) then full[last:] else full
+
+gpu_prefix(vendor: String) -> String
+  if vendor == "cuda" then "@module:cuda:" else "@module:hip:"
+
+gpu_vendor_label(vendor: String) -> String
+  if vendor == "cuda" then "CUDA" else "HIP"
+
+gpu_kernel_failure(span: Span, message: String) -> Never
+  abort(span.location() + ": " + message)
+
+gpu_has_slot(slot: Int, list: List[GpuSlotInfo]) -> Bool
+  for item in list
+    if item.slot == slot
+      return true
+  false
+
+gpu_slot_dtype(slot: Int, list: List[GpuSlotInfo]) -> String
+  for item in list
+    if item.slot == slot
+      return item.dtype
+  "f32"
+
+gpu_has_int(v: Int, list: List[Int]) -> Bool
+  for x in list
+    if x == v
+      return true
+  false
+
+gpu_const_slot(arg: IrExpr, vendor: String, fn_name: String, span: Span) -> Int
+  match arg
+    IrNumber(v, vt, sp)
+      if v < 0 or v > 31
+        gpu_kernel_failure(sp, gpu_vendor_label(vendor) + " kernel '" + fn_name + "' buffer/arg slot must be between 0 and 31")
+      v
+    _
+      gpu_kernel_failure(span, gpu_vendor_label(vendor) + " kernel '" + fn_name + "' buffer/arg slot must be a compile-time integer constant")
+      0
+
+gpu_expr_type(expr: IrExpr) -> TypeNode
+  match expr
+    IrNumber(v, t, s)
+      t
+    IrFloat(v, t, s)
+      t
+    IrBool(v, t, s)
+      t
+    IrString(v, t, s)
+      t
+    IrName(v, t, s)
+      t
+    IrUnary(op, r, t, s)
+      t
+    IrBinary(op, l, r, t, s)
+      t
+    IrCall(c, a, t, s)
+      t
+    IrList(e, t, s)
+      t
+    IrIndex(sq, tg, i, t, s)
+      t
+    IrSlice(sq, tg, st, en, t, s)
+      t
+    IrConditional(c, y, n, t, s)
+      t
+    IrConstructor(tn, n, fn, l, t, s)
+      t
+    IrRecordBuild(b, o, n, fs, vs, l, t, s)
+      t
+    IrFieldAccess(tg, i, n, l, t, s)
+      t
+    IrBlockExpr(b, t, s)
+      t
+
+gpu_is_float(vt: TypeNode) -> Bool
+  match vt
+    FloatType()
+      true
+    F32Type()
+      true
+    _
+      false
+
+gpu_is_bool(vt: TypeNode) -> Bool
+  match vt
+    BoolType()
+      true
+    _
+      false
+
+// --- Shared Kernel Validation & Slot Discovery ---
+
+class GpuScanState
+  buffers: List[GpuSlotInfo]
+  int_args: List[Int]
+  float_args: List[Int]
+  shared_bytes: Int
+  real_type: String
+  locals: List[String]
+
+gpu_scan_locals(st: GpuScanState, locals: List[String]) -> GpuScanState
+  GpuScanState(st.buffers, st.int_args, st.float_args, st.shared_bytes, st.real_type, locals)
+
+gpu_add_buf(slot: Int, dtype: String, st: GpuScanState, vendor: String, fn_name: String, sp: Span) -> GpuScanState
+  if gpu_has_slot(slot, st.buffers)
+    existing = gpu_slot_dtype(slot, st.buffers)
+    if existing != dtype
+      gpu_kernel_failure(sp, gpu_vendor_label(vendor) + " kernel '" + fn_name + "' uses buffer slot " + number_text(slot) + " with conflicting types '" + existing + "' and '" + dtype + "'")
+    st
+  else
+    GpuScanState(st.buffers + [GpuSlotInfo(slot, dtype)], st.int_args, st.float_args, st.shared_bytes, st.real_type, st.locals)
+
+// Resolve precision-dependent slots before both slot conflict checking and
+// instruction selection. Fixed-width buffers always retain their storage type.
+gpu_device_call(name: String, real_type: String) -> String
+  if name == "@module:cuda:load_real"
+    return "@module:cuda:load_" + real_type
+  if name == "@module:cuda:store_real"
+    return "@module:cuda:store_" + real_type
+  if name == "@module:cuda:load_ro_real"
+    return "@module:cuda:load_ro_" + real_type
+  name
+
+gpu_validate_expr(expr: IrExpr, vendor: String, fn_name: String, thread_param: String, st: GpuScanState) -> GpuScanState
+  label = gpu_vendor_label(vendor)
+  pref = gpu_prefix(vendor)
+  match expr
+    IrNumber(v, vt, sp)
+      st
+    IrFloat(t, vt, sp)
+      st
+    IrBool(v, vt, sp)
+      st
+    IrString(v, vt, sp)
+      gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' cannot use String values on the device")
+      st
+    IrList(elems, vt, sp)
+      gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' cannot allocate List values on the device")
+      st
+    IrSlice(seq, tg, s, e, vt, sp)
+      gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' cannot slice heap sequences on the device")
+      st
+    IrName(name, vt, sp)
+      if not (name == "unit" and vt == NominalType("Unit")) and not kernel_member(name, st.locals)
+        if name == thread_param
+          gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' must read a field of its Thread parameter")
+        gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' cannot capture host value '" + name + "'; use a device scalar argument")
+      st
+    IrUnary(op, right, vt, sp)
+      gpu_validate_expr(right, vendor, fn_name, thread_param, st)
+    IrBinary(op, left, right, vt, sp)
+      s1 = gpu_validate_expr(left, vendor, fn_name, thread_param, st)
+      gpu_validate_expr(right, vendor, fn_name, thread_param, s1)
+    IrConditional(cond, yes, no, vt, sp)
+      s1 = gpu_validate_expr(cond, vendor, fn_name, thread_param, st)
+      s2 = gpu_validate_expr(yes, vendor, fn_name, thread_param, s1)
+      gpu_validate_expr(no, vendor, fn_name, thread_param, s2)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      match target
+        IrName(tname, tvt, tsp)
+          if tname == thread_param and not kernel_member(tname, st.locals)
+            st
+          else
+            gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' only supports field access on thread parameter '" + thread_param + "'")
+            st
+        _
+          gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' only supports field access on thread parameter")
+          st
+    IrCall(callee, args, vt, sp)
+      cname = gpu_device_call(kernel_name(callee), st.real_type)
+      if (cname == pref + "load_f32" or (vendor == "cuda" and (cname == pref + "load_ro_f32" or cname == pref + "load_bf16"))) and len(args) == 2
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        dtype = if cname == pref + "load_bf16" then "bf16" else "f32"
+        s1 = gpu_add_buf(slot, dtype, st, vendor, fn_name, sp)
+        gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+      elif (cname == pref + "store_f32" or (vendor == "cuda" and cname == pref + "store_bf16")) and len(args) == 3
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        dtype = if cname == pref + "store_bf16" then "bf16" else "f32"
+        s1 = gpu_add_buf(slot, dtype, st, vendor, fn_name, sp)
+        s2 = gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+        gpu_validate_expr(args[2], vendor, fn_name, thread_param, s2)
+      elif (cname == pref + "load_f64" or (vendor == "cuda" and cname == pref + "load_ro_f64")) and len(args) == 2
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "f64", st, vendor, fn_name, sp)
+        gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+      elif cname == pref + "store_f64" and len(args) == 3
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "f64", st, vendor, fn_name, sp)
+        s2 = gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+        gpu_validate_expr(args[2], vendor, fn_name, thread_param, s2)
+      elif (cname == pref + "load_i64" or (vendor == "cuda" and cname == pref + "load_ro_i64")) and len(args) == 2
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "i64", st, vendor, fn_name, sp)
+        gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+      elif cname == pref + "store_i64" and len(args) == 3
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "i64", st, vendor, fn_name, sp)
+        s2 = gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+        gpu_validate_expr(args[2], vendor, fn_name, thread_param, s2)
+      elif (cname == pref + "load_u32" or (vendor == "cuda" and cname == pref + "load_ro_u32")) and len(args) == 2
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "u32", st, vendor, fn_name, sp)
+        gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+      elif (cname == pref + "store_u32" or (vendor == "cuda" and cname == pref + "atomic_add_u32")) and len(args) == 3
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "u32", st, vendor, fn_name, sp)
+        s2 = gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+        gpu_validate_expr(args[2], vendor, fn_name, thread_param, s2)
+      elif vendor == "cuda" and cname == pref + "atomic_add_f32" and len(args) == 3
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        s1 = gpu_add_buf(slot, "f32", st, vendor, fn_name, sp)
+        s2 = gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+        gpu_validate_expr(args[2], vendor, fn_name, thread_param, s2)
+      elif cname == pref + "int_arg" and len(args) == 1
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        if gpu_has_int(slot, st.int_args) then st else GpuScanState(st.buffers, st.int_args + [slot], st.float_args, st.shared_bytes, st.real_type, st.locals)
+      elif cname == pref + "float_arg" and len(args) == 1
+        slot = gpu_const_slot(args[0], vendor, fn_name, sp)
+        if gpu_has_int(slot, st.float_args) then st else GpuScanState(st.buffers, st.int_args, st.float_args + [slot], st.shared_bytes, st.real_type, st.locals)
+      elif vendor == "cuda" and (cname == pref + "shared_load_f64" or cname == pref + "shared_store_f64")
+        count = match args[0]
+          IrNumber(n, t, s)
+            n
+          _
+            0
+        if count < 1 or count > 1024
+          gpu_kernel_failure(sp, "CUDA shared capacity must be a constant between 1 and 1024")
+        bytes = count * 8
+        if st.shared_bytes != 0 and bytes != st.shared_bytes
+          gpu_kernel_failure(sp, "CUDA shared capacity must be the same at every access in a kernel")
+        shared = GpuScanState(st.buffers, st.int_args, st.float_args, bytes, st.real_type, st.locals)
+        indexed = gpu_validate_expr(args[1], vendor, fn_name, thread_param, shared)
+        if len(args) == 3 then gpu_validate_expr(args[2], vendor, fn_name, thread_param, indexed) else indexed
+      elif vendor == "cuda" and (cname == pref + "shared_load_real" or cname == pref + "shared_store_real" or cname == pref + "shared_load_u32" or cname == pref + "shared_store_u32")
+        count = match args[0]
+          IrNumber(n, t, s)
+            n
+          _
+            0
+        elem_bytes = if (cname == pref + "shared_load_real" or cname == pref + "shared_store_real") and st.real_type == "f64" then 8 else 4
+        max_count = 49152 / elem_bytes
+        if count < 1 or count > max_count
+          gpu_kernel_failure(sp, "CUDA shared capacity must be a constant between 1 and " + number_text(max_count))
+        bytes = count * elem_bytes
+        if st.shared_bytes != 0 and bytes != st.shared_bytes
+          gpu_kernel_failure(sp, "CUDA shared capacity must be the same at every access in a kernel")
+        shared = GpuScanState(st.buffers, st.int_args, st.float_args, bytes, st.real_type, st.locals)
+        indexed = gpu_validate_expr(args[1], vendor, fn_name, thread_param, shared)
+        if len(args) == 3 then gpu_validate_expr(args[2], vendor, fn_name, thread_param, indexed) else indexed
+      elif cname == pref + "barrier" and len(args) == 0
+        st
+      elif vendor == "cuda" and cname == pref + "lane_id" and len(args) == 0
+        st
+      elif vendor == "cuda" and len(args) == 1 and (cname == pref + "warp_ballot" or cname == pref + "popc_u32" or cname == pref + "ctz_u32" or cname == pref + "fast_rcp")
+        gpu_validate_expr(args[0], vendor, fn_name, thread_param, st)
+      elif vendor == "cuda" and len(args) == 2 and (cname == pref + "fast_div" or cname == pref + "warp_broadcast_u32" or cname == pref + "warp_shfl_down_f32")
+        s1 = gpu_validate_expr(args[0], vendor, fn_name, thread_param, st)
+        gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+      elif vendor == "cuda" and len(args) == 3 and cname == pref + "fma"
+        s1 = gpu_validate_expr(args[0], vendor, fn_name, thread_param, st)
+        s2 = gpu_validate_expr(args[1], vendor, fn_name, thread_param, s1)
+        gpu_validate_expr(args[2], vendor, fn_name, thread_param, s2)
+      elif len(args) == 1 and (cname == "sqrt" or cname == "abs_float" or cname == "floor" or cname == "ceil" or cname == "trunc" or cname == "Float" or cname == "trunc_to_int" or cname == "floor_to_int" or cname == "ceil_to_int" or cname == "trunc_int" or cname == "floor_int" or cname == "ceil_int")
+        gpu_validate_expr(args[0], vendor, fn_name, thread_param, st)
+      elif vendor == "cuda" and len(args) == 1 and (cname == pref + "fast_exp" or cname == pref + "fast_log" or cname == pref + "fast_sin" or cname == pref + "fast_cos")
+        gpu_validate_expr(args[0], vendor, fn_name, thread_param, st)
+      elif vendor == "hip" and len(args) == 1 and (cname == "exp" or cname == "sin" or cname == "cos")
+        gpu_validate_expr(args[0], vendor, fn_name, thread_param, st)
+      else
+        gpu_kernel_failure(sp, label + " kernel '" + fn_name + "' cannot call host function '" + cname + "'")
+        st
+    IrBlockExpr(body, vt, sp)
+      scope = gpu_validate_stmts(body, vendor, fn_name, thread_param, st)
+      gpu_scan_locals(scope, st.locals)
+    _
+      gpu_kernel_failure(Span("", 1, 1, 1, 1), label + " kernel '" + fn_name + "' contains unsupported device expression")
+      st
+
+gpu_validate_stmts(stmts: List[IrStmt], vendor: String, fn_name: String, thread_param: String, st: GpuScanState) -> GpuScanState
+  mut cur = st
+  for s in stmts
+    match s
+      IrBind(name, expr, vt, sp)
+        scanned = gpu_validate_expr(expr, vendor, fn_name, thread_param, cur)
+        cur = gpu_scan_locals(scanned, [name] + cur.locals)
+        unit
+      IrAssign(name, expr, vt, sp)
+        if not kernel_member(name, cur.locals)
+          gpu_kernel_failure(sp, gpu_vendor_label(vendor) + " kernel '" + fn_name + "' cannot assign to host value '" + name + "'")
+        cur = gpu_validate_expr(expr, vendor, fn_name, thread_param, cur)
+        unit
+      IrExprStmt(expr, vt, sp)
+        cur = gpu_validate_expr(expr, vendor, fn_name, thread_param, cur)
+        unit
+      IrIf(cond, body, alt, vt, sp)
+        names = cur.locals
+        checked_cond = gpu_validate_expr(cond, vendor, fn_name, thread_param, cur)
+        checked_yes = gpu_validate_stmts(body, vendor, fn_name, thread_param, checked_cond)
+        checked_no = gpu_validate_stmts(alt, vendor, fn_name, thread_param, gpu_scan_locals(checked_yes, names))
+        cur = gpu_scan_locals(checked_no, names)
+        unit
+      IrWhile(cond, body, vt, sp)
+        names = cur.locals
+        checked_cond = gpu_validate_expr(cond, vendor, fn_name, thread_param, cur)
+        checked_body = gpu_validate_stmts(body, vendor, fn_name, thread_param, checked_cond)
+        cur = gpu_scan_locals(checked_body, names)
+        unit
+      IrReturn(expr, vt, sp)
+        cur = gpu_validate_expr(expr, vendor, fn_name, thread_param, cur)
+        unit
+      IrBreak(vt, sp)
+        unit
+      IrContinue(vt, sp)
+        unit
+      _
+        gpu_kernel_failure(Span("", 1, 1, 1, 1), gpu_vendor_label(vendor) + " kernel '" + fn_name + "' contains unsupported statement")
+        unit
+  cur
+
+gpu_analyze_kernel(fn: KernelFunction, vendor: String, span: Span, real_type: String, fast_math: Bool) -> GpuKernelSpec
+  short = gpu_short_name(fn.name)
+  if len(fn.params) != 1
+    gpu_kernel_failure(span, gpu_vendor_label(vendor) + " kernel '" + short + "' must accept exactly one Thread parameter")
+  tparam = fn.params[0]
+  scanned = gpu_validate_stmts(fn.body, vendor, short, tparam, GpuScanState([], [], [], 0, real_type, []))
+  GpuKernelSpec(vendor, short, tparam, scanned.buffers, scanned.int_args, scanned.float_args, scanned.shared_bytes, real_type, fast_math)
+
+// =====================================================================
+// NVIDIA PTX ISA 7.8 (sm_70) Emitter for `import cuda`
+// =====================================================================
+
+class PtxVar
+  name: String
+  reg: String
+  is_float: Bool
+  is_u32: Bool
+  max_val: Int
+  is_even: Bool
+
+class PtxCounterBound
+  name: String
+  max_val: Int
+
+class PtxState
+  code: String
+  next_rd: Int
+  next_r: Int
+  next_fd: Int
+  next_p: Int
+  next_lbl: Int
+  vars: List[PtxVar]
+  spec: GpuKernelSpec
+  break_lbl: String
+  cont_lbl: String
+  mutable_vars: List[String]
+  counters: List[PtxCounterBound]
+
+class PtxExprResult
+  reg: String
+  is_float: Bool
+  is_u32: Bool
+  state: PtxState
+
+class PtxPredResult
+  pred: String
+  inverted: Bool
+  state: PtxState
+
+class PtxAddrSplit
+  has_base: Bool
+  base: IrExpr
+  elem_offset: Int
+
+class PtxAddrResult
+  mem: String
+  state: PtxState
+
+ptx_has_name(name: String, names: List[String]) -> Bool
+  for item in names
+    if item == name
+      return true
+  false
+
+ptx_counter_bound(name: String, counters: List[PtxCounterBound]) -> Int
+  for item in counters
+    if item.name == name
+      return item.max_val
+  -1
+
+ptx_find_var_info(name: String, vars: List[PtxVar]) -> PtxVar
+  for v in vars
+    if v.name == name
+      return v
+  PtxVar("", "", false, false, -1, false)
+
+ptx_alloc_rd(st: PtxState) -> PtxExprResult
+  r = "%rd" + number_text(st.next_rd)
+  PtxExprResult(r, false, false, PtxState(st.code, st.next_rd + 1, st.next_r, st.next_fd, st.next_p, st.next_lbl, st.vars, st.spec, st.break_lbl, st.cont_lbl, st.mutable_vars, st.counters))
+
+ptx_alloc_r(st: PtxState) -> PtxExprResult
+  r = "%r" + number_text(st.next_r)
+  PtxExprResult(r, false, true, PtxState(st.code, st.next_rd, st.next_r + 1, st.next_fd, st.next_p, st.next_lbl, st.vars, st.spec, st.break_lbl, st.cont_lbl, st.mutable_vars, st.counters))
+
+ptx_alloc_fd(st: PtxState) -> PtxExprResult
+  r = "%fd" + number_text(st.next_fd)
+  PtxExprResult(r, true, false, PtxState(st.code, st.next_rd, st.next_r, st.next_fd + 1, st.next_p, st.next_lbl, st.vars, st.spec, st.break_lbl, st.cont_lbl, st.mutable_vars, st.counters))
+
+ptx_alloc_pred(st: PtxState) -> PtxExprResult
+  r = "%p" + number_text(st.next_p)
+  PtxExprResult(r, false, false, PtxState(st.code, st.next_rd, st.next_r, st.next_fd, st.next_p + 1, st.next_lbl, st.vars, st.spec, st.break_lbl, st.cont_lbl, st.mutable_vars, st.counters))
+
+ptx_append(st: PtxState, line: String) -> PtxState
+  PtxState(st.code + "    " + line + "\n", st.next_rd, st.next_r, st.next_fd, st.next_p, st.next_lbl, st.vars, st.spec, st.break_lbl, st.cont_lbl, st.mutable_vars, st.counters)
+
+ptx_bind_var(st: PtxState, name: String, reg: String, is_f: Bool, is_u32: Bool, max_val: Int, is_even: Bool) -> PtxState
+  PtxState(st.code, st.next_rd, st.next_r, st.next_fd, st.next_p, st.next_lbl, [PtxVar(name, reg, is_f, is_u32, max_val, is_even)] + st.vars, st.spec, st.break_lbl, st.cont_lbl, st.mutable_vars, st.counters)
+
+ptx_as_s64(res: PtxExprResult) -> PtxExprResult
+  if not res.is_u32
+    res
+  else
+    out = ptx_alloc_rd(res.state)
+    PtxExprResult(out.reg, false, false, ptx_append(out.state, "cvt.u64.u32 " + out.reg + ", " + res.reg + ";"))
+
+ptx_as_u32(res: PtxExprResult) -> PtxExprResult
+  if res.is_u32
+    res
+  else
+    out = ptx_alloc_r(res.state)
+    PtxExprResult(out.reg, false, true, ptx_append(out.state, "cvt.u32.u64 " + out.reg + ", " + res.reg + ";"))
+
+ptx_collect_mutable_expr(expr: IrExpr, acc: List[String]) -> List[String]
+  match expr
+    IrBlockExpr(body, _, _)
+      ptx_collect_mutable_stmts(body, acc)
+    _
+      acc
+
+ptx_collect_mutable_stmts(stmts: List[IrStmt], acc: List[String]) -> List[String]
+  mut cur = acc
+  for s in stmts
+    match s
+      IrAssign(name, expr, _, _)
+        if not ptx_has_name(name, cur)
+          cur = cur + [name]
+        cur = ptx_collect_mutable_expr(expr, cur)
+        unit
+      IrBind(_, expr, _, _)
+        cur = ptx_collect_mutable_expr(expr, cur)
+        unit
+      IrExprStmt(expr, _, _)
+        cur = ptx_collect_mutable_expr(expr, cur)
+        unit
+      IrIf(_, body, alt, _, _)
+        cur = ptx_collect_mutable_stmts(body, cur)
+        cur = ptx_collect_mutable_stmts(alt, cur)
+        unit
+      IrWhile(_, body, _, _)
+        cur = ptx_collect_mutable_stmts(body, cur)
+        unit
+      _
+        unit
+  cur
+
+ptx_is_unit_inc(name: String, expr: IrExpr) -> Bool
+  match expr
+    IrBinary(op, left, right, _, _)
+      if op == IR_ADD_NUMBER
+        match left
+          IrName(n, _, _)
+            if n == name
+              match right
+                IrNumber(v, _, _)
+                  v == 1
+                _
+                  false
+            else
+              false
+          _
+            false
+      else
+        false
+    _
+      false
+
+// Count assignments to `name` in `stmts`, returning -1 if any assignment is not `name = name + 1`.
+ptx_unit_inc_count(name: String, stmts: List[IrStmt]) -> Int
+  mut total = 0
+  for s in stmts
+    match s
+      IrAssign(target, expr, _, _)
+        if target == name
+          if not ptx_is_unit_inc(name, expr)
+            return -1
+          total = total + 1
+        unit
+      IrIf(_, body, alt, _, _)
+        a = ptx_unit_inc_count(name, body)
+        b = ptx_unit_inc_count(name, alt)
+        if a < 0 or b < 0
+          return -1
+        total = total + a + b
+        unit
+      IrWhile(_, body, _, _)
+        a = ptx_unit_inc_count(name, body)
+        if a < 0
+          return -1
+        total = total + a
+        unit
+      _
+        unit
+  total
+
+ptx_find_u32_counters_in(stmts: List[IrStmt], all_stmts: List[IrStmt], acc: List[PtxCounterBound]) -> List[PtxCounterBound]
+  mut cur = acc
+  mut idx = 0
+  while idx < len(stmts)
+    match stmts[idx]
+      IrBind(name, expr, _, _)
+        match expr
+          IrNumber(init, _, _)
+            if init >= 0 and init <= 1000000 and idx + 1 < len(stmts)
+              match stmts[idx + 1]
+                IrWhile(cond, body, _, _)
+                  match cond
+                    IrBinary(op, left, right, _, _)
+                      if op == IR_LESS_NUMBER
+                        match left
+                          IrName(vname, _, _)
+                            if vname == name
+                              match right
+                                IrNumber(bound, _, _)
+                                  if bound >= init and bound <= 1000000
+                                    in_body = ptx_unit_inc_count(name, body)
+                                    in_all = ptx_unit_inc_count(name, all_stmts)
+                                    if in_body > 0 and in_body == in_all and ptx_counter_bound(name, cur) < 0
+                                      cur = cur + [PtxCounterBound(name, bound)]
+                                    unit
+                                _
+                                  unit
+                          _
+                            unit
+                    _
+                      unit
+                _
+                  unit
+          _
+            unit
+        unit
+      IrIf(_, body, alt, _, _)
+        cur = ptx_find_u32_counters_in(body, all_stmts, cur)
+        cur = ptx_find_u32_counters_in(alt, all_stmts, cur)
+        unit
+      IrWhile(_, body, _, _)
+        cur = ptx_find_u32_counters_in(body, all_stmts, cur)
+        unit
+      _
+        unit
+    idx = idx + 1
+  cur
+
+ptx_expr_is_pure(expr: IrExpr) -> Bool
+  match expr
+    IrNumber(_, _, _)
+      true
+    IrFloat(_, _, _)
+      true
+    IrBool(_, _, _)
+      true
+    IrName(_, _, _)
+      true
+    IrFieldAccess(_, _, _, _, _, _)
+      true
+    IrUnary(_, right, _, _)
+      ptx_expr_is_pure(right)
+    IrBinary(op, left, right, _, _)
+      if op == IR_DIV_NUMBER or op == IR_DIV_FIXED or op == IR_REMAINDER_NUMBER or op == IR_REMAINDER_FIXED
+        false
+      else
+        ptx_expr_is_pure(left) and ptx_expr_is_pure(right)
+    IrConditional(cond, yes, no, _, _)
+      ptx_expr_is_pure(cond) and ptx_expr_is_pure(yes) and ptx_expr_is_pure(no)
+    IrCall(callee, args, _, _)
+      cname = kernel_name(callee)
+      if cname == "@module:cuda:int_arg" or cname == "@module:cuda:float_arg" or cname == "@module:cuda:lane_id"
+        true
+      elif cname == "sqrt" or cname == "abs_float" or cname == "floor" or cname == "ceil" or cname == "trunc" or cname == "Float" or cname == "trunc_to_int" or cname == "floor_to_int" or cname == "ceil_to_int" or cname == "trunc_int" or cname == "floor_int" or cname == "ceil_int" or cname == "@module:cuda:fast_exp" or cname == "@module:cuda:fast_log" or cname == "@module:cuda:fast_sin" or cname == "@module:cuda:fast_cos" or cname == "@module:cuda:fast_rcp" or cname == "@module:cuda:fast_div" or cname == "@module:cuda:fma" or cname == "@module:cuda:popc_u32" or cname == "@module:cuda:ctz_u32"
+        mut ok = true
+        for a in args
+          if not ptx_expr_is_pure(a)
+            ok = false
+        ok
+      else
+        false
+    _
+      false
+
+ptx_expr_uses_name(expr: IrExpr, target: String) -> Bool
+  match expr
+    IrName(name, _, _)
+      name == target
+    IrUnary(_, right, _, _)
+      ptx_expr_uses_name(right, target)
+    IrBinary(_, left, right, _, _)
+      ptx_expr_uses_name(left, target) or ptx_expr_uses_name(right, target)
+    IrConditional(cond, yes, no, _, _)
+      ptx_expr_uses_name(cond, target) or ptx_expr_uses_name(yes, target) or ptx_expr_uses_name(no, target)
+    IrCall(_, args, _, _)
+      for a in args
+        if ptx_expr_uses_name(a, target)
+          return true
+      false
+    _
+      false
+
+ptx_expr_equal(a: IrExpr, b: IrExpr) -> Bool
+  match a
+    IrNumber(va, _, _)
+      match b
+        IrNumber(vb, _, _)
+          va == vb
+        _
+          false
+    IrName(na, _, _)
+      match b
+        IrName(nb, _, _)
+          na == nb
+        _
+          false
+    IrFieldAccess(_, _, fa, _, _, _)
+      match b
+        IrFieldAccess(_, _, fb, _, _, _)
+          fa == fb
+        _
+          false
+    IrBinary(opa, la, ra, _, _)
+      match b
+        IrBinary(opb, lb, rb, _, _)
+          opa == opb and ptx_expr_equal(la, lb) and ptx_expr_equal(ra, rb)
+        _
+          false
+    _
+      false
+
+ptx_is_even_expr(expr: IrExpr, vars: List[PtxVar]) -> Bool
+  match expr
+    IrNumber(v, _, _)
+      (v & 1) == 0
+    IrName(name, _, _)
+      ptx_find_var_info(name, vars).is_even
+    IrBinary(op, left, right, _, _)
+      if op == IR_MUL_NUMBER or op == IR_MUL_FIXED or op == IR_BIT_AND
+        ptx_is_even_expr(left, vars) or ptx_is_even_expr(right, vars)
+      elif op == IR_ADD_NUMBER or op == IR_ADD_FIXED or op == IR_SUB_NUMBER or op == IR_SUB_FIXED
+        ptx_is_even_expr(left, vars) and ptx_is_even_expr(right, vars)
+      elif op == IR_SHIFT_LEFT
+        match right
+          IrNumber(k, _, _)
+            // Int shifts mask their count to six bits. A count divisible
+            // by 64 preserves parity, so it cannot prove vector alignment.
+            (k & 63) != 0 or ptx_is_even_expr(left, vars)
+          _
+            false
+      else
+        false
+    _
+      false
+
+ptx_expr_u32_max(expr: IrExpr, vars: List[PtxVar]) -> Int
+  match expr
+    IrNumber(v, _, _)
+      if v >= 0 and v <= 4294967295 then v else -1
+    IrName(name, _, _)
+      ptx_find_var_info(name, vars).max_val
+    IrFieldAccess(_, _, fname, _, _, _)
+      if fname == "local_x" or fname == "local_y" or fname == "local_z" or fname == "threads_x" or fname == "threads_y" or fname == "threads_z"
+        1024
+      elif fname == "group_x" or fname == "group_y" or fname == "group_z"
+        2147483647
+      else
+        -1
+    IrCall(callee, args, _, _)
+      cname = kernel_name(callee)
+      if cname == "@module:cuda:load_u32" or cname == "@module:cuda:load_ro_u32" or cname == "@module:cuda:shared_load_u32" or cname == "@module:cuda:atomic_add_u32" or cname == "@module:cuda:warp_ballot" or cname == "@module:cuda:warp_broadcast_u32"
+        4294967295
+      elif cname == "@module:cuda:popc_u32" or cname == "@module:cuda:ctz_u32" or cname == "@module:cuda:lane_id"
+        32
+      else
+        -1
+    IrBinary(op, left, right, _, _)
+      ml = ptx_expr_u32_max(left, vars)
+      mr = ptx_expr_u32_max(right, vars)
+      if op == IR_BIT_AND
+        if mr >= 0
+          if ml >= 0 and ml < mr then ml else mr
+        elif ml >= 0
+          ml
+        else
+          -1
+      elif op == IR_BIT_OR or op == IR_BIT_XOR
+        if ml >= 0 and mr >= 0 then 4294967295 else -1
+      elif op == IR_SHIFT_RIGHT
+        if ml >= 0
+          match right
+            IrNumber(k, _, _)
+              if k >= 0 and k < 32 then ml >> k else -1
+            _
+              if mr >= 0 and mr < 32 then ml else -1
+        else
+          -1
+      elif op == IR_SHIFT_LEFT
+        if ml >= 0
+          match right
+            IrNumber(k, _, _)
+              if k >= 0 and k < 32 and ml <= (4294967295 >> k) then ml << k else -1
+            _
+              -1
+        else
+          -1
+      elif op == IR_ADD_NUMBER or op == IR_ADD_FIXED
+        if ml >= 0 and mr >= 0 and ml <= 4294967295 - mr then ml + mr else -1
+      elif op == IR_MUL_NUMBER or op == IR_MUL_FIXED
+        if ml >= 0 and mr >= 0 and (mr == 0 or ml <= 4294967295 / mr) then ml * mr else -1
+      else
+        -1
+    IrConditional(_, yes, no, _, _)
+      my = ptx_expr_u32_max(yes, vars)
+      mn = ptx_expr_u32_max(no, vars)
+      if my >= 0 and mn >= 0 then (if my > mn then my else mn) else -1
+    _
+      -1
+
+ptx_split_offset(expr: IrExpr) -> PtxAddrSplit
+  match expr
+    IrNumber(v, _, _)
+      PtxAddrSplit(false, expr, v)
+    IrBinary(op, left, right, _, _)
+      if op == IR_ADD_NUMBER
+        match right
+          IrNumber(v, _, _)
+            inner = ptx_split_offset(left)
+            PtxAddrSplit(inner.has_base, inner.base, inner.elem_offset + v)
+          _
+            match left
+              IrNumber(v, _, _)
+                inner = ptx_split_offset(right)
+                PtxAddrSplit(inner.has_base, inner.base, inner.elem_offset + v)
+              _
+                PtxAddrSplit(true, expr, 0)
+      elif op == IR_SUB_NUMBER
+        match right
+          IrNumber(v, _, _)
+            inner = ptx_split_offset(left)
+            PtxAddrSplit(inner.has_base, inner.base, inner.elem_offset - v)
+          _
+            PtxAddrSplit(true, expr, 0)
+      else
+        PtxAddrSplit(true, expr, 0)
+    _
+      PtxAddrSplit(true, expr, 0)
+
+ptx_mem_operand(base_reg: String, byte_off: Int) -> String
+  if byte_off == 0 then base_reg else base_reg + "+" + number_text(byte_off)
+
+ptx_emit_buf_addr(slot: Int, index_expr: IrExpr, elem_shift: Int, st: PtxState) -> PtxAddrResult
+  buf_reg = "%rd_buf" + number_text(slot)
+  split = ptx_split_offset(index_expr)
+  byte_off = split.elem_offset << elem_shift
+  fits = byte_off >= -2147483648 and byte_off <= 2147483647
+  if not split.has_base and fits
+    return PtxAddrResult(ptx_mem_operand(buf_reg, byte_off), st)
+  use_expr = if fits then split.base else index_expr
+  use_off = if fits then byte_off else 0
+  if ptx_expr_u32_max(use_expr, st.vars) >= 0
+    ir = ptx_emit_u32(use_expr, st)
+    off = ptx_alloc_rd(ir.state)
+    addr = ptx_alloc_rd(off.state)
+    scale = 1 << elem_shift
+    s1 = ptx_append(addr.state, "mul.wide.u32 " + off.reg + ", " + ir.reg + ", " + number_text(scale) + ";")
+    s2 = ptx_append(s1, "add.s64 " + addr.reg + ", " + buf_reg + ", " + off.reg + ";")
+    PtxAddrResult(ptx_mem_operand(addr.reg, use_off), s2)
+  else
+    ir = ptx_as_s64(ptx_emit_expr(use_expr, st))
+    off = ptx_alloc_rd(ir.state)
+    addr = ptx_alloc_rd(off.state)
+    s1 = ptx_append(addr.state, "shl.b64 " + off.reg + ", " + ir.reg + ", " + number_text(elem_shift) + ";")
+    s2 = ptx_append(s1, "add.s64 " + addr.reg + ", " + buf_reg + ", " + off.reg + ";")
+    PtxAddrResult(ptx_mem_operand(addr.reg, use_off), s2)
+
+ptx_emit_shared_addr(index_expr: IrExpr, elem_shift: Int, st: PtxState) -> PtxAddrResult
+  split = ptx_split_offset(index_expr)
+  byte_off = split.elem_offset << elem_shift
+  fits = byte_off >= -2147483648 and byte_off <= 2147483647
+  if not split.has_base and fits
+    s1 = ptx_append(st, "mov.u64 %rd_shared, thea_shared;")
+    return PtxAddrResult(ptx_mem_operand("%rd_shared", byte_off), s1)
+  use_expr = if fits then split.base else index_expr
+  use_off = if fits then byte_off else 0
+  if ptx_expr_u32_max(use_expr, st.vars) >= 0
+    ir = ptx_emit_u32(use_expr, st)
+    off = ptx_alloc_rd(ir.state)
+    s1 = ptx_append(off.state, "mul.wide.u32 " + off.reg + ", " + ir.reg + ", " + number_text(1 << elem_shift) + ";")
+    s2 = ptx_append(s1, "mov.u64 %rd_shared, thea_shared;")
+    s3 = ptx_append(s2, "add.u64 " + off.reg + ", %rd_shared, " + off.reg + ";")
+    PtxAddrResult(ptx_mem_operand(off.reg, use_off), s3)
+  else
+    ir = ptx_as_s64(ptx_emit_expr(use_expr, st))
+    off = ptx_alloc_rd(ir.state)
+    s1 = ptx_append(off.state, "shl.b64 " + off.reg + ", " + ir.reg + ", " + number_text(elem_shift) + ";")
+    s2 = ptx_append(s1, "mov.u64 %rd_shared, thea_shared;")
+    s3 = ptx_append(s2, "add.u64 " + off.reg + ", %rd_shared, " + off.reg + ";")
+    PtxAddrResult(ptx_mem_operand(off.reg, use_off), s3)
+
+ptx_emit_u32(expr: IrExpr, st: PtxState) -> PtxExprResult
+  match expr
+    IrNumber(v, _, _)
+      a = ptx_alloc_r(st)
+      PtxExprResult(a.reg, false, true, ptx_append(a.state, "mov.u32 " + a.reg + ", " + number_text(v) + ";"))
+    IrName(name, _, _)
+      info = ptx_find_var_info(name, st.vars)
+      if info.reg != "" and info.is_u32
+        PtxExprResult(info.reg, false, true, st)
+      else
+        ptx_as_u32(ptx_emit_expr(expr, st))
+    _
+      ptx_as_u32(ptx_emit_expr(expr, st))
+
+ptx_emit_pred(expr: IrExpr, st: PtxState) -> PtxPredResult
+  real = st.spec.real_type
+  match expr
+    IrUnary(op, right, _, _)
+      if op == TOKEN_NOT
+        inner = ptx_emit_pred(right, st)
+        return PtxPredResult(inner.pred, not inner.inverted, inner.state)
+      er = ptx_emit_expr(expr, st)
+      p = ptx_alloc_pred(er.state)
+      ins = if er.is_u32 then "setp.ne.u32 " else "setp.ne.s64 "
+      PtxPredResult(p.reg, false, ptx_append(p.state, ins + p.reg + ", " + er.reg + ", 0;"))
+    IrBinary(op, left, right, _, _)
+      if op == IR_LESS_FLOAT or op == IR_LESS_EQUAL_FLOAT or op == IR_GREATER_FLOAT or op == IR_GREATER_EQUAL_FLOAT or op == IR_LESS_F32 or op == IR_LESS_EQUAL_F32 or op == IR_GREATER_F32 or op == IR_GREATER_EQUAL_F32
+        lr = ptx_emit_expr(left, st)
+        rr = ptx_emit_expr(right, lr.state)
+        p = ptx_alloc_pred(rr.state)
+        cmp = if op == IR_LESS_FLOAT then "lt" else if op == IR_LESS_EQUAL_FLOAT then "le" else if op == IR_GREATER_FLOAT then "gt" else "ge"
+        return PtxPredResult(p.reg, false, ptx_append(p.state, "setp." + cmp + "." + real + " " + p.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+      elif (op == IR_EQUAL or op == IR_NOT_EQUAL) and gpu_is_float(gpu_expr_type(left))
+        lr = ptx_emit_expr(left, st)
+        rr = ptx_emit_expr(right, lr.state)
+        p = ptx_alloc_pred(rr.state)
+        cmp = if op == IR_EQUAL then "eq" else "neu"
+        return PtxPredResult(p.reg, false, ptx_append(p.state, "setp." + cmp + "." + real + " " + p.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+      elif op == IR_EQUAL or op == IR_NOT_EQUAL or op == IR_LESS_NUMBER or op == IR_LESS_EQUAL_NUMBER or op == IR_GREATER_NUMBER or op == IR_GREATER_EQUAL_NUMBER
+        cmp = if op == IR_EQUAL then "eq" else if op == IR_NOT_EQUAL then "ne" else if op == IR_LESS_NUMBER then "lt" else if op == IR_LESS_EQUAL_NUMBER then "le" else if op == IR_GREATER_NUMBER then "gt" else "ge"
+        if ptx_expr_u32_max(left, st.vars) >= 0 and ptx_expr_u32_max(right, st.vars) >= 0
+          lr = ptx_emit_u32(left, st)
+          rr = ptx_emit_u32(right, lr.state)
+          p = ptx_alloc_pred(rr.state)
+          return PtxPredResult(p.reg, false, ptx_append(p.state, "setp." + cmp + ".u32 " + p.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+        lr = ptx_as_s64(ptx_emit_expr(left, st))
+        rr = ptx_as_s64(ptx_emit_expr(right, lr.state))
+        p = ptx_alloc_pred(rr.state)
+        return PtxPredResult(p.reg, false, ptx_append(p.state, "setp." + cmp + ".s64 " + p.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+      er = ptx_emit_expr(expr, st)
+      p = ptx_alloc_pred(er.state)
+      ins = if er.is_u32 then "setp.ne.u32 " else "setp.ne.s64 "
+      PtxPredResult(p.reg, false, ptx_append(p.state, ins + p.reg + ", " + er.reg + ", 0;"))
+    _
+      er = ptx_emit_expr(expr, st)
+      p = ptx_alloc_pred(er.state)
+      ins = if er.is_u32 then "setp.ne.u32 " else "setp.ne.s64 "
+      PtxPredResult(p.reg, false, ptx_append(p.state, ins + p.reg + ", " + er.reg + ", 0;"))
+
+ptx_hex_digit(n: Int) -> String
+  digits = "0123456789ABCDEF"
+  digits[n & 15]
+
+ptx_hex64(bits: Int) -> String
+  mut out = ""
+  mut shift = 60
+  while shift >= 0
+    out = out + ptx_hex_digit(bits >> shift)
+    shift = shift - 4
+  "0d" + out
+
+ptx_thread_register(field: String, span: Span) -> String
+  for axis in ["x", "y", "z"]
+    if field == axis
+      return "%rd_t" + axis
+    if field == "local_" + axis
+      return "%rd_l" + axis
+    if field == "group_" + axis
+      return "%rd_g" + axis
+    if field == "threads_" + axis
+      return "%rd_n" + axis
+  gpu_kernel_failure(span, "unsupported CUDA thread field " + field)
+
+// Preserve f64 storage and the host Float parameter ABI even when the
+// kernel explicitly requests f32 arithmetic. Scratch is local to a lane.
+ptx_load_wide(out: PtxExprResult, space: String, addr: String) -> PtxExprResult
+  single = out.state.spec.real_type == "f32"
+  dst = if single then "%wide" else out.reg
+  code = ptx_append(out.state, "ld." + space + ".f64 " + dst + ", [" + addr + "];")
+  end = if single then ptx_append(code, "cvt.rn.f32.f64 " + out.reg + ", %wide;") else code
+  PtxExprResult(out.reg, true, false, end)
+
+ptx_store_wide(st: PtxState, space: String, addr: String, value: String) -> PtxExprResult
+  single = st.spec.real_type == "f32"
+  reg = if single then "%wide" else value
+  code = if single then ptx_append(st, "cvt.f64.f32 %wide, " + value + ";") else st
+  PtxExprResult("%rd0", false, false, ptx_append(code, "st." + space + ".f64 [" + addr + "], " + reg + ";"))
+
+ptx_emit_expr(expr: IrExpr, st: PtxState) -> PtxExprResult
+  real = st.spec.real_type
+  single = real == "f32"
+  fast = st.spec.fast_math
+  match expr
+    IrNumber(v, vt, sp)
+      a = ptx_alloc_rd(st)
+      PtxExprResult(a.reg, false, false, ptx_append(a.state, "mov.s64 " + a.reg + ", " + number_text(v) + ";"))
+    IrFloat(text, vt, sp)
+      a = ptx_alloc_fd(st)
+      ins = if single then "cvt.rn.f32.f64 " else "mov.f64 "
+      PtxExprResult(a.reg, true, false, ptx_append(a.state, ins + a.reg + ", " + ptx_hex64(native_float_bits(text)) + "; // " + text))
+    IrBool(v, vt, sp)
+      a = ptx_alloc_rd(st)
+      PtxExprResult(a.reg, false, false, ptx_append(a.state, "mov.s64 " + a.reg + ", " + number_text(v) + ";"))
+    IrName(name, vt, sp)
+      info = ptx_find_var_info(name, st.vars)
+      if info.reg != ""
+        PtxExprResult(info.reg, info.is_float, info.is_u32, st)
+      elif name == "unit" and vt == NominalType("Unit")
+        a = ptx_alloc_rd(st)
+        PtxExprResult(a.reg, false, false, ptx_append(a.state, "mov.s64 " + a.reg + ", 0;"))
+      else
+        gpu_kernel_failure(sp, "CUDA kernel '" + st.spec.short_name + "' has no device binding for '" + name + "'")
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      PtxExprResult(ptx_thread_register(fname, sp), false, false, st)
+    IrUnary(op, right, vt, sp)
+      if op == TOKEN_MINUS
+        rr = ptx_emit_expr(right, st)
+        if rr.is_float
+          a = ptx_alloc_fd(rr.state)
+          PtxExprResult(a.reg, true, false, ptx_append(a.state, "neg." + real + " " + a.reg + ", " + rr.reg + ";"))
+        else
+          r64 = ptx_as_s64(rr)
+          a = ptx_alloc_rd(r64.state)
+          PtxExprResult(a.reg, false, false, ptx_append(a.state, "neg.s64 " + a.reg + ", " + r64.reg + ";"))
+      elif op == TOKEN_NOT
+        pr = ptx_emit_pred(right, st)
+        a = ptx_alloc_rd(pr.state)
+        tval = if pr.inverted then "1" else "0"
+        fval = if pr.inverted then "0" else "1"
+        PtxExprResult(a.reg, false, false, ptx_append(a.state, "selp.s64 " + a.reg + ", " + tval + ", " + fval + ", " + pr.pred + ";"))
+      elif op == TOKEN_TILDE
+        rr = ptx_as_s64(ptx_emit_expr(right, st))
+        a = ptx_alloc_rd(rr.state)
+        PtxExprResult(a.reg, false, false, ptx_append(a.state, "not.b64 " + a.reg + ", " + rr.reg + ";"))
+      else
+        gpu_kernel_failure(sp, "unsupported CUDA unary operator")
+    IrConditional(cond, yes, no, vt, sp)
+      if ptx_expr_is_pure(yes) and ptx_expr_is_pure(no)
+        pr = ptx_emit_pred(cond, st)
+        if gpu_is_float(vt)
+          yr = ptx_emit_expr(yes, pr.state)
+          nr = ptx_emit_expr(no, yr.state)
+          out = ptx_alloc_fd(nr.state)
+          first = if pr.inverted then nr.reg else yr.reg
+          second = if pr.inverted then yr.reg else nr.reg
+          return PtxExprResult(out.reg, true, false, ptx_append(out.state, "selp." + real + " " + out.reg + ", " + first + ", " + second + ", " + pr.pred + ";"))
+        elif ptx_expr_u32_max(yes, pr.state.vars) >= 0 and ptx_expr_u32_max(no, pr.state.vars) >= 0
+          yr = ptx_emit_u32(yes, pr.state)
+          nr = ptx_emit_u32(no, yr.state)
+          out = ptx_alloc_r(nr.state)
+          first = if pr.inverted then nr.reg else yr.reg
+          second = if pr.inverted then yr.reg else nr.reg
+          return PtxExprResult(out.reg, false, true, ptx_append(out.state, "selp.u32 " + out.reg + ", " + first + ", " + second + ", " + pr.pred + ";"))
+        else
+          yr = ptx_as_s64(ptx_emit_expr(yes, pr.state))
+          nr = ptx_as_s64(ptx_emit_expr(no, yr.state))
+          out = ptx_alloc_rd(nr.state)
+          first = if pr.inverted then nr.reg else yr.reg
+          second = if pr.inverted then yr.reg else nr.reg
+          return PtxExprResult(out.reg, false, false, ptx_append(out.state, "selp.s64 " + out.reg + ", " + first + ", " + second + ", " + pr.pred + ";"))
+      // Short-circuit and/or and memory-reading conditionals stay lazy so
+      // unselected branches never read past the active range of a partial block.
+      pr = ptx_emit_pred(cond, st)
+      out = if gpu_is_float(vt) then ptx_alloc_fd(pr.state) else ptx_alloc_rd(pr.state)
+      mov = if out.is_float then "mov." + real + " " else "mov.s64 "
+      s = out.state
+      alt = "L_false_" + number_text(s.next_lbl)
+      done = "L_done_" + number_text(s.next_lbl)
+      start = PtxState(s.code, s.next_rd, s.next_r, s.next_fd, s.next_p, s.next_lbl + 1, s.vars, s.spec, s.break_lbl, s.cont_lbl, s.mutable_vars, s.counters)
+      guard = if pr.inverted then "@" + pr.pred else "@!" + pr.pred
+      lhs_raw = ptx_emit_expr(yes, ptx_append(start, guard + " bra " + alt + ";"))
+      lhs = if out.is_float then lhs_raw else ptx_as_s64(lhs_raw)
+      saved = ptx_append(lhs.state, mov + out.reg + ", " + lhs.reg + ";")
+      rhs_raw = ptx_emit_expr(no, ptx_append(saved, "bra " + done + ";\n" + alt + ":"))
+      rhs = if out.is_float then rhs_raw else ptx_as_s64(rhs_raw)
+      end = ptx_append(rhs.state, mov + out.reg + ", " + rhs.reg + ";\n" + done + ":")
+      PtxExprResult(out.reg, out.is_float, false, end)
+    IrBinary(op, left, right, vt, sp)
+      if op == IR_ADD_FLOAT or op == IR_SUB_FLOAT or op == IR_MUL_FLOAT or op == IR_DIV_FLOAT or op == IR_ADD_F32 or op == IR_SUB_F32 or op == IR_MUL_F32 or op == IR_DIV_F32
+        lr = ptx_emit_expr(left, st)
+        rr = ptx_emit_expr(right, lr.state)
+        a = ptx_alloc_fd(rr.state)
+        operation = if op == IR_ADD_FLOAT or op == IR_ADD_F32 then "add" else if op == IR_SUB_FLOAT or op == IR_SUB_F32 then "sub" else if op == IR_MUL_FLOAT or op == IR_MUL_F32 then "mul" else "div"
+        is_div = op == IR_DIV_FLOAT or op == IR_DIV_F32
+        ins = if fast
+          if is_div then "div.approx.f32" else operation + ".f32"
+        else
+          operation + (if single or is_div then ".rn." else ".") + real
+        PtxExprResult(a.reg, true, false, ptx_append(a.state, ins + " " + a.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+      elif op == IR_LESS_FLOAT or op == IR_LESS_EQUAL_FLOAT or op == IR_GREATER_FLOAT or op == IR_GREATER_EQUAL_FLOAT or op == IR_LESS_F32 or op == IR_LESS_EQUAL_F32 or op == IR_GREATER_F32 or op == IR_GREATER_EQUAL_F32 or ((op == IR_EQUAL or op == IR_NOT_EQUAL) and gpu_is_float(gpu_expr_type(left)))
+        pr = ptx_emit_pred(expr, st)
+        a = ptx_alloc_rd(pr.state)
+        PtxExprResult(a.reg, false, false, ptx_append(a.state, "selp.s64 " + a.reg + ", 1, 0, " + pr.pred + ";"))
+      elif op == IR_EQUAL or op == IR_NOT_EQUAL or op == IR_LESS_NUMBER or op == IR_LESS_EQUAL_NUMBER or op == IR_GREATER_NUMBER or op == IR_GREATER_EQUAL_NUMBER
+        pr = ptx_emit_pred(expr, st)
+        a = ptx_alloc_rd(pr.state)
+        PtxExprResult(a.reg, false, false, ptx_append(a.state, "selp.s64 " + a.reg + ", 1, 0, " + pr.pred + ";"))
+      elif (op == IR_ADD_NUMBER or op == IR_ADD_FIXED or op == IR_MUL_NUMBER or op == IR_MUL_FIXED or op == IR_BIT_AND or op == IR_BIT_OR or op == IR_BIT_XOR or op == IR_SHIFT_LEFT or op == IR_SHIFT_RIGHT) and ptx_expr_u32_max(expr, st.vars) >= 0
+        lr = ptx_emit_u32(left, st)
+        rr = ptx_emit_u32(right, lr.state)
+        a = ptx_alloc_r(rr.state)
+        ins = if op == IR_ADD_NUMBER or op == IR_ADD_FIXED then "add.u32" else if op == IR_MUL_NUMBER or op == IR_MUL_FIXED then "mul.lo.u32" else if op == IR_BIT_AND then "and.b32" else if op == IR_BIT_OR then "or.b32" else if op == IR_BIT_XOR then "xor.b32" else if op == IR_SHIFT_LEFT then "shl.b32" else "shr.u32"
+        PtxExprResult(a.reg, false, true, ptx_append(a.state, ins + " " + a.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+      elif op == IR_ADD_NUMBER or op == IR_ADD_FIXED or op == IR_SUB_NUMBER or op == IR_SUB_FIXED or op == IR_MUL_NUMBER or op == IR_MUL_FIXED or op == IR_DIV_NUMBER or op == IR_DIV_FIXED or op == IR_REMAINDER_NUMBER or op == IR_REMAINDER_FIXED or op == IR_BIT_AND or op == IR_BIT_OR or op == IR_BIT_XOR or op == IR_AND or op == IR_OR
+        lr = ptx_as_s64(ptx_emit_expr(left, st))
+        rr = ptx_as_s64(ptx_emit_expr(right, lr.state))
+        a = ptx_alloc_rd(rr.state)
+        ins = if op == IR_ADD_NUMBER or op == IR_ADD_FIXED then "add.s64" else if op == IR_SUB_NUMBER or op == IR_SUB_FIXED then "sub.s64" else if op == IR_MUL_NUMBER or op == IR_MUL_FIXED then "mul.lo.s64" else if op == IR_DIV_NUMBER or op == IR_DIV_FIXED then "div.s64" else if op == IR_REMAINDER_NUMBER or op == IR_REMAINDER_FIXED then "rem.s64" else if op == IR_BIT_AND or op == IR_AND then "and.b64" else if op == IR_BIT_OR or op == IR_OR then "or.b64" else "xor.b64"
+        PtxExprResult(a.reg, false, false, ptx_append(a.state, ins + " " + a.reg + ", " + lr.reg + ", " + rr.reg + ";"))
+      elif op == IR_SHIFT_LEFT or op == IR_SHIFT_RIGHT
+        // Int shifts mask the count to six bits and right shifts preserve sign.
+        lr = ptx_as_s64(ptx_emit_expr(left, st))
+        rr = ptx_emit_u32(right, lr.state)
+        a = ptx_alloc_rd(rr.state)
+        masked = ptx_append(a.state, "and.b32 %r0, " + rr.reg + ", 63;")
+        ins = if op == IR_SHIFT_LEFT then "shl.b64" else "shr.s64"
+        PtxExprResult(a.reg, false, false, ptx_append(masked, ins + " " + a.reg + ", " + lr.reg + ", %r0;"))
+      else
+        gpu_kernel_failure(sp, "unsupported CUDA binary operator")
+    IrCall(callee, args, vt, sp)
+      cname = gpu_device_call(kernel_name(callee), real)
+      pref = "@module:cuda:"
+      if cname == pref + "int_arg" and len(args) == 1
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        PtxExprResult("%rd_iarg" + number_text(slot), false, false, st)
+      elif cname == pref + "float_arg" and len(args) == 1
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        PtxExprResult("%fd_farg" + number_text(slot), true, false, st)
+      elif (cname == pref + "load_f32" or cname == pref + "load_ro_f32" or cname == pref + "load_bf16") and len(args) == 2
+        bf16 = cname == pref + "load_bf16"
+        ro = cname == pref + "load_ro_f32"
+        shift = if bf16 then 1 else 2
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], shift, st)
+        out = ptx_alloc_fd(addr.state)
+        if bf16
+          s1 = ptx_append(ptx_append(out.state, "ld.global.b16 %h0, [" + addr.mem + "];"), "mov.b32 %f0, {0, %h0};")
+          s2 = ptx_append(s1, (if single then "mov.f32 " else "cvt.f64.f32 ") + out.reg + ", %f0;")
+          PtxExprResult(out.reg, true, false, s2)
+        else
+          ld_op = if ro then "ld.global.nc.f32 " else "ld.global.f32 "
+          if single
+            PtxExprResult(out.reg, true, false, ptx_append(out.state, ld_op + out.reg + ", [" + addr.mem + "];"))
+          else
+            s1 = ptx_append(out.state, ld_op + "%f0, [" + addr.mem + "];")
+            PtxExprResult(out.reg, true, false, ptx_append(s1, "cvt.f64.f32 " + out.reg + ", %f0;"))
+      elif (cname == pref + "store_f32" or cname == pref + "store_bf16") and len(args) == 3
+        bf16 = cname == pref + "store_bf16"
+        shift = if bf16 then 1 else 2
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], shift, st)
+        vr = ptx_emit_expr(args[2], addr.state)
+        if bf16
+          s1 = ptx_append(vr.state, (if single then "mov.f32 %f0, " else "cvt.rn.f32.f64 %f0, ") + vr.reg + ";")
+          s2 = ptx_append(ptx_append(s1, "cvt.rn.bf16.f32 %h0, %f0;"), "st.global.b16 [" + addr.mem + "], %h0;")
+          PtxExprResult("%rd0", false, false, s2)
+        elif single
+          PtxExprResult("%rd0", false, false, ptx_append(vr.state, "st.global.f32 [" + addr.mem + "], " + vr.reg + ";"))
+        else
+          s1 = ptx_append(vr.state, "cvt.rn.f32.f64 %f0, " + vr.reg + ";")
+          PtxExprResult("%rd0", false, false, ptx_append(s1, "st.global.f32 [" + addr.mem + "], %f0;"))
+      elif (cname == pref + "load_f64" or cname == pref + "load_ro_f64") and len(args) == 2
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 3, st)
+        out = ptx_alloc_fd(addr.state)
+        space = if cname == pref + "load_ro_f64" then "global.nc" else "global"
+        ptx_load_wide(out, space, addr.mem)
+      elif cname == pref + "store_f64" and len(args) == 3
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 3, st)
+        vr = ptx_emit_expr(args[2], addr.state)
+        ptx_store_wide(vr.state, "global", addr.mem, vr.reg)
+      elif (cname == pref + "load_i64" or cname == pref + "load_ro_i64") and len(args) == 2
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 3, st)
+        out = ptx_alloc_rd(addr.state)
+        ld_op = if cname == pref + "load_ro_i64" then "ld.global.nc.s64 " else "ld.global.s64 "
+        PtxExprResult(out.reg, false, false, ptx_append(out.state, ld_op + out.reg + ", [" + addr.mem + "];"))
+      elif cname == pref + "store_i64" and len(args) == 3
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 3, st)
+        vr = ptx_as_s64(ptx_emit_expr(args[2], addr.state))
+        PtxExprResult("%rd0", false, false, ptx_append(vr.state, "st.global.s64 [" + addr.mem + "], " + vr.reg + ";"))
+      elif (cname == pref + "load_u32" or cname == pref + "load_ro_u32") and len(args) == 2
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 2, st)
+        out = ptx_alloc_r(addr.state)
+        ld_op = if cname == pref + "load_ro_u32" then "ld.global.nc.u32 " else "ld.global.u32 "
+        PtxExprResult(out.reg, false, true, ptx_append(out.state, ld_op + out.reg + ", [" + addr.mem + "];"))
+      elif cname == pref + "store_u32" and len(args) == 3
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 2, st)
+        vr = ptx_emit_u32(args[2], addr.state)
+        PtxExprResult("%rd0", false, false, ptx_append(vr.state, "st.global.u32 [" + addr.mem + "], " + vr.reg + ";"))
+      elif cname == pref + "atomic_add_u32" and len(args) == 3
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 2, st)
+        vr = ptx_emit_u32(args[2], addr.state)
+        out = ptx_alloc_r(vr.state)
+        PtxExprResult(out.reg, false, true, ptx_append(out.state, "atom.global.add.u32 " + out.reg + ", [" + addr.mem + "], " + vr.reg + ";"))
+      elif cname == pref + "atomic_add_f32" and len(args) == 3
+        slot = gpu_const_slot(args[0], "cuda", st.spec.short_name, sp)
+        addr = ptx_emit_buf_addr(slot, args[1], 2, st)
+        vr = ptx_emit_expr(args[2], addr.state)
+        out = ptx_alloc_fd(vr.state)
+        if single
+          PtxExprResult(out.reg, true, false, ptx_append(out.state, "atom.global.add.f32 " + out.reg + ", [" + addr.mem + "], " + vr.reg + ";"))
+        else
+          s1 = ptx_append(out.state, "cvt.rn.f32.f64 %f0, " + vr.reg + ";")
+          s2 = ptx_append(s1, "atom.global.add.f32 %f1, [" + addr.mem + "], %f0;")
+          PtxExprResult(out.reg, true, false, ptx_append(s2, "cvt.f64.f32 " + out.reg + ", %f1;"))
+      elif cname == pref + "shared_load_f64" or cname == pref + "shared_store_f64"
+        addr = ptx_emit_shared_addr(args[1], 3, st)
+        if cname == pref + "shared_load_f64"
+          out = ptx_alloc_fd(addr.state)
+          ptx_load_wide(out, "shared", addr.mem)
+        else
+          value = ptx_emit_expr(args[2], addr.state)
+          ptx_store_wide(value.state, "shared", addr.mem, value.reg)
+      elif cname == pref + "shared_load_real" or cname == pref + "shared_store_real"
+        shift = if single then 2 else 3
+        addr = ptx_emit_shared_addr(args[1], shift, st)
+        if cname == pref + "shared_load_real"
+          out = ptx_alloc_fd(addr.state)
+          PtxExprResult(out.reg, true, false, ptx_append(out.state, "ld.shared." + real + " " + out.reg + ", [" + addr.mem + "];"))
+        else
+          value = ptx_emit_expr(args[2], addr.state)
+          PtxExprResult("%rd0", false, false, ptx_append(value.state, "st.shared." + real + " [" + addr.mem + "], " + value.reg + ";"))
+      elif cname == pref + "shared_load_u32" or cname == pref + "shared_store_u32"
+        addr = ptx_emit_shared_addr(args[1], 2, st)
+        if cname == pref + "shared_load_u32"
+          out = ptx_alloc_r(addr.state)
+          PtxExprResult(out.reg, false, true, ptx_append(out.state, "ld.shared.u32 " + out.reg + ", [" + addr.mem + "];"))
+        else
+          value = ptx_emit_u32(args[2], addr.state)
+          PtxExprResult("%rd0", false, false, ptx_append(value.state, "st.shared.u32 [" + addr.mem + "], " + value.reg + ";"))
+      elif cname == pref + "barrier"
+        PtxExprResult("%rd0", false, false, ptx_append(st, "bar.sync 0;"))
+      elif cname == pref + "lane_id" and len(args) == 0
+        out = ptx_alloc_r(st)
+        PtxExprResult(out.reg, false, true, ptx_append(out.state, "mov.u32 " + out.reg + ", %laneid;"))
+      elif cname == pref + "warp_ballot" and len(args) == 1
+        pr = ptx_emit_pred(args[0], st)
+        if pr.inverted
+          np = ptx_alloc_pred(pr.state)
+          s1 = ptx_append(np.state, "not.pred " + np.reg + ", " + pr.pred + ";")
+          s2 = ptx_append(s1, "activemask.b32 %r0;")
+          out = ptx_alloc_r(s2)
+          PtxExprResult(out.reg, false, true, ptx_append(out.state, "vote.sync.ballot.b32 " + out.reg + ", " + np.reg + ", %r0;"))
+        else
+          s1 = ptx_append(pr.state, "activemask.b32 %r0;")
+          out = ptx_alloc_r(s1)
+          PtxExprResult(out.reg, false, true, ptx_append(out.state, "vote.sync.ballot.b32 " + out.reg + ", " + pr.pred + ", %r0;"))
+      elif cname == pref + "popc_u32" and len(args) == 1
+        xr = ptx_emit_u32(args[0], st)
+        out = ptx_alloc_r(xr.state)
+        PtxExprResult(out.reg, false, true, ptx_append(out.state, "popc.b32 " + out.reg + ", " + xr.reg + ";"))
+      elif cname == pref + "ctz_u32" and len(args) == 1
+        xr = ptx_emit_u32(args[0], st)
+        s1 = ptx_append(xr.state, "brev.b32 %r0, " + xr.reg + ";")
+        out = ptx_alloc_r(s1)
+        PtxExprResult(out.reg, false, true, ptx_append(out.state, "clz.b32 " + out.reg + ", %r0;"))
+      elif cname == pref + "warp_broadcast_u32" and len(args) == 2
+        vr = ptx_emit_u32(args[0], st)
+        lr = ptx_emit_u32(args[1], vr.state)
+        s0 = ptx_append(lr.state, "activemask.b32 %r0;")
+        out = ptx_alloc_r(s0)
+        PtxExprResult(out.reg, false, true, ptx_append(out.state, "shfl.sync.idx.b32 " + out.reg + ", " + vr.reg + ", " + lr.reg + ", 31, %r0;"))
+      elif cname == pref + "warp_shfl_down_f32" and len(args) == 2
+        vr = ptx_emit_expr(args[0], st)
+        dr = ptx_emit_u32(args[1], vr.state)
+        s0 = ptx_append(dr.state, "activemask.b32 %r0;")
+        out = ptx_alloc_fd(s0)
+        if single
+          PtxExprResult(out.reg, true, false, ptx_append(out.state, "shfl.sync.down.b32 " + out.reg + ", " + vr.reg + ", " + dr.reg + ", 31, %r0;"))
+        else
+          s1 = ptx_append(out.state, "cvt.rn.f32.f64 %f0, " + vr.reg + ";")
+          s2 = ptx_append(s1, "shfl.sync.down.b32 %f1, %f0, " + dr.reg + ", 31, %r0;")
+          PtxExprResult(out.reg, true, false, ptx_append(s2, "cvt.f64.f32 " + out.reg + ", %f1;"))
+      elif cname == pref + "fma" and len(args) == 3
+        ar = ptx_emit_expr(args[0], st)
+        br = ptx_emit_expr(args[1], ar.state)
+        cr = ptx_emit_expr(args[2], br.state)
+        out = ptx_alloc_fd(cr.state)
+        PtxExprResult(out.reg, true, false, ptx_append(out.state, "fma.rn." + real + " " + out.reg + ", " + ar.reg + ", " + br.reg + ", " + cr.reg + ";"))
+      elif cname == pref + "fast_rcp" and len(args) == 1
+        ar = ptx_emit_expr(args[0], st)
+        out = ptx_alloc_fd(ar.state)
+        ins = if single then "rcp.approx.ftz.f32 " else "rcp.rn.f64 "
+        PtxExprResult(out.reg, true, false, ptx_append(out.state, ins + out.reg + ", " + ar.reg + ";"))
+      elif cname == pref + "fast_div" and len(args) == 2
+        ar = ptx_emit_expr(args[0], st)
+        br = ptx_emit_expr(args[1], ar.state)
+        out = ptx_alloc_fd(br.state)
+        ins = if single then "div.approx.f32 " else "div.rn.f64 "
+        PtxExprResult(out.reg, true, false, ptx_append(out.state, ins + out.reg + ", " + ar.reg + ", " + br.reg + ";"))
+      elif cname == "sqrt" and len(args) == 1
+        ar = ptx_emit_expr(args[0], st)
+        out = ptx_alloc_fd(ar.state)
+        ins = if fast then "sqrt.approx.f32 " else "sqrt.rn." + real + " "
+        PtxExprResult(out.reg, true, false, ptx_append(out.state, ins + out.reg + ", " + ar.reg + ";"))
+      elif cname == "abs_float" and len(args) == 1
+        ar = ptx_emit_expr(args[0], st)
+        out = ptx_alloc_fd(ar.state)
+        PtxExprResult(out.reg, true, false, ptx_append(out.state, "abs." + real + " " + out.reg + ", " + ar.reg + ";"))
+      elif cname == "Float" and len(args) == 1
+        ar = ptx_emit_expr(args[0], st)
+        out = ptx_alloc_fd(ar.state)
+        src_ty = if ar.is_u32 then ".u32 " else ".s64 "
+        PtxExprResult(out.reg, true, false, ptx_append(out.state, "cvt.rn." + real + src_ty + out.reg + ", " + ar.reg + ";"))
+      elif cname == "trunc_to_int" or cname == "floor_to_int" or cname == "ceil_to_int" or cname == "trunc_int" or cname == "floor_int" or cname == "ceil_int" or cname == "floor" or cname == "ceil" or cname == "trunc"
+        ar = ptx_emit_expr(args[0], st)
+        mode = if cname == "floor" or cname == "floor_to_int" or cname == "floor_int" then "rmi" elif cname == "ceil" or cname == "ceil_to_int" or cname == "ceil_int" then "rpi" else "rzi"
+        fp = gpu_is_float(vt)
+        out = if fp then ptx_alloc_fd(ar.state) else ptx_alloc_rd(ar.state)
+        dtype = if fp then real else "s64"
+        PtxExprResult(out.reg, fp, false, ptx_append(out.state, "cvt." + mode + "." + dtype + "." + real + " " + out.reg + ", " + ar.reg + ";"))
+      elif cname == pref + "fast_exp" or cname == pref + "fast_log" or cname == pref + "fast_sin" or cname == pref + "fast_cos"
+        // Explicit approximations. Keep ordinary Float operations at f64.
+        ar = ptx_emit_expr(args[0], st)
+        out = ptx_alloc_fd(ar.state)
+        mut code = ptx_append(out.state, (if single then "mov.f32 %f0, " else "cvt.rn.f32.f64 %f0, ") + ar.reg + ";")
+        if cname == pref + "fast_exp"
+          code = ptx_append(code, "mul.rn.f32 %f0, %f0, 0f3fb8aa3b;") // log2(e)
+          code = ptx_append(code, "ex2.approx.f32 %f0, %f0;")
+        elif cname == pref + "fast_log"
+          code = ptx_append(code, "lg2.approx.f32 %f0, %f0;")
+          code = ptx_append(code, "mul.rn.f32 %f0, %f0, 0f3f317218;") // ln(2)
+        elif cname == pref + "fast_sin"
+          code = ptx_append(code, "sin.approx.f32 %f0, %f0;")
+        else
+          code = ptx_append(code, "cos.approx.f32 %f0, %f0;")
+        PtxExprResult(out.reg, true, false, ptx_append(code, (if single then "mov.f32 " else "cvt.f64.f32 ") + out.reg + ", %f0;"))
+      else
+        gpu_kernel_failure(sp, "unsupported CUDA call " + cname)
+    _
+      abort("unsupported CUDA expression in " + st.spec.short_name)
+
+class PtxV2Result
+  matched: Bool
+  state: PtxState
+
+ptx_try_emit_ro_v2(s0: IrStmt, s1: IrStmt, st: PtxState) -> PtxV2Result
+  real = st.spec.real_type
+  match s0
+    IrBind(name0, expr0, _, _)
+      match s1
+        IrBind(name1, expr1, _, _)
+          if name0 == name1
+            return PtxV2Result(false, st)
+          match expr0
+            IrCall(c0, args0, _, sp0)
+              match expr1
+                IrCall(c1, args1, _, sp1)
+                  cn0 = gpu_device_call(kernel_name(c0), real)
+                  cn1 = gpu_device_call(kernel_name(c1), real)
+                  if cn0 != cn1 or len(args0) != 2 or len(args1) != 2
+                    return PtxV2Result(false, st)
+                  is_f32 = cn0 == "@module:cuda:load_ro_f32"
+                  is_f64 = cn0 == "@module:cuda:load_ro_f64" and real == "f64"
+                  if not is_f32 and not is_f64
+                    return PtxV2Result(false, st)
+                  slot0 = gpu_const_slot(args0[0], "cuda", st.spec.short_name, sp0)
+                  slot1 = gpu_const_slot(args1[0], "cuda", st.spec.short_name, sp1)
+                  if slot0 != slot1
+                    return PtxV2Result(false, st)
+                  sp_a = ptx_split_offset(args0[1])
+                  sp_b = ptx_split_offset(args1[1])
+                  if sp_a.has_base != sp_b.has_base or sp_b.elem_offset != sp_a.elem_offset + 1
+                    return PtxV2Result(false, st)
+                  if sp_a.has_base and (not ptx_expr_is_pure(sp_a.base) or not ptx_expr_equal(sp_a.base, sp_b.base) or ptx_expr_uses_name(sp_a.base, name0))
+                    return PtxV2Result(false, st)
+                  if not ptx_is_even_expr(args0[1], st.vars)
+                    return PtxV2Result(false, st)
+                  shift = if is_f32 then 2 else 3
+                  addr = ptx_emit_buf_addr(slot0, args0[1], shift, st)
+                  r0 = ptx_alloc_fd(addr.state)
+                  r1 = ptx_alloc_fd(r0.state)
+                  emitted = if is_f32
+                    if real == "f32"
+                      ptx_append(r1.state, "ld.global.nc.v2.f32 {" + r0.reg + ", " + r1.reg + "}, [" + addr.mem + "];")
+                    else
+                      a1 = ptx_append(r1.state, "ld.global.nc.v2.f32 {%f0, %f1}, [" + addr.mem + "];")
+                      a2 = ptx_append(a1, "cvt.f64.f32 " + r0.reg + ", %f0;")
+                      ptx_append(a2, "cvt.f64.f32 " + r1.reg + ", %f1;")
+                  else
+                    ptx_append(r1.state, "ld.global.nc.v2.f64 {" + r0.reg + ", " + r1.reg + "}, [" + addr.mem + "];")
+                  b0 = ptx_bind_var(emitted, name0, r0.reg, true, false, -1, false)
+                  b1 = ptx_bind_var(b0, name1, r1.reg, true, false, -1, false)
+                  return PtxV2Result(true, b1)
+                _
+                  return PtxV2Result(false, st)
+            _
+              return PtxV2Result(false, st)
+        _
+          return PtxV2Result(false, st)
+    _
+      return PtxV2Result(false, st)
+
+ptx_emit_stmts(stmts: List[IrStmt], st: PtxState) -> PtxState
+  mut cur = st
+  mut idx = 0
+  while idx < len(stmts)
+    if idx + 1 < len(stmts)
+      fused = ptx_try_emit_ro_v2(stmts[idx], stmts[idx + 1], cur)
+      if fused.matched
+        cur = fused.state
+        idx = idx + 2
+        continue
+    s = stmts[idx]
+    match s
+      IrBind(name, expr, vt, sp)
+        is_mut = ptx_has_name(name, cur.mutable_vars)
+        cbound = if is_mut then ptx_counter_bound(name, cur.counters) else -1
+        even = if is_mut then false else ptx_is_even_expr(expr, cur.vars)
+        if not gpu_is_float(vt) and ((not is_mut and ptx_expr_u32_max(expr, cur.vars) >= 0) or cbound >= 0)
+          er = ptx_emit_u32(expr, cur)
+          mval = if cbound >= 0 then cbound else ptx_expr_u32_max(expr, cur.vars)
+          v = ptx_alloc_r(er.state)
+          s1 = ptx_append(v.state, "mov.u32 " + v.reg + ", " + er.reg + ";")
+          cur = ptx_bind_var(s1, name, v.reg, false, true, mval, even)
+        else
+          er = ptx_emit_expr(expr, cur)
+          if er.is_float
+            v = ptx_alloc_fd(er.state)
+            s1 = ptx_append(v.state, "mov." + st.spec.real_type + " " + v.reg + ", " + er.reg + ";")
+            cur = ptx_bind_var(s1, name, v.reg, true, false, -1, false)
+          else
+            er64 = ptx_as_s64(er)
+            v = ptx_alloc_rd(er64.state)
+            s1 = ptx_append(v.state, "mov.s64 " + v.reg + ", " + er64.reg + ";")
+            cur = ptx_bind_var(s1, name, v.reg, false, false, -1, even)
+        unit
+      IrAssign(name, expr, vt, sp)
+        info = ptx_find_var_info(name, cur.vars)
+        if info.reg != ""
+          if info.is_float
+            er = ptx_emit_expr(expr, cur)
+            cur = ptx_append(er.state, "mov." + st.spec.real_type + " " + info.reg + ", " + er.reg + ";")
+          elif info.is_u32
+            er = ptx_emit_u32(expr, cur)
+            cur = ptx_append(er.state, "mov.u32 " + info.reg + ", " + er.reg + ";")
+          else
+            er = ptx_as_s64(ptx_emit_expr(expr, cur))
+            cur = ptx_append(er.state, "mov.s64 " + info.reg + ", " + er.reg + ";")
+        else
+          er = ptx_emit_expr(expr, cur)
+          cur = er.state
+        unit
+      IrExprStmt(expr, vt, sp)
+        er = ptx_emit_expr(expr, cur)
+        cur = er.state
+        unit
+      IrIf(cond, body, alt, vt, sp)
+        pr = ptx_emit_pred(cond, cur)
+        id = pr.state.next_lbl
+        lbl_else = "L_else_" + number_text(id)
+        lbl_end = "L_end_" + number_text(id)
+        s0 = PtxState(pr.state.code, pr.state.next_rd, pr.state.next_r, pr.state.next_fd, pr.state.next_p, id + 1, pr.state.vars, pr.state.spec, pr.state.break_lbl, pr.state.cont_lbl, pr.state.mutable_vars, pr.state.counters)
+        guard = if pr.inverted then "@" + pr.pred else "@!" + pr.pred
+        if len(alt) == 0
+          s1 = ptx_append(s0, guard + " bra " + lbl_end + ";")
+          s2 = ptx_emit_stmts(body, s1)
+          cur = PtxState(s2.code + lbl_end + ":\n", s2.next_rd, s2.next_r, s2.next_fd, s2.next_p, s2.next_lbl, cur.vars, s2.spec, s2.break_lbl, s2.cont_lbl, s2.mutable_vars, s2.counters)
+        else
+          s1 = ptx_append(s0, guard + " bra " + lbl_else + ";")
+          s2 = ptx_emit_stmts(body, s1)
+          s3 = ptx_append(s2, "bra " + lbl_end + ";")
+          s4 = PtxState(s3.code + lbl_else + ":\n", s3.next_rd, s3.next_r, s3.next_fd, s3.next_p, s3.next_lbl, cur.vars, s3.spec, s3.break_lbl, s3.cont_lbl, s3.mutable_vars, s3.counters)
+          s5 = ptx_emit_stmts(alt, s4)
+          cur = PtxState(s5.code + lbl_end + ":\n", s5.next_rd, s5.next_r, s5.next_fd, s5.next_p, s5.next_lbl, cur.vars, s5.spec, s5.break_lbl, s5.cont_lbl, s5.mutable_vars, s5.counters)
+        unit
+      IrWhile(cond, body, vt, sp)
+        id = cur.next_lbl
+        lbl_top = "L_loop_" + number_text(id)
+        lbl_end = "L_loop_end_" + number_text(id)
+        s0 = PtxState(cur.code + lbl_top + ":\n", cur.next_rd, cur.next_r, cur.next_fd, cur.next_p, id + 1, cur.vars, cur.spec, lbl_end, lbl_top, cur.mutable_vars, cur.counters)
+        pr = ptx_emit_pred(cond, s0)
+        guard = if pr.inverted then "@" + pr.pred else "@!" + pr.pred
+        s1 = ptx_append(pr.state, guard + " bra " + lbl_end + ";")
+        s2 = ptx_emit_stmts(body, s1)
+        s3 = ptx_append(s2, "bra " + lbl_top + ";")
+        cur = PtxState(s3.code + lbl_end + ":\n", s3.next_rd, s3.next_r, s3.next_fd, s3.next_p, s3.next_lbl, cur.vars, s3.spec, cur.break_lbl, cur.cont_lbl, s3.mutable_vars, s3.counters)
+        unit
+      IrReturn(expr, vt, sp)
+        er = ptx_emit_expr(expr, cur)
+        cur = ptx_append(er.state, "ret;")
+        unit
+      IrBreak(vt, sp)
+        if cur.break_lbl != ""
+          cur = ptx_append(cur, "bra " + cur.break_lbl + ";")
+        unit
+      IrContinue(vt, sp)
+        if cur.cont_lbl != ""
+          cur = ptx_append(cur, "bra " + cur.cont_lbl + ";")
+        unit
+      _
+        unit
+    idx = idx + 1
+  cur
+
+// The launch ABI is indexed by slot, independent of expression traversal.
+// Include lower unused slots to preserve the offsets of later arguments.
+ptx_slot_count(slots: List[Int]) -> Int
+  mut count = 0
+  for slot in slots
+    if slot >= count
+      count = slot + 1
+  count
+
+emit_cuda_ptx_kernel_arch(fn: KernelFunction, span: Span, real_type: String, fast_math: Bool, requested_arch: String) -> String
+  spec = gpu_analyze_kernel(fn, "cuda", span, real_type, fast_math)
+  mut target = if requested_arch != "" then requested_arch else "sm_80"
+  mut params_txt = ""
+  mut param_decls = ""
+  mut param_loads = ""
+  mut pcount = 0
+  mut buffer_count = 0
+  for b in spec.buffers
+    if b.dtype == "bf16" and target == "sm_70"
+      target = "sm_80"
+    if b.slot >= buffer_count
+      buffer_count = b.slot + 1
+  int_count = ptx_slot_count(spec.int_args)
+  float_count = ptx_slot_count(spec.float_args)
+  if buffer_count + int_count + float_count > 64
+    gpu_kernel_failure(span, "CUDA kernel exceeds 64 launch arguments")
+  for slot in 0..buffer_count
+    sep = if pcount == 0 then "" else ",\n"
+    pname = "param_buf" + number_text(slot)
+    rname = "%rd_buf" + number_text(slot)
+    params_txt = params_txt + sep + "    .param .u64 " + pname
+    param_decls = param_decls + "    .reg .u64 " + rname + ";\n"
+    param_loads = param_loads + "    ld.param.u64 " + rname + ", [" + pname + "];\n"
+    pcount = pcount + 1
+  for ia in 0..int_count
+    sep = if pcount == 0 then "" else ",\n"
+    pname = "param_iarg" + number_text(ia)
+    rname = "%rd_iarg" + number_text(ia)
+    params_txt = params_txt + sep + "    .param .s64 " + pname
+    param_decls = param_decls + "    .reg .s64 " + rname + ";\n"
+    param_loads = param_loads + "    ld.param.s64 " + rname + ", [" + pname + "];\n"
+    pcount = pcount + 1
+  for fa in 0..float_count
+    sep = if pcount == 0 then "" else ",\n"
+    pname = "param_farg" + number_text(fa)
+    rname = "%fd_farg" + number_text(fa)
+    params_txt = params_txt + sep + "    .param .f64 " + pname
+    param_decls = param_decls + "    .reg ." + real_type + " " + rname + ";\n"
+    dst = if real_type == "f32" then "%wide" else rname
+    param_loads = param_loads + "    ld.param.f64 " + dst + ", [" + pname + "];\n"
+    if real_type == "f32"
+      param_loads = param_loads + "    cvt.rn.f32.f64 " + rname + ", %wide;\n"
+    pcount = pcount + 1
+  mutable_vars = ptx_collect_mutable_stmts(fn.body, [])
+  counters = ptx_find_u32_counters_in(fn.body, fn.body, [])
+  final = ptx_emit_stmts(fn.body, PtxState("", 1, 4, 1, 1, 1, [], spec, "", "", mutable_vars, counters))
+  // The driver launch ABI has no parameter-count field. Carry the three
+  // group lengths so the host can reject a truncated or shifted argument list.
+  signature = "// Thea CUDA arguments " + number_text(buffer_count) + " " + number_text(int_count) + " " + number_text(float_count) + "\n"
+  mut types = "// Thea CUDA buffers"
+  for slot in 0..buffer_count
+    dtype = if gpu_has_slot(slot, spec.buffers) then gpu_slot_dtype(slot, spec.buffers) else "*"
+    types = types + " " + dtype
+  ptx_ver = cuda_ptx_version(target)
+  header = signature + types + "\n// Generated by Thea compiler (explicit import cuda, PTX " + ptx_ver + " / " + target + ")\n.version " + ptx_ver + "\n.target " + target + "\n.address_size 64\n\n.visible .entry " + spec.short_name + "(\n" + params_txt + "\n)\n{\n"
+  mut regs = "    .reg .pred %p<" + number_text(final.next_p + 4) + ">;\n    .reg .u32 %r<" + number_text(final.next_r + 4) + ">;\n    .reg .b16 %h0;\n    .reg .s64 %rd<" + number_text(final.next_rd + 4) + ">;\n    .reg .f32 %f<4>;\n    .reg ." + real_type + " %fd<" + number_text(final.next_fd + 4) + ">;\n" + param_decls
+  if real_type == "f32"
+    regs = regs + "    .reg .f64 %wide;\n"
+  if spec.shared_bytes > 0
+    regs = regs + "    .shared .align 8 .b8 thea_shared[" + number_text(spec.shared_bytes) + "];\n    .reg .u64 %rd_shared;\n"
+  // Widen before adding the lane so large grids keep all 64 bits of a Thea Int.
+  mut tids = ""
+  for axis in ["x", "y", "z"]
+    regs = regs + "    .reg .s64 %rd_t" + axis + ", %rd_l" + axis + ", %rd_g" + axis + ", %rd_n" + axis + ";\n"
+    tids = tids + "    mov.u32 %r1, %ctaid." + axis + ";\n    mov.u32 %r2, %ntid." + axis + ";\n    mov.u32 %r3, %tid." + axis + ";\n"
+    tids = tids + "    cvt.s64.u32 %rd_g" + axis + ", %r1;\n    cvt.s64.u32 %rd_n" + axis + ", %r2;\n    cvt.s64.u32 %rd_l" + axis + ", %r3;\n"
+    tids = tids + "    mad.wide.u32 %rd_t" + axis + ", %r1, %r2, %rd_l" + axis + ";\n"
+  header + regs + param_loads + tids + final.code + "    ret;\n}\n"
+
+// =====================================================================
+// AMD HIP C++ / AMDGCN Emitter for `import hip`
+// =====================================================================
+
+hip_c_dtype(dtype: String) -> String
+  if dtype == "f32"
+    "float"
+  elif dtype == "f64"
+    "double"
+  elif dtype == "i64"
+    "int64_t"
+  else
+    "uint32_t"
+
+hip_emit_expr(expr: IrExpr, spec: GpuKernelSpec) -> String
+  match expr
+    IrNumber(v, vt, sp)
+      "INT64_C(" + number_text(v) + ")"
+    IrFloat(text, vt, sp)
+      text
+    IrBool(v, vt, sp)
+      if v == 1 then "true" else "false"
+    IrName(name, vt, sp)
+      if name == "unit" and vt == NominalType("Unit") then "INT64_C(0)" else "v_" + name
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      "_tid_" + fname
+    IrUnary(op, right, vt, sp)
+      r = hip_emit_expr(right, spec)
+      if op == TOKEN_MINUS then "(-(" + r + "))" else if op == TOKEN_NOT then "(!(" + r + "))" else "(~(" + r + "))"
+    IrBinary(op, left, right, vt, sp)
+      l = hip_emit_expr(left, spec)
+      r = hip_emit_expr(right, spec)
+      sym = if op == IR_ADD_NUMBER or op == IR_ADD_FLOAT or op == IR_ADD_F32 or op == IR_ADD_FIXED then "+" else if op == IR_SUB_NUMBER or op == IR_SUB_FLOAT or op == IR_SUB_F32 or op == IR_SUB_FIXED then "-" else if op == IR_MUL_NUMBER or op == IR_MUL_FLOAT or op == IR_MUL_F32 or op == IR_MUL_FIXED then "*" else if op == IR_DIV_NUMBER or op == IR_DIV_FLOAT or op == IR_DIV_F32 or op == IR_DIV_FIXED then "/" else if op == IR_REMAINDER_NUMBER or op == IR_REMAINDER_FIXED then "%" else if op == IR_EQUAL then "==" else if op == IR_NOT_EQUAL then "!=" else if op == IR_LESS_NUMBER or op == IR_LESS_FLOAT or op == IR_LESS_F32 then "<" else if op == IR_LESS_EQUAL_NUMBER or op == IR_LESS_EQUAL_FLOAT or op == IR_LESS_EQUAL_F32 then "<=" else if op == IR_GREATER_NUMBER or op == IR_GREATER_FLOAT or op == IR_GREATER_F32 then ">" else if op == IR_GREATER_EQUAL_NUMBER or op == IR_GREATER_EQUAL_FLOAT or op == IR_GREATER_EQUAL_F32 then ">=" else if op == IR_AND then "&&" else if op == IR_OR then "||" else if op == IR_BIT_AND then "&" else if op == IR_BIT_OR then "|" else "^"
+      "(" + l + " " + sym + " " + r + ")"
+    IrConditional(cond, yes, no, vt, sp)
+      "(" + hip_emit_expr(cond, spec) + " ? " + hip_emit_expr(yes, spec) + " : " + hip_emit_expr(no, spec) + ")"
+    IrCall(callee, args, vt, sp)
+      cname = kernel_name(callee)
+      pref = "@module:hip:"
+      if cname == pref + "int_arg" and len(args) == 1
+        "arg_i" + number_text(gpu_const_slot(args[0], "hip", spec.short_name, sp))
+      elif cname == pref + "float_arg" and len(args) == 1
+        "arg_f" + number_text(gpu_const_slot(args[0], "hip", spec.short_name, sp))
+      elif (cname == pref + "load_f32" or cname == pref + "load_f64" or cname == pref + "load_i64" or cname == pref + "load_u32") and len(args) == 2
+        slot = gpu_const_slot(args[0], "hip", spec.short_name, sp)
+        cast = if cname == pref + "load_f32" then "(double)" else if cname == pref + "load_u32" then "(int64_t)" else ""
+        "(" + cast + "buf" + number_text(slot) + "[" + hip_emit_expr(args[1], spec) + "])"
+      elif (cname == pref + "store_f32" or cname == pref + "store_f64" or cname == pref + "store_i64" or cname == pref + "store_u32") and len(args) == 3
+        slot = gpu_const_slot(args[0], "hip", spec.short_name, sp)
+        cast = if cname == pref + "store_f32" then "(float)" else if cname == pref + "store_u32" then "(uint32_t)" else ""
+        "buf" + number_text(slot) + "[" + hip_emit_expr(args[1], spec) + "] = " + cast + "(" + hip_emit_expr(args[2], spec) + ")"
+      elif cname == pref + "barrier"
+        "__syncthreads()"
+      elif cname == "sqrt" and len(args) == 1
+        "sqrt(" + hip_emit_expr(args[0], spec) + ")"
+      elif cname == "abs_float" and len(args) == 1
+        "fabs(" + hip_emit_expr(args[0], spec) + ")"
+      elif cname == "exp" and len(args) == 1
+        "exp(" + hip_emit_expr(args[0], spec) + ")"
+      elif cname == "sin" and len(args) == 1
+        "sin(" + hip_emit_expr(args[0], spec) + ")"
+      elif cname == "cos" and len(args) == 1
+        "cos(" + hip_emit_expr(args[0], spec) + ")"
+      elif cname == "Float" and len(args) == 1
+        "((double)(" + hip_emit_expr(args[0], spec) + "))"
+      elif cname == "trunc_to_int" or cname == "floor_to_int" or cname == "ceil_to_int" or cname == "trunc_int" or cname == "floor_int" or cname == "ceil_int"
+        fun = if cname == "floor_to_int" or cname == "floor_int" then "floor" elif cname == "ceil_to_int" or cname == "ceil_int" then "ceil" else "trunc"
+        "((int64_t)" + fun + "(" + hip_emit_expr(args[0], spec) + "))"
+      elif cname == "floor" or cname == "ceil" or cname == "trunc"
+        cname + "(" + hip_emit_expr(args[0], spec) + ")"
+      else
+        "0"
+    _
+      "0"
+
+hip_emit_stmts(stmts: List[IrStmt], spec: GpuKernelSpec, indent: String) -> String
+  mut out = ""
+  for s in stmts
+    match s
+      IrBind(name, expr, vt, sp)
+        ct = if gpu_is_float(vt) then "double" else if gpu_is_bool(vt) then "bool" else "int64_t"
+        out = out + indent + ct + " v_" + name + " = " + hip_emit_expr(expr, spec) + ";\n"
+        unit
+      IrAssign(name, expr, vt, sp)
+        out = out + indent + "v_" + name + " = " + hip_emit_expr(expr, spec) + ";\n"
+        unit
+      IrExprStmt(expr, vt, sp)
+        out = out + indent + hip_emit_expr(expr, spec) + ";\n"
+        unit
+      IrIf(cond, body, alt, vt, sp)
+        out = out + indent + "if (" + hip_emit_expr(cond, spec) + ") {\n" + hip_emit_stmts(body, spec, indent + "  ") + indent + "}"
+        if len(alt) > 0
+          out = out + " else {\n" + hip_emit_stmts(alt, spec, indent + "  ") + indent + "}"
+        out = out + "\n"
+        unit
+      IrWhile(cond, body, vt, sp)
+        out = out + indent + "while (" + hip_emit_expr(cond, spec) + ") {\n" + hip_emit_stmts(body, spec, indent + "  ") + indent + "}\n"
+        unit
+      IrReturn(expr, vt, sp)
+        out = out + indent + "return;\n"
+        unit
+      IrBreak(vt, sp)
+        out = out + indent + "break;\n"
+        unit
+      IrContinue(vt, sp)
+        out = out + indent + "continue;\n"
+        unit
+      _
+        unit
+  out
+
+emit_hip_cpp_kernel(fn: KernelFunction, span: Span) -> String
+  spec = gpu_analyze_kernel(fn, "hip", span, "f64", false)
+  mut params = ""
+  mut pcount = 0
+  for b in spec.buffers
+    sep = if pcount == 0 then "" else ", "
+    params = params + sep + hip_c_dtype(b.dtype) + "* __restrict__ buf" + number_text(b.slot)
+    pcount = pcount + 1
+  for ia in spec.int_args
+    sep = if pcount == 0 then "" else ", "
+    params = params + sep + "int64_t arg_i" + number_text(ia)
+    pcount = pcount + 1
+  for fa in spec.float_args
+    sep = if pcount == 0 then "" else ", "
+    params = params + sep + "double arg_f" + number_text(fa)
+    pcount = pcount + 1
+  header = "// Generated by Thea compiler (explicit import hip / AMDGCN)\n#include <hip/hip_runtime.h>\n#include <stdint.h>\n#include <stdbool.h>\n#include <math.h>\n\nextern \"C\" __global__ void " + spec.short_name + "(" + params + ") {\n"
+  tids = "  const int64_t _tid_x = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;\n  const int64_t _tid_y = (int64_t)blockIdx.y * (int64_t)blockDim.y + (int64_t)threadIdx.y;\n  const int64_t _tid_z = (int64_t)blockIdx.z * (int64_t)blockDim.z + (int64_t)threadIdx.z;\n  const int64_t _tid_local_x = (int64_t)threadIdx.x;\n  const int64_t _tid_group_x = (int64_t)blockIdx.x;\n  const int64_t _tid_threads_x = (int64_t)blockDim.x;\n"
+  body = hip_emit_stmts(fn.body, spec, "  ")
+  header + tids + body + "}\n"

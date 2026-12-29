@@ -1,0 +1,55 @@
+import metal
+from option import Result, Ok, Err
+
+transform(value: U8, index: U32) -> U8
+  mask = U8(Int(index & U32(255)))
+  (value + U8(17)) ^ mask
+
+// The host exposes U32 buffers. Each lane holds one byte.
+map_bytes(t: metal.Thread, input: metal.U32Buf, output: metal.U32Buf, n: Int) -> Unit
+  i = t.x
+  if i < n
+    byte = U8(Int(input[i]))
+    output.set(i, U32(Int(transform(byte, U32(i)))))
+
+run() -> Result[Unit, String]
+  count = 4097
+  dev = metal.open()?
+  defer dev.close()
+  kernel = match metal.load_kernel(dev, metal.kernel(map_bytes))
+    Ok(k)
+      k
+    Err(error)
+      return Err(error)
+  defer kernel.free()
+  input = match metal.u32_zeros(dev, count)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer input.free()
+  output = match metal.u32_zeros(dev, count)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer output.free()
+  for i in 0..count
+    input.set_host(i, 7)
+
+  match metal.launch_1d(dev, kernel, count, [input.raw(), output.raw()], [count])
+    Ok(_)
+      unit
+    Err(error)
+      return Err(error)
+  for i in 0..count
+    if input.get_host(i) != 7
+      return Err("Metal modified an immutable input")
+    if output.get_host(i) != Int(transform(U8(7), U32(i)))
+      return Err("Metal result differs from the CPU function")
+  print("Metal matched the CPU function for 4097 bytes")
+  Ok(unit)
+
+match run()
+  Ok(_) => unit
+  Err(error) => abort(error)

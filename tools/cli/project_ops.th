@@ -1,0 +1,1021 @@
+// Project & workspace `run`, `check`, `test`, and `init` command drivers.
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import os
+import strings
+import json
+import process
+import platform
+import diagnostics
+import compile
+import project_manifest as pm
+import project_paths as pp
+import project_deps as pd
+import project_build as pb
+
+// ============================================================================
+// CLI Command 2: `thea run` (Project & Workspace Targets)
+// ============================================================================
+
+private
+is_run_bool_f(fl: String) -> Bool
+  fl == "--release" or fl == "--debug" or fl == "--dev" or fl == "--lto" or fl == "--locked" or fl == "--fast-math" or fl == "--fma" or fl == "--remarks" or fl == "--diagnostics=json" or fl == "--diagnostic-format=json" or fl == "--json"
+
+is_run_val_f(fl: String) -> Bool
+  fl == "--backend" or fl == "--optimize" or fl == "--cpu" or fl == "--symbols" or fl == "--profile" or fl == "--bin"
+
+is_run_pref_f(fl: String) -> Bool
+  strings.starts_with(fl, "--backend=") or strings.starts_with(fl, "--optimize=") or strings.starts_with(fl, "--cpu=") or strings.starts_with(fl, "--symbols=") or strings.starts_with(fl, "--profile=") or strings.starts_with(fl, "--bin=")
+
+pick_run_bin_target(manifest: pm.PackageManifest, targets: List[(String, pm.TargetSpec)], sel_opt: Optional[String]) -> Result[String, pm.ProjectErr]
+  match sel_opt
+    Some(sel)
+      spec = match pm.assoc_get(targets, sel)
+        Some(s) => s
+        None()
+          avail = pm.sort_strings(pm.assoc_keys(targets))
+          sug = pm.suggest_close(sel, avail)
+          sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+          hint = if len(sug) > 0 then Some("Use target '" + sug[0] + "'") else None()
+          return Err(pm.perr_full("THP006", "unknown target '" + sel + "' in '" + manifest.name + "' (available: " + strings.join(avail, ", ") + ")" + sfx, manifest.manifest_path, "target", sug, hint))
+      if spec.kind != "bin"
+        return Err(pm.perr("target '" + sel + "' is kind='" + spec.kind + "' and cannot be run (expected 'bin')"))
+      return Ok(sel)
+    None() => unit
+
+  mut def_names: List[String] = manifest.default_targets
+  if len(def_names) == 0
+    for pair in targets
+      if pair.1.default_val
+        def_names = def_names + [pair.0]
+  mut def_bins: List[String] = []
+  for dn in def_names
+    match pm.assoc_get(targets, dn)
+      Some(ts)
+        if ts.kind == "bin"
+          def_bins = def_bins + [dn]
+      None() => unit
+  if len(def_bins) == 1
+    return Ok(def_bins[0])
+  if len(def_bins) > 1
+    if pm.list_has(def_bins, manifest.name)
+      return Ok(manifest.name)
+    return Err(pm.perr("multiple executable targets in '" + manifest.name + "': " + strings.join(def_bins, ", ") + "; specify one with `thea run <target>`"))
+  mut all_bins: List[String] = []
+  for pair in targets
+    if pair.1.kind == "bin"
+      all_bins = all_bins + [pair.0]
+  if len(all_bins) == 1
+    return Ok(all_bins[0])
+  if len(all_bins) > 1
+    return Err(pm.perr("multiple executable targets in '" + manifest.name + "': " + strings.join(all_bins, ", ") + "; specify one with `thea run <target>`"))
+  Err(pm.perr("no executable ('bin') target found in '" + manifest.name + "'"))
+
+run_project_or_workspace(tc: platform.Toolchain, project_root: String, target_selector: Optional[String], bin_name: Optional[String], compile_flags: List[String], prog_args: List[String], profile_name: Optional[String], locked: Bool, host_os: String) -> Result[Int, pm.ProjectErr]
+  is_win = host_os == "windows"
+  manifest = pm.parse_manifest(project_root, tc.library_root, is_win, true, None())?
+  mut target_root = project_root
+  mut chosen_target = match bin_name
+    Some(b) => Some(b)
+    None() => target_selector
+  mut ws_override: Optional[pm.WorkspaceOverride] = None()
+
+  match manifest.workspace
+    Some(_)
+      ws = pd.resolve_workspace(project_root, tc.library_root, is_win)?
+      ws_cfg = match ws.manifest.workspace
+        Some(c) => c
+        None()
+          return Err(pm.perr("missing workspace config"))
+      ws_override = Some(pm.WorkspaceOverride(ws.root_dir, ws_cfg, ws.manifest.profiles))
+      match bin_name
+        Some(bn)
+          match target_selector
+            Some(ts)
+              if bn != ts
+                if not strings.contains(bn, ":") and not strings.contains(ts, ":")
+                  chosen_target = Some(ts + ":" + bn)
+                else
+                  return Err(pm.perr_code("THP005", "conflicting target selectors: positional '" + ts + "' and --bin '" + bn + "'", ws.manifest.manifest_path))
+            None() => unit
+        None() => unit
+      match chosen_target
+        Some(ct)
+          req_b = match bin_name
+            Some(_) => true
+            None() => false
+          sel_pair = pb.resolve_workspace_selector(ws, ct, host_os, req_b)?
+          found_t = pick_run_bin_target(sel_pair.0.manifest, pb.synthesize_targets(sel_pair.0.manifest, host_os), sel_pair.1)?
+          target_root = sel_pair.0.root_dir
+          chosen_target = Some(found_t)
+        None()
+          mut bin_cands: List[(pd.WorkspaceMember, String)] = []
+          for wm in ws.default_members
+            for pair in pb.synthesize_targets(wm.manifest, host_os)
+              if pair.1.kind == "bin" and pair.1.default_val
+                bin_cands = bin_cands + [(wm, pair.0)]
+          if len(bin_cands) == 1
+            target_root = bin_cands[0].0.root_dir
+            chosen_target = Some(bin_cands[0].1)
+          elif len(bin_cands) == 0
+            return Err(pm.perr_code("THP006", "no executable target found in workspace", ws.manifest.manifest_path))
+          else
+            mut ql: List[String] = []
+            for bc in bin_cands
+              ql = ql + [bc.0.name + ":" + bc.1]
+            return Err(pm.perr_full("THP006", "multiple executable targets in workspace: " + strings.join(ql, ", ") + "; specify one with `thea run <member:target>`", ws.manifest.manifest_path, "", ql, Some("Run e.g. `thea run " + ql[0] + "`")))
+    None()
+      match bin_name
+        Some(bn)
+          match target_selector
+            Some(ts)
+              if bn != ts
+                return Err(pm.perr_code("THP005", "conflicting target selectors: positional '" + ts + "' and --bin '" + bn + "'", manifest.manifest_path))
+            None() => unit
+        None() => unit
+      chosen_target = Some(pick_run_bin_target(manifest, pb.synthesize_targets(manifest, host_os), chosen_target)?)
+
+  final_target = match chosen_target
+    Some(t) => t
+    None()
+      return Err(pm.perr("no target selected for run"))
+
+  mut opts = pb.default_build_opts().with(target_selector = Some(final_target), profile_name = profile_name, locked = locked, quiet = true)
+  m = len(compile_flags)
+  mut idx = 0
+  while idx < m
+    fl = compile_flags[idx]
+    if fl == "--release"
+      opts = opts.with(release = true, debug = false, dev = false)
+      idx += 1
+    elif fl == "--debug"
+      opts = opts.with(debug = true, release = false, dev = false)
+      idx += 1
+    elif fl == "--dev"
+      opts = opts.with(dev = true, release = false, debug = false)
+      idx += 1
+    elif fl == "--lto"
+      opts = opts.with(lto = true)
+      idx += 1
+    elif fl == "--fast-math"
+      opts = opts.with(fast_math = true)
+      idx += 1
+    elif fl == "--fma"
+      opts = opts.with(fma = true)
+      idx += 1
+    elif fl == "--remarks"
+      opts = opts.with(remarks = true)
+      idx += 1
+    elif fl == "--json" or fl == "--diagnostics=json" or fl == "--diagnostic-format=json"
+      opts = opts.with(json_output = true, quiet = true)
+      idx += 1
+    elif fl == "--cpu" and idx + 1 < m
+      opts = opts.with(cpu = Some(compile_flags[idx + 1]))
+      idx += 2
+    elif strings.starts_with(fl, "--cpu=")
+      opts = opts.with(cpu = Some(fl[6:]))
+      idx += 1
+    elif fl == "--symbols" and idx + 1 < m
+      opts = opts.with(symbols = Some(compile_flags[idx + 1]))
+      idx += 2
+    elif strings.starts_with(fl, "--symbols=")
+      opts = opts.with(symbols = Some(fl[10:]))
+      idx += 1
+    elif fl == "--optimize" and idx + 1 < m
+      opts = opts.with(optimize = Some(compile_flags[idx + 1]))
+      idx += 2
+    elif strings.starts_with(fl, "--optimize=")
+      opts = opts.with(optimize = Some(fl[11:]))
+      idx += 1
+    else
+      idx += 1
+
+  mut run_diag_mode = diagnostics.DiagText()
+  for fl in compile_flags
+    if fl == "--json" or fl == "--diagnostics=json"
+      run_diag_mode = diagnostics.DiagAgentJson()
+    elif fl == "--diagnostic-format=json"
+      run_diag_mode = diagnostics.DiagStructuredJson()
+
+  saved_fd = if opts.json_output
+    match os.redirect_stdout_to_stderr()
+      Ok(fd) => fd
+      Err(_) => -1
+  else
+    -1
+  bres_r = pb.build_single_project(tc, target_root, opts, host_os, ws_override)
+  if saved_fd >= 0
+    _ = os.restore_stdout(saved_fd)
+  bres = bres_r?
+  if bres.exit_code != 0
+    if opts.json_output
+      if diagnostics.is_structured_json(run_diag_mode)
+        pb.print_json_doc(json.JsonObject([json.JsonField("version", json.from_int(1)), json.JsonField("diagnostics", json.JsonArray(bres.diags))]))
+      else
+        pb.print_json_doc(json.JsonArray(bres.diags))
+    return Ok(bres.exit_code)
+  bt_res = match pm.assoc_get(bres.built, final_target)
+    Some(bt) => bt
+    None()
+      return Err(pm.perr("compiled binary was not produced for target '" + final_target + "'"))
+  exe_path = match bt_res.output_path
+    Some(op) => op
+    None()
+      return Err(pm.perr("compiled binary was not produced for target '" + final_target + "'"))
+  if not io.is_file(exe_path)
+    return Err(pm.perr("compiled binary was not produced at " + exe_path))
+
+  if is_win and len(bt_res.rpath_dirs) > 0
+    cur_path = match os.getenv("PATH")
+      Some(p) => p
+      None() => ""
+    mut native_rpaths: List[String] = []
+    for rd in bt_res.rpath_dirs
+      native_rpaths = native_rpaths + [platform.to_native_sep(rd, true)]
+    _ = os.setenv("PATH", strings.join(native_rpaths, ";") + (if cur_path != "" then ";" + cur_path else ""))
+
+  st = process.run_inherit_in(exe_path, prog_args, "")
+  if st.exited
+    return Ok(st.exit_code)
+  if st.signal > 0
+    io.eprint("thea: program terminated by signal " + number_text(st.signal))
+    return Ok(128 + st.signal)
+  Ok(1)
+
+public
+cmd_project_run(tc: platform.Toolchain, args: List[String]) -> Optional[Int]
+  if len(args) > 0 and args[0] == "--fast"
+    return None()
+  host_os = pm.canonical_host_os(tc.host_os)
+  is_win = host_os == "windows"
+  mut compile_flags: List[String] = []
+  mut locked = false
+  mut profile_name: Optional[String] = None()
+  mut bin_name: Optional[String] = None()
+  mut diag_mode = diagnostics.DiagText()
+  for a in args
+    if a == "--"
+      break
+    if a == "--json" or a == "--diagnostics=json"
+      diag_mode = diagnostics.DiagAgentJson()
+    elif a == "--diagnostic-format=json"
+      diag_mode = diagnostics.DiagStructuredJson()
+  mut i = 0
+  n = len(args)
+  mut seen_sep = false
+
+  while i < n and strings.starts_with(args[i], "-")
+    fl = args[i]
+    if fl == "--"
+      i += 1
+      seen_sep = true
+      break
+    if is_run_val_f(fl)
+      if i + 1 >= n
+        return Some(diagnostics.emit_run_error(fl + " requires a value", diag_mode))
+      v = args[i + 1]
+      if fl == "--profile"
+        profile_name = Some(v)
+      elif fl == "--bin"
+        bin_name = Some(v)
+      else
+        compile_flags = compile_flags + [fl, v]
+      i += 2
+    elif is_run_bool_f(fl) or is_run_pref_f(fl)
+      if fl == "--locked"
+        locked = true
+      elif strings.starts_with(fl, "--profile=")
+        profile_name = Some(fl[10:])
+      elif strings.starts_with(fl, "--bin=")
+        bin_name = Some(fl[6:])
+      elif fl == "--json" or fl == "--diagnostics=json"
+        diag_mode = diagnostics.DiagAgentJson()
+        compile_flags = compile_flags + [fl]
+      elif fl == "--diagnostic-format=json"
+        diag_mode = diagnostics.DiagStructuredJson()
+        compile_flags = compile_flags + [fl]
+      else
+        compile_flags = compile_flags + [fl]
+      i += 1
+    else
+      break
+
+  rest = args[i:]
+  has_bin = match bin_name
+    Some(_) => true
+    None() => false
+  has_prof = match profile_name
+    Some(_) => true
+    None() => false
+  if not has_bin and not seen_sep and len(rest) > 0 and not strings.starts_with(rest[0], "-") and io.is_file(rest[0])
+    return None()
+
+  proj_root_opt = pm.find_project_root("", is_win)
+  mut run_in_proj = false
+  mut target_sel: Optional[String] = None()
+  mut prog_args: List[String] = []
+
+  if has_bin
+    match proj_root_opt
+      None()
+        return Some(diagnostics.emit_run_error("--bin requires a thea.toml project", diag_mode))
+      Some(_)
+        run_in_proj = true
+        prog_args = if len(rest) > 0 and rest[0] == "--" then rest[1:] else rest
+  elif len(rest) == 0 or seen_sep
+    match proj_root_opt
+      Some(_)
+        run_in_proj = true
+        prog_args = rest
+      None() => unit
+  else
+    match proj_root_opt
+      Some(pr)
+        first = rest[0]
+        if not strings.starts_with(first, "-") and not io.is_file(first)
+          if pb.is_project_target_or_member(pr, first, tc.library_root, host_os) or has_prof or locked
+            run_in_proj = true
+            target_sel = Some(first)
+            mut j = 1
+            rn = len(rest)
+            while j < rn
+              tfl = rest[j]
+              if tfl == "--"
+                j += 1
+                break
+              if is_run_val_f(tfl)
+                if j + 1 >= rn
+                  return Some(diagnostics.emit_run_error(tfl + " requires a value", diag_mode))
+                v = rest[j + 1]
+                if tfl == "--profile"
+                  profile_name = Some(v)
+                elif tfl == "--bin"
+                  bin_name = Some(v)
+                else
+                  compile_flags = compile_flags + [tfl, v]
+                j += 2
+              elif is_run_bool_f(tfl) or is_run_pref_f(tfl)
+                if tfl == "--locked"
+                  locked = true
+                elif strings.starts_with(tfl, "--profile=")
+                  profile_name = Some(tfl[10:])
+                elif strings.starts_with(tfl, "--bin=")
+                  bin_name = Some(tfl[6:])
+                elif tfl == "--json" or tfl == "--diagnostics=json"
+                  diag_mode = diagnostics.DiagAgentJson()
+                  compile_flags = compile_flags + [tfl]
+                elif tfl == "--diagnostic-format=json"
+                  diag_mode = diagnostics.DiagStructuredJson()
+                  compile_flags = compile_flags + [tfl]
+                else
+                  compile_flags = compile_flags + [tfl]
+                j += 1
+              else
+                break
+            prog_args = rest[j:]
+      None() => unit
+
+  if not run_in_proj
+    return None()
+  pr = match proj_root_opt
+    Some(r) => r
+    None()
+      return None()
+  match run_project_or_workspace(tc, pr, target_sel, bin_name, compile_flags, prog_args, profile_name, locked, host_os)
+    Ok(rc) => Some(rc)
+    Err(e) => Some(pm.emit_project_err(e, diag_mode))
+
+// ============================================================================
+// CLI Command 3: `thea check` (Project, Workspace & Project-Aware Single File)
+// ============================================================================
+
+private
+collect_check_files_for_project(tc: platform.Toolchain, project_root: String, target_sel: Optional[String], check_all: Bool, locked: Bool, host_os: String, ws_override: Optional[pm.WorkspaceOverride]) -> Result[List[(String, String)], pm.ProjectErr]
+  is_win = host_os == "windows"
+  ctx = pd.resolve_and_stage_project(project_root, tc.library_root, locked, host_os, false, true, ws_override, true, false)?
+  targets = pb.synthesize_targets(ctx.manifest, host_os)
+  opts = pb.default_build_opts().with(target_selector = target_sel, build_all = check_all, locked = locked)
+  selected = pb.select_project_targets(ctx.manifest, targets, opts)?
+  mut pairs: List[(String, String)] = []
+  mut seen_keys: List[String] = []
+  for tname in selected
+    spec = match pm.assoc_get(targets, tname)
+      Some(s) => s
+      None()
+        continue
+    lin = pb.resolve_target_link_inputs(ctx, spec, targets, [], host_os, false, false)?
+    mut files: List[String] = []
+    match pd.resolve_target_entry(ctx.manifest, spec, false, host_os)?
+      Some(ent)
+        files = [ent]
+      None()
+        if len(spec.sources) > 0
+          files = (pp.expand_target_sources(ctx.root_dir, spec, is_win)?).0
+        elif spec.kind == "lib"
+          for pat in spec.public_paths + spec.paths
+            for m in pp.expand_contained_patterns([pat], ctx.root_dir, "[target." + tname + "].paths", true, [], is_win)?
+              if io.is_file(m) and (strings.ends_with(m, ".th") or strings.ends_with(m, ".thea"))
+                files = files + [m]
+              elif io.is_dir(m)
+                files = files + pp.expand_contained_patterns(["**/*.th", "**/*.thea"], m, "[target." + tname + "].paths", true, [], is_win)?
+        elif not spec.explicit
+          match pd.resolve_root_entry(ctx.manifest, true, true, host_os)?
+            Some(re)
+              files = [re]
+            None() => unit
+    for f in files
+      k = f + byte_text(0) + lin.lib_root
+      if not pm.list_has(seen_keys, k)
+        seen_keys = [k] + seen_keys
+        pairs = pairs + [(f, lin.lib_root)]
+  Ok(pairs)
+
+resolve_library_root_for_file(tc: platform.Toolchain, file_path: String, project_root: String, locked: Bool, host_os: String) -> Result[String, pm.ProjectErr]
+  is_win = host_os == "windows"
+  target_file = pm.realpath_loose(file_path, is_win)?
+  manifest = pm.parse_manifest(project_root, tc.library_root, is_win, true, None())?
+  if manifest.is_virtual_workspace
+    return Ok(tc.library_root)
+  ctx = pd.resolve_and_stage_project(project_root, tc.library_root, locked, host_os, false, false, None(), true, false)?
+  targets = pb.synthesize_targets(ctx.manifest, host_os)
+  for pair in targets
+    spec = pair.1
+    mut matched = false
+    match pd.resolve_target_entry(ctx.manifest, spec, false, host_os)?
+      Some(e)
+        if pm.realpath_loose(e, is_win)? == target_file
+          matched = true
+      None() => unit
+    if not matched and len(spec.sources) > 0
+      for sf in (pp.expand_target_sources(ctx.root_dir, spec, is_win)?).0
+        if pm.realpath_loose(sf, is_win)? == target_file
+          matched = true
+    if matched
+      lin = pb.resolve_target_link_inputs(ctx, spec, targets, [], host_os, false, false)?
+      return Ok(lin.lib_root)
+  if len(ctx.manifest.test.uses) > 0
+    for tf in pb.discover_project_tests(ctx, None())?
+      if pm.realpath_loose(tf, is_win)? == target_file
+        syn = pm.TargetSpec("__tests__", "bin", None(), [], [], [], ctx.manifest.test.uses, [], [], [], [], ctx.manifest.test.objects, [], ctx.manifest.test.libraries, [], [], [], None(), None(), true, [], true)
+        lin = pb.resolve_target_link_inputs(ctx, syn, targets, [], host_os, true, false)?
+        return Ok(lin.lib_root)
+  Ok(if ctx.library_root != "" then ctx.library_root else ctx.staged_lib_root)
+
+check_project_or_workspace(tc: platform.Toolchain, project_root: String, target_sel: Optional[String], check_all: Bool, format_flags: List[String], locked: Bool, host_os: String) -> Result[Int, pm.ProjectErr]
+  is_win = host_os == "windows"
+  manifest = pm.parse_manifest(project_root, tc.library_root, is_win, true, None())?
+  mut check_pairs: List[(String, String)] = []
+  match manifest.workspace
+    Some(_)
+      ws = pd.resolve_workspace(project_root, tc.library_root, is_win)?
+      ws_cfg = match ws.manifest.workspace
+        Some(c) => c
+        None()
+          return Err(pm.perr("missing workspace config"))
+      ws_ov = Some(pm.WorkspaceOverride(ws.root_dir, ws_cfg, ws.manifest.profiles))
+      plan = pb.select_workspace_targets(ws, pb.default_build_opts().with(target_selector = target_sel, build_all = check_all), host_os)?
+      for item in plan
+        check_pairs = check_pairs + collect_check_files_for_project(tc, item.0.root_dir, item.1, check_all, locked, host_os, ws_ov)?
+    None()
+      check_pairs = collect_check_files_for_project(tc, project_root, target_sel, check_all, locked, host_os, None())?
+
+  last_fmt = if len(format_flags) > 0 then format_flags[len(format_flags) - 1] else ""
+  is_agent = last_fmt == "--json" or last_fmt == "--diagnostics=json"
+  is_struct = last_fmt == "--diagnostic-format=json"
+
+  if len(check_pairs) == 0
+    if is_agent
+      print("[]")
+    elif is_struct
+      print("{\"version\":1,\"diagnostics\":[]}")
+    return Ok(0)
+  if len(check_pairs) == 1
+    return Ok(compile.cmd_check(tc, [check_pairs[0].0] + format_flags, check_pairs[0].1))
+
+  if is_agent or is_struct
+    mut all_diags: List[json.JsonValue] = []
+    mut worst_rc = 0
+    mode = if is_struct then "check-json" else "check"
+    cflags = if is_agent then ["--diagnostics=json"] else []
+    for pair in check_pairs
+      cap = process.run_capture(tc.compiler_bin, cflags + [mode, pair.0, "", pair.1])
+      rc = if cap.status.success() then 0 elif cap.status.exited then cap.status.exit_code else 1
+      if rc != 0
+        worst_rc = rc
+      mut parsed_any = false
+      out_t = strings.trim(cap.stdout)
+      if out_t != ""
+        match json.parse(out_t)
+          Ok(json.JsonArray(items))
+            all_diags = all_diags + items
+            parsed_any = len(items) > 0
+          Ok(obj)
+            match json.get(obj, "diagnostics")
+              Some(json.JsonArray(items))
+                all_diags = all_diags + items
+                parsed_any = len(items) > 0
+              _ => unit
+          Err(_)
+            if cap.stderr != ""
+              io.eprint_raw(cap.stderr)
+      if rc != 0 and not parsed_any
+        msg = strings.trim(if cap.stderr != "" then cap.stderr else if out_t != "" then out_t else "check failed for " + pair.0)
+        all_diags = all_diags + [pm.project_err_to_json(pm.perr_code("TH400", msg, pair.0))]
+    if is_struct
+      pb.print_json_doc(json.JsonObject([json.JsonField("version", json.from_int(1)), json.JsonField("diagnostics", json.JsonArray(all_diags))]))
+    else
+      pb.print_json_doc(json.JsonArray(all_diags))
+    return Ok(worst_rc)
+
+  mut worst_rc = 0
+  for pair in check_pairs
+    rc = compile.cmd_check(tc, [pair.0] + format_flags, pair.1)
+    if rc != 0
+      worst_rc = rc
+  Ok(worst_rc)
+
+public
+cmd_project_check(tc: platform.Toolchain, args: List[String]) -> Optional[Int]
+  host_os = pm.canonical_host_os(tc.host_os)
+  is_win = host_os == "windows"
+  mut locked = false
+  mut check_all = false
+  mut check_rest: List[String] = []
+  mut non_flags: List[String] = []
+  mut format_flags: List[String] = []
+  mut diag_mode = diagnostics.DiagText()
+  for a in args
+    if a == "--locked"
+      locked = true
+    elif a == "--all"
+      check_all = true
+    else
+      check_rest = check_rest + [a]
+      if a == "--json" or a == "--diagnostics=json"
+        diag_mode = diagnostics.DiagAgentJson()
+        format_flags = format_flags + [a]
+      elif a == "--diagnostic-format=json"
+        diag_mode = diagnostics.DiagStructuredJson()
+        format_flags = format_flags + [a]
+      elif strings.starts_with(a, "-")
+        format_flags = format_flags + [a]
+      else
+        non_flags = non_flags + [a]
+
+  if len(non_flags) == 0
+    match pm.find_project_root("", is_win)
+      Some(pr)
+        return match check_project_or_workspace(tc, pr, None(), check_all, format_flags, locked, host_os)
+          Ok(rc) => Some(rc)
+          Err(e) => Some(pm.emit_project_err(e, diag_mode))
+      None()
+        if locked or check_all
+          return Some(diagnostics.emit_run_error("--locked/--all require a thea.toml project", diag_mode))
+        return None()
+
+  if len(non_flags) == 1 and io.is_file(non_flags[0])
+    parent_d = platform.path_parent(platform.path_abs(non_flags[0], is_win), is_win)
+    match pm.find_project_root(parent_d, is_win)
+      Some(pr)
+        return match resolve_library_root_for_file(tc, non_flags[0], pr, locked, host_os)
+          Ok(lr) => Some(compile.cmd_check(tc, check_rest, lr))
+          Err(e) => Some(pm.emit_project_err(e, diag_mode))
+      None()
+        if locked
+          return Some(diagnostics.emit_run_error("--locked requires a thea.toml project", diag_mode))
+        return None()
+
+  if len(non_flags) == 1
+    cand = non_flags[0]
+    match pm.find_project_root("", is_win)
+      Some(pr)
+        looks_file = strings.ends_with(cand, ".th") or strings.ends_with(cand, ".thea") or strings.contains(cand, "/") or strings.contains(cand, "\\")
+        if pb.is_project_target_or_member(pr, cand, tc.library_root, host_os) or locked or not looks_file
+          return match check_project_or_workspace(tc, pr, Some(cand), check_all, format_flags, locked, host_os)
+            Ok(rc) => Some(rc)
+            Err(e) => Some(pm.emit_project_err(e, diag_mode))
+      None() => unit
+    if locked
+      return Some(diagnostics.emit_run_error("--locked requires a thea.toml project", diag_mode))
+    return None()
+
+  if locked
+    return Some(diagnostics.emit_run_error("--locked requires a thea.toml project", diag_mode))
+  None()
+
+// ============================================================================
+// CLI Command 4: `thea test` (Modern `[tests]` Discovery, Runner & `--json`)
+// ============================================================================
+
+private
+class MemberTestRun
+  passed: Int
+  failed: Int
+  total: Int
+  results: List[json.JsonValue]
+  diags: List[json.JsonValue]
+  filter_empty_err: Bool
+
+emit_test_json_report(passed: Int, failed: Int, total: Int, elapsed_ns: Int, results: List[json.JsonValue], diags: List[json.JsonValue]) -> Int
+  ok_flag = failed == 0 and len(diags) == 0
+  pb.print_json_doc(json.JsonObject([
+    json.JsonField("schema_version", json.from_int(1)),
+    json.JsonField("ok", json.JsonBool(ok_flag)),
+    json.JsonField("passed", json.from_int(passed)),
+    json.JsonField("failed", json.from_int(failed)),
+    json.JsonField("total", json.from_int(total)),
+    json.JsonField("elapsed_ms", pb.ns_to_ms_json(elapsed_ns)),
+    json.JsonField("results", json.JsonArray(results)),
+    json.JsonField("diagnostics", json.JsonArray(diags))
+  ]))
+  if ok_flag then 0 else 1
+
+run_member_tests(tc: platform.Toolchain, member_root: String, member_filter: Optional[String], label_prefix: String, prof_opts: pb.BuildOptions, host_os: String, ws_override: Optional[pm.WorkspaceOverride], suppress_zero_filter_err: Bool) -> Result[MemberTestRun, pm.ProjectErr]
+  is_win = host_os == "windows"
+  ctx = pd.resolve_and_stage_project(member_root, tc.library_root, prof_opts.locked, host_os, false, false, ws_override, true, false)?
+  tests = pb.discover_project_tests(ctx, member_filter)?
+  if len(tests) == 0
+    match member_filter
+      Some(flt)
+        if not suppress_zero_filter_err
+          msg = "no tests matched filter '" + flt + "' in " + strings.join(ctx.manifest.test.paths, ", ")
+          if prof_opts.json_output
+            return Ok(MemberTestRun(0, 0, 0, [], [pm.project_err_to_json(pm.perr_code("THP012", msg, ctx.manifest.manifest_path))], true))
+          io.eprint("thea: " + msg)
+          return Ok(MemberTestRun(0, 0, 0, [], [], true))
+      None() => unit
+    return Ok(MemberTestRun(0, 0, 0, [], [], false))
+
+  targets = pb.synthesize_targets(ctx.manifest, host_os)
+  profile = pb.resolve_profile_config(ctx.manifest, None(), prof_opts)?
+  eff_triple = if profile.target != "" then profile.target else tc.host_triple
+  mut built: List[(String, pb.BuiltTargetResult)] = []
+  for dep_tn in ctx.manifest.test.uses
+    sub_opts = prof_opts.with(target_selector = Some(dep_tn), quiet = true)
+    saved_fd = if prof_opts.json_output
+      match os.redirect_stdout_to_stderr()
+        Ok(fd) => fd
+        Err(_) => -1
+    else
+      -1
+    bres = pb.build_single_project(tc, ctx.root_dir, sub_opts, host_os, ws_override)
+    if saved_fd >= 0
+      _ = os.restore_stdout(saved_fd)
+    bo = bres?
+    if bo.exit_code != 0
+      return Err(pm.perr_code("THP013", "failed to build test dependency target '" + dep_tn + "'", ctx.manifest.manifest_path))
+    for bp in bo.built
+      built = pm.assoc_set(built, bp.0, bp.1)
+
+  syn_test = pm.TargetSpec("__tests__", "bin", None(), [], [], [], ctx.manifest.test.uses, [], [], [], [], ctx.manifest.test.objects, [], ctx.manifest.test.libraries, [], [], [], None(), None(), true, [], true)
+  lin = pb.resolve_target_link_inputs(ctx, syn_test, targets, built, host_os, true, false)?
+
+  if not prof_opts.json_output
+    s_pl = if len(tests) == 1 then "" else "s"
+    print("Running " + number_text(len(tests)) + " test" + s_pl + " for '" + ctx.manifest.name + "'...")
+
+  td = match io.make_temp_dir("thea-proj-tests-")
+    Ok(d) => d
+    Err(e)
+      return Err(pm.perr("failed creating temp dir: " + e))
+  if is_win and len(lin.stage_dlls) > 0
+    pb.stage_windows_dlls(lin.stage_dlls, td, true)?
+
+  mut passed = 0
+  mut failed = 0
+  mut results: List[json.JsonValue] = []
+  mut idx = 0
+  for test_path in tests
+    rel_label = label_prefix + pm.relpath_posix(test_path, ctx.root_dir, is_win)
+    safe_st = pp.sanitize_ident(platform.path_stem(test_path), false)
+    exe_path = platform.path_join(td, "test_" + number_text(idx) + "_" + safe_st + platform.exe_ext(tc.host_os), is_win)
+    idx += 1
+    t0 = os.monotonic_ns()
+    copts = compile.CompileOpts(test_path, exe_path, true, lin.lib_root, profile.opt, profile.debug, profile.dev, profile.lto, profile.fast_math, profile.fma, profile.cpu, eff_triple, profile.symbols, false, false, false, false, false, lin.linker_args, true, diagnostics.DiagText(), true)
+    cres = compile.compile_unit_detailed(tc, copts, prof_opts.json_output)
+    if cres.exit_code != 0 or not io.is_file(exe_path)
+      dt_ns = os.monotonic_ns() - t0
+      if prof_opts.json_output
+        results = results + [json.JsonObject([
+          json.JsonField("file", json.JsonString(rel_label)),
+          json.JsonField("ok", json.JsonBool(false)),
+          json.JsonField("exit_code", json.from_int(if cres.exit_code != 0 then cres.exit_code else 1)),
+          json.JsonField("compile_error", json.JsonBool(true)),
+          json.JsonField("elapsed_ms", pb.ns_to_ms_json(dt_ns)),
+          json.JsonField("stdout", json.JsonString(cres.stdout_cap)),
+          json.JsonField("stderr", json.JsonString(cres.stderr_cap))
+        ])]
+      else
+        print("  [FAIL] " + rel_label + " (compile error, " + number_text(dt_ns / 1000000) + "ms)")
+      failed += 1
+      continue
+
+    cap = process.run_with(process.ProcessSpec(exe_path, [], [], true, ctx.root_dir, ""))
+    dt_ns = os.monotonic_ns() - t0
+    if cap.status.success()
+      if prof_opts.json_output
+        results = results + [json.JsonObject([
+          json.JsonField("file", json.JsonString(rel_label)),
+          json.JsonField("ok", json.JsonBool(true)),
+          json.JsonField("exit_code", json.from_int(0)),
+          json.JsonField("elapsed_ms", pb.ns_to_ms_json(dt_ns)),
+          json.JsonField("stdout", json.JsonString(cap.stdout)),
+          json.JsonField("stderr", json.JsonString(cap.stderr))
+        ])]
+      else
+        print("  [PASS] " + rel_label + " (" + number_text(dt_ns / 1000000) + "ms)")
+      passed += 1
+    else
+      rc_val = if cap.status.exited then cap.status.exit_code elif cap.status.signal > 0 then 0 - cap.status.signal else 1
+      if prof_opts.json_output
+        results = results + [json.JsonObject([
+          json.JsonField("file", json.JsonString(rel_label)),
+          json.JsonField("ok", json.JsonBool(false)),
+          json.JsonField("exit_code", json.from_int(rc_val)),
+          json.JsonField("elapsed_ms", pb.ns_to_ms_json(dt_ns)),
+          json.JsonField("stdout", json.JsonString(cap.stdout)),
+          json.JsonField("stderr", json.JsonString(cap.stderr))
+        ])]
+      else
+        rc_desc = if cap.status.signal > 0 then "signal " + number_text(cap.status.signal) else "exit " + number_text(rc_val)
+        print("  [FAIL] " + rel_label + " (" + rc_desc + ", " + number_text(dt_ns / 1000000) + "ms)")
+        if strings.trim(cap.stdout) != ""
+          for ln in strings.lines(strings.trim_right(cap.stdout))
+            print("         stdout: " + ln)
+        if strings.trim(cap.stderr) != ""
+          for ln in strings.lines(strings.trim_right(cap.stderr))
+            print("         stderr: " + ln)
+      failed += 1
+  pp.remove_path(td)
+  Ok(MemberTestRun(passed, failed, len(tests), results, [], false))
+
+public
+cmd_project_test(tc: platform.Toolchain, args: List[String]) -> Optional[Int]
+  host_os = pm.canonical_host_os(tc.host_os)
+  is_win = host_os == "windows"
+  project_root = match pm.find_project_root("", is_win)
+    Some(r) => r
+    None()
+      return None()
+
+  mut prof_opts = pb.default_build_opts()
+  for a in args
+    if a == "--json" or a == "--diagnostics=json"
+      prof_opts = prof_opts.with(json_output = true, quiet = true)
+  mut test_filter: Optional[String] = None()
+  n = len(args)
+  mut i = 0
+  while i < n
+    arg = args[i]
+    if arg == "--release"
+      prof_opts = prof_opts.with(release = true, debug = false, dev = false)
+      i += 1
+    elif arg == "--debug"
+      prof_opts = prof_opts.with(debug = true, release = false, dev = false)
+      i += 1
+    elif arg == "--dev"
+      prof_opts = prof_opts.with(dev = true, release = false, debug = false)
+      i += 1
+    elif arg == "--locked"
+      prof_opts = prof_opts.with(locked = true)
+      i += 1
+    elif arg == "--json" or arg == "--diagnostics=json"
+      prof_opts = prof_opts.with(json_output = true, quiet = true)
+      i += 1
+    elif arg == "--profile"
+      if i + 1 >= n or args[i + 1] == ""
+        e = pm.perr_code("THP007", "--profile requires a profile name")
+        return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, 0, [], [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+      prof_opts = prof_opts.with(profile_name = Some(args[i + 1]))
+      i += 2
+    elif strings.starts_with(arg, "--profile=")
+      v = arg[10:]
+      if v == ""
+        e = pm.perr_code("THP007", "--profile requires a profile name")
+        return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, 0, [], [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+      prof_opts = prof_opts.with(profile_name = Some(v))
+      i += 1
+    elif strings.starts_with(arg, "-")
+      e = pm.perr_code("THP005", "unknown test option: " + arg)
+      return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, 0, [], [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+    else
+      match test_filter
+        Some(_)
+          e = pm.perr_code("THP005", "too many positional arguments for test")
+          if prof_opts.json_output
+            return Some(emit_test_json_report(0, 0, 0, 0, [], [pm.project_err_to_json(e)]))
+          io.eprint("usage: thea test [filter] [--release] [--profile <name>] [--json] [--locked]")
+          return Some(1)
+        None()
+          test_filter = Some(arg)
+          i += 1
+
+  suite_t0 = os.monotonic_ns()
+  root_manifest = match pm.parse_manifest(project_root, tc.library_root, is_win, true, None())
+    Ok(m) => m
+    Err(e)
+      return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, 0, [], [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+
+  match root_manifest.workspace
+    Some(_)
+      ws = match pd.resolve_workspace(project_root, tc.library_root, is_win)
+        Ok(w) => w
+        Err(e)
+          return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, os.monotonic_ns() - suite_t0, [], [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+      ws_cfg = match ws.manifest.workspace
+        Some(c) => c
+        None()
+          return Some(1)
+      ws_ov = Some(pm.WorkspaceOverride(ws.root_dir, ws_cfg, ws.manifest.profiles))
+      mut exact_mem: Optional[pd.WorkspaceMember] = None()
+      match test_filter
+        Some(tf)
+          for wm in ws.members
+            if wm.name == tf or wm.rel_dir == tf
+              exact_mem = Some(wm)
+              break
+        None() => unit
+      members_to_run = match exact_mem
+        Some(em) => [em]
+        None() => ws.default_members
+      inner_filter = match exact_mem
+        Some(_) => None()
+        None() => test_filter
+      mut tot_p = 0
+      mut tot_f = 0
+      mut tot_t = 0
+      mut all_res: List[json.JsonValue] = []
+      mut all_diags: List[json.JsonValue] = []
+      for wm in members_to_run
+        match run_member_tests(tc, wm.root_dir, inner_filter, wm.name + "/", prof_opts, host_os, ws_ov, true)
+          Ok(mr)
+            tot_p += mr.passed
+            tot_f += mr.failed
+            tot_t += mr.total
+            all_res = all_res + mr.results
+            all_diags = all_diags + mr.diags
+          Err(e)
+            return Some(if prof_opts.json_output then emit_test_json_report(tot_p, tot_f, tot_t, os.monotonic_ns() - suite_t0, all_res, all_diags + [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+      dt_ns = os.monotonic_ns() - suite_t0
+      if tot_t == 0
+        match test_filter
+          Some(flt)
+            msg = "no tests matched filter '" + flt + "' in workspace"
+            if prof_opts.json_output
+              return Some(emit_test_json_report(0, 0, 0, dt_ns, all_res, all_diags + [pm.project_err_to_json(pm.perr_code("THP012", msg, ws.manifest.manifest_path))]))
+            io.eprint("thea: " + msg)
+            return Some(1)
+          None() => unit
+      if prof_opts.json_output
+        return Some(emit_test_json_report(tot_p, tot_f, tot_t, dt_ns, all_res, all_diags))
+      st_str = if tot_f == 0 then "ok" else "FAILED"
+      print("\ntest result: " + st_str + ". " + number_text(tot_p) + " passed; " + number_text(tot_f) + " failed; " + number_text(tot_t) + " total (" + number_text(dt_ns / 1000000) + "ms)")
+      return Some(if tot_f == 0 then 0 else 1)
+    None()
+      match run_member_tests(tc, project_root, test_filter, "", prof_opts, host_os, None(), false)
+        Err(e)
+          return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, os.monotonic_ns() - suite_t0, [], [pm.project_err_to_json(e)]) else pm.emit_project_err(e, diagnostics.DiagText()))
+        Ok(mr)
+          dt_ns = os.monotonic_ns() - suite_t0
+          if mr.filter_empty_err
+            return Some(if prof_opts.json_output then emit_test_json_report(0, 0, 0, dt_ns, [], mr.diags) else 1)
+          if prof_opts.json_output
+            return Some(emit_test_json_report(mr.passed, mr.failed, mr.total, dt_ns, mr.results, mr.diags))
+          if mr.total == 0
+            print("Running 0 tests for '" + root_manifest.name + "' (0 passed, 0 failed, 0ms)")
+            return Some(0)
+          st_str = if mr.failed == 0 then "ok" else "FAILED"
+          print("\ntest result: " + st_str + ". " + number_text(mr.passed) + " passed; " + number_text(mr.failed) + " failed; " + number_text(mr.total) + " total (" + number_text(dt_ns / 1000000) + "ms)")
+          return Some(if mr.failed == 0 then 0 else 1)
+
+// ============================================================================
+// CLI Command 5: `thea init` (Modern `[project]` Package Scaffolder)
+// ============================================================================
+
+private
+sanitize_pkg_name(raw: String) -> String
+  cleaned = pp.sanitize_ident(strings.trim(raw), false)
+  if cleaned == ""
+    return "thea_app"
+  mut name = cleaned
+  b0 = byte_at(name, 0)
+  if b0 >= 48 and b0 <= 57
+    name = "pkg_" + name
+  match pm.validate_package_name(name, "init")
+    Ok(ok_n) => ok_n
+    Err(_) => name + "_pkg"
+
+public
+cmd_project_init(tc: platform.Toolchain, args: List[String]) -> Int
+  is_win = platform.is_windows_os(tc.host_os)
+  mut is_lib = false
+  mut explicit_name: Optional[String] = None()
+  mut positional: List[String] = []
+  n = len(args)
+  mut i = 0
+  while i < n
+    arg = args[i]
+    if arg == "--lib"
+      is_lib = true
+      i += 1
+    elif arg == "--name"
+      if i + 1 >= n or args[i + 1] == ""
+        io.eprint("thea: --name requires a package name")
+        return 1
+      explicit_name = Some(args[i + 1])
+      i += 2
+    elif strings.starts_with(arg, "--name=")
+      v = arg[7:]
+      if v == ""
+        io.eprint("thea: --name requires a package name")
+        return 1
+      explicit_name = Some(v)
+      i += 1
+    elif strings.starts_with(arg, "-")
+      io.eprint("thea: unknown init option: " + arg)
+      return 1
+    else
+      positional = positional + [arg]
+      i += 1
+  if len(positional) > 1
+    io.eprint("usage: thea init [name] [--lib] [--name <pkg>]")
+    return 1
+
+  cwd = match io.cwd()
+    Ok(c) => c
+    Err(_) => "."
+  mut target_dir = cwd
+  if len(positional) == 1 and positional[0] != "."
+    if platform.has_nul(positional[0])
+      io.eprint("thea: invalid target path for init")
+      return 1
+    target_dir = platform.path_abs(positional[0], is_win)
+  raw_name = platform.path_name(target_dir)
+
+  pkg_name = match explicit_name
+    Some(en)
+      match pm.validate_package_name(en, "thea init --name")
+        Ok(ok_n) => ok_n
+        Err(e)
+          io.eprint("thea: " + e.message)
+          return 1
+    None()
+      san = sanitize_pkg_name(raw_name)
+      match pm.validate_package_name(san, "thea init")
+        Ok(ok_n) => ok_n
+        Err(e)
+          io.eprint("thea: " + e.message)
+          return 1
+
+  if io.exists(target_dir) and not io.is_dir(target_dir)
+    io.eprint("thea: target path exists and is not a directory: " + target_dir)
+    return 1
+  manifest_path = platform.path_join(target_dir, "thea.toml", is_win)
+  if io.exists(manifest_path)
+    io.eprint("thea: thea.toml already exists at " + manifest_path)
+    return 1
+
+  _ = io.mkdir_all(platform.path_join(target_dir, "src", is_win))
+  _ = io.mkdir_all(platform.path_join(target_dir, "tests", is_win))
+
+  manifest_text = if is_lib
+    "[project]\nname = " + pd.toml_quote(pkg_name) + "\nversion = \"0.1.0\"\npaths = [\"src\"]\n\n[target." + pkg_name + "]\nkind = \"lib\"\nentry = \"src/lib.th\"\npublic_paths = [\"src\"]\n\n[tests]\npaths = [\"tests\"]\n"
+  else
+    "[project]\nname = " + pd.toml_quote(pkg_name) + "\nversion = \"0.1.0\"\npaths = [\"src\"]\n\n[target." + pkg_name + "]\nkind = \"bin\"\nentry = \"src/main.th\"\n\n[tests]\npaths = [\"tests\"]\n"
+  _ = io.write(manifest_path, manifest_text)
+
+  entry_rel = if is_lib then "src/lib.th" else "src/main.th"
+  entry_file = platform.path_join(target_dir, entry_rel, is_win)
+  if not io.exists(entry_file)
+    entry_code = if is_lib
+      "public\nadd(a: Int, b: Int) -> Int = a + b\n"
+    else
+      "args = arguments()\nif len(args) > 0\n  print(\"hello from " + pkg_name + ": \" + head(args))\nelse\n  print(\"hello from " + pkg_name + "\")\n"
+    _ = io.write(entry_file, entry_code)
+
+  test_file = platform.path_join(target_dir, "tests/basic_test.th", is_win)
+  if not io.exists(test_file)
+    test_code = if is_lib
+      "import testing\nimport " + pkg_name + "\n\ntesting.assert_eq(" + pkg_name + ".add(2, 3), 5, \"" + pkg_name + "_add\")\n"
+    else
+      "import testing\n\ntesting.assert_eq(2 + 2, 4, \"basic_math\")\n"
+    _ = io.write(test_file, test_code)
+
+  gi_path = platform.path_join(target_dir, ".gitignore", is_win)
+  if io.exists(gi_path)
+    match io.read(gi_path)
+      io.FileRead(existing)
+        lines = strings.lines(existing)
+        mut adds: List[String] = []
+        for entry in ["/target/", "/.thea/"]
+          if not pm.list_has(lines, entry)
+            adds = adds + [entry]
+        if len(adds) > 0
+          sep = if existing == "" or strings.ends_with(existing, "\n") then "" else "\n"
+          _ = io.write(gi_path, existing + sep + strings.join(adds, "\n") + "\n")
+      io.ReadError(_, _) => unit
+  else
+    _ = io.write(gi_path, "/target/\n/.thea/\n")
+
+  print("Initialized Thea package '" + pkg_name + "' in " + platform.path_realpath(target_dir))
+  0

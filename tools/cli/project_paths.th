@@ -1,0 +1,1046 @@
+// Contained pure-Thea glob engine, entry/source/object/library resolvers,
+// multi-path `library_root` staging, cached C11 compilation with Make depfiles,
+// and cross-OS static archiving.
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import os
+import path
+import strings
+import crypto
+import json
+import process
+import platform
+import project_manifest as pm
+from bytes import byte_buffer
+
+// ============================================================================
+// Pure-Thea Contained Glob & Pattern Expansion Engine
+// ============================================================================
+
+public
+normalize_glob_pattern(pattern: String) -> String
+  norm = platform.to_slashes(pattern)
+  mut parts: List[String] = []
+  for seg in strings.split(norm, "/")
+    if seg == "" or seg == "."
+      unit
+    elif seg == ".." and len(parts) > 0 and head(parts) != ".." and not pm.has_glob_magic(head(parts))
+      parts = tail(parts)
+    else
+      parts = [seg] + parts
+  if len(parts) == 0 then "." else strings.join(list_reverse(parts), "/")
+
+relpath_matches_pattern(rel_posix: String, pattern: String) -> Bool
+  norm_rel = normalize_glob_pattern(rel_posix)
+  norm_pat = normalize_glob_pattern(pattern)
+  if norm_pat == "." or norm_pat == "**"
+    return true
+  if not pm.has_glob_magic(norm_pat)
+    return norm_rel == norm_pat or strings.starts_with(norm_rel, norm_pat + "/")
+  if path.match_glob(norm_rel, norm_pat)
+    return true
+  if strings.ends_with(norm_pat, "/**")
+    pref = norm_pat[:len(norm_pat) - 3]
+    if norm_rel == pref or strings.starts_with(norm_rel, pref + "/")
+      return true
+  false
+
+relpath_matches_any(rel_posix: String, patterns: List[String]) -> Bool
+  for pat in patterns
+    if relpath_matches_pattern(rel_posix, pat)
+      return true
+  false
+
+private
+expand_single_glob(norm: String, root_resolved: String, field_label: String, exclude: List[String], is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  pat_parts = list_compact(strings.split(norm, "/"))
+  has_dd = pm.list_has(pat_parts, "**")
+  mut allow_dot = false
+  for seg in pat_parts
+    if strings.starts_with(seg, ".")
+      allow_dot = true
+  mut static_rev: List[String] = []
+  for seg in pat_parts
+    if pm.has_glob_magic(seg)
+      break
+    static_rev = [seg] + static_rev
+  walk_root = if len(static_rev) > 0 then platform.path_join(root_resolved, strings.join(list_reverse(static_rev), "/"), is_win) else root_resolved
+  if io.is_symlink(walk_root)
+    _ = pm.resolve_contained_symlink(walk_root, root_resolved, " (" + field_label + ")", is_win)?
+  walk_res = pm.assert_contained_path_ancestors(walk_root, root_resolved, " (" + field_label + ")", is_win)?
+  if not io.is_dir(walk_res)
+    return Ok([])
+
+  max_depth = len(pat_parts)
+  mut stack: List[String] = [walk_res]
+  mut matched: List[String] = []
+
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    rel_cur = pm.relpath_posix(cur, root_resolved, is_win)
+    cur_depth = if rel_cur == "." then 0 else len(strings.split(rel_cur, "/"))
+    names = match io.list_dir(cur)
+      Ok(ns) => pm.sort_strings(ns)
+      Err(_) => []
+    mut sub_dirs: List[String] = []
+    for name in names
+      if name == "." or name == ".."
+        continue
+      child = platform.path_join(cur, name, is_win)
+      st = match io.lstat(child)
+        Ok(s) => s
+        Err(_)
+          continue
+      rel_child = pm.relpath_posix(child, root_resolved, is_win)
+      if st.is_symlink
+        _ = pm.resolve_contained_symlink(child, root_resolved, " (" + field_label + ")", is_win)?
+        if not (strings.starts_with(name, ".") and not allow_dot)
+          if not (len(exclude) > 0 and relpath_matches_any(rel_child, exclude))
+            if relpath_matches_pattern(rel_child, norm)
+              matched = [child] + matched
+        continue
+      if st.is_dir
+        if pm.is_skip_walk_dir(name)
+          continue
+        if strings.starts_with(name, ".") and not allow_dot
+          continue
+        if len(exclude) > 0 and relpath_matches_any(rel_child, exclude)
+          continue
+        if relpath_matches_pattern(rel_child, norm)
+          matched = [child] + matched
+        if has_dd
+          sub_dirs = [child] + sub_dirs
+        elif cur_depth + 1 < max_depth and cur_depth < len(pat_parts) and path.match_glob(name, pat_parts[cur_depth])
+          sub_dirs = [child] + sub_dirs
+      elif st.is_file
+        if not has_dd and cur_depth + 1 != max_depth
+          continue
+        if strings.starts_with(name, ".") and not allow_dot
+          continue
+        if len(exclude) > 0 and relpath_matches_any(rel_child, exclude)
+          continue
+        if relpath_matches_pattern(rel_child, norm)
+          matched = [child] + matched
+    for sd in sub_dirs
+      stack = [sd] + stack
+  Ok(pm.sort_strings(matched))
+
+public
+expand_contained_patterns(patterns: List[String], root_dir: String, field_label: String, allow_missing_literal: Bool, exclude: List[String], is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  mut results: List[String] = []
+  for raw in patterns
+    _ = pm.validate_contained_pattern(raw, root_resolved, field_label, is_win)?
+    norm = normalize_glob_pattern(raw)
+    if not pm.has_glob_magic(norm)
+      target = if norm == "." then root_resolved else platform.path_join(root_resolved, norm, is_win)
+      if io.is_symlink(target)
+        _ = pm.resolve_contained_symlink(target, root_resolved, " (" + field_label + ")", is_win)?
+      resolved = pm.assert_contained_path_ancestors(target, root_resolved, " (" + field_label + ")", is_win)?
+      if not io.exists(resolved)
+        if allow_missing_literal
+          continue
+        return Err(pm.perr(field_label + ": path not found: '" + raw + "' (resolved to " + resolved + ")"))
+      rel_p = pm.relpath_posix(if pm.is_relative_to(target, root_resolved, is_win) then target else resolved, root_resolved, is_win)
+      if len(exclude) == 0 or not relpath_matches_any(rel_p, exclude)
+        if not pm.list_has(results, resolved)
+          results = results + [resolved]
+    else
+      hits = expand_single_glob(norm, root_resolved, field_label, exclude, is_win)?
+      for h in hits
+        resolved = pm.assert_contained_path_ancestors(h, root_resolved, " (" + field_label + ")", is_win)?
+        rel_p = pm.relpath_posix(if pm.is_relative_to(h, root_resolved, is_win) then h else resolved, root_resolved, is_win)
+        if len(exclude) == 0 or not relpath_matches_any(rel_p, exclude)
+          if not pm.list_has(results, resolved)
+            results = results + [resolved]
+  Ok(results)
+
+// ============================================================================
+// Atomic Directory Replacement, Staging & Copy Fallback
+// ============================================================================
+
+public
+sanitize_ident(raw: String, allow_dot_dash: Bool) -> String
+  mut buf = byte_buffer()
+  for i in 0..len(raw)
+    b = byte_at(raw, i)
+    ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or (allow_dot_dash and (b == 46 or b == 45))
+    buf = buf.append_byte(if ok then b else 95)
+  buf.finish()
+
+remove_path(p: String) -> Unit
+  if io.is_symlink(p) or io.is_file(p)
+    _ = io.remove(p)
+  elif io.is_dir(p)
+    _ = io.remove_all_force(p)
+  unit
+
+copy_file_raw(src: String, dst: String) -> Result[Unit, pm.ProjectErr]
+  match io.read(src)
+    io.ReadError(_, m)
+      Err(pm.perr("failed reading " + src + ": " + m))
+    io.FileRead(data)
+      match io.write(dst, data)
+        io.WriteError(_, m) => Err(pm.perr("failed writing " + dst + ": " + m))
+        io.FileWritten(_) => Ok(unit)
+
+copy_tree_no_symlinks(src: String, dst: String, is_win: Bool) -> Result[Unit, pm.ProjectErr]
+  _ = io.mkdir_all(dst)
+  mut stack: List[(String, String)] = [(src, dst)]
+  while len(stack) > 0
+    pair = head(stack)
+    stack = tail(stack)
+    names = match io.list_dir(pair.0)
+      Ok(ns) => pm.sort_strings(ns)
+      Err(e)
+        return Err(pm.perr("failed listing " + pair.0 + ": " + e))
+    for name in names
+      if name != "." and name != ".."
+        s_child = platform.path_join(pair.0, name, is_win)
+        d_child = platform.path_join(pair.1, name, is_win)
+        if io.is_dir(s_child)
+          _ = io.mkdir_all(d_child)
+          stack = [(s_child, d_child)] + stack
+        elif io.is_file(s_child)
+          copy_file_raw(s_child, d_child)?
+  Ok(unit)
+
+stage_link_or_copy(src: String, dst: String, is_win: Bool) -> Result[Unit, pm.ProjectErr]
+  if io.is_symlink(dst)
+    match io.readlink(dst)
+      Ok(cur)
+        if cur == src
+          return Ok(unit)
+      Err(_) => unit
+    _ = io.remove(dst)
+  elif io.exists(dst)
+    remove_path(dst)
+  _ = io.mkdir_all(platform.path_parent(dst, is_win))
+  is_d = io.is_dir(src)
+  match io.symlink(src, dst, is_d)
+    Ok(_) => Ok(unit)
+    Err(_)
+      if is_d
+        copy_tree_no_symlinks(src, dst, is_win)
+      else
+        copy_file_raw(src, dst)
+
+make_sibling_temp_dir(parent_dir: String, prefix: String, is_win: Bool) -> Result[String, pm.ProjectErr]
+  if io.is_symlink(parent_dir)
+    return Err(pm.perr("path escape: refusing to create temp dir inside symlink " + parent_dir))
+  _ = io.mkdir_all(parent_dir)
+  mut tries = 0
+  while tries < 32
+    tag = crypto.hex_encode(os.random_bytes(8))
+    cand = platform.path_join(parent_dir, prefix + tag, is_win)
+    if not io.exists(cand) and not io.is_symlink(cand)
+      match io.mkdir(cand)
+        Ok(_)
+          return Ok(cand)
+        Err(_) => unit
+    tries += 1
+  Err(pm.perr("failed creating staging temp directory in " + parent_dir))
+
+replace_dir_atomically(src_dir: String, dst_dir: String, is_win: Bool) -> Result[Unit, pm.ProjectErr]
+  if io.is_symlink(dst_dir)
+    return Err(pm.perr("path escape: refusing to replace symlink destination " + dst_dir))
+  parent_d = platform.path_parent(dst_dir, is_win)
+  mut backup = ""
+  if io.exists(dst_dir)
+    tag = crypto.hex_encode(os.random_bytes(8))
+    backup = platform.path_join(parent_d, "." + platform.path_name(dst_dir) + "-old-" + tag, is_win)
+    match io.rename(dst_dir, backup)
+      Ok(_) => unit
+      Err(e)
+        return Err(pm.perr("failed moving old directory " + dst_dir + ": " + e))
+  match io.rename(src_dir, dst_dir)
+    Ok(_)
+      if backup != "" and io.exists(backup)
+        remove_path(backup)
+      Ok(unit)
+    Err(e)
+      if backup != "" and io.exists(backup) and not io.exists(dst_dir)
+        _ = io.rename(backup, dst_dir)
+      Err(pm.perr("failed installing directory " + dst_dir + ": " + e))
+
+// ============================================================================
+// Entry, Source, Dir, Object & Library Resolvers
+// ============================================================================
+
+public
+resolve_entry_in_dir(root_dir: String, entry_dir: String, name: String, kind: String, label: String, is_win: Bool) -> Result[Optional[String], pm.ProjectErr]
+  cands = if kind == "bin"
+    [
+      "main.th", "main.thea", name + ".th", name + ".thea", "lib.th", "lib.thea", "mod.th", "mod.thea",
+      "src/main.th", "src/main.thea", "src/" + name + ".th", "src/" + name + ".thea", "src/lib.th", "src/lib.thea"
+    ]
+  else
+    [
+      "lib.th", "lib.thea", name + ".th", name + ".thea", "mod.th", "mod.thea", "main.th", "main.thea",
+      "src/lib.th", "src/lib.thea", "src/" + name + ".th", "src/" + name + ".thea", "src/mod.th", "src/mod.thea"
+    ]
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  for rel in cands
+    raw_c = platform.path_join(entry_dir, rel, is_win)
+    if io.is_symlink(raw_c)
+      _ = pm.resolve_contained_symlink(raw_c, root_resolved, label, is_win)?
+    if io.is_file(raw_c)
+      cand = pm.realpath_loose(raw_c, is_win)?
+      if not pm.is_relative_to(cand, root_resolved, is_win)
+        return Err(pm.perr("path escape: entry '" + rel + "'" + label + " escapes " + root_resolved))
+      return Ok(Some(cand))
+  Ok(None())
+
+resolve_entry_path(root_dir: String, entry_raw: String, name: String, kind: String, require: Bool, label: String, is_win: Bool) -> Result[Optional[String], pm.ProjectErr]
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  raw_entry = platform.path_join(root_resolved, platform.to_slashes(entry_raw), is_win)
+  if io.is_symlink(raw_entry)
+    _ = pm.resolve_contained_symlink(raw_entry, root_resolved, label, is_win)?
+  cand = pm.assert_contained_path_ancestors(raw_entry, root_resolved, label, is_win)?
+  if io.is_file(cand)
+    return Ok(Some(cand))
+  if io.is_dir(cand)
+    found = resolve_entry_in_dir(root_resolved, cand, name, kind, label, is_win)?
+    match found
+      Some(f)
+        return Ok(Some(f))
+      None()
+        if require
+          return Err(pm.perr("no entry source file found in directory " + cand + label + " (expected main.th, " + name + ".th, lib.th, or mod.th)"))
+        return Ok(None())
+  if require
+    return Err(pm.perr("entry source path not found: " + cand + label))
+  Ok(None())
+
+private
+walk_matching_files(dir_path: String, root_resolved: String, label: String, mode: String, is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  // mode: "thea" | "c" | "obj" | "lib"
+  mut stack: List[String] = [dir_path]
+  mut out: List[String] = []
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    names = match io.list_dir(cur)
+      Ok(ns) => pm.sort_strings(ns)
+      Err(_) => []
+    mut subs: List[String] = []
+    for name in names
+      if name == "." or name == ".."
+        continue
+      fp = platform.path_join(cur, name, is_win)
+      st = match io.lstat(fp)
+        Ok(s) => s
+        Err(_)
+          continue
+      if st.is_symlink
+        res_f = pm.resolve_contained_symlink(fp, root_resolved, label, is_win)?
+        if not strings.starts_with(name, ".") and io.is_file(res_f)
+          if file_matches_mode(res_f, mode)
+            out = [res_f] + out
+        continue
+      if st.is_dir
+        if not pm.is_skip_walk_dir(name) and not strings.starts_with(name, ".")
+          subs = [fp] + subs
+      elif st.is_file and not strings.starts_with(name, ".")
+        res_f = pm.realpath_loose(fp, is_win)?
+        if not pm.is_relative_to(res_f, root_resolved, is_win)
+          return Err(pm.perr("path escape: '" + fp + "'" + label + " resolves outside '" + root_resolved + "'"))
+        if file_matches_mode(res_f, mode)
+          out = [res_f] + out
+    for sd in subs
+      stack = [sd] + stack
+  Ok(pm.sort_strings(pm.dedup_strings(out)))
+
+file_matches_mode(p: String, mode: String) -> Bool
+  if mode == "thea"
+    strings.ends_with(p, ".th") or strings.ends_with(p, ".thea")
+  elif mode == "c"
+    platform.ascii_lower(platform.path_ext(p)) == ".c"
+  elif mode == "obj"
+    pm.is_allowed_obj_file(p)
+  else
+    pm.is_allowed_lib_file(p)
+
+public
+expand_target_sources(root_dir: String, spec: pm.TargetSpec, is_win: Bool) -> Result[(List[String], List[String]), pm.ProjectErr]
+  if len(spec.sources) == 0
+    return Ok(([], []))
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  fl = "[target." + spec.name + "].sources"
+  matches = expand_contained_patterns(spec.sources, root_resolved, fl, false, [], is_win)?
+  mut files: List[String] = []
+  mut dirs: List[String] = []
+  for m in matches
+    if io.is_file(m)
+      if strings.ends_with(m, ".th") or strings.ends_with(m, ".thea")
+        files = files + [m]
+        dirs = dirs + [platform.path_parent(m, is_win)]
+    elif io.is_dir(m)
+      dirs = dirs + [m]
+      found = walk_matching_files(m, root_resolved, " (" + fl + ")", "thea", is_win)?
+      files = files + found
+  Ok((pm.dedup_strings(files), pm.dedup_strings(dirs)))
+
+resolve_target_c_sources(root_dir: String, spec: pm.TargetSpec, is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  if len(spec.c_sources) == 0
+    return Ok([])
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  fl = "[target." + spec.name + "].c_sources"
+  matches = expand_contained_patterns(spec.c_sources, root_resolved, fl, false, [], is_win)?
+  mut c_files: List[String] = []
+  for m in matches
+    if io.is_file(m)
+      if platform.ascii_lower(platform.path_ext(m)) != ".c"
+        return Err(pm.perr(fl + ": non-C file '" + pm.relpath_posix(m, root_resolved, is_win) + "' is not allowed"))
+      c_files = c_files + [m]
+    elif io.is_dir(m)
+      found = walk_matching_files(m, root_resolved, " (" + fl + ")", "c", is_win)?
+      c_files = c_files + found
+  Ok(pm.dedup_strings(c_files))
+
+resolve_contained_dirs(root_dir: String, patterns: List[String], field_label: String, is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  if len(patterns) == 0
+    return Ok([])
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  matches = expand_contained_patterns(patterns, root_resolved, field_label, false, [], is_win)?
+  mut has_any_glob = false
+  for p in patterns
+    if pm.has_glob_magic(p)
+      has_any_glob = true
+  mut dirs: List[String] = []
+  for m in matches
+    if io.is_dir(m)
+      pm.verify_dir_symlink_containment(m, root_resolved, " (" + field_label + ")", is_win)?
+      dirs = dirs + [m]
+    elif not has_any_glob
+      return Err(pm.perr(field_label + ": expected directory, got file '" + pm.relpath_posix(m, root_resolved, is_win) + "'"))
+  Ok(pm.dedup_strings(dirs))
+
+resolve_object_files(root_dir: String, patterns: List[String], field_label: String, is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  if len(patterns) == 0
+    return Ok([])
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  matches = expand_contained_patterns(patterns, root_resolved, field_label, false, [], is_win)?
+  mut objs: List[String] = []
+  for m in matches
+    if io.is_file(m)
+      if not pm.is_allowed_obj_file(m)
+        return Err(pm.perr_code("THP005", field_label + ": non-object file '" + pm.relpath_posix(m, root_resolved, is_win) + "' is not allowed (expected .o or .obj)", "", field_label))
+      objs = objs + [m]
+    elif io.is_dir(m)
+      found = walk_matching_files(m, root_resolved, " (" + field_label + ")", "obj", is_win)?
+      objs = objs + found
+  Ok(pm.dedup_strings(objs))
+
+private
+class LibAcc
+  args: List[String]
+  rpaths: List[String]
+  win_dlls: List[String]
+
+add_lib_file(acc: LibAcc, fpath: String, root_resolved: String, is_win: Bool, field_label: String) -> Result[LibAcc, pm.ProjectErr]
+  if not pm.is_allowed_lib_file(fpath)
+    return Err(pm.perr_code("THP005", field_label + ": file '" + pm.relpath_posix(fpath, root_resolved, is_win) + "' is not an allowed library/object file", "", field_label))
+  mut args = acc.args
+  mut rpaths = acc.rpaths
+  mut dlls = acc.win_dlls
+  ext = platform.ascii_lower(platform.path_ext(fpath))
+  if pm.is_shared_lib_file(fpath)
+    rpaths = rpaths + [platform.path_parent(fpath, is_win)]
+    if is_win and ext == ".dll"
+      dlls = dlls + [fpath]
+      imp = platform.path_with_ext(fpath, ".lib")
+      args = args + [if io.is_file(imp) then imp else fpath]
+      return Ok(LibAcc(args, rpaths, dlls))
+  elif is_win and ext == ".lib"
+    sib = platform.path_with_ext(fpath, ".dll")
+    if io.is_file(sib)
+      rpaths = rpaths + [platform.path_parent(fpath, is_win)]
+      dlls = dlls + [sib]
+  Ok(LibAcc(args + [fpath], rpaths, dlls))
+
+public
+resolve_library_entries(root_dir: String, entries: List[String], host_os: String, field_label: String) -> Result[(List[String], List[String], List[String]), pm.ProjectErr]
+  if len(entries) == 0
+    return Ok(([], [], []))
+  is_win = host_os == "windows"
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  mut acc = LibAcc([], [], [])
+  for item in entries
+    _ = pm.validate_extra_lib_entry(item, root_resolved, field_label, true, is_win)?
+    if strings.starts_with(item, "-l")
+      lib_name = item[2:]
+      tok = if is_win then (if strings.ends_with(platform.ascii_lower(lib_name), ".lib") then lib_name else lib_name + ".lib") else item
+      acc = LibAcc(acc.args + [tok], acc.rpaths, acc.win_dlls)
+      continue
+    mut is_path_or_glob = pm.has_glob_magic(item) or strings.contains(item, "/") or strings.contains(item, "\\") or strings.starts_with(item, ".") or (len(item) >= 2 and byte_at(item, 1) == 58)
+    if not is_path_or_glob
+      raw_c = platform.path_join(root_resolved, item, is_win)
+      if io.exists(raw_c) or io.is_symlink(raw_c)
+        if io.is_symlink(raw_c)
+          _ = pm.resolve_contained_symlink(raw_c, root_resolved, " (" + field_label + ")", is_win)?
+        rel_c = pm.realpath_loose(raw_c, is_win)?
+        if not pm.is_relative_to(rel_c, root_resolved, is_win)
+          return Err(pm.perr_code("THP009", "path escape: " + field_label + " entry '" + item + "' escapes " + root_resolved, "", field_label))
+        if io.is_file(rel_c) and pm.is_allowed_lib_file(rel_c)
+          acc = add_lib_file(acc, rel_c, root_resolved, is_win, field_label)?
+          continue
+        if io.is_dir(rel_c)
+          is_path_or_glob = true
+    if is_path_or_glob
+      matches = expand_contained_patterns([item], root_resolved, field_label, false, [], is_win)?
+      for m in matches
+        if io.is_file(m)
+          acc = add_lib_file(acc, m, root_resolved, is_win, field_label)?
+        elif io.is_dir(m)
+          found = walk_matching_files(m, root_resolved, " (" + field_label + ")", "lib", is_win)?
+          for f in found
+            acc = add_lib_file(acc, f, root_resolved, is_win, field_label)?
+      continue
+    tok = if is_win then (if strings.ends_with(platform.ascii_lower(item), ".lib") then item else item + ".lib") else "-l" + item
+    acc = LibAcc(acc.args + [tok], acc.rpaths, acc.win_dlls)
+  Ok((pm.dedup_strings(acc.args), pm.dedup_strings(acc.rpaths), pm.dedup_strings(acc.win_dlls)))
+
+resolve_extra_linker_args(project_root: String, extra_libs: List[String], is_win: Bool, field_label: String = "[build].extra_libs") -> Result[List[String], pm.ProjectErr]
+  root_resolved = pm.realpath_loose(project_root, is_win)?
+  mut out: List[String] = []
+  for item in extra_libs
+    _ = pm.validate_extra_lib_entry(item, root_resolved, field_label, false, is_win)?
+    if strings.starts_with(item, "-l")
+      lib_name = item[2:]
+      out = out + [if is_win then (if strings.ends_with(platform.ascii_lower(lib_name), ".lib") then lib_name else lib_name + ".lib") else item]
+    elif strings.contains(item, "/") or strings.contains(item, "\\") or strings.starts_with(item, ".") or (len(item) >= 2 and byte_at(item, 1) == 58)
+      raw_c = platform.path_join(root_resolved, platform.to_slashes(item), is_win)
+      if io.is_symlink(raw_c)
+        _ = pm.resolve_contained_symlink(raw_c, root_resolved, " (" + field_label + ")", is_win)?
+      rel_c = pm.assert_contained_path_ancestors(raw_c, root_resolved, " (" + field_label + ")", is_win)?
+      if not io.is_file(rel_c)
+        return Err(pm.perr(field_label + " file not found: " + item))
+      out = out + [rel_c]
+    else
+      raw_c = platform.path_join(root_resolved, item, is_win)
+      mut handled = false
+      if io.exists(raw_c) or io.is_symlink(raw_c)
+        if io.is_symlink(raw_c)
+          _ = pm.resolve_contained_symlink(raw_c, root_resolved, " (" + field_label + ")", is_win)?
+        rel_c = pm.realpath_loose(raw_c, is_win)?
+        if not pm.is_relative_to(rel_c, root_resolved, is_win)
+          return Err(pm.perr("path escape: " + field_label + " entry '" + item + "' escapes " + root_resolved))
+        if io.is_file(rel_c) and pm.is_allowed_lib_file(rel_c)
+          out = out + [rel_c]
+          handled = true
+      if not handled
+        out = out + [if is_win then (if strings.ends_with(platform.ascii_lower(item), ".lib") then item else item + ".lib") else "-l" + item]
+  Ok(out)
+
+// ============================================================================
+// Multi-Path `library_root` Assembly & `.thea/paths/<scope>` Staging
+// ============================================================================
+
+format_library_root_spec(staged_lib_root: String, extra_dirs: List[String], host_os: String) -> String
+  if len(extra_dirs) == 0
+    return staged_lib_root
+  mut parts: List[String] = [if host_os == "windows" then platform.to_slashes(staged_lib_root) else staged_lib_root]
+  for d in extra_dirs
+    parts = parts + [if host_os == "windows" then platform.to_slashes(d) else d]
+  strings.join(parts, ":")
+
+stage_target_search_paths(project_root: String, scope_name: String, raw_entries: List[(String, String)], extra_dep_dirs: List[String], staged_lib_root: String, host_os: String, alias_files: List[(String, String)], read_only: Bool, dep_dir_roots: List[(String, String)]) -> Result[String, pm.ProjectErr]
+  is_win = host_os == "windows"
+  root_resolved = pm.realpath_loose(project_root, is_win)?
+  raw_safe = sanitize_ident(scope_name, true)
+  safe_scope = if raw_safe != "" then raw_safe else "default"
+  mut extra_dirs: List[String] = []
+  mut single_files: List[String] = []
+  mut colon_dirs: List[String] = []
+  mut colon_roots: List[(String, String)] = []
+
+  for entry in raw_entries
+    base_res = pm.realpath_loose(entry.0, is_win)?
+    raw_pat = entry.1
+    fl = "paths (" + raw_pat + ")"
+    matches = expand_contained_patterns([raw_pat], base_res, fl, false, [], is_win)?
+    is_g = pm.has_glob_magic(raw_pat)
+    for m in matches
+      if io.is_dir(m)
+        pm.verify_dir_symlink_containment(m, base_res, " (" + fl + ")", is_win)?
+        if not is_win and strings.contains(m, ":")
+          colon_dirs = colon_dirs + [m]
+          colon_roots = pm.assoc_set(colon_roots, m, base_res)
+        else
+          extra_dirs = extra_dirs + [m]
+      elif io.is_file(m)
+        if strings.ends_with(m, ".th") or strings.ends_with(m, ".thea")
+          single_files = single_files + [m]
+        elif not is_g
+          return Err(pm.perr("paths entry '" + raw_pat + "' is a non-Thea file (expected directory or .th/.thea file)"))
+
+  for dep_dir in extra_dep_dirs
+    if io.is_dir(dep_dir)
+      droot_raw = match pm.assoc_get(dep_dir_roots, dep_dir)
+        Some(r) => r
+        None() => dep_dir
+      droot = pm.realpath_loose(droot_raw, is_win)?
+      pm.verify_dir_symlink_containment(dep_dir, droot, " (dependency paths)", is_win)?
+      if not is_win and strings.contains(dep_dir, ":")
+        colon_dirs = colon_dirs + [dep_dir]
+        colon_roots = pm.assoc_set(colon_roots, dep_dir, droot)
+      else
+        extra_dirs = extra_dirs + [dep_dir]
+
+  extra_dirs = pm.dedup_strings(extra_dirs)
+  single_files = pm.dedup_strings(single_files)
+  colon_dirs = pm.dedup_strings(colon_dirs)
+
+  mut active_aliases: List[(String, String)] = []
+  if len(alias_files) > 0
+    cand_roots = [platform.path_join(root_resolved, "src", is_win), root_resolved] + extra_dirs
+    for pair in alias_files
+      mut present = false
+      for r in cand_roots
+        if io.is_file(platform.path_join(r, pair.0 + ".th", is_win)) or io.is_file(platform.path_join(r, pair.0 + ".thea", is_win))
+          present = true
+      if not present
+        active_aliases = active_aliases + [pair]
+
+  thea_dir = platform.path_join(root_resolved, ".thea", is_win)
+  paths_root = platform.path_join(thea_dir, "paths", is_win)
+  scope_dir = platform.path_join(paths_root, safe_scope, is_win)
+
+  if len(single_files) > 0 or len(colon_dirs) > 0 or len(active_aliases) > 0
+    mut staged_low: List[(String, String)] = []
+    for sf in single_files
+      lname = platform.ascii_lower(platform.path_name(sf))
+      match pm.assoc_get(staged_low, lname)
+        Some(prev)
+          if prev != sf
+            return Err(pm.perr("duplicate single-file module '" + platform.path_name(sf) + "' in paths for '" + scope_name + "': " + prev + " vs " + sf))
+        None()
+          staged_low = pm.assoc_set(staged_low, lname, sf)
+    if read_only
+      if len(single_files) > 0 or len(active_aliases) > 0
+        extra_dirs = extra_dirs + [scope_dir]
+      for idx in 0..len(colon_dirs)
+        extra_dirs = extra_dirs + [platform.path_join(scope_dir, "_dir_" + number_text(idx), is_win)]
+    else
+      if io.is_symlink(thea_dir) or io.is_symlink(paths_root)
+        return Err(pm.perr("path escape: " + paths_root + " must not be a symbolic link"))
+      tmp_scope = make_sibling_temp_dir(paths_root, ".path-" + safe_scope + "-", is_win)?
+      for sf in single_files
+        match stage_link_or_copy(sf, platform.path_join(tmp_scope, platform.path_name(sf), is_win), is_win)
+          Ok(_) => unit
+          Err(e)
+            remove_path(tmp_scope)
+            return Err(e)
+      for al in active_aliases
+        fname = al.0 + platform.path_ext(al.1)
+        fl = platform.ascii_lower(fname)
+        match pm.assoc_get(staged_low, fl)
+          Some(_) => unit
+          None()
+            staged_low = pm.assoc_set(staged_low, fl, al.1)
+            match stage_link_or_copy(al.1, platform.path_join(tmp_scope, fname, is_win), is_win)
+              Ok(_) => unit
+              Err(e)
+                remove_path(tmp_scope)
+                return Err(e)
+      mut staged_colon: List[String] = []
+      mut cidx = 0
+      for cdir in colon_dirs
+        croot = match pm.assoc_get(colon_roots, cdir)
+          Some(r) => r
+          None() => root_resolved
+        sub = platform.path_join(tmp_scope, "_dir_" + number_text(cidx), is_win)
+        _ = io.mkdir_all(sub)
+        thea_files = match walk_matching_files(cdir, croot, " (paths)", "thea", is_win)
+          Ok(fs) => fs
+          Err(e)
+            remove_path(tmp_scope)
+            return Err(e)
+        for tf in thea_files
+          rel_tf = pm.relpath_posix(tf, cdir, is_win)
+          match stage_link_or_copy(tf, platform.path_join(sub, rel_tf, is_win), is_win)
+            Ok(_) => unit
+            Err(e)
+              remove_path(tmp_scope)
+              return Err(e)
+        staged_colon = staged_colon + [platform.path_join(scope_dir, "_dir_" + number_text(cidx), is_win)]
+        cidx += 1
+      match replace_dir_atomically(tmp_scope, scope_dir, is_win)
+        Ok(_) => unit
+        Err(e)
+          remove_path(tmp_scope)
+          return Err(e)
+      if len(single_files) > 0 or len(active_aliases) > 0
+        extra_dirs = extra_dirs + [scope_dir]
+      extra_dirs = extra_dirs + staged_colon
+  elif not read_only
+    if io.is_symlink(scope_dir)
+      return Err(pm.perr("path escape: " + scope_dir + " must not be a symbolic link"))
+    if io.exists(scope_dir)
+      remove_path(scope_dir)
+
+  src_implied = pm.realpath_loose(platform.path_join(root_resolved, "src", is_win), is_win)?
+  mut final_extras: List[String] = []
+  for d in pm.dedup_strings(extra_dirs)
+    dr = pm.realpath_loose(d, is_win)?
+    if dr != root_resolved and dr != src_implied
+      final_extras = final_extras + [d]
+  Ok(format_library_root_spec(staged_lib_root, final_extras, host_os))
+
+prune_stale_staged_paths(root_dir: String, target_names: List[String], is_win: Bool) -> Result[Unit, pm.ProjectErr]
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  paths_root = platform.path_join(root_resolved, ".thea/paths", is_win)
+  if not io.is_dir(paths_root) or io.is_symlink(paths_root)
+    return Ok(unit)
+  mut valid: List[String] = ["_project", "test___tests__"]
+  for tn in target_names
+    raw_s = sanitize_ident(tn, true)
+    s = if raw_s != "" then raw_s else "default"
+    valid = [s, "test_" + s] + valid
+  match io.list_dir(paths_root)
+    Err(_) => Ok(unit)
+    Ok(items)
+      for name in items
+        if not strings.starts_with(name, ".") and not pm.list_has(valid, name)
+          entry = platform.path_join(paths_root, name, is_win)
+          remove_path(entry)
+      Ok(unit)
+
+// ============================================================================
+// Make Depfile Parser, SHA-256 C11 Compiler Cache & Static Archiver
+// ============================================================================
+
+private
+join_make_continuations(raw: String) -> String
+  mut buf = byte_buffer()
+  n = len(raw)
+  mut i = 0
+  while i < n
+    b = byte_at(raw, i)
+    if b == 92 and i + 1 < n and byte_at(raw, i + 1) == 10
+      buf = buf.append_byte(32)
+      i += 2
+    elif b == 92 and i + 2 < n and byte_at(raw, i + 1) == 13 and byte_at(raw, i + 2) == 10
+      buf = buf.append_byte(32)
+      i += 3
+    else
+      buf = buf.append_byte(b)
+      i += 1
+  buf.finish()
+
+is_ws_b(b: Int) -> Bool = b == 32 or b == 9 or b == 10 or b == 13
+
+public
+parse_make_depfile(dep_path: String) -> List[String]
+  raw = match io.read(dep_path)
+    io.FileRead(s) => s
+    io.ReadError(_, _)
+      return []
+  joined = join_make_continuations(raw)
+  n = len(joined)
+  mut colon_idx = -1
+  mut i = 0
+  while i < n
+    b = byte_at(joined, i)
+    if b == 92 and i + 1 < n
+      nxt = byte_at(joined, i + 1)
+      if nxt == 32 or nxt == 58 or nxt == 35
+        i += 2
+        continue
+    if b == 58
+      is_win_drv = i >= 1 and platform.is_ascii_alpha(byte_at(joined, i - 1)) and (i == 1 or is_ws_b(byte_at(joined, i - 2))) and i + 1 < n and (byte_at(joined, i + 1) == 92 or byte_at(joined, i + 1) == 47)
+      if not is_win_drv and (i + 1 >= n or is_ws_b(byte_at(joined, i + 1)))
+        colon_idx = i
+        break
+    i += 1
+  if colon_idx < 0
+    return []
+  rhs = joined[colon_idx + 1:]
+  m = len(rhs)
+  mut deps: List[String] = []
+  mut buf = byte_buffer()
+  mut buf_len = 0
+  mut j = 0
+  while j < m
+    b = byte_at(rhs, j)
+    if b == 92 and j + 1 < m
+      nxt = byte_at(rhs, j + 1)
+      if nxt == 32 or nxt == 35
+        buf = buf.append_byte(nxt)
+        buf_len += 1
+        j += 2
+        continue
+      if nxt == 92 and j + 2 < m and byte_at(rhs, j + 2) == 32
+        buf = buf.append_byte(92)
+        buf_len += 1
+        j += 2
+        continue
+    if b == 36 and j + 1 < m and byte_at(rhs, j + 1) == 36
+      buf = buf.append_byte(36)
+      buf_len += 1
+      j += 2
+      continue
+    if is_ws_b(b)
+      if buf_len > 0
+        deps = [buf.finish()] + deps
+        buf = byte_buffer()
+        buf_len = 0
+      j += 1
+      continue
+    buf = buf.append_byte(b)
+    buf_len += 1
+    j += 1
+  if buf_len > 0
+    deps = [buf.finish()] + deps
+  list_reverse(deps)
+
+private
+file_sha256_str(p: String) -> Result[String, pm.ProjectErr]
+  match io.read(p)
+    io.FileRead(data) => Ok(crypto.sha256(data))
+    io.ReadError(_, m) => Err(pm.perr("failed reading " + p + ": " + m))
+
+is_c_header_name(name: String) -> Bool
+  low = platform.ascii_lower(name)
+  strings.ends_with(low, ".h") or strings.ends_with(low, ".hpp") or strings.ends_with(low, ".inc") or strings.ends_with(low, ".inl") or strings.ends_with(low, ".def")
+
+collect_c_headers_in_dir(sdir: String, root_resolved: String, is_win: Bool) -> Result[List[String], pm.ProjectErr]
+  if not io.is_dir(sdir)
+    return Ok([])
+  mut stack: List[String] = [sdir]
+  mut out: List[String] = []
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    names = match io.list_dir(cur)
+      Ok(ns) => pm.sort_strings(ns)
+      Err(_) => []
+    mut subs: List[String] = []
+    for name in names
+      if name == "." or name == ".."
+        continue
+      fp = platform.path_join(cur, name, is_win)
+      st = match io.lstat(fp)
+        Ok(s) => s
+        Err(_)
+          continue
+      if st.is_symlink
+        res = pm.resolve_contained_symlink(fp, root_resolved, " (C header)", is_win)?
+        if is_c_header_name(name) and io.is_file(res)
+          out = [res] + out
+      elif st.is_dir
+        if not pm.is_skip_walk_dir(name) and not strings.starts_with(name, ".")
+          subs = [fp] + subs
+      elif st.is_file and is_c_header_name(name)
+        res = pm.realpath_loose(fp, is_win)?
+        out = [res] + out
+    for sd in subs
+      stack = [sd] + stack
+  Ok(out)
+
+c_compile_cache_key(clang: String, flags: List[String], src_file: String, include_dirs: List[String], root_resolved: String, is_win: Bool) -> Result[String, pm.ProjectErr]
+  mut h = crypto.sha256_new()
+  resolved_cc = if io.exists(clang) then platform.path_realpath(clang) else clang
+  h.update("thea-c-obj-v2" + byte_text(0))
+  h.update(resolved_cc + byte_text(0))
+  for fl in flags
+    h.update(fl + byte_text(0))
+  res_src = pm.realpath_loose(src_file, is_win)?
+  h.update(res_src + byte_text(0))
+  match io.read(src_file)
+    io.FileRead(raw)
+      h.update(raw)
+      h.update(byte_text(0))
+    io.ReadError(_, m)
+      return Err(pm.perr("failed reading C source " + src_file + ": " + m))
+  scan_dirs = pm.dedup_strings([platform.path_parent(src_file, is_win)] + include_dirs)
+  mut headers: List[String] = []
+  for sd in scan_dirs
+    hs = collect_c_headers_in_dir(sd, root_resolved, is_win)?
+    headers = headers + hs
+  for hf in pm.sort_strings(pm.dedup_strings(headers))
+    h.update(hf + byte_text(0))
+    match io.read(hf)
+      io.FileRead(raw)
+        h.update(raw)
+        h.update(byte_text(0))
+      io.ReadError(_, m)
+        return Err(pm.perr("failed reading C header " + hf + ": " + m))
+  Ok(h.finalize())
+
+c_obj_cache_valid(obj_path: String, meta_path: String, base_key: String) -> Bool
+  if not io.is_file(obj_path) or not io.is_file(meta_path)
+    return false
+  raw = match io.read(meta_path)
+    io.FileRead(s) => s
+    io.ReadError(_, _)
+      return false
+  doc = match json.parse(raw)
+    Ok(v) => v
+    Err(_)
+      return false
+  match json.get(doc, "base_key")
+    Some(json.JsonString(bk))
+      if bk != base_key
+        return false
+    _
+      return false
+  deps_val = match json.get(doc, "deps")
+    Some(json.JsonObject(fs)) => fs
+    _
+      return false
+  for f in deps_val
+    exp_hash = match f.value
+      json.JsonString(hs) => hs
+      _
+        return false
+    if not io.is_file(f.key)
+      return false
+    match io.read(f.key)
+      io.FileRead(data)
+        if crypto.sha256(data) != exp_hash
+          return false
+      io.ReadError(_, _)
+        return false
+  true
+
+public
+compile_target_c_sources(root_dir: String, target_name: String, c_files: List[String], include_dirs: List[String], defines: List[String], profile: pm.ProfileConfig, clang: String, host_os: String, target_triple: String, quiet: Bool) -> Result[List[String], pm.ProjectErr]
+  if len(c_files) == 0
+    return Ok([])
+  is_win = host_os == "windows"
+  root_resolved = pm.realpath_loose(root_dir, is_win)?
+  raw_st = sanitize_ident(target_name, true)
+  safe_target = if raw_st != "" then raw_st else "target"
+  thea_dir = platform.path_join(root_resolved, ".thea", is_win)
+  obj_dir = platform.path_join(thea_dir, "obj/" + safe_target, is_win)
+  if io.is_symlink(thea_dir) or io.is_symlink(obj_dir)
+    return Err(pm.perr("path escape: object cache path " + obj_dir + " must not be a symbolic link"))
+  _ = io.mkdir_all(obj_dir)
+
+  oext = if is_win then ".obj" else ".o"
+  opt_flag = if profile.debug or profile.dev or profile.opt == "none" then "-O0" else "-O3"
+  eff_triple = if profile.target != "" then profile.target else target_triple
+
+  mut base_flags: List[String] = ["-std=c11", opt_flag]
+  if host_os == "linux"
+    base_flags = base_flags + ["-fPIC"]
+  if profile.fast_math
+    base_flags = base_flags + ["-ffast-math", "-ffp-contract=fast"]
+  elif profile.fma
+    base_flags = base_flags + ["-ffp-contract=fast"]
+  else
+    base_flags = base_flags + ["-ffp-contract=off", "-fno-fast-math"]
+  if eff_triple != ""
+    base_flags = base_flags + ["--target=" + eff_triple]
+  if profile.cpu != ""
+    tlow = platform.ascii_lower(eff_triple)
+    clow = platform.ascii_lower(profile.cpu)
+    if clow == "portable" or clow == "generic"
+      if strings.contains(tlow, "aarch64") or strings.contains(tlow, "arm64")
+        base_flags = base_flags + ["-march=armv8-a"]
+      elif strings.contains(tlow, "x86_64") or strings.contains(tlow, "amd64") or tlow == ""
+        base_flags = base_flags + ["-march=x86-64"]
+    elif strings.contains(tlow, "aarch64") or strings.contains(tlow, "arm64")
+      base_flags = base_flags + [if strings.starts_with(clow, "armv") then "-march=" + profile.cpu else "-mcpu=" + profile.cpu]
+    else
+      base_flags = base_flags + ["-march=" + profile.cpu]
+  if profile.debug or profile.symbols == "functions" or profile.symbols == "lines"
+    base_flags = base_flags + ["-g"]
+  for inc in include_dirs
+    base_flags = base_flags + ["-I" + inc]
+  for d in defines
+    base_flags = base_flags + ["-D" + d]
+
+  mut objs: List[String] = []
+  for c_src in c_files
+    rel_posix = pm.relpath_posix(c_src, root_resolved, is_win)
+    rel_hash = crypto.sha256(rel_posix)[:10]
+    safe_stem = sanitize_ident(platform.path_stem(c_src), true)
+    obj_path = platform.path_join(obj_dir, safe_stem + "_" + rel_hash + oext, is_win)
+    meta_path = obj_path + ".cache.json"
+    key = c_compile_cache_key(clang, base_flags, c_src, include_dirs, root_resolved, is_win)?
+
+    if not c_obj_cache_valid(obj_path, meta_path, key)
+      utag = crypto.hex_encode(os.random_bytes(6))
+      tmp_obj = platform.path_join(obj_dir, "." + platform.path_name(obj_path) + ".tmp." + utag + oext, is_win)
+      tmp_dep = platform.path_join(obj_dir, "." + platform.path_name(obj_path) + ".tmp." + utag + ".d", is_win)
+      cmd = base_flags + ["-MMD", "-MF", tmp_dep, "-c", c_src, "-o", tmp_obj]
+      if quiet
+        cap = process.run_capture(clang, cmd)
+        if not cap.status.success()
+          remove_path(tmp_obj)
+          remove_path(tmp_dep)
+          detail = strings.trim(if cap.stderr != "" then cap.stderr else cap.stdout)
+          msg = "failed to compile C source '" + rel_posix + "' for target '" + target_name + "'" + (if detail != "" then ":\n" + detail else "")
+          return Err(pm.perr_code("THP013", msg, c_src, ""))
+      else
+        st = process.run_inherit_in(clang, cmd, "")
+        if not st.success()
+          remove_path(tmp_obj)
+          remove_path(tmp_dep)
+          return Err(pm.perr_code("THP013", "failed to compile C source '" + rel_posix + "' for target '" + target_name + "'", c_src, ""))
+      mut dep_fields: List[json.JsonField] = []
+      mut seen_deps: List[String] = []
+      for raw_dep in parse_make_depfile(tmp_dep)
+        abs_dep = platform.path_abs(raw_dep, is_win)
+        res_dep = match pm.realpath_loose(abs_dep, is_win)
+          Ok(r) => r
+          Err(_) => abs_dep
+        if io.is_file(res_dep) and not pm.list_has(seen_deps, res_dep)
+          seen_deps = [res_dep] + seen_deps
+          match file_sha256_str(res_dep)
+            Ok(dh)
+              dep_fields = [json.JsonField(res_dep, json.JsonString(dh))] + dep_fields
+            Err(_) => unit
+      remove_path(tmp_dep)
+      match io.rename(tmp_obj, obj_path)
+        Ok(_) => unit
+        Err(e)
+          remove_path(tmp_obj)
+          return Err(pm.perr("failed installing object " + obj_path + ": " + e))
+      meta_obj = json.JsonObject([
+        json.JsonField("base_key", json.JsonString(key)),
+        json.JsonField("deps", json.JsonObject(list_reverse(dep_fields)))
+      ])
+      match json.stringify(meta_obj)
+        Ok(js)
+          _ = io.write_atomic(meta_path, js + "\n")
+        Err(_) => unit
+    objs = objs + [obj_path]
+  Ok(objs)
+
+create_static_archive(tc: platform.Toolchain, clang: String, obj_files: List[String], output_path: String, host_os: String, quiet: Bool) -> Result[Unit, pm.ProjectErr]
+  if len(obj_files) == 0
+    return Err(pm.perr("cannot create static archive " + output_path + ": no object files provided"))
+  is_win = host_os == "windows"
+  archiver = match platform.find_archiver(tc, clang)
+    Some(a) => a
+    None()
+      return Err(pm.perr("static archiver not found (expected llvm-ar/ar on Unix or llvm-lib/lib.exe on Windows)"))
+  arch_low = platform.ascii_lower(platform.path_name(archiver))
+  is_lib_tool = is_win and (strings.contains(arch_low, "lib") and not strings.contains(arch_low, "ar"))
+  out_dir = platform.path_parent(output_path, is_win)
+  _ = io.mkdir_all(out_dir)
+  utag = crypto.hex_encode(os.random_bytes(6))
+  tmp_out = platform.path_join(out_dir, "." + platform.path_name(output_path) + ".tmp." + utag + platform.path_ext(output_path), is_win)
+  remove_path(tmp_out)
+  args = if is_lib_tool then ["/OUT:" + tmp_out] + obj_files else ["rcs", tmp_out] + obj_files
+  if quiet
+    cap = process.run_capture(archiver, args)
+    if not cap.status.success()
+      remove_path(tmp_out)
+      detail = strings.trim(if cap.stderr != "" then cap.stderr else cap.stdout)
+      return Err(pm.perr_code("THP013", "failed to create static archive " + output_path + (if detail != "" then ":\n" + detail else ""), output_path, ""))
+  else
+    st = process.run_inherit_in(archiver, args, "")
+    if not st.success()
+      remove_path(tmp_out)
+      return Err(pm.perr_code("THP013", "failed to create static archive " + output_path, output_path, ""))
+  match io.rename(tmp_out, output_path)
+    Ok(_) => Ok(unit)
+    Err(e)
+      remove_path(tmp_out)
+      Err(pm.perr("failed installing static archive " + output_path + ": " + e))

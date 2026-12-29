@@ -1,0 +1,122 @@
+// Single-sequence greedy decoding. A plan owns one scalar, so callers
+// reuse it serially. Only the winning column crosses the device boundary.
+import cuda
+from thorch.cuda_ops import CudaContext, CudaTensor
+from thorch.safetensors import decode_f64_le_bytes
+from option import Result, Ok, Err
+
+private
+argmax_final_row(t: cuda.Thread) -> Unit
+  offset = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  lane = t.local_x
+  // Seed even inactive lanes with column zero. This gives t_argmax_last
+  // semantics for ties, short rows and a NaN in the first column.
+  mut best = cuda.load_f32(0, offset)
+  mut index = 0
+  mut col = lane
+  while col < cols
+    value = cuda.load_f32(0, offset + col)
+    if value > best
+      best = value
+      index = col
+    col = col + 256
+  cuda.shared_store_f64(512, lane, best)
+  cuda.shared_store_f64(512, lane + 256, Float(index))
+  cuda.barrier()
+  mut step = 128
+  while step > 0
+    if lane < step
+      left = cuda.shared_load_f64(512, lane)
+      right = cuda.shared_load_f64(512, lane + step)
+      i = cuda.shared_load_f64(512, lane + 256)
+      j = cuda.shared_load_f64(512, lane + step + 256)
+      if right > left or (right == left and j < i)
+        cuda.shared_store_f64(512, lane, right)
+        cuda.shared_store_f64(512, lane + 256, j)
+    cuda.barrier()
+    step = step / 2
+  // Match Metal's temperature sampler. Keep the greedy path free of
+  // exponentials. All lanes take the same branch before any barriers.
+  temp = cuda.float_arg(0)
+  u = cuda.float_arg(1)
+  peak = cuda.shared_load_f64(512, 0)
+  mut winner = cuda.shared_load_f64(512, 256)
+  if temp > 0.0
+    cutoff = peak - 10.0 * temp
+    mut subtotal = 0.0
+    mut pos = lane
+    while pos < cols
+      score = cuda.load_f32(0, offset + pos)
+      if score >= cutoff
+        subtotal = subtotal + cuda.fast_exp((score - peak) / temp)
+      pos = pos + 256
+    cuda.barrier()
+    cuda.shared_store_f64(512, lane, subtotal)
+    cuda.barrier()
+    // Sample lane totals in increasing lane order, then the chosen
+    // lane's strided columns. Only lane zero writes the final decision.
+    if lane == 0
+      mut mass = 0.0
+      mut j = 0
+      while j < 256
+        mass = mass + cuda.shared_load_f64(512, j)
+        j = j + 1
+      threshold = u * mass
+      mut prefix = 0.0
+      mut chosen = 0
+      while chosen < 256 and prefix + cuda.shared_load_f64(512, chosen) <= threshold
+        prefix = prefix + cuda.shared_load_f64(512, chosen)
+        chosen = chosen + 1
+      mut i = chosen
+      while i < cols and chosen < 256
+        v = cuda.load_f32(0, offset + i)
+        if v >= cutoff
+          prefix = prefix + cuda.fast_exp((v - peak) / temp)
+          if prefix >= threshold
+            winner = Float(i)
+            i = cols
+        i = i + 256
+  if lane == 0
+    cuda.store_f64(1, 0, winner)
+  unit
+
+public
+cuda_argmax_ptx() -> String = cuda.ptx(argmax_final_row)
+
+opaque class CudaArgmax
+  dev: cuda.Device
+  kernel: cuda.Kernel
+  winner: cuda.Buffer
+
+cuda_argmax_open(ctx: CudaContext) -> Result[CudaArgmax, String]
+  k = cuda.load_kernel(ctx.dev, cuda.kernel(argmax_final_row))?
+  match cuda.alloc(ctx.dev, 1, "f64")
+    Err(e)
+      cuda.close_kernel(ctx.dev, k)
+      Err(e)
+    Ok(winner)
+      Ok(CudaArgmax(ctx.dev, k, winner))
+
+cuda_argmax_close(plan: CudaArgmax) -> Unit
+  cuda.close_buffer(plan.dev, plan.winner)
+  cuda.close_kernel(plan.dev, plan.kernel)
+
+cuda_argmax_final_row(plan: CudaArgmax, logits: CudaTensor) -> Result[Int, String]
+  cuda_sample_final_row(plan, logits, 0.0, 0.0)
+
+cuda_sample_final_row(plan: CudaArgmax, logits: CudaTensor, temperature: Float, uniform: Float) -> Result[Int, String]
+  if not (temperature >= 0.0 and temperature - temperature == 0.0 and uniform >= 0.0 and uniform < 1.0)
+    return Err("expected finite nonnegative temperature and uniform sample in [0, 1)")
+  if len(logits.shape) != 2 or logits.shape[0] <= 0 or logits.shape[1] <= 0
+    return Err("expected nonempty [tokens, vocab] CUDA logits")
+  cols = logits.shape[1]
+  if logits.numel % cols != 0 or logits.numel / cols != logits.shape[0]
+    return Err("inconsistent CUDA logits shape")
+  temp = if temperature > 0.0 and temperature < 0.0001 then 0.0001 else temperature
+  u = if uniform > 0.999999 then 0.999999 else uniform
+  cuda.launch_with_floats(plan.dev, plan.kernel, cuda.dim3(1, 1, 1), cuda.dim3(256, 1, 1),
+    [logits.buf, plan.winner], [logits.numel - cols, cols], [temp, u])?
+  cuda.sync(plan.dev)?
+  raw = cuda.download_bytes(plan.dev, plan.winner)?
+  Ok(trunc_to_int(decode_f64_le_bytes(raw)[0]))

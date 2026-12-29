@@ -1,0 +1,68 @@
+// Fill and copy a buffer, then trace the asynchronous compute command.
+import metal
+from metal.profiling import trace_json
+from option import Result, Ok, Err
+
+add_one(t: metal.Thread, values: metal.U32Buf, count: Int) -> Unit
+  if t.x < count
+    values.set(t.x, values[t.x] + U32(1))
+
+run(path: String) -> Result[Unit, String]
+  count = 262144
+  dev = metal.open()?
+  defer dev.close()
+  source = match metal.u32_zeros(dev, count)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer source.free()
+  target = match metal.u32_zeros(dev, count)
+    Ok(b)
+      b
+    Err(error)
+      return Err(error)
+  defer target.free()
+  kernel = match metal.load_kernel(dev, metal.kernel(add_one))
+    Ok(k)
+      k
+    Err(error)
+      return Err(error)
+  defer kernel.free()
+
+  source.set_host(0, 99)
+  target.set_host(0, 42)
+  match source.fill_zero()
+    Ok(_)
+      unit
+    Err(error)
+      return Err(error)
+  match source.copy_to(target)
+    Ok(_)
+      unit
+    Err(error)
+      return Err(error)
+  command = match metal.launch_1d_async(dev, kernel, count, [target.raw()], [count])
+    Ok(c)
+      c
+    Err(error)
+      return Err(error)
+  defer command.close()
+  match command.wait()
+    Ok(_)
+      unit
+    Err(error)
+      return Err(error)
+  for i in 0..count
+    if target.get_host(i) != 1
+      return Err("Metal copy/fill/compute result differs")
+  trace = trace_json([command])
+  if write_file(path, trace) != len(trace)
+    return Err("Could not write trace to " + path)
+  print("Metal fill/copy/compute verified, trace saved to " + path)
+  Ok(unit)
+
+args = arguments()
+match run(if len(args) > 0 then args[0] else "metal-trace.json")
+  Ok(_) => unit
+  Err(error) => abort(error)

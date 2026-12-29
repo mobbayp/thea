@@ -1,0 +1,91 @@
+// Lexical drive and UNC paths on any host. No current-drive lookup, device
+// namespace expansion, symlink traversal or filesystem name validation.
+import path
+import strings
+
+private
+class Parts
+  volume: String
+  rooted: Bool
+  tail_path: String
+
+  render(self) -> String
+    prefix = self.volume + (if self.rooted then "\\" else "")
+    if self.tail_path == ""
+      return if prefix == "" then "." else prefix
+    // Strip all root separators before delegating so the POSIX double
+    // slash convention never applies inside a drive or share.
+    body = path.normalize((if self.rooted then "/" else "") + self.tail_path)
+    self.volume + strings.replace(body, "/", "\\")
+
+letter(b: Int) -> Bool = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+ascii_lower(b: Int) -> Int = if b >= 65 and b <= 90 then b + 32 else b
+
+same_drive(a: String, b: String) -> Bool
+  len(a) == 2 and len(b) == 2 and byte_at(a, 1) == 58 and byte_at(b, 1) == 58 and ascii_lower(byte_at(a, 0)) == ascii_lower(byte_at(b, 0))
+
+split(value: String) -> Result[Parts, String]
+  if strings.contains(value, byte_text(0))
+    return Err("NUL in path")
+  s = strings.replace(value, "\\", "/")
+  mut volume = ""
+  mut pos = 0
+  mut rooted = false
+  if strings.starts_with(s, "//")
+    fields = strings.split_limit(s[2:], "/", 2)
+    if len(fields) < 2
+      return Err("UNC path needs a server and share")
+    server = fields[0]
+    share = fields[1]
+    if server == "" or server == "?" or server == "." or server == ".." or share == "" or share == "." or share == ".."
+      return Err("invalid UNC volume or unsupported device path")
+    volume = "\\\\" + server + "\\" + share
+    pos = len(volume)
+    rooted = true
+  elif len(s) >= 2 and byte_at(s, 1) == 58
+    if not letter(byte_at(s, 0))
+      return Err("invalid drive letter")
+    volume = s[:2]
+    pos = 2
+  while pos < len(s) and byte_at(s, pos) == 47
+    rooted = true
+    pos += 1
+  Ok(Parts(volume, rooted, s[pos:]))
+
+public
+normalize(value: String) -> Result[String, String]
+  parts = split(value)?
+  Ok(parts.render())
+
+// A single leading separator still depends on the current volume.
+is_absolute(value: String) -> Bool
+  match split(value)
+    Ok(parts)
+      parts.volume != "" and parts.rooted
+    Err(_)
+      false
+
+join(left: String, right: String) -> Result[String, String]
+  a = split(left)?
+  b = split(right)?
+  if b.rooted
+    volume = if b.volume == "" then a.volume else b.volume
+    return Ok(Parts(volume, true, b.tail_path).render())
+  if b.volume != "" and not same_drive(a.volume, b.volume)
+    return Ok(b.render())
+  volume = if b.volume == "" then a.volume else b.volume
+  sep = if a.tail_path == "" or b.tail_path == "" then "" else "/"
+  Ok(Parts(volume, a.rooted, a.tail_path + sep + b.tail_path).render())
+
+name(value: String) -> Result[String, String]
+  normalized = normalize(value)?
+  parts = split(normalized)?
+  Ok(parts.tail_path[strings.rfind(parts.tail_path, "/") + 1:])
+
+parent(value: String) -> Result[String, String]
+  normalized = normalize(value)?
+  parts = split(normalized)?
+  slash = strings.rfind(parts.tail_path, "/")
+  rest = if slash < 0 then "" else parts.tail_path[:slash]
+  Ok(Parts(parts.volume, parts.rooted, rest).render())

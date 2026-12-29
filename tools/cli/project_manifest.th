@@ -1,0 +1,1928 @@
+// Modern CMake-grade `thea.toml` v2 + v1 backwards-compatible manifest parser,
+// workspace config loader, security validators, and target DAG ordering.
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import strings
+import toml
+import json
+import platform
+import diagnostics
+from collections.lists import stable_sort_by
+from thea.language.program.library_layout import shipped_module_names
+
+// ============================================================================
+// Structured Error Model & Fuzzy Diagnostics (`THP001`..`THP013`)
+// ============================================================================
+
+public
+class ProjectErr
+  code: String
+  message: String
+  file: String
+  field: String
+  did_you_mean: List[String]
+  fix_hint: Optional[String]
+
+perr(msg: String) -> ProjectErr = ProjectErr("THP001", msg, "", "", [], None())
+
+perr_code(code: String, msg: String, file: String = "", field: String = "") -> ProjectErr
+  ProjectErr(code, msg, file, field, [], None())
+
+perr_full(code: String, msg: String, file: String, field: String, dym: List[String], hint: Optional[String]) -> ProjectErr
+  ProjectErr(code, msg, file, field, dym, hint)
+
+private
+str_list_json(items: List[String]) -> json.JsonValue
+  mut rev: List[json.JsonValue] = []
+  for item in items
+    rev = [json.JsonString(item)] + rev
+  json.JsonArray(list_reverse(rev))
+
+opt_str_json(v: Optional[String]) -> json.JsonValue
+  match v
+    Some(s) => json.JsonString(s)
+    None() => json.JsonNull()
+
+public
+project_err_to_json(e: ProjectErr) -> json.JsonValue
+  json.JsonObject([
+    json.JsonField("code", json.JsonString(e.code)),
+    json.JsonField("severity", json.JsonString("error")),
+    json.JsonField("message", json.JsonString(e.message)),
+    json.JsonField("file", json.JsonString(e.file)),
+    json.JsonField("field", json.JsonString(e.field)),
+    json.JsonField("line", json.from_int(1)),
+    json.JsonField("col", json.from_int(1)),
+    json.JsonField("end_line", json.from_int(1)),
+    json.JsonField("end_col", json.from_int(1)),
+    json.JsonField("source_line", json.JsonString("")),
+    json.JsonField("caret", json.JsonString("")),
+    json.JsonField("did_you_mean", str_list_json(e.did_you_mean)),
+    json.JsonField("fix_hint", opt_str_json(e.fix_hint))
+  ])
+
+emit_project_err(e: ProjectErr, mode: diagnostics.DiagMode) -> Int
+  diagnostics.emit_diagnostic_error(e.code, e.message, e.file, e.field, e.did_you_mean, e.fix_hint, mode)
+
+// ============================================================================
+// Small Collection, Sorting & String Helpers
+// ============================================================================
+
+private
+str_less(a: String, b: String) -> Bool = a < b
+
+public
+sort_strings(xs: List[String]) -> List[String] = stable_sort_by(xs, str_less)
+
+list_has(xs: List[String], target: String) -> Bool
+  for x in xs
+    if x == target
+      return true
+  false
+
+dedup_strings(xs: List[String]) -> List[String]
+  mut rev: List[String] = []
+  for x in xs
+    if not list_has(rev, x)
+      rev = [x] + rev
+  list_reverse(rev)
+
+suggest_close(bad: String, candidates: List[String]) -> List[String]
+  diagnostics.fuzzy_matches(bad, sort_strings(dedup_strings(candidates)), 3)
+
+canonical_host_os(tc_host_os: String) -> String
+  if tc_host_os == "darwin" or tc_host_os == "macos"
+    "macos"
+  elif tc_host_os == "windows"
+    "windows"
+  else
+    "linux"
+
+is_skip_walk_dir(name: String) -> Bool
+  name == ".git" or name == ".thea" or name == "target" or name == "build" or name == "__pycache__"
+
+// ============================================================================
+// Manifest Data Models
+// ============================================================================
+
+class DependencySpec
+  name: String
+  path_val: Optional[String]
+  git_url: Optional[String]
+  rev: Optional[String]
+  tag: Optional[String]
+  branch: Optional[String]
+  version: Optional[String]
+  workspace: Bool
+  base_dir: Optional[String]
+
+class BuildConfig
+  release: Bool
+  extra_libs: List[String]
+
+class TestConfig
+  dir: String
+  paths: List[String]
+  exclude: List[String]
+  uses: List[String]
+  objects: List[String]
+  libraries: List[String]
+  explicit_paths: Bool
+
+class ProfileConfig
+  name: String
+  opt: String
+  debug: Bool
+  dev: Bool
+  lto: Bool
+  cpu: String
+  fma: Bool
+  fast_math: Bool
+  target: String
+  symbols: String
+
+class TargetOSOverride
+  entry: Optional[String]
+  output: Optional[String]
+  profile: Optional[String]
+  default_opt: Optional[Bool]
+  sources: List[String]
+  paths: List[String]
+  public_paths: List[String]
+  uses: List[String]
+  c_sources: List[String]
+  c_include_dirs: List[String]
+  public_c_include_dirs: List[String]
+  c_defines: List[String]
+  objects: List[String]
+  public_objects: List[String]
+  libraries: List[String]
+  link_libs: List[String]
+  link_dirs: List[String]
+  frameworks: List[String]
+
+class TargetSpec
+  name: String
+  kind: String
+  entry: Optional[String]
+  sources: List[String]
+  paths: List[String]
+  public_paths: List[String]
+  uses: List[String]
+  c_sources: List[String]
+  c_include_dirs: List[String]
+  public_c_include_dirs: List[String]
+  c_defines: List[String]
+  objects: List[String]
+  public_objects: List[String]
+  libraries: List[String]
+  link_libs: List[String]
+  link_dirs: List[String]
+  frameworks: List[String]
+  profile: Optional[String]
+  output: Optional[String]
+  default_val: Bool
+  os_overrides: List[(String, TargetOSOverride)]
+  explicit: Bool
+
+class WorkspaceConfig
+  members: List[String]
+  exclude: List[String]
+  default_members: List[String]
+  dependencies: List[(String, DependencySpec)]
+
+class WorkspaceOverride
+  root_dir: String
+  config: WorkspaceConfig
+  profiles: List[(String, ProfileConfig)]
+
+class PackageManifest
+  root_dir: String
+  manifest_path: String
+  name: String
+  version: String
+  entry: Optional[String]
+  dependencies: List[(String, DependencySpec)]
+  build: BuildConfig
+  test: TestConfig
+  paths: List[String]
+  default_targets: List[String]
+  targets: List[(String, TargetSpec)]
+  profiles: List[(String, ProfileConfig)]
+  workspace: Optional[WorkspaceConfig]
+  is_virtual_workspace: Bool
+  description: Optional[String]
+  authors: List[String]
+  license: Optional[String]
+  edition: Optional[String]
+
+// Association-list helpers for small manifest maps
+assoc_get[V](pairs: List[(String, V)], key: String) -> Optional[V]
+  for pair in pairs
+    if pair.0 == key
+      return Some(pair.1)
+  None()
+
+assoc_set[V](pairs: List[(String, V)], key: String, val: V) -> List[(String, V)]
+  mut rev: List[(String, V)] = []
+  mut found = false
+  for pair in pairs
+    if pair.0 == key
+      rev = [(key, val)] + rev
+      found = true
+    else
+      rev = [pair] + rev
+  if not found
+    rev = [(key, val)] + rev
+  list_reverse(rev)
+
+assoc_keys[V](pairs: List[(String, V)]) -> List[String]
+  mut rev: List[String] = []
+  for pair in pairs
+    rev = [pair.0] + rev
+  list_reverse(rev)
+
+builtin_profiles() -> List[(String, ProfileConfig)]
+  [
+    ("dev", ProfileConfig("dev", "none", false, true, false, "", false, false, "", "")),
+    ("release", ProfileConfig("release", "speed", false, false, false, "", false, false, "", ""))
+  ]
+
+// ============================================================================
+// Constants & Schema Allowlists
+// ============================================================================
+
+private
+RESERVED_KEYWORDS = [
+  "and", "as", "break", "class", "continue", "elif", "else", "export", "extern",
+  "false", "for", "from", "if", "import", "in", "match", "mut", "not", "opaque",
+  "or", "private", "public", "return", "self", "stdlib", "thea", "then", "true",
+  "type", "unit", "while"
+]
+
+WINDOWS_RESERVED_NAMES = [
+  "con", "prn", "aux", "nul",
+  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+]
+
+ALLOWED_TOP_SECTIONS = [
+  "build", "dependencies", "package", "profile", "project", "target", "test", "tests", "workspace"
+]
+
+ALLOWED_PROJECT_KEYS = [
+  "authors", "default_targets", "description", "edition", "entry", "include_paths",
+  "license", "module_paths", "name", "paths", "version"
+]
+
+ALLOWED_WORKSPACE_KEYS = ["default_members", "dependencies", "exclude", "members"]
+
+ALLOWED_TARGET_KINDS = ["bin", "lib", "object", "shared", "static"]
+
+ALLOWED_TARGET_OS_KEYS = ["linux", "macos", "windows"]
+
+ALLOWED_TARGET_OS_OVERRIDE_KEYS = [
+  "c_defines", "c_include_dirs", "c_sources", "default", "entry", "frameworks",
+  "libraries", "link_dirs", "link_libs", "objects", "output", "paths", "profile",
+  "public_c_include_dirs", "public_objects", "public_paths", "sources", "uses"
+]
+
+ALLOWED_TARGET_KEYS = ["kind"] + ALLOWED_TARGET_OS_OVERRIDE_KEYS + ALLOWED_TARGET_OS_KEYS
+
+ALLOWED_PROFILE_KEYS = ["cpu", "debug", "fast_math", "fma", "lto", "opt", "symbols", "target"]
+
+ALLOWED_BUILD_KEYS = ["extra_libs", "release"]
+
+ALLOWED_TEST_KEYS = ["dir", "exclude", "libraries", "objects", "paths", "uses"]
+
+ALLOWED_DEP_KEYS = ["branch", "git", "path", "rev", "tag", "version", "workspace"]
+
+err_unknown_keys(unknown: List[String], allowed: List[String], manifest_path: String, section: String, code: String = "THP003") -> ProjectErr
+  first = unknown[0]
+  sug = suggest_close(first, allowed)
+  suffix = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+  hint = if len(sug) > 0 then "Replace '" + first + "' with '" + sug[0] + "' in [" + section + "]" else "Allowed keys in [" + section + "]: " + strings.join(sort_strings(allowed), ", ")
+  perr_full(code, manifest_path + ": unknown key(s) in [" + section + "]: " + strings.join(unknown, ", ") + suffix, manifest_path, section + "." + first, sug, Some(hint))
+
+err_unknown_sections(unknown: List[String], manifest_path: String) -> ProjectErr
+  first = unknown[0]
+  sug = suggest_close(first, ALLOWED_TOP_SECTIONS)
+  suffix = if len(sug) > 0 then " (did you mean '[" + sug[0] + "]'?)" else ""
+  hint = if len(sug) > 0 then "Replace '[" + first + "]' with '[" + sug[0] + "]'" else "Allowed sections: " + strings.join(ALLOWED_TOP_SECTIONS, ", ")
+  perr_full("THP002", manifest_path + ": unknown top-level section(s): " + strings.join(unknown, ", ") + suffix, manifest_path, first, sug, Some(hint))
+
+// ============================================================================
+// Cross-OS Path Containment & Symlink Verification
+// ============================================================================
+
+public
+realpath_strict(p: String) -> Result[String, Int]
+  if p == "" or platform.has_nul(p)
+    return Err(22)
+  buf = c_call_ptr("thea_sys_realpath", "s", p)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if st < 0
+    c_call_void("thea_sys_buf_free", "p", buf)
+    return Err(0 - st)
+  out = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  Ok(out)
+
+private
+split_norm_parts(norm_p: String, is_win: Bool) -> (String, List[String])
+  s = platform.to_slashes(norm_p)
+  if is_win and len(s) >= 2 and platform.is_ascii_alpha(byte_at(s, 0)) and byte_at(s, 1) == 58
+    drive = platform.ascii_lower(s[0:2]) + "/"
+    rest = s[2:]
+    mut parts: List[String] = []
+    for seg in strings.split(rest, "/")
+      if seg != "" and seg != "."
+        parts = [seg] + parts
+    return (drive, list_reverse(parts))
+  if strings.starts_with(s, "/")
+    mut parts: List[String] = []
+    for seg in strings.split(s[1:], "/")
+      if seg != "" and seg != "."
+        parts = [seg] + parts
+    return ("/", list_reverse(parts))
+  mut parts: List[String] = []
+  for seg in strings.split(s, "/")
+    if seg != "" and seg != "."
+      parts = [seg] + parts
+  ("", list_reverse(parts))
+
+public
+realpath_loose(raw_p: String, is_win: Bool) -> Result[String, ProjectErr]
+  abs_p = platform.path_abs(raw_p, is_win)
+  match realpath_strict(abs_p)
+    Ok(r)
+      return Ok(platform.path_norm(r, is_win))
+    Err(_) => unit
+  // Walk component by component, expanding symlinks (up to 40 hops to catch loops)
+  mut cur = abs_p
+  mut hops = 0
+  while hops < 40
+    match realpath_strict(cur)
+      Ok(r)
+        return Ok(platform.path_norm(r, is_win))
+      Err(_) => unit
+    // Walk down from root/drive looking for first symlink or missing component
+    pair = split_norm_parts(cur, is_win)
+    mut built = if pair.0 == "" then "." else pair.0
+    mut rem = pair.1
+    mut expanded = false
+    while len(rem) > 0 and not expanded
+      seg = head(rem)
+      rem = tail(rem)
+      nxt = platform.path_join(built, seg, is_win)
+      if io.is_symlink(nxt)
+        match io.readlink(nxt)
+          Ok(target)
+            joined = if platform.path_is_abs(target, is_win) then target else platform.path_join(built, target, is_win)
+            mut full = joined
+            for tail_seg in rem
+              full = platform.path_join(full, tail_seg, is_win)
+            cur = platform.path_norm(full, is_win)
+            hops += 1
+            expanded = true
+          Err(e)
+            return Err(perr("path escape: unreadable symlink '" + nxt + "': " + e))
+      else
+        match realpath_strict(nxt)
+          Ok(r)
+            built = platform.path_norm(r, is_win)
+          Err(_)
+            built = nxt
+    if not expanded
+      return Ok(platform.path_norm(built, is_win))
+  Err(perr("path escape: symlink loop at '" + raw_p + "'"))
+
+is_relative_to(target_raw: String, root_raw: String, is_win: Bool) -> Bool
+  t = platform.path_norm(target_raw, is_win)
+  r = platform.path_norm(root_raw, is_win)
+  tc = if is_win then platform.ascii_lower(t) else t
+  rc = if is_win then platform.ascii_lower(r) else r
+  if tc == rc
+    return true
+  pref = if strings.ends_with(rc, "/") then rc else rc + "/"
+  strings.starts_with(tc, pref)
+
+relpath_posix(target_raw: String, base_raw: String, is_win: Bool) -> String
+  tp = split_norm_parts(platform.path_norm(target_raw, is_win), is_win)
+  bp = split_norm_parts(platform.path_norm(base_raw, is_win), is_win)
+  if tp.0 != bp.0
+    return platform.to_slashes(platform.path_norm(target_raw, is_win))
+  tparts = list_compact(tp.1)
+  bparts = list_compact(bp.1)
+  nt = len(tparts)
+  nb = len(bparts)
+  mut common = 0
+  while common < nt and common < nb
+    a = if is_win then platform.ascii_lower(tparts[common]) else tparts[common]
+    b = if is_win then platform.ascii_lower(bparts[common]) else bparts[common]
+    if a != b
+      break
+    common += 1
+  mut out: List[String] = []
+  mut i = common
+  while i < nb
+    out = [".."] + out
+    i += 1
+  mut j = common
+  while j < nt
+    out = [tparts[j]] + out
+    j += 1
+  if len(out) == 0
+    "."
+  else
+    strings.join(list_reverse(out), "/")
+
+resolve_contained_symlink(fpath: String, root_resolved: String, label: String, is_win: Bool) -> Result[String, ProjectErr]
+  resolved = match realpath_strict(fpath)
+    Ok(r) => platform.path_norm(r, is_win)
+    Err(_)
+      realpath_loose(fpath, is_win)?
+  if not is_relative_to(resolved, root_resolved, is_win)
+    return Err(perr("path escape: symlink '" + fpath + "'" + label + " resolves outside '" + root_resolved + "'"))
+  git_dir = platform.path_join(root_resolved, ".git", is_win)
+  thea_dir = platform.path_join(root_resolved, ".thea", is_win)
+  if is_relative_to(resolved, git_dir, is_win) or is_relative_to(resolved, thea_dir, is_win)
+    return Err(perr("path escape: symlink '" + fpath + "'" + label + " targets protected metadata directory"))
+  Ok(resolved)
+
+assert_contained_path_ancestors(target_raw: String, root_resolved: String, label: String, is_win: Bool) -> Result[String, ProjectErr]
+  norm_target = platform.path_norm(target_raw, is_win)
+  if is_relative_to(norm_target, root_resolved, is_win)
+    rel = relpath_posix(norm_target, root_resolved, is_win)
+    if rel != "."
+      mut cur = root_resolved
+      for seg in strings.split(rel, "/")
+        if seg != "" and seg != "."
+          cur = platform.path_join(cur, seg, is_win)
+          if io.is_symlink(cur)
+            _ = resolve_contained_symlink(cur, root_resolved, label, is_win)?
+  resolved = realpath_loose(norm_target, is_win)?
+  if not is_relative_to(resolved, root_resolved, is_win)
+    return Err(perr("path escape: '" + target_raw + "'" + label + " resolves outside '" + root_resolved + "'"))
+  Ok(resolved)
+
+verify_dir_symlink_containment(directory: String, root_resolved: String, label: String, is_win: Bool) -> Result[Unit, ProjectErr]
+  if io.is_symlink(directory)
+    _ = resolve_contained_symlink(directory, root_resolved, label, is_win)?
+  if not io.is_dir(directory)
+    return Ok(unit)
+  mut stack: List[String] = [directory]
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    names = match io.list_dir(cur)
+      Ok(ns) => sort_strings(ns)
+      Err(_) => []
+    for name in names
+      if name != "." and name != ".."
+        child = platform.path_join(cur, name, is_win)
+        match io.lstat(child)
+          Err(_) => unit
+          Ok(st)
+            if st.is_symlink
+              _ = resolve_contained_symlink(child, root_resolved, label, is_win)?
+            elif st.is_dir and not is_skip_walk_dir(name)
+              stack = [child] + stack
+  Ok(unit)
+
+// ============================================================================
+// Character & Security Validators
+// ============================================================================
+
+private
+is_digit(b: Int) -> Bool = b >= 48 and b <= 57
+is_alpha(b: Int) -> Bool = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+is_alnum(b: Int) -> Bool = is_alpha(b) or is_digit(b)
+is_hex(b: Int) -> Bool = is_digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+is_lower_hex(b: Int) -> Bool = is_digit(b) or (b >= 97 and b <= 102)
+is_space_byte(b: Int) -> Bool = b == 32 or (b >= 9 and b <= 13)
+
+public
+has_control_chars(s: String) -> Bool
+  for i in 0..len(s)
+    b = byte_at(s, i)
+    if b < 32 or b == 127
+      return true
+  false
+
+has_whitespace(s: String) -> Bool
+  for i in 0..len(s)
+    if is_space_byte(byte_at(s, i))
+      return true
+  false
+
+has_glob_magic(s: String) -> Bool
+  strings.contains(s, "*") or strings.contains(s, "?") or strings.contains(s, "[")
+
+is_hex_sha(s: String) -> Bool
+  n = len(s)
+  if n < 7 or n > 40
+    return false
+  for i in 0..n
+    if not is_hex(byte_at(s, i))
+      return false
+  true
+
+is_valid_checksum(s: String) -> Bool
+  if len(s) != 71 or not strings.starts_with(s, "sha256:")
+    return false
+  for i in 7..71
+    if not is_lower_hex(byte_at(s, i))
+      return false
+  true
+
+is_ident_pkg_name(name: String) -> Bool
+  n = len(name)
+  if n == 0
+    return false
+  b0 = byte_at(name, 0)
+  if not (is_alpha(b0) or b0 == 95)
+    return false
+  for i in 1..n
+    b = byte_at(name, i)
+    if not (is_alnum(b) or b == 95)
+      return false
+  true
+
+validate_package_name(name: String, ctx: String) -> Result[String, ProjectErr]
+  if strings.trim(name) == ""
+    return Err(perr(ctx + ": package name is required and must be a non-empty string"))
+  if platform.has_nul(name) or strings.contains(name, "/") or strings.contains(name, "\\") or strings.contains(name, "..")
+    return Err(perr(ctx + ": invalid package name '" + name + "' (path characters are forbidden)"))
+  if not is_ident_pkg_name(name)
+    return Err(perr(ctx + ": invalid package name '" + name + "' (must start with a letter or '_' and contain only letters, digits, and '_')"))
+  if list_has(RESERVED_KEYWORDS, name)
+    return Err(perr(ctx + ": package name '" + name + "' is a reserved Thea keyword"))
+  if list_has(WINDOWS_RESERVED_NAMES, platform.ascii_lower(name))
+    return Err(perr(ctx + ": package name '" + name + "' is a reserved Windows device name"))
+  Ok(name)
+
+private
+is_ident_hyphen_name(name: String) -> Bool
+  n = len(name)
+  if n == 0
+    return false
+  b0 = byte_at(name, 0)
+  if not (is_alpha(b0) or b0 == 95)
+    return false
+  for i in 1..n
+    b = byte_at(name, i)
+    if not (is_alnum(b) or b == 95 or b == 45)
+      return false
+  true
+
+public
+validate_target_name(name: String, ctx: String) -> Result[String, ProjectErr]
+  if strings.trim(name) == ""
+    return Err(perr(ctx + ": target name must be a non-empty string"))
+  if has_control_chars(name) or strings.contains(name, "/") or strings.contains(name, "\\") or strings.contains(name, "..")
+    return Err(perr(ctx + ": invalid target name '" + name + "'"))
+  if not is_ident_hyphen_name(name)
+    return Err(perr(ctx + ": invalid target name '" + name + "' (must start with a letter or '_' and contain only letters, digits, '_', or '-')"))
+  if list_has(WINDOWS_RESERVED_NAMES, platform.ascii_lower(name))
+    return Err(perr(ctx + ": target name '" + name + "' is a reserved Windows device name"))
+  Ok(name)
+
+validate_profile_name(name: String, ctx: String) -> Result[String, ProjectErr]
+  if strings.trim(name) == ""
+    return Err(perr(ctx + ": profile name must be a non-empty string"))
+  if has_control_chars(name) or strings.contains(name, "/") or strings.contains(name, "\\") or strings.contains(name, "..")
+    return Err(perr(ctx + ": invalid profile name '" + name + "'"))
+  if not is_ident_hyphen_name(name)
+    return Err(perr(ctx + ": invalid profile name '" + name + "' (must start with a letter or '_' and contain only letters, digits, '_', or '-')"))
+  if list_has(WINDOWS_RESERVED_NAMES, platform.ascii_lower(name))
+    return Err(perr(ctx + ": profile name '" + name + "' is a reserved Windows device name"))
+  Ok(name)
+
+private
+is_semver_num(seg: String) -> Bool
+  n = len(seg)
+  if n == 0
+    return false
+  if n > 1 and byte_at(seg, 0) == 48
+    return false
+  for i in 0..n
+    if not is_digit(byte_at(seg, i))
+      return false
+  true
+
+is_semver_tag(seg: String) -> Bool
+  if len(seg) == 0
+    return false
+  for i in 0..len(seg)
+    b = byte_at(seg, i)
+    if not (is_alnum(b) or b == 45 or b == 46)
+      return false
+  true
+
+public
+validate_version(version: String, ctx: String) -> Result[String, ProjectErr]
+  if strings.trim(version) == ""
+    return Err(perr(ctx + ": package version is required (e.g. \"0.1.0\")"))
+  mut core = version
+  plus = strings.find(core, "+")
+  if plus >= 0
+    if not is_semver_tag(core[plus + 1:])
+      return Err(perr(ctx + ": invalid version '" + version + "' (expected semver like \"0.1.0\")"))
+    core = core[:plus]
+  dash = strings.find(core, "-")
+  if dash >= 0
+    if not is_semver_tag(core[dash + 1:])
+      return Err(perr(ctx + ": invalid version '" + version + "' (expected semver like \"0.1.0\")"))
+    core = core[:dash]
+  parts = strings.split(core, ".")
+  if len(parts) != 3 or not (is_semver_num(parts[0]) and is_semver_num(parts[1]) and is_semver_num(parts[2]))
+    return Err(perr(ctx + ": invalid version '" + version + "' (expected semver like \"0.1.0\")"))
+  Ok(version)
+
+validate_c_define(raw: String, field_label: String) -> Result[String, ProjectErr]
+  if strings.trim(raw) == "" or has_control_chars(raw)
+    return Err(perr(field_label + ": c_defines entries must be non-empty strings"))
+  if raw != strings.trim(raw) or has_whitespace(raw)
+    return Err(perr(field_label + ": invalid c_define '" + raw + "' (whitespace is forbidden)"))
+  eq = strings.find(raw, "=")
+  ident = if eq >= 0 then raw[:eq] else raw
+  if not is_ident_pkg_name(ident)
+    return Err(perr(field_label + ": disallowed c_define '" + raw + "'"))
+  if eq >= 0
+    val = raw[eq + 1:]
+    if len(val) == 0
+      return Err(perr(field_label + ": disallowed c_define '" + raw + "'"))
+    for i in 0..len(val)
+      b = byte_at(val, i)
+      if not (is_alnum(b) or b == 95 or b == 46 or b == 47 or b == 43 or b == 45)
+        return Err(perr(field_label + ": disallowed c_define '" + raw + "'"))
+  Ok(raw)
+
+validate_framework_name(raw: String, field_label: String) -> Result[String, ProjectErr]
+  if strings.trim(raw) == "" or has_control_chars(raw)
+    return Err(perr(field_label + ": frameworks entries must be non-empty strings"))
+  if raw != strings.trim(raw)
+    return Err(perr(field_label + ": disallowed framework name '" + raw + "'"))
+  for i in 0..len(raw)
+    b = byte_at(raw, i)
+    if not (is_alnum(b) or b == 95)
+      return Err(perr(field_label + ": disallowed framework name '" + raw + "'"))
+  Ok(raw)
+
+validate_cpu_or_triple(raw: String, field_label: String) -> Result[String, ProjectErr]
+  if strings.trim(raw) == "" or has_control_chars(raw)
+    return Err(perr(field_label + ": must be a non-empty string"))
+  if raw != strings.trim(raw) or strings.starts_with(raw, "-") or not is_alnum(byte_at(raw, 0))
+    return Err(perr(field_label + ": disallowed value '" + raw + "'"))
+  for i in 1..len(raw)
+    b = byte_at(raw, i)
+    if not (is_alnum(b) or b == 95 or b == 46 or b == 45)
+      return Err(perr(field_label + ": disallowed value '" + raw + "'"))
+  Ok(raw)
+
+private
+is_url_host(host: String) -> Bool
+  n = len(host)
+  if n == 0 or not is_alnum(byte_at(host, 0)) or not is_alnum(byte_at(host, n - 1))
+    return false
+  for i in 0..n
+    b = byte_at(host, i)
+    if not (is_alnum(b) or b == 46 or b == 45)
+      return false
+  true
+
+is_url_ipv6(host: String) -> Bool
+  if len(host) == 0
+    return false
+  for i in 0..len(host)
+    b = byte_at(host, i)
+    if not (is_hex(b) or b == 58 or b == 46)
+      return false
+  true
+
+is_url_user(user: String) -> Bool
+  if len(user) == 0
+    return false
+  b0 = byte_at(user, 0)
+  if not (is_alnum(b0) or b0 == 95)
+    return false
+  for i in 1..len(user)
+    b = byte_at(user, i)
+    if not (is_alnum(b) or b == 95 or b == 46 or b == 43 or b == 45)
+      return false
+  true
+
+is_valid_port(port_str: String) -> Bool
+  if len(port_str) == 0 or len(port_str) > 5
+    return false
+  mut v = 0
+  for i in 0..len(port_str)
+    b = byte_at(port_str, i)
+    if not is_digit(b)
+      return false
+    v = v * 10 + (b - 48)
+  v >= 0 and v <= 65535
+
+is_valid_scp_git_url(raw: String) -> Bool
+  at = strings.find(raw, "@")
+  if at <= 0
+    return false
+  user = raw[:at]
+  rest = raw[at + 1:]
+  colon = strings.find(rest, ":")
+  if colon <= 0
+    return false
+  host = rest[:colon]
+  p = rest[colon + 1:]
+  if len(p) == 0
+    return false
+  if not (is_alnum(byte_at(user, 0)) or byte_at(user, 0) == 95)
+    return false
+  for i in 1..len(user)
+    b = byte_at(user, i)
+    if not (is_alnum(b) or b == 95 or b == 46 or b == 45)
+      return false
+  if not is_alnum(byte_at(host, 0))
+    return false
+  for i in 1..len(host)
+    b = byte_at(host, i)
+    if not (is_alnum(b) or b == 46 or b == 45)
+      return false
+  p0 = byte_at(p, 0)
+  if not (is_alnum(p0) or p0 == 95 or p0 == 46 or p0 == 47 or p0 == 126)
+    return false
+  for i in 1..len(p)
+    b = byte_at(p, i)
+    if not (is_alnum(b) or b == 95 or b == 46 or b == 47 or b == 126 or b == 43 or b == 45)
+      return false
+  true
+
+public
+validate_git_url(raw: String, ctx: String) -> Result[String, ProjectErr]
+  if strings.trim(raw) == "" or has_control_chars(raw)
+    return Err(perr(ctx + ": git URL must be a non-empty string without control characters"))
+  if raw != strings.trim(raw)
+    return Err(perr(ctx + ": git URL '" + raw + "' must not have leading or trailing whitespace"))
+  if strings.starts_with(raw, "-")
+    return Err(perr(ctx + ": git URL cannot start with '-'"))
+  sep = strings.find(raw, "://")
+  if sep >= 0
+    scheme_raw = raw[:sep]
+    scheme = platform.ascii_lower(scheme_raw)
+    if scheme != "https" and scheme != "http" and scheme != "ssh" and scheme != "git" and scheme != "file"
+      return Err(perr(ctx + ": disallowed git URL scheme '" + scheme_raw + "' (allowed: https://, http://, ssh://, git://, file://, or git@host:path)"))
+    after = raw[sep + 3:]
+    mut slash = strings.find(after, "/")
+    qpos = strings.find(after, "?")
+    hpos = strings.find(after, "#")
+    if qpos >= 0 and (slash < 0 or qpos < slash)
+      slash = qpos
+    if hpos >= 0 and (slash < 0 or hpos < slash)
+      slash = hpos
+    netloc = if slash < 0 then after else after[:slash]
+    url_path = if slash < 0 then "" else after[slash:]
+    if scheme == "file"
+      nl_low = platform.ascii_lower(netloc)
+      if nl_low != "" and nl_low != "localhost"
+        return Err(perr(ctx + ": file:// git URL must target local filesystem (host '" + netloc + "' not allowed)"))
+      if url_path == "" or url_path == "/" or url_path == "\\"
+        return Err(perr(ctx + ": file:// git URL is missing repository path"))
+      return Ok(raw)
+    if has_whitespace(raw)
+      return Err(perr(ctx + ": git URL '" + raw + "' must not contain whitespace"))
+    if strings.count(netloc, "@") > 1
+      return Err(perr(ctx + ": malformed authority in git URL '" + raw + "'"))
+    at = strings.find(netloc, "@")
+    hostport = if at >= 0 then netloc[at + 1:] else netloc
+    if at >= 0
+      user = netloc[:at]
+      if user == "" or strings.starts_with(user, "-") or not is_url_user(user)
+        return Err(perr(ctx + ": invalid username '" + user + "' in git URL (cannot start with '-')"))
+    mut host = ""
+    mut is_v6 = false
+    if strings.starts_with(hostport, "[")
+      rb = strings.find(hostport, "]")
+      if rb < 0
+        return Err(perr(ctx + ": malformed IPv6 host in git URL '" + raw + "'"))
+      host = hostport[1:rb]
+      is_v6 = true
+      tail_hp = hostport[rb + 1:]
+      if tail_hp != ""
+        if not strings.starts_with(tail_hp, ":") or not is_valid_port(tail_hp[1:])
+          return Err(perr(ctx + ": invalid port in git URL '" + raw + "'"))
+    else
+      col = strings.find(hostport, ":")
+      if col >= 0
+        host = hostport[:col]
+        if not is_valid_port(hostport[col + 1:])
+          return Err(perr(ctx + ": invalid port in git URL '" + raw + "'"))
+      else
+        host = hostport
+    if host == ""
+      return Err(perr(ctx + ": git URL '" + raw + "' is missing a hostname"))
+    if strings.starts_with(host, "-")
+      return Err(perr(ctx + ": git URL hostname '" + host + "' cannot start with '-' (SSH option injection blocked)"))
+    if is_v6
+      if not is_url_ipv6(host)
+        return Err(perr(ctx + ": invalid IPv6 hostname '" + host + "' in git URL"))
+    elif not is_url_host(host)
+      return Err(perr(ctx + ": invalid hostname '" + host + "' in git URL"))
+    mut has_path_char = false
+    for i in 0..len(url_path)
+      if byte_at(url_path, i) != 47
+        has_path_char = true
+    if not has_path_char
+      return Err(perr(ctx + ": git URL '" + raw + "' is missing a repository path"))
+    return Ok(raw)
+  if strings.contains(raw, "::")
+    return Err(perr(ctx + ": disallowed git remote helper syntax in '" + raw + "'"))
+  if has_whitespace(raw)
+    return Err(perr(ctx + ": git URL '" + raw + "' must not contain whitespace"))
+  if not is_valid_scp_git_url(raw)
+    return Err(perr(ctx + ": unsupported or unsafe git URL '" + raw + "' (allowed: https://, http://, ssh://, git://, file://, or git@host:path)"))
+  colon = strings.find(raw, ":")
+  scp_path = raw[colon + 1:]
+  if list_has(strings.split(scp_path, "/"), "..")
+    return Err(perr(ctx + ": git URL path '" + scp_path + "' must not contain '..' segments"))
+  Ok(raw)
+
+validate_git_ref(raw: String, ref_kind: String, ctx: String) -> Result[String, ProjectErr]
+  if strings.trim(raw) == "" or has_control_chars(raw)
+    return Err(perr(ctx + ": '" + ref_kind + "' must be a non-empty string without control characters"))
+  if raw != strings.trim(raw) or has_whitespace(raw)
+    return Err(perr(ctx + ": '" + ref_kind + "' '" + raw + "' must not contain whitespace"))
+  if strings.starts_with(raw, "-")
+    return Err(perr(ctx + ": '" + ref_kind + "' cannot start with '-'"))
+  if ref_kind == "rev"
+    if not is_hex_sha(raw)
+      return Err(perr(ctx + ": rev '" + raw + "' must be a 7-40 character hexadecimal commit SHA"))
+    return Ok(raw)
+  if raw == "@" or strings.starts_with(raw, "/") or strings.starts_with(raw, ".") or strings.ends_with(raw, "/") or strings.ends_with(raw, ".") or strings.ends_with(raw, ".lock") or strings.contains(raw, "..") or strings.contains(raw, "//") or strings.contains(raw, "@{")
+    return Err(perr(ctx + ": invalid git " + ref_kind + " name '" + raw + "'"))
+  for bad in ["\\", "~", "^", ":", "?", "*", "[", "]"]
+    if strings.contains(raw, bad)
+      return Err(perr(ctx + ": invalid git " + ref_kind + " name '" + raw + "'"))
+  for part in strings.split(raw, "/")
+    if part == "" or strings.starts_with(part, ".") or strings.ends_with(part, ".lock")
+      return Err(perr(ctx + ": invalid git " + ref_kind + " name '" + raw + "'"))
+  Ok(raw)
+
+// ============================================================================
+// Object, Library & Contained Path / Pattern Validators
+// ============================================================================
+
+private
+has_versioned_so_suffix(name_low: String) -> Bool
+  idx = strings.find(name_low, ".so.")
+  if idx < 0
+    return false
+  rest = name_low[idx + 4:]
+  if rest == ""
+    return false
+  for seg in strings.split(rest, ".")
+    if seg == ""
+      return false
+    for i in 0..len(seg)
+      if not is_digit(byte_at(seg, i))
+        return false
+  true
+
+public
+is_allowed_obj_file(p: String) -> Bool
+  ext = platform.ascii_lower(platform.path_ext(p))
+  ext == ".o" or ext == ".obj"
+
+is_shared_lib_file(p: String) -> Bool
+  ext = platform.ascii_lower(platform.path_ext(p))
+  if ext == ".so" or ext == ".dylib" or ext == ".dll"
+    return true
+  has_versioned_so_suffix(platform.ascii_lower(platform.path_name(p)))
+
+is_allowed_lib_file(p: String) -> Bool
+  ext = platform.ascii_lower(platform.path_ext(p))
+  if ext == ".a" or ext == ".o" or ext == ".obj" or ext == ".lib" or ext == ".so" or ext == ".dylib" or ext == ".dll"
+    return true
+  has_versioned_so_suffix(platform.ascii_lower(platform.path_name(p)))
+
+private
+is_safe_lib_ident(s: String) -> Bool
+  if len(s) == 0 or not (is_alnum(byte_at(s, 0)) or byte_at(s, 0) == 95)
+    return false
+  for i in 1..len(s)
+    b = byte_at(s, i)
+    if not (is_alnum(b) or b == 95 or b == 46 or b == 43 or b == 45)
+      return false
+  true
+
+public
+validate_contained_relpath(raw: String, root_dir: String, field_label: String, is_win: Bool) -> Result[String, ProjectErr]
+  if strings.trim(raw) == ""
+    return Err(perr(field_label + ": must be a non-empty relative path string"))
+  if has_control_chars(raw)
+    return Err(perr(field_label + ": path contains control characters or NUL byte"))
+  if raw != strings.trim(raw)
+    return Err(perr(field_label + ": path '" + raw + "' must not have leading or trailing whitespace"))
+  if strings.starts_with(raw, "/") or strings.starts_with(raw, "\\") or (len(raw) >= 2 and byte_at(raw, 1) == 58)
+    return Err(perr(field_label + ": path escape not allowed (absolute path '" + raw + "')"))
+  resolved_root = realpath_loose(root_dir, is_win)?
+  norm = platform.to_slashes(raw)
+  raw_target = platform.path_join(resolved_root, norm, is_win)
+  if not is_relative_to(raw_target, resolved_root, is_win)
+    return Err(perr(field_label + ": path escape not allowed ('" + raw + "' resolves outside " + resolved_root + ")"))
+  if io.is_symlink(raw_target)
+    _ = resolve_contained_symlink(raw_target, resolved_root, " (" + field_label + ")", is_win)?
+  _ = assert_contained_path_ancestors(raw_target, resolved_root, " (" + field_label + ")", is_win)?
+  Ok(raw)
+
+validate_target_output_relpath(raw: String, root_dir: String, field_label: String, is_win: Bool) -> Result[String, ProjectErr]
+  _ = validate_contained_relpath(raw, root_dir, field_label, is_win)?
+  if strings.ends_with(raw, "/") or strings.ends_with(raw, "\\")
+    return Err(perr(field_label + ": output path '" + raw + "' must be a file path, not a directory"))
+  resolved_root = realpath_loose(root_dir, is_win)?
+  cand = realpath_loose(platform.path_join(resolved_root, platform.to_slashes(raw), is_win), is_win)?
+  if cand == resolved_root
+    return Err(perr(field_label + ": output path '" + raw + "' cannot be the project root directory"))
+  git_d = platform.path_join(resolved_root, ".git", is_win)
+  thea_d = platform.path_join(resolved_root, ".thea", is_win)
+  if is_relative_to(cand, git_d, is_win) or is_relative_to(cand, thea_d, is_win)
+    return Err(perr_code("THP009", field_label + ": path escape: output path '" + raw + "' cannot write into protected metadata directory (.git or .thea)", "", field_label))
+  toml_f = platform.path_join(resolved_root, "thea.toml", is_win)
+  lock_f = platform.path_join(resolved_root, "thea.lock", is_win)
+  if cand == toml_f or cand == lock_f
+    return Err(perr_code("THP009", field_label + ": output path '" + raw + "' cannot overwrite " + platform.path_name(cand), "", field_label))
+  if io.is_dir(cand)
+    return Err(perr(field_label + ": output path '" + raw + "' is an existing directory"))
+  Ok(raw)
+
+validate_contained_pattern(raw: String, root_dir: String, field_label: String, is_win: Bool) -> Result[String, ProjectErr]
+  if strings.trim(raw) == ""
+    return Err(perr(field_label + ": must be a non-empty relative path or glob pattern"))
+  if has_control_chars(raw)
+    return Err(perr(field_label + ": pattern contains control characters or NUL byte"))
+  if raw != strings.trim(raw)
+    return Err(perr(field_label + ": pattern '" + raw + "' must not have leading or trailing whitespace"))
+  if strings.starts_with(raw, "/") or strings.starts_with(raw, "\\") or (len(raw) >= 2 and byte_at(raw, 1) == 58)
+    return Err(perr(field_label + ": path escape not allowed (absolute path '" + raw + "')"))
+  norm = platform.to_slashes(raw)
+  mut parts: List[String] = []
+  for seg in strings.split(norm, "/")
+    if seg != ""
+      parts = [seg] + parts
+  parts = list_reverse(parts)
+  if len(parts) == 0
+    return Err(perr(field_label + ": invalid empty path pattern '" + raw + "'"))
+  mut depth = 0
+  mut seen_magic = false
+  for seg in parts
+    if seg == "."
+      unit
+    elif seg == ".."
+      if seen_magic or depth == 0
+        return Err(perr(field_label + ": path escape not allowed in pattern '" + raw + "'"))
+      depth -= 1
+    else
+      if has_glob_magic(seg)
+        seen_magic = true
+      depth += 1
+  if not has_glob_magic(norm)
+    return validate_contained_relpath(raw, root_dir, field_label, is_win)
+  mut static_parts: List[String] = []
+  for seg in parts
+    if has_glob_magic(seg)
+      break
+    static_parts = [seg] + static_parts
+  if len(static_parts) > 0
+    _ = validate_contained_relpath(strings.join(list_reverse(static_parts), "/"), root_dir, field_label, is_win)?
+  Ok(raw)
+
+validate_object_entry(raw: String, root_dir: String, field_label: String, is_win: Bool) -> Result[String, ProjectErr]
+  _ = validate_contained_pattern(raw, root_dir, field_label, is_win)?
+  if not has_glob_magic(raw)
+    norm = platform.to_slashes(raw)
+    cand = platform.path_join(root_dir, norm, is_win)
+    if io.is_file(cand) and not is_allowed_obj_file(cand)
+      return Err(perr_full("THP005", field_label + ": file '" + raw + "' is not an object file (expected .o or .obj)", "", field_label, [], Some("Provide .o/.obj files, a directory containing object files, or a glob like 'prebuilt/*.o'")))
+    if not io.exists(cand) and platform.path_ext(norm) != "" and not is_allowed_obj_file(norm)
+      return Err(perr_full("THP005", field_label + ": file '" + raw + "' is not an object file (expected .o or .obj)", "", field_label, [], Some("Provide .o/.obj files, a directory containing object files, or a glob like 'prebuilt/*.o'")))
+  Ok(raw)
+
+validate_extra_lib_entry(raw: String, root_dir: String, field_label: String, allow_dirs_and_globs: Bool, is_win: Bool) -> Result[String, ProjectErr]
+  if strings.trim(raw) == "" or has_control_chars(raw)
+    return Err(perr_code("THP005", field_label + ": entries must be non-empty strings without control characters", "", field_label))
+  if raw != strings.trim(raw)
+    return Err(perr_code("THP005", field_label + ": entry '" + raw + "' must not have leading or trailing whitespace", "", field_label))
+  if strings.starts_with(raw, "@")
+    return Err(perr_code("THP010", field_label + ": response file '" + raw + "' is not allowed", "", field_label))
+  if strings.starts_with(raw, "-")
+    if not strings.starts_with(raw, "-l") or not is_safe_lib_ident(raw[2:]) or strings.contains(raw, "..")
+      return Err(perr_full("THP010", field_label + ": disallowed linker flag '" + raw + "' (only '-l<name>', bare library names, or project-relative library files are allowed)", "", field_label, [], Some("Use a library name (e.g. 'm'), '-lname', or a project-relative library file/glob")))
+    return Ok(raw)
+  if allow_dirs_and_globs and has_glob_magic(raw)
+    return validate_contained_pattern(raw, root_dir, field_label, is_win)
+  if strings.contains(raw, "/") or strings.contains(raw, "\\") or strings.starts_with(raw, ".") or (len(raw) >= 2 and byte_at(raw, 1) == 58)
+    _ = validate_contained_relpath(raw, root_dir, field_label, is_win)?
+    norm = platform.to_slashes(raw)
+    cand = platform.path_join(root_dir, norm, is_win)
+    if allow_dirs_and_globs and (io.is_dir(cand) or strings.ends_with(norm, "/"))
+      return Ok(raw)
+    if not is_allowed_lib_file(norm)
+      return Err(perr_code("THP005", field_label + ": relative path '" + raw + "' must be a library/object file (.a, .o, .obj, .lib, .so, .dylib, .dll)", "", field_label))
+    return Ok(raw)
+  if has_whitespace(raw) or not is_safe_lib_ident(raw) or strings.contains(raw, "..")
+    return Err(perr_code("THP010", field_label + ": invalid library name '" + raw + "'", "", field_label))
+  Ok(raw)
+
+// ============================================================================
+// Root Discovery & Stdlib Module Name Discovery
+// ============================================================================
+
+find_project_root(start_dir: String, is_win: Bool) -> Optional[String]
+  base = if start_dir != "" then start_dir else match io.cwd()
+    Ok(c) => c
+    Err(_) => "."
+  mut cur = platform.path_norm(platform.path_realpath(base), is_win)
+  if io.is_file(cur)
+    cur = platform.path_parent(cur, is_win)
+  mut guard = 0
+  while guard < 128
+    if io.is_file(platform.path_join(cur, "thea.toml", is_win))
+      return Some(cur)
+    parent = platform.path_parent(cur, is_win)
+    if parent == cur
+      return None()
+    cur = parent
+    guard += 1
+  None()
+
+find_workspace_root(start_dir: String, is_win: Bool) -> Optional[String]
+  mut cur = platform.path_norm(platform.path_realpath(start_dir), is_win)
+  if io.is_file(cur)
+    cur = platform.path_parent(cur, is_win)
+  mut guard = 0
+  while guard < 128
+    mp = platform.path_join(cur, "thea.toml", is_win)
+    if io.is_file(mp) and not io.is_symlink(mp)
+      match io.read(mp)
+        io.FileRead(raw)
+          match toml.parse(raw)
+            Ok(doc)
+              match toml.toml_get_table(doc, "workspace")
+                Some(_)
+                  return Some(cur)
+                None() => unit
+            Err(_) => unit
+        io.ReadError(_, _) => unit
+    parent = platform.path_parent(cur, is_win)
+    if parent == cur
+      return None()
+    cur = parent
+    guard += 1
+  None()
+
+stdlib_module_names_lower(stdlib_root: String, is_win: Bool) -> List[String]
+  mut names = shipped_module_names()
+  if stdlib_root == "" or not io.is_dir(stdlib_root)
+    return names
+  match io.list_dir(stdlib_root)
+    Err(_) => names
+    Ok(items)
+      for item in items
+        if not strings.starts_with(item, ".")
+          full = platform.path_join(stdlib_root, item, is_win)
+          if io.is_dir(full)
+            names = [platform.ascii_lower(item)] + names
+          elif strings.ends_with(item, ".th") or strings.ends_with(item, ".thea")
+            names = [platform.ascii_lower(platform.path_stem(item))] + names
+      dedup_strings(names)
+
+// ============================================================================
+// TOML Extraction Helpers & Manifest Section Parsers
+// ============================================================================
+
+private
+table_entries_of(v: toml.TomlValue, err_msg: String, manifest_path: String, field: String = "") -> Result[List[toml.TomlEntry], ProjectErr]
+  match v
+    toml.TomlTable(es) => Ok(es)
+    _ => Err(perr_code("THP005", err_msg, manifest_path, field))
+
+unknown_table_keys(entries: List[toml.TomlEntry], allowed: List[String]) -> List[String]
+  mut unk: List[String] = []
+  for e in entries
+    if not list_has(allowed, e.key)
+      unk = [e.key] + unk
+  sort_strings(unk)
+
+parse_str_list(v: toml.TomlValue, field_label: String) -> Result[List[String], ProjectErr]
+  match v
+    toml.TomlArray(items)
+      mut rev: List[String] = []
+      for it in items
+        match it
+          toml.TomlString(s)
+            rev = [s] + rev
+          _
+            return Err(perr(field_label + ": must be a list of strings"))
+      Ok(list_reverse(rev))
+    _
+      Err(perr(field_label + ": must be a list of strings"))
+
+parse_dep_entry(dep_key: String, spec_val: toml.TomlValue, manifest_path: String, section_label: String, allow_ws_inherit: Bool, base_dir: Optional[String]) -> Result[DependencySpec, ProjectErr]
+  dep_ctx = manifest_path + " [" + section_label + "." + dep_key + "]"
+  dep_name = validate_package_name(dep_key, dep_ctx)?
+  match spec_val
+    toml.TomlString(s)
+      if strings.trim(s) == "" or has_control_chars(s)
+        return Err(perr(dep_ctx + ": shorthand path must be a non-empty string"))
+      return Ok(DependencySpec(dep_name, Some(s), None(), None(), None(), None(), None(), false, base_dir))
+    toml.TomlTable(entries)
+      unk = unknown_table_keys(entries, ALLOWED_DEP_KEYS)
+      if len(unk) > 0
+        return Err(err_unknown_keys(unk, ALLOWED_DEP_KEYS, manifest_path, section_label + "." + dep_name))
+      mut version_req: Optional[String] = None()
+      match toml.toml_get(spec_val, "version")
+        Some(vv)
+          match vv
+            toml.TomlString(vs)
+              v_ok = validate_version(vs, dep_ctx + ".version")?
+              version_req = Some(v_ok)
+            _
+              return Err(perr(dep_ctx + ".version: must be a version string"))
+        None() => unit
+      match toml.toml_get(spec_val, "workspace")
+        Some(wv)
+          if not allow_ws_inherit
+            return Err(perr(dep_ctx + ": 'workspace = true' is not allowed inside [workspace.dependencies]"))
+          match wv
+            toml.TomlBool(b)
+              if not b
+                return Err(perr(dep_ctx + ": 'workspace' must be true"))
+            _
+              return Err(perr(dep_ctx + ": 'workspace' must be true"))
+          for forb in ["path", "git", "rev", "tag", "branch"]
+            match toml.toml_get(spec_val, forb)
+              Some(_)
+                return Err(perr(dep_ctx + ": cannot combine 'workspace = true' with '" + forb + "'"))
+              None() => unit
+          return Ok(DependencySpec(dep_name, None(), None(), None(), None(), None(), version_req, true, None()))
+        None() => unit
+      p_opt = toml.toml_get(spec_val, "path")
+      g_opt = toml.toml_get(spec_val, "git")
+      has_p = match p_opt
+        Some(_) => true
+        None() => false
+      has_g = match g_opt
+        Some(_) => true
+        None() => false
+      if has_p == has_g
+        return Err(perr(manifest_path + ": dependency '" + dep_name + "' must specify exactly one of 'path', 'git', or 'workspace = true'"))
+      match p_opt
+        Some(pv)
+          pstr = match pv
+            toml.TomlString(s) => s
+            _
+              return Err(perr(manifest_path + ": dependency '" + dep_name + "' path must be a non-empty string"))
+          if strings.trim(pstr) == "" or has_control_chars(pstr)
+            return Err(perr(manifest_path + ": dependency '" + dep_name + "' path must be a non-empty string"))
+          for forb in ["rev", "tag", "branch"]
+            match toml.toml_get(spec_val, forb)
+              Some(_)
+                return Err(perr(manifest_path + ": dependency '" + dep_name + "' cannot use '" + forb + "' with 'path'"))
+              None() => unit
+          return Ok(DependencySpec(dep_name, Some(pstr), None(), None(), None(), None(), version_req, false, base_dir))
+        None() => unit
+      graw = match g_opt
+        Some(toml.TomlString(s)) => s
+        _
+          return Err(perr(dep_ctx + ": git URL must be a non-empty string"))
+      gurl = validate_git_url(graw, dep_ctx)?
+      mut rev_v: Optional[String] = None()
+      mut tag_v: Optional[String] = None()
+      mut br_v: Optional[String] = None()
+      mut ref_cnt = 0
+      match toml.toml_get(spec_val, "rev")
+        Some(toml.TomlString(s))
+          rev_v = Some(validate_git_ref(s, "rev", dep_ctx)?)
+          ref_cnt += 1
+        Some(_)
+          return Err(perr(dep_ctx + ": 'rev' must be a string"))
+        None() => unit
+      match toml.toml_get(spec_val, "tag")
+        Some(toml.TomlString(s))
+          tag_v = Some(validate_git_ref(s, "tag", dep_ctx)?)
+          ref_cnt += 1
+        Some(_)
+          return Err(perr(dep_ctx + ": 'tag' must be a string"))
+        None() => unit
+      match toml.toml_get(spec_val, "branch")
+        Some(toml.TomlString(s))
+          br_v = Some(validate_git_ref(s, "branch", dep_ctx)?)
+          ref_cnt += 1
+        Some(_)
+          return Err(perr(dep_ctx + ": 'branch' must be a string"))
+        None() => unit
+      if ref_cnt > 1
+        return Err(perr(manifest_path + ": dependency '" + dep_name + "' may specify at most one of 'rev', 'tag', or 'branch'"))
+      Ok(DependencySpec(dep_name, None(), Some(gurl), rev_v, tag_v, br_v, version_req, false, base_dir))
+    _
+      Err(perr(manifest_path + ": dependency '" + dep_name + "' must be a path string or inline table with `path = \"...\"`, `git = \"...\"`, or `workspace = true`"))
+
+parse_profiles(doc: toml.TomlValue, manifest_path: String, inherited: List[(String, ProfileConfig)]) -> Result[List[(String, ProfileConfig)], ProjectErr]
+  mut profs = builtin_profiles()
+  for pair in inherited
+    profs = assoc_set(profs, pair.0, pair.1)
+  prof_val = match toml.toml_get(doc, "profile")
+    Some(v) => v
+    None()
+      return Ok(profs)
+  entries = table_entries_of(prof_val, manifest_path + ": [profile] must be a table of [profile.<name>] definitions", manifest_path, "profile")?
+  mut seen_low: List[(String, String)] = []
+  for e in entries
+    pname = validate_profile_name(e.key, manifest_path + " [profile." + e.key + "]")?
+    plow = platform.ascii_lower(pname)
+    match assoc_get(seen_low, plow)
+      Some(prev)
+        return Err(perr(manifest_path + ": case-colliding profile names '" + prev + "' and '" + pname + "'"))
+      None() => unit
+    seen_low = assoc_set(seen_low, plow, pname)
+    cfg_es = table_entries_of(e.value, manifest_path + ": [profile." + pname + "] must be a table", manifest_path, "profile." + pname)?
+    unk = unknown_table_keys(cfg_es, ALLOWED_PROFILE_KEYS)
+    if len(unk) > 0
+      return Err(err_unknown_keys(unk, ALLOWED_PROFILE_KEYS, manifest_path, "profile." + pname))
+    base = match assoc_get(profs, pname)
+      Some(b) => b
+      None() => ProfileConfig(pname, "none", false, false, false, "", false, false, "", "")
+    opt = match toml.toml_get(e.value, "opt")
+      Some(toml.TomlString(s))
+        if s != "none" and s != "speed"
+          return Err(perr(manifest_path + ": [profile." + pname + "].opt must be 'none' or 'speed' (got '" + s + "')"))
+        s
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].opt must be 'none' or 'speed'"))
+      None() => base.opt
+    debug = match toml.toml_get(e.value, "debug")
+      Some(toml.TomlBool(b)) => b
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].debug must be a boolean"))
+      None() => base.debug
+    lto = match toml.toml_get(e.value, "lto")
+      Some(toml.TomlBool(b)) => b
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].lto must be a boolean"))
+      None() => base.lto
+    fma = match toml.toml_get(e.value, "fma")
+      Some(toml.TomlBool(b)) => b
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].fma must be a boolean"))
+      None() => base.fma
+    fast_math = match toml.toml_get(e.value, "fast_math")
+      Some(toml.TomlBool(b)) => b
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].fast_math must be a boolean"))
+      None() => base.fast_math
+    cpu = match toml.toml_get(e.value, "cpu")
+      Some(toml.TomlString(s)) => validate_cpu_or_triple(s, manifest_path + " [profile." + pname + "].cpu")?
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].cpu must be a string"))
+      None() => base.cpu
+    target = match toml.toml_get(e.value, "target")
+      Some(toml.TomlString(s)) => validate_cpu_or_triple(s, manifest_path + " [profile." + pname + "].target")?
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].target must be a string"))
+      None() => base.target
+    symbols = match toml.toml_get(e.value, "symbols")
+      Some(toml.TomlString(s))
+        if s != "none" and s != "functions" and s != "lines"
+          return Err(perr(manifest_path + ": [profile." + pname + "].symbols must be 'none', 'functions', or 'lines'"))
+        s
+      Some(_)
+        return Err(perr(manifest_path + ": [profile." + pname + "].symbols must be 'none', 'functions', or 'lines'"))
+      None() => base.symbols
+    dev_flag = (opt == "none") and (not debug) and (pname == "dev" or base.dev)
+    profs = assoc_set(profs, pname, ProfileConfig(pname, opt, debug, dev_flag, lto, cpu, fma, fast_math, target, symbols))
+  Ok(profs)
+
+parse_validated_patterns(tbl: toml.TomlValue, key: String, root_dir: String, prefix: String, manifest_path: String, is_win: Bool, require_c: Bool) -> Result[List[String], ProjectErr]
+  match toml.toml_get(tbl, key)
+    None() => Ok([])
+    Some(v)
+      fl = prefix + "." + key
+      vals = parse_str_list(v, fl)?
+      for item in vals
+        _ = validate_contained_pattern(item, root_dir, fl, is_win)?
+        if require_c and not has_glob_magic(item)
+          norm = platform.to_slashes(item)
+          cand = platform.path_join(root_dir, norm, is_win)
+          ext_low = platform.ascii_lower(platform.path_ext(norm))
+          if (io.is_file(cand) and ext_low != ".c") or (not io.exists(cand) and ext_low != "" and ext_low != ".c")
+            return Err(perr_code("THP005", fl + ": non-C file '" + item + "' is not allowed (only .c files)", manifest_path, fl))
+      Ok(vals)
+
+parse_target_fields(tbl: toml.TomlValue, root_dir: String, prefix: String, profs: List[(String, ProfileConfig)], manifest_path: String, is_win: Bool) -> Result[TargetOSOverride, ProjectErr]
+  mut entry: Optional[String] = None()
+  match toml.toml_get(tbl, "entry")
+    Some(toml.TomlString(s))
+      entry = Some(validate_contained_relpath(s, root_dir, prefix + ".entry", is_win)?)
+    Some(_)
+      return Err(perr_code("THP005", prefix + ".entry: must be a non-empty relative path string", manifest_path, prefix + ".entry"))
+    None() => unit
+  mut output: Optional[String] = None()
+  match toml.toml_get(tbl, "output")
+    Some(toml.TomlString(s))
+      output = Some(validate_target_output_relpath(s, root_dir, prefix + ".output", is_win)?)
+    Some(_)
+      return Err(perr_code("THP005", prefix + ".output: must be a relative file path", manifest_path, prefix + ".output"))
+    None() => unit
+  mut profile: Optional[String] = None()
+  match toml.toml_get(tbl, "profile")
+    Some(toml.TomlString(p))
+      if strings.trim(p) == ""
+        return Err(perr_code("THP005", prefix + ".profile: must be a profile name string", manifest_path, prefix + ".profile"))
+      match assoc_get(profs, p)
+        Some(_)
+          profile = Some(p)
+        None()
+          avail = sort_strings(assoc_keys(profs))
+          sug = suggest_close(p, avail)
+          sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+          hint = if len(sug) > 0 then "Use profile '" + sug[0] + "'" else "Define [profile." + p + "] or use one of: " + strings.join(avail, ", ")
+          return Err(perr_full("THP007", prefix + ".profile: unknown profile '" + p + "' (available: " + strings.join(avail, ", ") + ")" + sfx, manifest_path, prefix + ".profile", sug, Some(hint)))
+    Some(_)
+      return Err(perr_code("THP005", prefix + ".profile: must be a profile name string", manifest_path, prefix + ".profile"))
+    None() => unit
+  mut default_opt: Optional[Bool] = None()
+  match toml.toml_get(tbl, "default")
+    Some(toml.TomlBool(b))
+      default_opt = Some(b)
+    Some(_)
+      return Err(perr_code("THP005", prefix + ".default: must be a boolean", manifest_path, prefix + ".default"))
+    None() => unit
+
+  sources = parse_validated_patterns(tbl, "sources", root_dir, prefix, manifest_path, is_win, false)?
+  paths = parse_validated_patterns(tbl, "paths", root_dir, prefix, manifest_path, is_win, false)?
+  pub_paths = parse_validated_patterns(tbl, "public_paths", root_dir, prefix, manifest_path, is_win, false)?
+  c_sources = parse_validated_patterns(tbl, "c_sources", root_dir, prefix, manifest_path, is_win, true)?
+  c_inc = parse_validated_patterns(tbl, "c_include_dirs", root_dir, prefix, manifest_path, is_win, false)?
+  pub_c_inc = parse_validated_patterns(tbl, "public_c_include_dirs", root_dir, prefix, manifest_path, is_win, false)?
+  link_dirs = parse_validated_patterns(tbl, "link_dirs", root_dir, prefix, manifest_path, is_win, false)?
+
+  mut objects: List[String] = []
+  match toml.toml_get(tbl, "objects")
+    Some(v)
+      for o in parse_str_list(v, prefix + ".objects")?
+        objects = [validate_object_entry(o, root_dir, prefix + ".objects", is_win)?] + objects
+      objects = list_reverse(objects)
+    None() => unit
+  mut pub_objects: List[String] = []
+  match toml.toml_get(tbl, "public_objects")
+    Some(v)
+      for o in parse_str_list(v, prefix + ".public_objects")?
+        pub_objects = [validate_object_entry(o, root_dir, prefix + ".public_objects", is_win)?] + pub_objects
+      pub_objects = list_reverse(pub_objects)
+    None() => unit
+  mut uses: List[String] = []
+  match toml.toml_get(tbl, "uses")
+    Some(v)
+      for u in parse_str_list(v, prefix + ".uses")?
+        uses = [validate_target_name(u, prefix + ".uses")?] + uses
+      uses = list_reverse(uses)
+    None() => unit
+  mut c_defines: List[String] = []
+  match toml.toml_get(tbl, "c_defines")
+    Some(v)
+      for d in parse_str_list(v, prefix + ".c_defines")?
+        c_defines = [validate_c_define(d, prefix + ".c_defines")?] + c_defines
+      c_defines = list_reverse(c_defines)
+    None() => unit
+  mut libraries: List[String] = []
+  match toml.toml_get(tbl, "libraries")
+    Some(v)
+      for x in parse_str_list(v, prefix + ".libraries")?
+        libraries = [validate_extra_lib_entry(x, root_dir, prefix + ".libraries", true, is_win)?] + libraries
+      libraries = list_reverse(libraries)
+    None() => unit
+  mut link_libs: List[String] = []
+  match toml.toml_get(tbl, "link_libs")
+    Some(v)
+      for x in parse_str_list(v, prefix + ".link_libs")?
+        link_libs = [validate_extra_lib_entry(x, root_dir, prefix + ".link_libs", true, is_win)?] + link_libs
+      link_libs = list_reverse(link_libs)
+    None() => unit
+  mut frameworks: List[String] = []
+  match toml.toml_get(tbl, "frameworks")
+    Some(v)
+      for fw in parse_str_list(v, prefix + ".frameworks")?
+        frameworks = [validate_framework_name(fw, prefix + ".frameworks")?] + frameworks
+      frameworks = list_reverse(frameworks)
+    None() => unit
+
+  Ok(TargetOSOverride(entry, output, profile, default_opt, sources, paths, pub_paths, uses, c_sources, c_inc, pub_c_inc, c_defines, objects, pub_objects, libraries, link_libs, link_dirs, frameworks))
+
+public
+effective_target_spec(spec: TargetSpec, host_os: String) -> TargetSpec
+  ov = match assoc_get(spec.os_overrides, host_os)
+    Some(o) => o
+    None()
+      return spec
+  eff_entry = match ov.entry
+    Some(e) => Some(e)
+    None() => spec.entry
+  eff_profile = match ov.profile
+    Some(p) => Some(p)
+    None() => spec.profile
+  eff_output = match ov.output
+    Some(o) => Some(o)
+    None() => spec.output
+  eff_def = match ov.default_opt
+    Some(d) => d
+    None() => spec.default_val
+  TargetSpec(
+    spec.name, spec.kind, eff_entry,
+    dedup_strings(spec.sources + ov.sources),
+    dedup_strings(spec.paths + ov.paths),
+    dedup_strings(spec.public_paths + ov.public_paths),
+    dedup_strings(spec.uses + ov.uses),
+    dedup_strings(spec.c_sources + ov.c_sources),
+    dedup_strings(spec.c_include_dirs + ov.c_include_dirs),
+    dedup_strings(spec.public_c_include_dirs + ov.public_c_include_dirs),
+    dedup_strings(spec.c_defines + ov.c_defines),
+    dedup_strings(spec.objects + ov.objects),
+    dedup_strings(spec.public_objects + ov.public_objects),
+    dedup_strings(spec.libraries + ov.libraries),
+    dedup_strings(spec.link_libs + ov.link_libs),
+    dedup_strings(spec.link_dirs + ov.link_dirs),
+    dedup_strings(spec.frameworks + ov.frameworks),
+    eff_profile, eff_output, eff_def, spec.os_overrides, spec.explicit
+  )
+
+private
+class TopoState
+  visited: List[String]
+  order: List[String]
+
+list_index_of(xs: List[String], target: String) -> Int
+  mut i = 0
+  for x in xs
+    if x == target
+      return i
+    i += 1
+  -1
+
+topo_dfs(targets: List[(String, TargetSpec)], name: String, stack: List[String], st: TopoState, manifest_path: String) -> Result[TopoState, ProjectErr]
+  spec = match assoc_get(targets, name)
+    Some(s) => s
+    None()
+      avail = sort_strings(assoc_keys(targets))
+      sug = suggest_close(name, avail)
+      sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+      hint = if len(sug) > 0 then Some("Use target '" + sug[0] + "'") else None()
+      return Err(perr_full("THP006", "unknown target '" + name + "' (available: " + strings.join(avail, ", ") + ")" + sfx, manifest_path, "target", sug, hint))
+  cidx = list_index_of(stack, name)
+  if cidx >= 0
+    cycle = strings.join(stack[cidx:] + [name], " -> ")
+    return Err(perr_full("THP008", "circular target dependency detected: " + cycle, manifest_path, "target." + name + ".uses", [], Some("Break the cycle in [target.<name>].uses so targets form a DAG")))
+  if list_has(st.visited, name)
+    return Ok(st)
+  mut cur = st
+  next_stack = stack + [name]
+  for dep in spec.uses
+    cur = topo_dfs(targets, dep, next_stack, cur, manifest_path)?
+  Ok(TopoState([name] + cur.visited, cur.order + [name]))
+
+public
+compute_target_build_order(targets: List[(String, TargetSpec)], selected: List[String], manifest_path: String = "") -> Result[List[String], ProjectErr]
+  mut st = TopoState([], [])
+  for name in selected
+    st = topo_dfs(targets, name, [], st, manifest_path)?
+  Ok(st.order)
+
+private
+parse_targets(doc: toml.TomlValue, root_dir: String, manifest_path: String, profs: List[(String, ProfileConfig)], is_win: Bool) -> Result[List[(String, TargetSpec)], ProjectErr]
+  tgt_val = match toml.toml_get(doc, "target")
+    Some(v) => v
+    None()
+      return Ok([])
+  entries = table_entries_of(tgt_val, manifest_path + ": [target] must be a table of [target.<name>] definitions", manifest_path, "target")?
+  mut targets: List[(String, TargetSpec)] = []
+  mut seen_low: List[(String, String)] = []
+  for e in entries
+    tname = validate_target_name(e.key, manifest_path + " [target." + e.key + "]")?
+    tlow = platform.ascii_lower(tname)
+    match assoc_get(seen_low, tlow)
+      Some(prev)
+        return Err(perr_code("THP005", manifest_path + ": case-colliding target names '" + prev + "' and '" + tname + "'", manifest_path, "target." + tname))
+      None() => unit
+    seen_low = assoc_set(seen_low, tlow, tname)
+    cfg_es = table_entries_of(e.value, manifest_path + ": [target." + tname + "] must be a table", manifest_path, "target." + tname)?
+    unk = unknown_table_keys(cfg_es, ALLOWED_TARGET_KEYS)
+    if len(unk) > 0
+      return Err(err_unknown_keys(unk, ALLOWED_TARGET_KEYS, manifest_path, "target." + tname))
+    kind = match toml.toml_get(e.value, "kind")
+      None() => "bin"
+      Some(toml.TomlString(k))
+        if not list_has(ALLOWED_TARGET_KINDS, k)
+          sug = suggest_close(k, ALLOWED_TARGET_KINDS)
+          sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+          hint = if len(sug) > 0 then "Set kind = '" + sug[0] + "'" else "Set kind to one of: bin, lib, shared, static, object"
+          return Err(perr_full("THP005", manifest_path + ": [target." + tname + "].kind must be one of " + strings.join(ALLOWED_TARGET_KINDS, ", ") + " (got '" + k + "')" + sfx, manifest_path, "target." + tname + ".kind", sug, Some(hint)))
+        k
+      Some(_)
+        return Err(perr_code("THP005", manifest_path + ": [target." + tname + "].kind must be a string", manifest_path, "target." + tname + ".kind"))
+    prefix = manifest_path + " [target." + tname + "]"
+    base = parse_target_fields(e.value, root_dir, prefix, profs, manifest_path, is_win)?
+    mut os_ovs: List[(String, TargetOSOverride)] = []
+    for os_key in ALLOWED_TARGET_OS_KEYS
+      match toml.toml_get(e.value, os_key)
+        None() => unit
+        Some(ov_val)
+          ov_es = table_entries_of(ov_val, manifest_path + ": [target." + tname + "." + os_key + "] must be a table", manifest_path, "target." + tname + "." + os_key)?
+          unk_ov = unknown_table_keys(ov_es, ALLOWED_TARGET_OS_OVERRIDE_KEYS)
+          if len(unk_ov) > 0
+            return Err(err_unknown_keys(unk_ov, ALLOWED_TARGET_OS_OVERRIDE_KEYS, manifest_path, "target." + tname + "." + os_key))
+          ov_parsed = parse_target_fields(ov_val, root_dir, manifest_path + " [target." + tname + "." + os_key + "]", profs, manifest_path, is_win)?
+          os_ovs = assoc_set(os_ovs, os_key, ov_parsed)
+    def_val = match base.default_opt
+      Some(b) => b
+      None() => true
+    spec = TargetSpec(
+      tname, kind, base.entry, base.sources, base.paths, base.public_paths, base.uses,
+      base.c_sources, base.c_include_dirs, base.public_c_include_dirs, base.c_defines,
+      base.objects, base.public_objects, base.libraries, base.link_libs, base.link_dirs,
+      base.frameworks, base.profile, base.output, def_val, os_ovs, true
+    )
+    targets = assoc_set(targets, tname, spec)
+
+  // Validate target `uses` & acyclic DAG across ALL 3 OS overrides at parse time!
+  all_names = sort_strings(assoc_keys(targets))
+  for os_key in ALLOWED_TARGET_OS_KEYS
+    mut eff_map: List[(String, TargetSpec)] = []
+    for pair in targets
+      eff_map = assoc_set(eff_map, pair.0, effective_target_spec(pair.1, os_key))
+    for pair in eff_map
+      for dep in pair.1.uses
+        match assoc_get(eff_map, dep)
+          Some(_) => unit
+          None()
+            sug = suggest_close(dep, all_names)
+            sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+            hint = if len(sug) > 0 then Some("Replace '" + dep + "' with '" + sug[0] + "' in [target." + pair.0 + "].uses") else None()
+            return Err(perr_full("THP006", manifest_path + ": [target." + pair.0 + "].uses references unknown target '" + dep + "' (declared targets: " + strings.join(all_names, ", ") + ")" + sfx, manifest_path, "target." + pair.0 + ".uses", sug, hint))
+    _ = compute_target_build_order(eff_map, all_names, manifest_path)?
+  Ok(targets)
+
+parse_workspace_table(ws_val: toml.TomlValue, root_dir: String, manifest_path: String, stdlib_lower: List[String], is_win: Bool) -> Result[WorkspaceConfig, ProjectErr]
+  ws_es = table_entries_of(ws_val, manifest_path + ": [workspace] must be a table", manifest_path, "workspace")?
+  unk = unknown_table_keys(ws_es, ALLOWED_WORKSPACE_KEYS)
+  if len(unk) > 0
+    return Err(err_unknown_keys(unk, ALLOWED_WORKSPACE_KEYS, manifest_path, "workspace"))
+  members = match toml.toml_get(ws_val, "members")
+    None()
+      return Err(perr(manifest_path + ": [workspace] requires 'members = [...]'"))
+    Some(v)
+      ms = parse_str_list(v, manifest_path + " [workspace].members")?
+      for m in ms
+        _ = validate_contained_pattern(m, root_dir, manifest_path + " [workspace].members", is_win)?
+      ms
+  exclude = match toml.toml_get(ws_val, "exclude")
+    None() => []
+    Some(v)
+      xs = parse_str_list(v, manifest_path + " [workspace].exclude")?
+      for ex in xs
+        _ = validate_contained_pattern(ex, root_dir, manifest_path + " [workspace].exclude", is_win)?
+      xs
+  default_members = match toml.toml_get(ws_val, "default_members")
+    None() => []
+    Some(v)
+      dms = parse_str_list(v, manifest_path + " [workspace].default_members")?
+      for dm in dms
+        if strings.trim(dm) == "" or has_control_chars(dm)
+          return Err(perr(manifest_path + ": invalid [workspace].default_members entry '" + dm + "'"))
+      dms
+  mut ws_deps: List[(String, DependencySpec)] = []
+  match toml.toml_get(ws_val, "dependencies")
+    None() => unit
+    Some(dv)
+      dep_es = table_entries_of(dv, manifest_path + ": [workspace.dependencies] must be a table", manifest_path, "workspace.dependencies")?
+      mut seen_low: List[(String, String)] = []
+      for e in dep_es
+        spec = parse_dep_entry(e.key, e.value, manifest_path, "workspace.dependencies", false, Some(root_dir))?
+        nlow = platform.ascii_lower(spec.name)
+        if list_has(stdlib_lower, nlow)
+          return Err(perr(manifest_path + ": workspace dependency '" + spec.name + "' conflicts with Thea standard library module '" + spec.name + "'"))
+        match assoc_get(seen_low, nlow)
+          Some(prev)
+            return Err(perr(manifest_path + ": case-colliding workspace dependencies '" + prev + "' and '" + spec.name + "'"))
+          None() => unit
+        seen_low = assoc_set(seen_low, nlow, spec.name)
+        ws_deps = assoc_set(ws_deps, spec.name, spec)
+  Ok(WorkspaceConfig(members, exclude, default_members, ws_deps))
+
+parse_build_section(doc: toml.TomlValue, root_dir: String, manifest_path: String, is_win: Bool) -> Result[BuildConfig, ProjectErr]
+  bval = match toml.toml_get(doc, "build")
+    None()
+      return Ok(BuildConfig(false, []))
+    Some(v) => v
+  bes = table_entries_of(bval, manifest_path + ": [build] must be a table", manifest_path, "build")?
+  unk = unknown_table_keys(bes, ALLOWED_BUILD_KEYS)
+  if len(unk) > 0
+    return Err(err_unknown_keys(unk, ALLOWED_BUILD_KEYS, manifest_path, "build"))
+  rel = match toml.toml_get(bval, "release")
+    None() => false
+    Some(toml.TomlBool(b)) => b
+    Some(_)
+      return Err(perr(manifest_path + ": [build].release must be a boolean"))
+  mut extra_libs: List[String] = []
+  match toml.toml_get(bval, "extra_libs")
+    None() => unit
+    Some(v)
+      raw_libs = parse_str_list(v, manifest_path + " [build].extra_libs")?
+      for x in raw_libs
+        extra_libs = [validate_extra_lib_entry(x, root_dir, manifest_path + " [build].extra_libs", false, is_win)?] + extra_libs
+      extra_libs = list_reverse(extra_libs)
+  Ok(BuildConfig(rel, extra_libs))
+
+parse_test_section(doc: toml.TomlValue, root_dir: String, manifest_path: String, targets: List[(String, TargetSpec)], is_win: Bool) -> Result[TestConfig, ProjectErr]
+  has_tests = match toml.toml_get(doc, "tests")
+    Some(_) => true
+    None() => false
+  has_test = match toml.toml_get(doc, "test")
+    Some(_) => true
+    None() => false
+  if has_tests and has_test
+    return Err(perr_full("THP004", manifest_path + ": cannot specify both [tests] and [test] tables (use [tests])", manifest_path, "tests", [], Some("Remove [test] and keep [tests]")))
+  sec_name = if has_tests then "tests" elif has_test then "test" else ""
+  if sec_name == ""
+    return Ok(TestConfig("tests", ["tests"], [], [], [], [], false))
+  tval = match toml.toml_get(doc, sec_name)
+    Some(v) => v
+    None()
+      return Ok(TestConfig("tests", ["tests"], [], [], [], [], false))
+  tes = table_entries_of(tval, manifest_path + ": [" + sec_name + "] must be a table", manifest_path, sec_name)?
+  unk = unknown_table_keys(tes, ALLOWED_TEST_KEYS)
+  if len(unk) > 0
+    return Err(err_unknown_keys(unk, ALLOWED_TEST_KEYS, manifest_path, sec_name))
+  has_dir = match toml.toml_get(tval, "dir")
+    Some(_) => true
+    None() => false
+  has_paths = match toml.toml_get(tval, "paths")
+    Some(_) => true
+    None() => false
+  if has_dir and has_paths
+    return Err(perr_full("THP004", manifest_path + ": [" + sec_name + "] cannot specify both 'dir' and 'paths'", manifest_path, sec_name, [], Some("Remove 'dir' and list directories/globs in 'paths'")))
+  mut test_dir = "tests"
+  mut test_paths: List[String] = ["tests"]
+  mut explicit_paths = false
+  if has_paths
+    match toml.toml_get(tval, "paths")
+      Some(v)
+        tp = parse_str_list(v, manifest_path + " [" + sec_name + "].paths")?
+        for p in tp
+          _ = validate_contained_pattern(p, root_dir, manifest_path + " [" + sec_name + "].paths", is_win)?
+        test_dir = if len(tp) > 0 then tp[0] else "tests"
+        test_paths = tp
+        explicit_paths = true
+      None() => unit
+  elif has_dir
+    match toml.toml_get(tval, "dir")
+      Some(toml.TomlString(s))
+        test_dir = validate_contained_relpath(s, root_dir, manifest_path + " [" + sec_name + "].dir", is_win)?
+        test_paths = [test_dir]
+        explicit_paths = true
+      _
+        return Err(perr(manifest_path + ": [" + sec_name + "].dir must be a relative path string"))
+  exclude = match toml.toml_get(tval, "exclude")
+    None() => []
+    Some(v)
+      xs = parse_str_list(v, manifest_path + " [" + sec_name + "].exclude")?
+      for ex in xs
+        _ = validate_contained_pattern(ex, root_dir, manifest_path + " [" + sec_name + "].exclude", is_win)?
+      xs
+  mut uses: List[String] = []
+  match toml.toml_get(tval, "uses")
+    None() => unit
+    Some(v)
+      tkeys = sort_strings(assoc_keys(targets))
+      for u in parse_str_list(v, manifest_path + " [" + sec_name + "].uses")?
+        _ = validate_target_name(u, manifest_path + " [" + sec_name + "].uses")?
+        match assoc_get(targets, u)
+          Some(_)
+            uses = [u] + uses
+          None()
+            sug = suggest_close(u, tkeys)
+            sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+            hint = if len(sug) > 0 then Some("Replace '" + u + "' with '" + sug[0] + "'") else None()
+            return Err(perr_full("THP006", manifest_path + ": [" + sec_name + "].uses references unknown target '" + u + "'" + sfx, manifest_path, sec_name + ".uses", sug, hint))
+      uses = dedup_strings(list_reverse(uses))
+  mut objects: List[String] = []
+  match toml.toml_get(tval, "objects")
+    None() => unit
+    Some(v)
+      for o in parse_str_list(v, manifest_path + " [" + sec_name + "].objects")?
+        objects = [validate_object_entry(o, root_dir, manifest_path + " [" + sec_name + "].objects", is_win)?] + objects
+      objects = list_reverse(objects)
+  mut libraries: List[String] = []
+  match toml.toml_get(tval, "libraries")
+    None() => unit
+    Some(v)
+      for l in parse_str_list(v, manifest_path + " [" + sec_name + "].libraries")?
+        libraries = [validate_extra_lib_entry(l, root_dir, manifest_path + " [" + sec_name + "].libraries", true, is_win)?] + libraries
+      libraries = list_reverse(libraries)
+  Ok(TestConfig(test_dir, test_paths, exclude, uses, objects, libraries, explicit_paths))
+
+// ============================================================================
+// Top-Level Manifest Parser (`parse_manifest`)
+// ============================================================================
+
+public
+parse_manifest(project_dir: String, stdlib_root: String, is_win: Bool, inherit_workspace: Bool = true, ws_override: Optional[WorkspaceOverride] = None()) -> Result[PackageManifest, ProjectErr]
+  root_dir = realpath_loose(project_dir, is_win)?
+  manifest_path = platform.path_join(root_dir, "thea.toml", is_win)
+  if io.is_symlink(manifest_path)
+    _ = resolve_contained_symlink(manifest_path, root_dir, " (thea.toml)", is_win)?
+  if not io.is_file(manifest_path)
+    return Err(perr("manifest not found: " + manifest_path))
+  raw = match io.read(manifest_path)
+    io.FileRead(s) => s
+    io.ReadError(_, m)
+      return Err(perr("failed to read " + manifest_path + ": " + m))
+  doc = match toml.parse(raw)
+    Ok(d) => d
+    Err(e)
+      return Err(perr_code("THP001", manifest_path + ": invalid TOML: " + e, manifest_path, ""))
+  root_es = table_entries_of(doc, manifest_path + ": top-level manifest must be a TOML table", manifest_path)?
+  unk_sec = unknown_table_keys(root_es, ALLOWED_TOP_SECTIONS)
+  if len(unk_sec) > 0
+    return Err(err_unknown_sections(unk_sec, manifest_path))
+
+  has_project = match toml.toml_get(doc, "project")
+    Some(_) => true
+    None() => false
+  has_package = match toml.toml_get(doc, "package")
+    Some(_) => true
+    None() => false
+  if has_project and has_package
+    return Err(perr_full("THP004", manifest_path + ": cannot specify both [project] and [package] tables (use [project])", manifest_path, "project", [], Some("Remove [package] and keep [project]")))
+
+  stdlib_lower = stdlib_module_names_lower(stdlib_root, is_win)
+
+  mut ws_cfg: Optional[WorkspaceConfig] = None()
+  match toml.toml_get(doc, "workspace")
+    Some(wv)
+      ws_cfg = Some(parse_workspace_table(wv, root_dir, manifest_path, stdlib_lower, is_win)?)
+    None() => unit
+
+  mut ws_parent_root = ""
+  mut ws_parent_cfg: Optional[WorkspaceConfig] = None()
+  mut ws_inherited_profs: List[(String, ProfileConfig)] = []
+  match ws_override
+    Some(ov)
+      ws_parent_root = ov.root_dir
+      ws_parent_cfg = Some(ov.config)
+      ws_inherited_profs = ov.profiles
+    None()
+      match ws_cfg
+        Some(own_ws)
+          ws_parent_root = root_dir
+          ws_parent_cfg = Some(own_ws)
+        None()
+          if inherit_workspace and (has_project or has_package)
+            parent_dir = platform.path_parent(root_dir, is_win)
+            if parent_dir != root_dir
+              match find_workspace_root(parent_dir, is_win)
+                Some(ws_r)
+                  if ws_r != root_dir
+                    ws_m = parse_manifest(ws_r, stdlib_root, is_win, false, None())?
+                    ws_parent_root = ws_r
+                    ws_parent_cfg = ws_m.workspace
+                    ws_inherited_profs = ws_m.profiles
+                None() => unit
+
+  profiles = parse_profiles(doc, manifest_path, ws_inherited_profs)?
+
+  // Virtual workspace manifest (no [project] or [package])
+  if not has_project and not has_package
+    match ws_cfg
+      None()
+        return Err(perr(manifest_path + ": missing required [project] (or [package] / [workspace]) table"))
+      Some(_) => unit
+    for forb in ["target", "dependencies", "build", "tests", "test"]
+      match toml.toml_get(doc, forb)
+        Some(_)
+          return Err(perr(manifest_path + ": virtual [workspace] manifest cannot contain [" + forb + "] without [project]"))
+        None() => unit
+    return Ok(PackageManifest(root_dir, manifest_path, "", "", None(), [], BuildConfig(false, []), TestConfig("tests", ["tests"], [], [], [], [], false), [], [], [], profiles, ws_cfg, true, None(), [], None(), None()))
+
+  sec_name = if has_project then "project" else "package"
+  pkg_val = match toml.toml_get(doc, sec_name)
+    Some(v) => v
+    None()
+      return Err(perr(manifest_path + ": missing [" + sec_name + "] table"))
+  pkg_es = table_entries_of(pkg_val, manifest_path + ": [" + sec_name + "] must be a table", manifest_path, sec_name)?
+  unk_pkg = unknown_table_keys(pkg_es, ALLOWED_PROJECT_KEYS)
+  if len(unk_pkg) > 0
+    return Err(err_unknown_keys(unk_pkg, ALLOWED_PROJECT_KEYS, manifest_path, sec_name))
+
+  raw_name = match toml.toml_get(pkg_val, "name")
+    Some(toml.TomlString(s)) => s
+    _ => ""
+  pkg_name = validate_package_name(raw_name, manifest_path + " [" + sec_name + "]")?
+  raw_ver = match toml.toml_get(pkg_val, "version")
+    Some(toml.TomlString(s)) => s
+    _ => ""
+  pkg_version = validate_version(raw_ver, manifest_path + " [" + sec_name + "]")?
+
+  desc = match toml.toml_get(pkg_val, "description")
+    None() => None()
+    Some(toml.TomlString(s)) => Some(s)
+    Some(_)
+      return Err(perr(manifest_path + ": [" + sec_name + "].description must be a string"))
+  lic = match toml.toml_get(pkg_val, "license")
+    None() => None()
+    Some(toml.TomlString(s)) => Some(s)
+    Some(_)
+      return Err(perr(manifest_path + ": [" + sec_name + "].license must be a string"))
+  ed = match toml.toml_get(pkg_val, "edition")
+    None() => None()
+    Some(toml.TomlString(s)) => Some(s)
+    Some(_)
+      return Err(perr(manifest_path + ": [" + sec_name + "].edition must be a string"))
+  authors = match toml.toml_get(pkg_val, "authors")
+    None() => []
+    Some(v) => parse_str_list(v, manifest_path + " [" + sec_name + "].authors")?
+  entry = match toml.toml_get(pkg_val, "entry")
+    None() => None()
+    Some(toml.TomlString(s)) => Some(validate_contained_relpath(s, root_dir, manifest_path + " [" + sec_name + "].entry", is_win)?)
+    Some(_)
+      return Err(perr(manifest_path + ": [" + sec_name + "].entry must be a relative path string"))
+
+  mut proj_paths: List[String] = []
+  for alias_k in ["paths", "include_paths", "module_paths"]
+    match toml.toml_get(pkg_val, alias_k)
+      None() => unit
+      Some(v)
+        for item in parse_str_list(v, manifest_path + " [" + sec_name + "]." + alias_k)?
+          _ = validate_contained_pattern(item, root_dir, manifest_path + " [" + sec_name + "]." + alias_k, is_win)?
+          proj_paths = proj_paths + [item]
+  proj_paths = dedup_strings(proj_paths)
+
+  targets = parse_targets(doc, root_dir, manifest_path, profiles, is_win)?
+  mut default_targets: List[String] = []
+  match toml.toml_get(pkg_val, "default_targets")
+    None() => unit
+    Some(v)
+      tkeys = sort_strings(assoc_keys(targets))
+      for dt in parse_str_list(v, manifest_path + " [" + sec_name + "].default_targets")?
+        _ = validate_target_name(dt, manifest_path + " [" + sec_name + "].default_targets")?
+        match assoc_get(targets, dt)
+          Some(_)
+            default_targets = default_targets + [dt]
+          None()
+            sug = suggest_close(dt, tkeys)
+            sfx = if len(sug) > 0 then " (did you mean '" + sug[0] + "'?)" else ""
+            hint = if len(sug) > 0 then Some("Replace '" + dt + "' with '" + sug[0] + "'") else None()
+            return Err(perr_full("THP006", manifest_path + ": [" + sec_name + "].default_targets references unknown target '" + dt + "'" + sfx, manifest_path, sec_name + ".default_targets", sug, hint))
+      default_targets = dedup_strings(default_targets)
+
+  build_cfg = parse_build_section(doc, root_dir, manifest_path, is_win)?
+  test_cfg = parse_test_section(doc, root_dir, manifest_path, targets, is_win)?
+
+  mut deps: List[(String, DependencySpec)] = []
+  match toml.toml_get(doc, "dependencies")
+    None() => unit
+    Some(dv)
+      dep_es = table_entries_of(dv, manifest_path + ": [dependencies] must be a table", manifest_path, "dependencies")?
+      mut seen_low: List[(String, String)] = []
+      for e in dep_es
+        raw_spec = parse_dep_entry(e.key, e.value, manifest_path, "dependencies", true, None())?
+        nlow = platform.ascii_lower(raw_spec.name)
+        if list_has(stdlib_lower, nlow)
+          return Err(perr(manifest_path + ": dependency '" + raw_spec.name + "' conflicts with Thea standard library module '" + raw_spec.name + "'"))
+        match assoc_get(seen_low, nlow)
+          Some(prev)
+            return Err(perr(manifest_path + ": case-colliding dependency names '" + prev + "' and '" + raw_spec.name + "'"))
+          None() => unit
+        seen_low = assoc_set(seen_low, nlow, raw_spec.name)
+        if raw_spec.workspace
+          ws_c = match ws_parent_cfg
+            Some(c) => c
+            None()
+              return Err(perr(manifest_path + ": dependency '" + raw_spec.name + "' uses `workspace = true`, but no enclosing [workspace] manifest was found"))
+          inh = match assoc_get(ws_c.dependencies, raw_spec.name)
+            Some(d) => d
+            None()
+              return Err(perr(manifest_path + ": dependency '" + raw_spec.name + "' uses `workspace = true`, but '" + raw_spec.name + "' is not defined in [workspace.dependencies] at " + platform.path_join(ws_parent_root, "thea.toml", is_win)))
+          mut eff_ver = inh.version
+          match raw_spec.version
+            Some(rv)
+              match inh.version
+                Some(iv)
+                  if iv != rv
+                    return Err(perr(manifest_path + ": dependency '" + raw_spec.name + "' version " + rv + " conflicts with [workspace.dependencies] version " + iv))
+                None() => unit
+              eff_ver = Some(rv)
+            None() => unit
+          deps = assoc_set(deps, raw_spec.name, DependencySpec(raw_spec.name, inh.path_val, inh.git_url, inh.rev, inh.tag, inh.branch, eff_ver, true, Some(ws_parent_root)))
+        else
+          deps = assoc_set(deps, raw_spec.name, raw_spec)
+
+  Ok(PackageManifest(root_dir, manifest_path, pkg_name, pkg_version, entry, deps, build_cfg, test_cfg, proj_paths, default_targets, targets, profiles, ws_cfg, false, desc, authors, lic, ed))

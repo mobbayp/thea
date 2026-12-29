@@ -1,0 +1,653 @@
+// Numerical Optimization, Polynomials, Root Finding, and Quadrature for NumThea.
+// Pure native Thea: Vandermonde polyfit, Horner polyval, polyder/polyint,
+// Aberth-Ehrlich complex/real polynomial roots, bisect/brentq/newton 1D root
+// finders, BFGS & gradient descent multivariable optimizers, and composite
+// Simpson / 5-point Gauss-Legendre numerical quadrature.
+
+from option import Result, Ok, Err
+from memory.scalar_buffer import Buffer, with_floats
+from numthea.ndarray import NDArray, ndarray, zeros, eye, from_1d
+from numthea.ndarray import contiguous_copy, flatten, reshape, sort_1d
+from numthea.ndarray import add, sub, scale, neg, dot, norm, matmul
+from numthea.linalg import lstsq
+from numthea.fft import ComplexArray
+
+private
+OPT_PI = 3.141592653589793
+OPT_TAU = 6.283185307179586
+OPT_EPS = 2.220446049250313e-16
+
+public
+// ============================================================================
+// Polynomials (Descending powers: p[0]*x^d + p[1]*x^(d-1) + ... + p[d])
+// ============================================================================
+
+polyfit(x: NDArray, y: NDArray, deg: Int) -> Result[NDArray, String]
+  if len(x.shape) != 1 or len(y.shape) != 1
+    return Err("polyfit: x and y must be 1D NDArrays")
+  n = x.shape[0]
+  if n == 0 or n != y.shape[0]
+    return Err("polyfit: x and y must be non-empty and have the same length")
+  if deg < 0
+    return Err("polyfit: degree cannot be negative")
+  cx = contiguous_copy(x)
+  cy = contiguous_copy(y)
+  dx = cx.data
+  ncols = deg + 1
+  run_vander(buf: Buffer[Float]) -> Array[Float]
+    mut r = 0
+    while r < n
+      xv = dx[r]
+      row_off = r * ncols
+      mut pw = 1.0
+      mut c = ncols - 1
+      while c >= 0
+        buf.set(row_off + c, pw)
+        pw = pw * xv
+        c -= 1
+      r += 1
+    Array(buf.snapshot())
+  vander = ndarray([n, ncols], with_floats(n * ncols, 0.0, run_vander))
+  lstsq(vander, cy)
+
+polyval(coeffs: NDArray, x: NDArray) -> NDArray
+  if len(coeffs.shape) != 1
+    abort("polyval: coeffs must be a 1D NDArray")
+  cc = contiguous_copy(coeffs)
+  cx = contiguous_copy(x)
+  m = cc.shape[0]
+  sz = cx.size()
+  if sz == 0 or m == 0
+    return zeros(cx.shape)
+  dc = cc.data
+  dx = cx.data
+  run_pv(buf: Buffer[Float]) -> Array[Float]
+    mut i = 0
+    while i < sz
+      xv = dx[i]
+      mut acc = dc[0]
+      mut k = 1
+      while k < m
+        acc = acc * xv + dc[k]
+        k += 1
+      buf.set(i, acc)
+      i += 1
+    Array(buf.snapshot())
+  ndarray(cx.shape, with_floats(sz, 0.0, run_pv))
+
+polyder(coeffs: NDArray) -> NDArray
+  if len(coeffs.shape) != 1
+    abort("polyder: coeffs must be a 1D NDArray")
+  cc = contiguous_copy(coeffs)
+  m = cc.shape[0]
+  if m == 0
+    return zeros([0])
+  if m == 1
+    return from_1d([0.0])
+  d = m - 1
+  dc = cc.data
+  run_pd(buf: Buffer[Float]) -> Array[Float]
+    mut i = 0
+    while i < d
+      buf.set(i, dc[i] * Float(d - i))
+      i += 1
+    Array(buf.snapshot())
+  ndarray([d], with_floats(d, 0.0, run_pd))
+
+polyint(coeffs: NDArray, c: Float = 0.0) -> NDArray
+  if len(coeffs.shape) != 1
+    abort("polyint: coeffs must be a 1D NDArray")
+  cc = contiguous_copy(coeffs)
+  m = cc.shape[0]
+  dc = cc.data
+  out_n = m + 1
+  run_pi(buf: Buffer[Float]) -> Array[Float]
+    mut i = 0
+    while i < m
+      buf.set(i, dc[i] / Float(m - i))
+      i += 1
+    buf.set(m, c)
+    Array(buf.snapshot())
+  ndarray([out_n], with_floats(out_n, 0.0, run_pi))
+
+private
+// Sort complex roots deterministically: ascending by real part, then imag part
+opt_sort_complex_roots(re: Buffer[Float], im: Buffer[Float], n: Int) -> Unit
+  mut i = 1
+  while i < n
+    kr = re.at(i)
+    ki = im.at(i)
+    mut j = i - 1
+    while j >= 0 and (re.at(j) > kr or (re.at(j) == kr and im.at(j) > ki))
+      re.set(j + 1, re.at(j))
+      im.set(j + 1, im.at(j))
+      j -= 1
+    re.set(j + 1, kr)
+    im.set(j + 1, ki)
+    i += 1
+  ()
+
+public
+// Aberth-Ehrlich cubically convergent simultaneous complex polynomial root finder
+poly_roots_complex(coeffs: NDArray, tol: Float = 1e-11, max_iter: Int = 500) -> ComplexArray
+  if len(coeffs.shape) != 1
+    abort("poly_roots_complex: coeffs must be a 1D NDArray")
+  cc = contiguous_copy(coeffs)
+  raw_n = cc.shape[0]
+  dc = cc.data
+  // Strip leading exact zeros
+  mut lead = 0
+  while lead < raw_n and dc[lead] == 0.0
+    lead += 1
+  total_deg = raw_n - lead - 1
+  if total_deg <= 0
+    return ComplexArray(zeros([0]), zeros([0]))
+  // Strip trailing exact zeros (roots at z = 0)
+  mut trail = raw_n - 1
+  while trail > lead and dc[trail] == 0.0
+    trail -= 1
+  n_zero_roots = (raw_n - 1) - trail
+  deg = trail - lead
+
+  // Normalize non-zero deflated polynomial to monic p[0..deg]
+  a0 = dc[lead]
+  run_p(pbuf: Buffer[Float]) -> ComplexArray
+    mut k = 0
+    while k <= deg
+      pbuf.set(k, dc[lead + k] / a0)
+      k += 1
+    run_zr(zr_buf: Buffer[Float]) -> ComplexArray
+      run_zi(zi_buf: Buffer[Float]) -> ComplexArray
+        if deg == 1
+          zr_buf.set(0, 0.0 - pbuf.at(1))
+          zi_buf.set(0, 0.0)
+          ()
+        elif deg == 2
+          b = pbuf.at(1)
+          c = pbuf.at(2)
+          disc = b * b - 4.0 * c
+          if disc >= 0.0
+            sd = sqrt(disc)
+            r1 = 0.5 * ((0.0 - b) - sd)
+            r2 = 0.5 * ((0.0 - b) + sd)
+            zr_buf.set(0, r1)
+            zi_buf.set(0, 0.0)
+            zr_buf.set(1, r2)
+            zi_buf.set(1, 0.0)
+            ()
+          else
+            sd = sqrt(0.0 - disc)
+            zr_buf.set(0, -0.5 * b)
+            zi_buf.set(0, -0.5 * sd)
+            zr_buf.set(1, -0.5 * b)
+            zi_buf.set(1, 0.5 * sd)
+            ()
+          ()
+        elif deg >= 3
+          // Cauchy bound & geometric-mean radius around root centroid -p[1]/deg
+          mut max_c = 0.0
+          mut ci = 1
+          while ci <= deg
+            av = abs_float(pbuf.at(ci))
+            if av > max_c
+              max_c = av
+            ci += 1
+          cauchy = 1.0 + max_c
+          c_last = abs_float(pbuf.at(deg))
+          r_raw = if c_last > 0.0 then pow(c_last, 1.0 / Float(deg)) else 1.0
+          r_init = if r_raw < 0.25 then 0.5 elif r_raw > cauchy then cauchy else r_raw
+          center = (0.0 - pbuf.at(1)) / Float(deg)
+          mut init_i = 0
+          while init_i < deg
+            ang = OPT_TAU * Float(init_i) / Float(deg) + 0.1234567
+            zr_buf.set(init_i, center + r_init * cos(ang))
+            zi_buf.set(init_i, r_init * sin(ang))
+            init_i += 1
+          // Aberth-Ehrlich Gauss-Seidel sweeps
+          mut iter = 0
+          mut done = false
+          while iter < max_iter and not done
+            mut max_step = 0.0
+            mut rk = 0
+            while rk < deg
+              zr = zr_buf.at(rk)
+              zi = zi_buf.at(rk)
+              // Horner evaluation of P(z) and P'(z)
+              mut vr = 1.0
+              mut vi = 0.0
+              mut dpr = 0.0
+              mut dpi = 0.0
+              mut j = 1
+              while j <= deg
+                ndpr = dpr * zr - dpi * zi + vr
+                ndpi = dpr * zi + dpi * zr + vi
+                dpr = ndpr
+                dpi = ndpi
+                nvr = vr * zr - vi * zi + pbuf.at(j)
+                nvi = vr * zi + vi * zr
+                vr = nvr
+                vi = nvi
+                j += 1
+              v_abs = hypot(vr, vi)
+              if v_abs > 1e-15
+                dp_den = dpr * dpr + dpi * dpi
+                if dp_den == 0.0
+                  // Perturb slightly off critical point
+                  zr_buf.set(rk, zr + 1e-7)
+                  zi_buf.set(rk, zi + 1.3e-7)
+                  max_step = 1.0
+                  ()
+                else
+                  // Newton term w = P(z) / P'(z)
+                  wr = (vr * dpr + vi * dpi) / dp_den
+                  wi = (vi * dpr - vr * dpi) / dp_den
+                  // Aberth repulsion sum S = sum_{m != rk} 1 / (z_rk - z_m)
+                  mut sr = 0.0
+                  mut si = 0.0
+                  mut m = 0
+                  while m < deg
+                    if m != rk
+                      dr = zr - zr_buf.at(m)
+                      di = zi - zi_buf.at(m)
+                      dd = dr * dr + di * di
+                      if dd > 0.0
+                        sr = sr + dr / dd
+                        si = si - di / dd
+                    m += 1
+                  // denom = 1 - w * S
+                  den_r = 1.0 - (wr * sr - wi * si)
+                  den_i = 0.0 - (wr * si + wi * sr)
+                  den_sq = den_r * den_r + den_i * den_i
+                  if den_sq > 0.0
+                    del_r = (wr * den_r + wi * den_i) / den_sq
+                    del_i = (wi * den_r - wr * den_i) / den_sq
+                    nz_r = zr - del_r
+                    nz_i = zi - del_i
+                    zr_buf.set(rk, nz_r)
+                    zi_buf.set(rk, nz_i)
+                    rel_step = hypot(del_r, del_i) / (1.0 + hypot(nz_r, nz_i))
+                    if rel_step > max_step
+                      max_step = rel_step
+                    ()
+                  ()
+              rk += 1
+            if max_step <= tol
+              done = true
+            iter += 1
+          ()
+        // Append zero roots (if any) — already 0.0 in buffers [deg .. total_deg - 1]
+        opt_sort_complex_roots(zr_buf, zi_buf, total_deg)
+        ComplexArray(ndarray([total_deg], Array(zr_buf.snapshot())), ndarray([total_deg], Array(zi_buf.snapshot())))
+      with_floats(total_deg, 0.0, run_zi)
+    with_floats(total_deg, 0.0, run_zr)
+  with_floats(deg + 1, 0.0, run_p)
+
+poly_roots_real(coeffs: NDArray, tol: Float = 1e-11, max_iter: Int = 500) -> NDArray
+  all_roots = poly_roots_complex(coeffs, tol, max_iter)
+  n = all_roots.size()
+  if n == 0
+    return zeros([0])
+  dr = all_roots.real.data
+  di = all_roots.imag.data
+  imag_thresh = if tol * 1000.0 > 1e-6 then tol * 1000.0 else 1e-6
+  mut reals: List[Float] = []
+  mut i = 0
+  while i < n
+    rv = dr[i]
+    iv = di[i]
+    if abs_float(iv) <= imag_thresh * (1.0 + abs_float(rv))
+      reals = [rv] + reals
+    i += 1
+  if len(reals) == 0
+    return zeros([0])
+  sort_1d(from_1d(list_reverse(reals)))
+
+// ============================================================================
+// 1D Root Finding: bisect, brentq, newton
+// ============================================================================
+
+bisect(f: (Float) -> Float, a: Float, b: Float, tol: Float = 1e-12, max_iter: Int = 200) -> Result[Float, String]
+  if tol <= 0.0
+    return Err("bisect: tol must be positive")
+  mut lo = a
+  mut hi = b
+  mut flo = f(lo)
+  mut fhi = f(hi)
+  if flo == 0.0
+    return Ok(lo)
+  if fhi == 0.0
+    return Ok(hi)
+  if (flo > 0.0 and fhi > 0.0) or (flo < 0.0 and fhi < 0.0)
+    return Err("bisect: f(a) and f(b) must have opposite signs")
+  mut iter = 0
+  while iter < max_iter
+    mid = 0.5 * (lo + hi)
+    fm = f(mid)
+    if fm == 0.0 or 0.5 * abs_float(hi - lo) <= tol
+      return Ok(mid)
+    if (flo < 0.0 and fm < 0.0) or (flo > 0.0 and fm > 0.0)
+      lo = mid
+      flo = fm
+      ()
+    else
+      hi = mid
+      fhi = fm
+      ()
+    iter += 1
+  Ok(0.5 * (lo + hi))
+
+brentq(f: (Float) -> Float, a: Float, b: Float, tol: Float = 1e-12, max_iter: Int = 200) -> Result[Float, String]
+  if tol <= 0.0
+    return Err("brentq: tol must be positive")
+  mut x_a = a
+  mut x_b = b
+  mut fa = f(x_a)
+  mut fb = f(x_b)
+  if fa == 0.0
+    return Ok(x_a)
+  if fb == 0.0
+    return Ok(x_b)
+  if (fa > 0.0 and fb > 0.0) or (fa < 0.0 and fb < 0.0)
+    return Err("brentq: f(a) and f(b) must have opposite signs")
+  mut x_c = x_b
+  mut fc = fb
+  mut d = 0.0
+  mut e = 0.0
+  mut iter = 0
+  while iter < max_iter
+    if (fb > 0.0 and fc > 0.0) or (fb < 0.0 and fc < 0.0)
+      x_c = x_a
+      fc = fa
+      d = x_b - x_a
+      e = d
+      ()
+    if abs_float(fc) < abs_float(fb)
+      x_a = x_b
+      x_b = x_c
+      x_c = x_a
+      fa = fb
+      fb = fc
+      fc = fa
+      ()
+    tol1 = 2.0 * OPT_EPS * abs_float(x_b) + 0.5 * tol
+    xm = 0.5 * (x_c - x_b)
+    if abs_float(xm) <= tol1 or fb == 0.0
+      return Ok(x_b)
+    if abs_float(e) >= tol1 and abs_float(fa) > abs_float(fb)
+      s = fb / fa
+      mut p = 0.0
+      mut q = 0.0
+      if x_a == x_c
+        p = 2.0 * xm * s
+        q = 1.0 - s
+        ()
+      else
+        q_r = fa / fc
+        r_v = fb / fc
+        p = s * (2.0 * xm * q_r * (q_r - r_v) - (x_b - x_a) * (r_v - 1.0))
+        q = (q_r - 1.0) * (r_v - 1.0) * (s - 1.0)
+        ()
+      if p > 0.0
+        q = 0.0 - q
+      p = abs_float(p)
+      min1 = 3.0 * xm * q - abs_float(tol1 * q)
+      min2 = abs_float(e * q)
+      bound = if min1 < min2 then min1 else min2
+      if 2.0 * p < bound
+        e = d
+        d = p / q
+        ()
+      else
+        d = xm
+        e = d
+        ()
+      ()
+    else
+      d = xm
+      e = d
+      ()
+    x_a = x_b
+    fa = fb
+    if abs_float(d) > tol1
+      x_b = x_b + d
+    else
+      x_b = x_b + (if xm >= 0.0 then tol1 else 0.0 - tol1)
+    fb = f(x_b)
+    iter += 1
+  Ok(x_b)
+
+newton(f: (Float) -> Float, df: (Float) -> Float, x0: Float, tol: Float = 1e-12, max_iter: Int = 100) -> Result[Float, String]
+  if tol <= 0.0
+    return Err("newton: tol must be positive")
+  mut x = x0
+  mut iter = 0
+  while iter < max_iter
+    fx = f(x)
+    if fx != fx
+      return Err("newton: non-finite function value")
+    if abs_float(fx) <= tol
+      return Ok(x)
+    dfx = df(x)
+    if dfx != dfx or abs_float(dfx) <= 1e-15
+      return Err("newton: derivative vanished or became non-finite")
+    step = fx / dfx
+    x_next = x - step
+    if x_next != x_next
+      return Err("newton: non-finite iterate")
+    if abs_float(step) <= tol * (1.0 + abs_float(x_next))
+      return Ok(x_next)
+    x = x_next
+    iter += 1
+  Err("newton: did not converge within max_iter iterations")
+
+// ============================================================================
+// Multivariable Optimization: BFGS & Gradient Descent
+// ============================================================================
+
+class OptResult
+  x: NDArray
+  fun: Float
+  grad_norm: Float
+  nit: Int
+  converged: Bool
+
+private
+// Rank-2 symmetric BFGS inverse-Hessian update:
+// H_{k+1} = H_k + rho*(1 + rho*y^T H_k y) s s^T - rho*(H_k y s^T + s (H_k y)^T)
+opt_bfgs_update_h(h: NDArray, s: NDArray, y: NDArray, ys: Float) -> NDArray
+  n = s.shape[0]
+  rho = 1.0 / ys
+  hy = matmul(h, y)
+  yhy = dot(y, hy)
+  c_ss = rho * (1.0 + rho * yhy)
+  dh = h.data
+  ds = s.data
+  dhy = hy.data
+  run_h(buf: Buffer[Float]) -> Array[Float]
+    mut r = 0
+    while r < n
+      r_off = r * n
+      sr = ds[r]
+      hyr = dhy[r]
+      mut c = 0
+      while c < n
+        sc = ds[c]
+        hyc = dhy[c]
+        v = dh[r_off + c] + c_ss * sr * sc - rho * (hyr * sc + sr * hyc)
+        buf.set(r_off + c, v)
+        c += 1
+      r += 1
+    Array(buf.snapshot())
+  ndarray([n, n], with_floats(n * n, 0.0, run_h))
+
+public
+minimize_bfgs(f: (NDArray) -> Float, grad_f: (NDArray) -> NDArray, x0: NDArray, tol: Float = 1e-8, max_iter: Int = 200) -> OptResult
+  orig_shape = x0.shape
+  mut x = flatten(x0)
+  n = x.shape[0]
+  if n == 0
+    fx0 = f(x0)
+    return OptResult(contiguous_copy(x0), fx0, 0.0, 0, true)
+  mut fx = f(reshape(x, orig_shape))
+  mut g = flatten(grad_f(reshape(x, orig_shape)))
+  mut gnorm = norm(g)
+  if gnorm <= tol
+    return OptResult(reshape(x, orig_shape), fx, gnorm, 0, true)
+
+  mut h = eye(n)
+  c1 = 1e-4
+  mut nit = 0
+  mut iter = 0
+  while iter < max_iter
+    mut p = neg(matmul(h, g))
+    mut dir_deriv = dot(g, p)
+    if dir_deriv >= 0.0 or dir_deriv != dir_deriv
+      h = eye(n)
+      p = neg(g)
+      dir_deriv = dot(g, p)
+      ()
+    // Armijo backtracking line search with quadratic interpolation safeguard
+    mut alpha = 1.0
+    mut x_try = add(x, scale(p, alpha))
+    mut f_try = f(reshape(x_try, orig_shape))
+    mut ls = 0
+    while ls < 40 and (f_try != f_try or f_try > fx + c1 * alpha * dir_deriv)
+      // Quadratic interpolation when f_try is finite
+      mut next_alpha = 0.5 * alpha
+      if f_try == f_try
+        denom = 2.0 * (f_try - fx - dir_deriv * alpha)
+        if denom > 0.0
+          q_alpha = (0.0 - dir_deriv * alpha * alpha) / denom
+          if q_alpha >= 0.1 * alpha and q_alpha <= 0.5 * alpha
+            next_alpha = q_alpha
+      alpha = next_alpha
+      x_try = add(x, scale(p, alpha))
+      f_try = f(reshape(x_try, orig_shape))
+      ls += 1
+
+    // If Armijo stalled on non-steepest direction, reset H = I and retry once
+    if f_try != f_try or f_try > fx
+      h = eye(n)
+      p = neg(g)
+      dir_deriv = dot(g, p)
+      alpha = 1.0
+      x_try = add(x, scale(p, alpha))
+      f_try = f(reshape(x_try, orig_shape))
+      mut ls2 = 0
+      while ls2 < 40 and (f_try != f_try or f_try > fx + c1 * alpha * dir_deriv)
+        alpha = 0.5 * alpha
+        x_try = add(x, scale(p, alpha))
+        f_try = f(reshape(x_try, orig_shape))
+        ls2 += 1
+      if f_try != f_try or f_try > fx
+        break
+      ()
+
+    g_next = flatten(grad_f(reshape(x_try, orig_shape)))
+    gnorm_next = norm(g_next)
+    s_vec = sub(x_try, x)
+    y_vec = sub(g_next, g)
+    nit = iter + 1
+
+    x = x_try
+    fx = f_try
+    g = g_next
+    gnorm = gnorm_next
+    if gnorm <= tol
+      return OptResult(reshape(x, orig_shape), fx, gnorm, nit, true)
+
+    ys = dot(y_vec, s_vec)
+    yn = norm(y_vec)
+    sn = norm(s_vec)
+    if ys > 1e-14 * yn * sn and ys > 0.0
+      if iter == 0
+        yy = dot(y_vec, y_vec)
+        if yy > 0.0
+          h = scale(eye(n), ys / yy)
+        ()
+      h = opt_bfgs_update_h(h, s_vec, y_vec, ys)
+      ()
+    iter += 1
+
+  OptResult(reshape(x, orig_shape), fx, gnorm, nit, gnorm <= tol)
+
+minimize_gd(f: (NDArray) -> Float, grad_f: (NDArray) -> NDArray, x0: NDArray, lr: Float = 0.01, max_iter: Int = 1000, tol: Float = 1e-8) -> OptResult
+  orig_shape = x0.shape
+  mut x = flatten(x0)
+  mut fx = f(reshape(x, orig_shape))
+  mut g = flatten(grad_f(reshape(x, orig_shape)))
+  mut gnorm = norm(g)
+  if gnorm <= tol
+    return OptResult(reshape(x, orig_shape), fx, gnorm, 0, true)
+  mut nit = 0
+  mut iter = 0
+  while iter < max_iter
+    x = sub(x, scale(g, lr))
+    fx = f(reshape(x, orig_shape))
+    g = flatten(grad_f(reshape(x, orig_shape)))
+    gnorm = norm(g)
+    nit = iter + 1
+    if gnorm <= tol
+      return OptResult(reshape(x, orig_shape), fx, gnorm, nit, true)
+    iter += 1
+  OptResult(reshape(x, orig_shape), fx, gnorm, nit, gnorm <= tol)
+
+// ============================================================================
+// Numerical Integration: Composite Simpson & 5-Point Gauss-Legendre
+// ============================================================================
+
+simpson(y: NDArray, dx: Float = 1.0) -> Float
+  if len(y.shape) != 1
+    abort("simpson requires a 1D NDArray")
+  c = contiguous_copy(y)
+  n = c.shape[0]
+  if n < 2
+    return 0.0
+  d = c.data
+  if n == 2
+    return 0.5 * dx * (d[0] + d[1])
+  if n % 2 == 1
+    // Even number of intervals: composite Simpson 1/3 rule
+    mut acc = d[0] + d[n - 1]
+    mut i = 1
+    while i < n - 1
+      acc = acc + (if i % 2 == 1 then 4.0 else 2.0) * d[i]
+      i += 1
+    return (dx / 3.0) * acc
+  // Odd number of intervals (n >= 4): Simpson 1/3 on [0..n-4] + Simpson 3/8 on last 3 intervals
+  // Exact for all polynomials up to degree 3!
+  mut total = 0.0
+  last_13 = n - 4
+  if last_13 >= 2
+    mut acc = d[0] + d[last_13]
+    mut i = 1
+    while i < last_13
+      acc = acc + (if i % 2 == 1 then 4.0 else 2.0) * d[i]
+      i += 1
+    total = total + (dx / 3.0) * acc
+  total + (3.0 * dx / 8.0) * (d[last_13] + 3.0 * d[last_13 + 1] + 3.0 * d[last_13 + 2] + d[last_13 + 3])
+
+gauss_legendre(f: (Float) -> Float, a: Float, b: Float, n_panels: Int = 16) -> Float
+  if n_panels < 1
+    abort("gauss_legendre: n_panels must be >= 1")
+  if a == b
+    return 0.0
+  // Exact 5-point Gauss-Legendre nodes and weights on [-1, 1] (exact up to degree 9 per panel)
+  s10_7 = sqrt(10.0 / 7.0)
+  s70 = sqrt(70.0)
+  x1 = sqrt(5.0 - 2.0 * s10_7) / 3.0
+  x2 = sqrt(5.0 + 2.0 * s10_7) / 3.0
+  w0 = 128.0 / 225.0
+  w1 = (322.0 + 13.0 * s70) / 900.0
+  w2 = (322.0 - 13.0 * s70) / 900.0
+
+  h = (b - a) / Float(n_panels)
+  half_h = 0.5 * h
+  mut total = 0.0
+  mut p = 0
+  while p < n_panels
+    mid = a + (Float(p) + 0.5) * h
+    panel_sum = w0 * f(mid) + w1 * (f(mid - half_h * x1) + f(mid + half_h * x1)) + w2 * (f(mid - half_h * x2) + f(mid + half_h * x2))
+    total = total + half_h * panel_sum
+    p += 1
+  total

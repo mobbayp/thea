@@ -1,0 +1,82 @@
+// One source, two arithmetic widths, identical scalar and explicit f64 ABI.
+import cuda
+from option import Result, Ok, Err
+from strings import contains
+
+precision(t: cuda.Thread) -> Unit
+  i = t.x
+  if i < cuda.int_arg(0)
+    x = cuda.load_f64(0, i)
+    y = (x + cuda.float_arg(0)) - x
+    cuda.store_f64(1, i, y)
+  unit
+
+typed(t: cuda.Thread) -> Unit
+  i = t.x
+  x = cuda.load_real(0, i)
+  mut y = if x < 0.0 then -x else x
+  y = sqrt(y * y + 1.0) / Float(i + 1)
+  cuda.store_real(1, i, y)
+  unit
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(value)
+      value
+    Err(e)
+      abort(e)
+
+hardware() -> Unit
+  dev = must(cuda.open(0))
+  compact = must(cuda.alloc(dev, 3, "f32"))
+  must(cuda.upload_f32(dev, compact, Array([16777217.0, -2.5, 0.125])))
+  narrow = must(cuda.download_f32(dev, compact))
+  if narrow[0] != 16777216.0 or narrow[1] != -2.5 or narrow[2] != 0.125
+    abort("CUDA f32 array round trip")
+  match cuda.upload_f32(dev, compact, Array([1.0]))
+    Ok(_)
+      abort("short f32 upload accepted")
+    Err(_)
+      unit
+  cuda.close_buffer(dev, compact)
+  a = must(cuda.alloc(dev, 3, "f64"))
+  b = must(cuda.alloc(dev, 3, "f64"))
+  must(cuda.upload_f64(dev, a, Array([16777216.0, 2.0, 3.0])))
+  for (source, first) in [(cuda.kernel_f32(precision), 0.0), (cuda.kernel(precision), 1.0)]
+    k = must(cuda.load_kernel(dev, source))
+    must(cuda.launch_with_floats(dev, k, cuda.dim3(1, 1, 1), cuda.dim3(32, 1, 1), [a, b], [3], [1.0]))
+    must(cuda.sync(dev))
+    out = must(cuda.download_f64(dev, b))
+    if out[0] != first or out[1] != 1.0 or out[2] != 1.0
+      abort("CUDA arithmetic width did not distinguish 2^24 + 1")
+    cuda.close_kernel(dev, k)
+  cuda.close_buffer(dev, b)
+  cuda.close_buffer(dev, a)
+  cuda.close(dev)
+  print("ok  GPU cancellation, f64 ABI and tail dispatch")
+
+main() -> Unit
+  a = cuda.ptx_f32(typed)
+  b = cuda.ptx(typed)
+  c = cuda.ptx_f32(precision)
+  d = cuda.ptx(precision)
+  if arguments() == ["--ptx"]
+    for module in [a, b, c, d]
+      print(module)
+    return unit
+  for part in ["// Thea CUDA buffers f32 f32", "ld.global.f32", "st.global.f32", "setp.lt.f32", "sqrt.rn.f32", "div.rn.f32", "mul.rn.f32", "add.rn.f32", "cvt.rn.f32.s64"]
+    if not contains(a, part)
+      abort("missing specialized PTX " + part)
+  for part in ["// Thea CUDA buffers f64 f64", "add.f64", "mul.f64", "sqrt.rn.f64", "div.rn.f64"]
+    if not contains(b, part)
+      abort("default precision changed " + part)
+  if not contains(c, "ld.param.f64") or not contains(c, "cvt.rn.f32.f64") or not contains(c, "cvt.f64.f32") or not contains(c, "sub.rn.f32")
+    abort("lost the f64 launch or storage ABI")
+  if c != cuda.kernel_ptx(cuda.kernel_f32(precision)) or d != cuda.kernel_ptx(cuda.kernel(precision))
+    abort("kernel and PTX entry disagree")
+  print("ok  CUDA FP32 specialization and unchanged FP64 defaults")
+  if arguments() != ["--cpu"]
+    hardware()
+  unit
+
+main()

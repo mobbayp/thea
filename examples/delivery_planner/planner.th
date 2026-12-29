@@ -1,0 +1,106 @@
+from model import Stop, Trip, Schedule, reverse_stops
+
+export schedule
+
+class Move
+  first: Int
+  last: Int
+  saving: Int
+
+abs_int(value: Int) -> Int = if value < 0 then 0 - value else value
+
+distance(x1: Int, y1: Int, x2: Int, y2: Int) -> Int
+  abs_int(x1 - x2) + abs_int(y1 - y2)
+
+route_x(stops: List[Stop], index: Int) -> Int
+  if index < 0 or index >= len(stops) then 0 else stops[index].x
+
+route_y(stops: List[Stop], index: Int) -> Int
+  if index < 0 or index >= len(stops) then 0 else stops[index].y
+
+edge(stops: List[Stop], first: Int, second: Int) -> Int
+  distance(route_x(stops, first), route_y(stops, first), route_x(stops, second), route_y(stops, second))
+
+route_length(stops: List[Stop], index: Int, total: Int) -> Int
+  if index == len(stops)
+    total + edge(stops, index - 1, index)
+  else
+    route_length(stops, index + 1, total + edge(stops, index - 1, index))
+
+best_move(stops: List[Stop], first: Int, last: Int, best: Move) -> Move
+  if first >= len(stops) - 1
+    best
+  else
+    if last >= len(stops)
+      best_move(stops, first + 1, first + 2, best)
+    else
+      old = edge(stops, first - 1, first) + edge(stops, last, last + 1)
+      changed = edge(stops, first - 1, last) + edge(stops, first, last + 1)
+      saving = old - changed
+      candidate = if saving > best.saving then Move(first, last, saving) else best
+      best_move(stops, first, last + 1, candidate)
+
+improve(stops: List[Stop]) -> List[Stop]
+  move = best_move(stops, 0, 1, Move(0, 0, 0))
+  if move.saving == 0
+    stops
+  else
+    improved = stops[:move.first] + reverse_stops(stops[move.first:move.last + 1]) + stops[move.last + 1:]
+    improve(improved)
+
+better(candidate: Stop, current: Stop, x: Int, y: Int) -> Bool
+  candidate.priority > current.priority or (candidate.priority == current.priority and distance(x, y, candidate.x, candidate.y) < distance(x, y, current.x, current.y))
+
+type Choice
+  NoChoice()
+  Chosen(index: Int, stop: Stop)
+
+choose(stops: List[Stop], index: Int, best: Choice, free: Int, x: Int, y: Int) -> Choice
+  if len(stops) == 0
+    best
+  else
+    stop = head(stops)
+    if stop.units > free
+      choose(tail(stops), index + 1, best, free, x, y)
+    else
+      match best
+        NoChoice()
+          choose(tail(stops), index + 1, Chosen(index, stop), free, x, y)
+        Chosen(best_index, current)
+          if stop.priority < current.priority
+            best
+          else
+            next = if better(stop, current, x, y) then Chosen(index, stop) else best
+            choose(tail(stops), index + 1, next, free, x, y)
+
+finish_trip(stops: List[Stop], units: Int) -> Trip
+  ordered = reverse_stops(stops)
+  optimized = improve(ordered)
+  Trip(optimized, units, route_length(ordered, 0, 0), route_length(optimized, 0, 0))
+
+pack(remaining: List[Stop], capacity: Int, free: Int, x: Int, y: Int, stops: List[Stop], trips: List[Trip], units: Int, before: Int, after: Int) -> Schedule
+  match choose(remaining, 0, NoChoice(), free, x, y)
+    Chosen(index, stop)
+      rest = list_compact(remaining[:index] + remaining[index + 1:])
+      pack(rest, capacity, free - stop.units, stop.x, stop.y, [stop] + stops, trips, units, before, after)
+    NoChoice()
+      if len(stops) == 0
+        Schedule(trips, units, before, after)
+      else
+        trip = finish_trip(stops, capacity - free)
+        pack(remaining, capacity, capacity, 0, 0, [], trips + [trip], units + trip.units, before + trip.before, after + trip.after)
+
+// Ten stable priority buckets preserve original-order ties. Once a fitting
+// candidate exists, lower-priority buckets cannot improve it.
+priority_group(stops: List[Stop], priority: Int, output: List[Stop]) -> List[Stop]
+  if len(stops) == 0
+    reverse_stops(output)
+  else
+    next = if head(stops).priority == priority then [head(stops)] + output else output
+    priority_group(tail(stops), priority, next)
+
+priority_order(stops: List[Stop], priority: Int) -> List[Stop]
+  if priority < 0 then [] else priority_group(stops, priority, []) + priority_order(stops, priority - 1)
+
+schedule(stops: List[Stop], capacity: Int) -> Schedule
+  pack(list_compact(priority_order(stops, 9)), capacity, capacity, 0, 0, [], [], 0, 0, 0)

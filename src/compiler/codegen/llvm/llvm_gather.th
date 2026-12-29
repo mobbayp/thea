@@ -1,0 +1,278 @@
+// Vector prefix for stable in-place filters over unsigned indices.
+// The ordinary loop versioner proves the sequential accesses and cursor
+// step. Indirect loads need a separate check for every group of lanes.
+from bytes import byte_buffer
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.llvm.llvm_loop_opt import *
+from thea.compiler.codegen.llvm.llvm_runtime import *
+from thea.compiler.codegen.llvm.llvm_types import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.exact_width import *
+from thea.language.program.tokens import *
+
+class LlvmGatherFilter
+  source: String
+  table: String
+  cursor: String
+  predicate: String
+  cutoff: Int
+  reduction: String
+  target: String
+  upper: String
+  lower: String
+
+// Accept a side-effect-free unsigned comparison against a literal.
+// Constant folding has already checked the fixed-width literal.
+ll_gather_test(expr: IrExpr, value: String) -> (String, Int)
+  match expr
+    IrBinary(op, lhs, IrNumber(cutoff, _, _), _, _)
+      if ll_ir_name(lhs) != value or cutoff < 0 or cutoff > 4294967295
+        return ("", 0)
+      pred = if op == IR_GREATER_NUMBER
+        "ugt"
+      elif op == IR_GREATER_EQUAL_NUMBER
+        "uge"
+      elif op == IR_LESS_NUMBER
+        "ult"
+      elif op == IR_LESS_EQUAL_NUMBER
+        "ule"
+      elif op == IR_EQUAL
+        "eq"
+      elif op == IR_NOT_EQUAL
+        "ne"
+      else
+        ""
+      return (pred, cutoff)
+    _
+      ("", 0)
+
+// A widened U32, optionally complemented before the zero extension.
+ll_gather_word(expr: IrExpr, key: String, value: String) -> String
+  match expr
+    IrCall(c, args, _, _)
+      if ll_ir_name(c) != "U64" or len(args) != 1
+        return ""
+      match args[0]
+        IrCall(conv, inner, _, _)
+          if ll_ir_name(conv) != "Int" or len(inner) != 1
+            return ""
+          word = match inner[0]
+            IrUnary(op, rhs, _, _)
+              if op == TOKEN_TILDE then ("not_", ll_ir_name(rhs)) else ("", "")
+            _
+              ("", ll_ir_name(inner[0]))
+          if word.1 == key
+            word.0 + "keys"
+          elif word.1 == value
+            word.0 + "values"
+          else
+            ""
+        _
+          ""
+    _
+      ""
+
+// An unsigned min/max over individual words or a lexicographic pair.
+// Either word can come from the index or the gathered value.
+ll_gather_words(expr: IrExpr, key: String, value: String) -> (String, String)
+  match expr
+    IrBinary(op, IrBinary(shift, high, amount, _, _), low, _, _)
+      count = ll_ir_number(amount)
+      if op == IR_BIT_OR and shift == IR_SHIFT_LEFT_FIXED and count.0 and count.1 == 32
+        return (ll_gather_word(high, key, value), ll_gather_word(low, key, value))
+      ("", "")
+    _
+      ("zero", ll_gather_word(expr, key, value))
+
+ll_gather_reduction(stmt: IrStmt, term: String) -> (String, String)
+  match stmt
+    IrAssign(dest, IrConditional(IrBinary(op, lhs, rhs, _, _), yes, no, _, _), _, _)
+      if ll_ir_name(lhs) == term and ll_ir_name(rhs) == dest and ll_ir_name(yes) == term and ll_ir_name(no) == dest
+        if op == IR_GREATER_NUMBER
+          return ("smax", dest)
+        if op == IR_LESS_NUMBER
+          return ("smin", dest)
+      ("", "")
+    _
+      ("", "")
+
+ll_gather_filter(plan: LlvmLoopVersionPlan, body: List[IrStmt], s: LlvmFnState) -> List[LlvmGatherFilter]
+  n = len(body)
+  if (n != 5 and n != 7) or len(plan.accs) != 1 or plan.accs[0].cursor_array == ""
+    return []
+  if plan.is_desc or plan.is_le or plan.cond_offset != 0 or not plan.has_const_step or plan.const_step != 1
+    return []
+  if not llvm_str_contains(s.mod.triple, "x86_64") or ll_extract_simple_const_step(body[n - 1], plan.iv_name) != 1
+    return []
+  src = plan.accs[0].cursor_array
+  cursor = plan.accs[0].acc_name
+  key = match body[0]
+    IrBind(k, IrIndex(seq, a, ix, _, _), _, _)
+      if seq == IR_SEQUENCE_ARRAY and ll_ir_name(a) == src and ll_ir_name(ix) == plan.iv_name then k else ""
+    _
+      ""
+  if key == ""
+    return []
+  lookup = match body[1]
+    IrBind(v, IrIndex(seq, t, IrCall(c, args, _, _), _, _), _, _)
+      if seq == IR_SEQUENCE_ARRAY and ll_ir_name(c) == "Int" and len(args) == 1 and ll_ir_name(args[0]) == key
+        (v, ll_ir_name(t))
+      else
+        ("", "")
+    _
+      ("", "")
+  value = lookup.0
+  table = lookup.1
+  if table == "" or ll_cursor_target(body[2], cursor) != src
+    return []
+  match body[2]
+    IrExprStmt(IrCall(_, args, _, _), _, _)
+      if ll_ir_name(args[2]) != key
+        return []
+      unit
+    _
+      return []
+  test = match body[3]
+    IrAssign(name, IrBinary(op, lhs, IrConditional(cond, IrNumber(a, _, _), IrNumber(b, _, _), _, _), _, _), _, _)
+      if op == IR_ADD_NUMBER and name == cursor and ll_ir_name(lhs) == cursor and a == 1 and b == 0
+        ll_gather_test(cond, value)
+      else
+        ("", 0)
+    _
+      ("", 0)
+  if test.0 == ""
+    return []
+  for local_name in [cursor, plan.iv_name]
+    local = ll_lookup_local(local_name, s.locals)
+    if len(local) == 0 or head(local).is_ssa or head(local).ll_ty != "i64"
+      return []
+  state = s.mod.state
+  for arr in [src, table]
+    local = ll_lookup_local(arr, s.locals)
+    if len(local) == 0 or llvm_array_elem_type(head(local).value_type, state) != FixedIntType(EXACT_U32)
+      return []
+  mut names = [src, table, key, value, cursor, plan.iv_name]
+  if not plan.has_const_bound
+    names = names + [plan.bound_name]
+  mut result = LlvmGatherFilter(src, table, cursor, test.0, test.1, "", "", "", "")
+  if n == 7
+    match body[4]
+      IrBind(term, expr, _, _)
+        words = ll_gather_words(expr, key, value)
+        red = ll_gather_reduction(body[5], term)
+        if words.0 == "" or words.1 == "" or red.0 == ""
+          return []
+        acc = ll_lookup_local(red.1, s.locals)
+        if len(acc) == 0 or head(acc).is_ssa or prune_type(head(acc).value_type, state) != FixedIntType(EXACT_U64)
+          return []
+        names = names + [term, red.1]
+        result = result.with(reduction = red.0, target = red.1, upper = words.0, lower = words.1)
+        unit
+      _
+        return []
+  // Never substitute an outer local for a shadowing binding.
+  mut seen = LlvmIdxEmpty()
+  for name in names
+    if name == "" or llvm_idx_lookup(name, seen) >= 0
+      return []
+    seen = llvm_idx_put(name, 1, seen)
+  [result]
+
+// Use target-independent LLVM operations. Backends without a native gather
+// can legalize them to scalar loads. Only x86-64 opts into the cost model.
+ll_gather_declarations(windows: Bool) -> String
+  mut b = byte_buffer()
+  if windows
+    b = b.append("declare i32 @thea_ll_prefer_vector_gather() nounwind\n")
+  b = b.append("declare <8 x i32> @llvm.masked.gather.v8i32.v8p0(<8 x ptr>, <8 x i1>, <8 x i32>)\n")
+  b = b.append("declare <8 x i32> @llvm.experimental.vector.compress.v8i32(<8 x i32>, <8 x i1>, <8 x i32>)\n")
+  b = b.append("declare void @llvm.masked.store.v8i32.p0(<8 x i32>, ptr, <8 x i1>)\n")
+  b = b.append("declare i8 @llvm.ctpop.i8(i8)\n")
+  for op in ["smin", "smax"]
+    b = b.append("declare <8 x i64> @llvm." + op + ".v8i64(<8 x i64>, <8 x i64>)\n")
+    b = b.append("declare i64 @llvm.vector.reduce." + op + ".v8i64(<8 x i64>)\n")
+  b.finish()
+
+ll_gather_definition(sym: String, g: LlvmGatherFilter, windows: Bool) -> String
+  mut b = byte_buffer()
+  red = g.reduction
+  b = b.append("define internal fastcc i64 " + sym + "(ptr %k, ptr %t, i64 %size, i64 %n, i64 %i0, ptr %w0, ptr %r0, i32 %cutoff) alwaysinline nounwind {\nentry:\n")
+  // The source range is guarded by the parent loop. The table may alias
+  // that range. Use the original scalar loop whenever they overlap.
+  b = b.append("  %end = sub i64 %n, 8\n  %long = icmp sle i64 %i0, %end\n")
+  b = b.append("  %last = sub i64 %size, 1\n  %small = icmp ult i64 %last, 2147483647\n")
+  b = b.append("  %w.init = load i64, ptr %w0, align 8\n  %ok.w = icmp ule i64 %w.init, %i0\n")
+  b = b.append("  %ok.1 = and i1 %long, %small\n  %ok.2 = and i1 %ok.1, %ok.w\n")
+  b = b.append("  %ke = getelementptr i32, ptr %k, i64 %n\n  %te = getelementptr i32, ptr %t, i64 %size\n")
+  b = b.append("  %a = icmp ule ptr %ke, %t\n  %b = icmp ule ptr %te, %k\n")
+  b = b.append("  %clear = or i1 %a, %b\n  %ok = and i1 %ok.2, %clear\n")
+  if windows
+    b = b.append("  br i1 %ok, label %prefer, label %skip\nprefer:\n")
+    b = b.append("  %speed = call i32 @thea_ll_prefer_vector_gather()\n  %fast = icmp ne i32 %speed, 0\n")
+    b = b.append("  br i1 %fast, label %init, label %skip" + LL_PROF_TRAP_FALSE + "\n")
+  else
+    b = b.append("  br i1 %ok, label %init, label %skip\n")
+  b = b.append("skip:\n  ret i64 %i0\ninit:\n")
+  b = b.append("  %limit.0 = trunc i64 %size to i32\n")
+  b = b.append("  %limit.1 = insertelement <8 x i32> poison, i32 %limit.0, i32 0\n")
+  b = b.append("  %limit = shufflevector <8 x i32> %limit.1, <8 x i32> poison, <8 x i32> zeroinitializer\n")
+  b = b.append("  %one = insertelement <8 x i32> poison, i32 %cutoff, i32 0\n")
+  b = b.append("  %bound = shufflevector <8 x i32> %one, <8 x i32> poison, <8 x i32> zeroinitializer\n")
+  if red != ""
+    // Bias the sign bit once, so signed vector comparisons implement
+    // unsigned min/max without rebiasing the accumulator on each step.
+    b = b.append("  %seed.raw = load i64, ptr %r0, align 8\n")
+    b = b.append("  %r = xor i64 %seed.raw, -9223372036854775808\n")
+    b = b.append("  %seed = insertelement <8 x i64> poison, i64 %r, i32 0\n")
+    b = b.append("  %rv = shufflevector <8 x i64> %seed, <8 x i64> poison, <8 x i32> zeroinitializer\n")
+  b = b.append("  br label %batch\nbatch:\n")
+  b = b.append("  %i = phi i64 [%i0, %init], [%next, %join]\n")
+  b = b.append("  %w = phi i64 [%w.init, %init], [%more, %join]\n")
+  if red != ""
+    b = b.append("  %rank = phi <8 x i64> [%rv, %init], [%rank2, %join]\n")
+  // Check all indices before any gather or store. Resume at the first
+  // unprocessed lane group on failure so earlier writes precede the trap.
+  b = b.append("  %src = getelementptr inbounds i32, ptr %k, i64 %i\n")
+  b = b.append("  %keys = load <8 x i32>, ptr %src, align 4\n")
+  b = b.append("  %valid = icmp ult <8 x i32> %keys, %limit\n")
+  b = b.append("  %valid8 = bitcast <8 x i1> %valid to i8\n  %all = icmp eq i8 %valid8, -1\n")
+  b = b.append("  br i1 %all, label %gather, label %finish" + LL_PROF_TRAP_FALSE + "\ngather:\n")
+  b = b.append("  %addr = getelementptr inbounds i32, ptr %t, <8 x i32> %keys\n")
+  b = b.append("  %values = call <8 x i32> @llvm.masked.gather.v8i32.v8p0(<8 x ptr> align 4 %addr, <8 x i1> splat(i1 true), <8 x i32> poison)\n")
+  b = b.append("  %pass = icmp " + g.predicate + " <8 x i32> %values, %bound\n")
+  b = b.append("  %mask = bitcast <8 x i1> %pass to i8\n  %dense = icmp eq i8 %mask, -1\n")
+  b = b.append("  %dst = getelementptr inbounds i32, ptr %k, i64 %w\n")
+  b = b.append("  br i1 %dense, label %copy, label %compact\ncopy:\n")
+  b = b.append("  store <8 x i32> %keys, ptr %dst, align 4\n  br label %join\ncompact:\n")
+  // This is store-then-increment. Rejected lanes overwrite the same slot
+  // until the next survivor. The last lane's store is always observable,
+  // even if it does not advance the cursor.
+  b = b.append("  %writes = or i8 %mask, -128\n  %write = bitcast i8 %writes to <8 x i1>\n")
+  b = b.append("  %packed = call <8 x i32> @llvm.experimental.vector.compress.v8i32(<8 x i32> %keys, <8 x i1> %write, <8 x i32> poison)\n")
+  b = b.append("  %len = call i8 @llvm.ctpop.i8(i8 %writes)\n  %cnt = zext i8 %len to i32\n")
+  b = b.append("  %cntv = insertelement <8 x i32> poison, i32 %cnt, i64 0\n")
+  b = b.append("  %count = shufflevector <8 x i32> %cntv, <8 x i32> poison, <8 x i32> zeroinitializer\n")
+  b = b.append("  %wm = icmp ugt <8 x i32> %count, <i32 0,i32 1,i32 2,i32 3,i32 4,i32 5,i32 6,i32 7>\n")
+  b = b.append("  call void @llvm.masked.store.v8i32.p0(<8 x i32> %packed, ptr align 4 %dst, <8 x i1> %wm)\n")
+  b = b.append("  %pop = call i8 @llvm.ctpop.i8(i8 %mask)\n  %num = zext i8 %pop to i64\n")
+  b = b.append("  br label %join\njoin:\n  %inc = phi i64 [8, %copy], [%num, %compact]\n")
+  b = b.append("  %more = add nuw nsw i64 %w, %inc\n")
+  if red != ""
+    // Interleave words within each 128-bit half. Permuting lanes does not
+    // change the result of unsigned min or max. All lanes participate.
+    b = b.append("  %not_keys = xor <8 x i32> %keys, splat(i32 -1)\n")
+    b = b.append("  %not_values = xor <8 x i32> %values, splat(i32 -1)\n")
+    upper = if g.upper == "zero" then "zeroinitializer" else "%" + g.upper
+    b = b.append("  %biased = xor <8 x i32> " + upper + ", splat(i32 -2147483648)\n")
+    b = b.append("  %words = shufflevector <8 x i32> %" + g.lower + ", <8 x i32> %biased, <16 x i32> <i32 0,i32 8,i32 1,i32 9,i32 4,i32 12,i32 5,i32 13,i32 2,i32 10,i32 3,i32 11,i32 6,i32 14,i32 7,i32 15>\n")
+    b = b.append("  %term = bitcast <16 x i32> %words to <8 x i64>\n")
+    b = b.append("  %rank2 = call <8 x i64> @llvm." + red + ".v8i64(<8 x i64> %term, <8 x i64> %rank)\n")
+  b = b.append("  %next = add nuw nsw i64 %i, 8\n  %again = icmp sle i64 %next, %end\n")
+  b = b.append("  br i1 %again, label %batch, label %finish\nfinish:\n")
+  b = b.append("  %out.i = phi i64 [%i,%batch], [%next,%join]\n  %out.w = phi i64 [%w,%batch], [%more,%join]\n")
+  if red != ""
+    b = b.append("  %out.rank = phi <8 x i64> [%rank,%batch], [%rank2,%join]\n")
+    b = b.append("  %result = call i64 @llvm.vector.reduce." + red + ".v8i64(<8 x i64> %out.rank)\n")
+    b = b.append("  %raw = xor i64 %result, -9223372036854775808\n  store i64 %raw, ptr %r0, align 8\n")
+  b = b.append("  store i64 %out.w, ptr %w0, align 8\n  ret i64 %out.i\n}\n")
+  b.finish()

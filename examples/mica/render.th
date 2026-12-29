@@ -1,0 +1,58 @@
+from bytes import ByteBuffer, byte_buffer
+from compile import Instruction, CompiledFunction, CompiledMica
+
+export render_errors, render_disassembly, render_lines
+
+append_lines(lines: List[String], index: Int, output: ByteBuffer) -> ByteBuffer
+  if index == len(lines)
+    output
+  else
+    append_lines(lines, index + 1, output.append(lines[index]).append("\n"))
+
+render_errors(errors: List[String]) -> String
+  append_lines(errors, 0, byte_buffer()).finish()
+
+render_lines(lines: List[String]) -> String
+  append_lines(lines, 0, byte_buffer()).finish()
+
+pad_index(index: Int) -> String
+  if index < 10
+    "000" + number_text(index)
+  elif index < 100
+    "00" + number_text(index)
+  elif index < 1000
+    "0" + number_text(index)
+  else
+    number_text(index)
+
+instruction_operand(instruction: Instruction) -> String
+  if instruction.kind == "int" or instruction.kind == "bool" or instruction.kind == "load" or instruction.kind == "store" or instruction.kind == "jump" or instruction.kind == "jump-false" or instruction.kind == "label"
+    " " + number_text(instruction.operand)
+  elif instruction.kind == "string"
+    " \"" + instruction.text + "\""
+  elif instruction.kind == "unary" or instruction.kind == "binary"
+    " " + instruction.text
+  elif instruction.kind == "call"
+    " " + instruction.text + "/" + number_text(instruction.operand)
+  else
+    ""
+
+render_code(code: List[Instruction], index: Int, output: ByteBuffer) -> ByteBuffer
+  if index == len(code)
+    output
+  else
+    instruction = code[index]
+    line = "  " + pad_index(index) + "  " + instruction.kind + instruction_operand(instruction) + "  ; line " + number_text(instruction.line) + "\n"
+    render_code(code, index + 1, output.append(line))
+
+render_functions(functions: List[CompiledFunction], index: Int, output: ByteBuffer) -> ByteBuffer
+  if index == len(functions)
+    output
+  else
+    function = functions[index]
+    prefix = if index == 0 then output else output.append("\n")
+    header = "fn " + function.name + "/" + number_text(function.arity) + " locals=" + number_text(function.local_count) + "\n"
+    render_functions(functions, index + 1, render_code(function.code, 0, prefix.append(header)))
+
+render_disassembly(program: CompiledMica) -> String
+  if len(program.errors) > 0 then render_errors(program.errors) else render_functions(program.functions, 0, byte_buffer()).finish()

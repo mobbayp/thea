@@ -1,0 +1,797 @@
+// Native Apple Silicon Metal Shading Language (MSL) compute emitter for Thea's
+// unified LLVM 23 backend. Emits direct, zero-overhead MSL compiled live at
+// runtime via [MTLDevice newLibraryWithSource:options:error:].
+// Explicit vendor selection only (`import metal`); never a generic gpu package.
+from bytes import byte_buffer
+from thea.compiler.analysis.kernel_check import KernelFunction, kernel_name, kernel_lookup, kernel_member, kernel_parameter_types, NoKernelFunction, FoundKernelFunction
+from thea.compiler.analysis.type_system import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.exact_width import *
+from thea.language.program.tokens import TOKEN_MINUS, TOKEN_NOT, TOKEN_TILDE
+from thea.language.source_location import Span
+
+class MslBufSlot
+  slot: Int
+  param_name: String
+  ctype: String
+
+class MslScalarParam
+  param_name: String
+  ctype: String
+  is_float: Bool
+  arg_index: Int
+
+class MslContext
+  short_name: String
+  thread_param: String
+  buf_slots: List[MslBufSlot]
+  scalar_params: List[MslScalarParam]
+  uses_shared: Bool
+  uses_atomic_slots: List[Int]
+  functions: List[IrStmt]
+  helper_names: List[String]
+
+msl_failure(span: Span, msg: String) -> Never
+  abort(span.location() + ": Metal kernel: " + msg)
+
+msl_short_name(full: String) -> String
+  mut last = 0
+  mut i = 0
+  while i < len(full)
+    if full[i] == ":" or full[i] == "."
+      last = i + 1
+    i = i + 1
+  if last < len(full) then full[last:] else full
+
+msl_ends_with(text: String, suffix: String) -> Bool
+  len(text) >= len(suffix) and text[len(text) - len(suffix):] == suffix
+
+msl_sanitize_ident(name: String) -> String
+  mut b = byte_buffer()
+  b = b.append("v_")
+  mut i = 0
+  while i < len(name)
+    c = byte_at(name, i)
+    ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+    if ok
+      b = b.append(name[i:i + 1])
+    else
+      b = b.append("_")
+    i = i + 1
+  b.finish()
+
+msl_fn_ident(name: String) -> String
+  mut b = byte_buffer()
+  b = b.append("thea_fn_")
+  mut i = 0
+  while i < len(name)
+    c = byte_at(name, i)
+    ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+    if ok
+      b = b.append(name[i:i + 1])
+    else
+      b = b.append("_")
+    i = i + 1
+  b.finish()
+
+msl_typed_buf_ctype(nominal: String) -> String
+  if nominal == "@module:metal:F32Buf"
+    "float"
+  elif nominal == "@module:metal:F16Buf"
+    "half"
+  elif nominal == "@module:metal:U32Buf"
+    "uint"
+  elif nominal == "@module:metal:I32Buf"
+    "int"
+  elif nominal == "@module:metal:I64Buf"
+    "long"
+  elif nominal == "@module:metal:U64Buf"
+    "ulong"
+  elif nominal == "@module:metal:U8Buf"
+    "uchar"
+  else
+    ""
+
+msl_scalar_ctype(vt: TypeNode, span: Span) -> String
+  match vt
+    NumberType()
+      "long"
+    FloatType()
+      "float"
+    F32Type()
+      "float"
+    BoolType()
+      "bool"
+    FixedIntType(kind)
+      if kind == EXACT_U8
+        "uchar"
+      elif kind == EXACT_I8
+        "char"
+      elif kind == EXACT_U16
+        "ushort"
+      elif kind == EXACT_I16
+        "short"
+      elif kind == EXACT_U32
+        "uint"
+      elif kind == EXACT_I32
+        "int"
+      elif kind == EXACT_U64
+        "ulong"
+      else
+        "long"
+    NominalType(n)
+      if n == "Unit"
+        "void"
+      elif n == "@module:metal:Thread"
+        "TheaThread"
+      else
+        msl_failure(span, "unsupported Metal scalar type: " + n)
+        "long"
+    _
+      msl_failure(span, "unsupported Metal scalar type")
+      "long"
+
+msl_is_float_type(vt: TypeNode) -> Bool
+  match vt
+    FloatType()
+      true
+    F32Type()
+      true
+    _
+      false
+
+msl_find_buf_slot_by_param(pname: String, slots: List[MslBufSlot]) -> Int
+  for s in slots
+    if s.param_name == pname
+      return s.slot
+  -1
+
+msl_buf_ctype_for_slot(slot: Int, slots: List[MslBufSlot]) -> String
+  for s in slots
+    if s.slot == slot
+      return s.ctype
+  ""
+
+msl_has_slot(slot: Int, slots: List[MslBufSlot]) -> Bool
+  for s in slots
+    if s.slot == slot
+      return true
+  false
+
+msl_add_slot(slot: Int, ctype: String, slots: List[MslBufSlot]) -> List[MslBufSlot]
+  if msl_has_slot(slot, slots)
+    slots
+  else
+    slots + [MslBufSlot(slot, "", ctype)]
+
+msl_has_int(v: Int, xs: List[Int]) -> Bool
+  for x in xs
+    if x == v
+      return true
+  false
+
+msl_const_slot(expr: IrExpr, span: Span) -> Int
+  match expr
+    IrNumber(v, _, sp)
+      if v < 0 or v > 15
+        msl_failure(sp, "Metal buffer slot must be between 0 and 15")
+      v
+    _
+      msl_failure(span, "Metal buffer slot must be a compile-time integer constant")
+      0
+
+msl_api_short(name: String) -> String
+  pref = "@module:metal:"
+  if len(name) > len(pref) and name[:len(pref)] == pref
+    name[len(pref):]
+  else
+    ""
+
+// Scan statements to discover slot-based buffers, shared memory, atomic buffers, and helper calls.
+class MslScanRes
+  slots: List[MslBufSlot]
+  uses_shared: Bool
+  atomic_slots: List[Int]
+  helpers: List[String]
+
+msl_scan_expr(expr: IrExpr, functions: List[IrStmt], res: MslScanRes) -> MslScanRes
+  match expr
+    IrUnary(_, r, _, _)
+      msl_scan_expr(r, functions, res)
+    IrBinary(_, l, r, _, _)
+      msl_scan_expr(r, functions, msl_scan_expr(l, functions, res))
+    IrConditional(c, y, n, _, _)
+      msl_scan_expr(n, functions, msl_scan_expr(y, functions, msl_scan_expr(c, functions, res)))
+    IrFieldAccess(t, _, _, _, _, _)
+      msl_scan_expr(t, functions, res)
+    IrIndex(_, t, idx, _, _)
+      msl_scan_expr(idx, functions, msl_scan_expr(t, functions, res))
+    IrBlockExpr(body, _, _)
+      msl_scan_stmts(body, functions, res)
+    IrCall(callee, args, _, sp)
+      mut cur = res
+      for a in args
+        cur = msl_scan_expr(a, functions, cur)
+      cname = kernel_name(callee)
+      api = msl_api_short(cname)
+      if api == "load_f32" or api == "store_f32"
+        slot_arg = if (api == "load_f32" and len(args) == 3) or (api == "store_f32" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "float", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "load_f16" or api == "store_f16"
+        slot_arg = if (api == "load_f16" and len(args) == 3) or (api == "store_f16" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "half", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "load_u32" or api == "store_u32"
+        slot_arg = if (api == "load_u32" and len(args) == 3) or (api == "store_u32" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "uint", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "load_i32" or api == "store_i32"
+        slot_arg = if (api == "load_i32" and len(args) == 3) or (api == "store_i32" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "int", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "load_i64" or api == "store_i64"
+        slot_arg = if (api == "load_i64" and len(args) == 3) or (api == "store_i64" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "long", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "load_u64" or api == "store_u64"
+        slot_arg = if (api == "load_u64" and len(args) == 3) or (api == "store_u64" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "ulong", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "load_u8" or api == "store_u8"
+        slot_arg = if (api == "load_u8" and len(args) == 3) or (api == "store_u8" and len(args) == 4) then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        cur = MslScanRes(msl_add_slot(slot, "uchar", cur.slots), cur.uses_shared, cur.atomic_slots, cur.helpers)
+      elif api == "atomic_add_u32" or api == "atomic_sub_u32" or api == "atomic_min_u32" or api == "atomic_max_u32"
+        slot_arg = if len(args) == 4 then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        at = if msl_has_int(slot, cur.atomic_slots) then cur.atomic_slots else cur.atomic_slots + [slot]
+        cur = MslScanRes(msl_add_slot(slot, "uint", cur.slots), cur.uses_shared, at, cur.helpers)
+      elif api == "atomic_add_i32"
+        slot_arg = if len(args) == 4 then args[1] else args[0]
+        slot = msl_const_slot(slot_arg, sp)
+        at = if msl_has_int(slot, cur.atomic_slots) then cur.atomic_slots else cur.atomic_slots + [slot]
+        cur = MslScanRes(msl_add_slot(slot, "int", cur.slots), cur.uses_shared, at, cur.helpers)
+      elif len(api) >= 7 and api[:7] == "shared_"
+        cur = MslScanRes(cur.slots, true, cur.atomic_slots, cur.helpers)
+      elif len(args) >= 1 and msl_typed_buf_of(args[0]) != ""
+        unit
+      elif api == "" and cname != "" and not kernel_member(cname, cur.helpers)
+        match kernel_lookup(cname, functions)
+          FoundKernelFunction(hfn)
+            h_next = cur.helpers + [cname]
+            cur = msl_scan_stmts(hfn.body, functions, MslScanRes(cur.slots, cur.uses_shared, cur.atomic_slots, h_next))
+          NoKernelFunction()
+            unit
+      cur
+    _
+      res
+
+msl_scan_stmts(stmts: List[IrStmt], functions: List[IrStmt], res: MslScanRes) -> MslScanRes
+  mut cur = res
+  for st in stmts
+    match st
+      IrBind(_, e, _, _)
+        cur = msl_scan_expr(e, functions, cur)
+        unit
+      IrAssign(_, e, _, _)
+        cur = msl_scan_expr(e, functions, cur)
+        unit
+      IrExprStmt(e, _, _)
+        cur = msl_scan_expr(e, functions, cur)
+        unit
+      IrIf(c, b, a, _, _)
+        cur = msl_scan_stmts(a, functions, msl_scan_stmts(b, functions, msl_scan_expr(c, functions, cur)))
+        unit
+      IrWhile(c, b, _, _)
+        cur = msl_scan_stmts(b, functions, msl_scan_expr(c, functions, cur))
+        unit
+      IrReturn(e, _, _)
+        cur = msl_scan_expr(e, functions, cur)
+        unit
+      _
+        unit
+  cur
+
+msl_math_fn(name: String) -> String
+  if name == "abs_float"
+    "fabs"
+  elif name == "ln"
+    "log"
+  elif name == "sqrt" or name == "exp" or name == "exp2" or name == "log2" or name == "log10" or name == "sin" or name == "cos" or name == "tan" or name == "tanh" or name == "floor" or name == "ceil" or name == "round" or name == "trunc" or name == "pow" or name == "fmod" or name == "atan2" or name == "fma" or name == "rsqrt"
+    name
+  else
+    ""
+
+msl_typed_buf_of(expr: IrExpr) -> String
+  match ir_expr_type(expr)
+    NominalType(n)
+      msl_typed_buf_ctype(n)
+    _
+      ""
+
+msl_buf_expr_slot(expr: IrExpr, ctx: MslContext, sp: Span) -> Int
+  match expr
+    IrName(n, _, _)
+      slot = msl_find_buf_slot_by_param(n, ctx.buf_slots)
+      if slot < 0
+        msl_failure(sp, "unknown Metal buffer parameter: " + n)
+      slot
+    _
+      msl_failure(sp, "Metal buffer operation requires a buffer parameter")
+      0
+
+msl_emit_expr(expr: IrExpr, ctx: MslContext) -> String
+  match expr
+    IrNumber(v, vt, _)
+      match vt
+        FixedIntType(kind)
+          if kind == EXACT_U32
+            number_text(v) + "u"
+          elif kind == EXACT_I32
+            number_text(v)
+          elif kind == EXACT_U64
+            number_text(v) + "UL"
+          elif kind == EXACT_U8
+            "uchar(" + number_text(v) + ")"
+          else
+            number_text(v) + "L"
+        _
+          if v == -9223372036854775807 - 1
+            "(-9223372036854775807L - 1L)"
+          else
+            number_text(v) + "L"
+    IrFloat(text, _, _)
+      if len(text) > 0 and (text[len(text) - 1:] == "f" or text[len(text) - 1:] == "F")
+        text
+      else
+        text + "f"
+    IrBool(flag, _, _)
+      if flag == 0 then "false" else "true"
+    IrName(name, vt, _)
+      if name == "unit" and vt == NominalType("Unit")
+        "0L"
+      else
+        msl_sanitize_ident(name)
+    IrFieldAccess(target, _, fname, _, _, sp)
+      "(" + msl_emit_expr(target, ctx) + "." + fname + ")"
+    IrUnary(op, right, _, sp)
+      r = msl_emit_expr(right, ctx)
+      if op == TOKEN_MINUS
+        "(-(" + r + "))"
+      elif op == TOKEN_NOT
+        "(!(" + r + "))"
+      elif op == TOKEN_TILDE
+        "(~(" + r + "))"
+      else
+        msl_failure(sp, "unsupported unary operator in Metal kernel")
+        "0"
+    IrBinary(op, left, right, _, sp)
+      l = msl_emit_expr(left, ctx)
+      r = msl_emit_expr(right, ctx)
+      if op == IR_ADD_NUMBER or op == IR_ADD_FLOAT or op == IR_ADD_F32 or op == IR_ADD_FIXED
+        "(" + l + " + " + r + ")"
+      elif op == IR_SUB_NUMBER or op == IR_SUB_FLOAT or op == IR_SUB_F32 or op == IR_SUB_FIXED
+        "(" + l + " - " + r + ")"
+      elif op == IR_MUL_NUMBER or op == IR_MUL_FLOAT or op == IR_MUL_F32 or op == IR_MUL_FIXED
+        "(" + l + " * " + r + ")"
+      elif op == IR_DIV_NUMBER or op == IR_DIV_FLOAT or op == IR_DIV_F32 or op == IR_DIV_FIXED
+        "(" + l + " / " + r + ")"
+      elif op == IR_REMAINDER_NUMBER or op == IR_REMAINDER_FIXED
+        "(" + l + " % " + r + ")"
+      elif op == IR_REMAINDER_FLOAT or op == IR_REMAINDER_F32
+        "fmod(" + l + ", " + r + ")"
+      elif op == IR_POWER_FLOAT or op == IR_POWER_F32
+        "pow(" + l + ", " + r + ")"
+      elif op == IR_EQUAL
+        "(" + l + " == " + r + ")"
+      elif op == IR_NOT_EQUAL
+        "(" + l + " != " + r + ")"
+      elif op == IR_LESS_NUMBER or op == IR_LESS_FLOAT or op == IR_LESS_F32
+        "(" + l + " < " + r + ")"
+      elif op == IR_LESS_EQUAL_NUMBER or op == IR_LESS_EQUAL_FLOAT or op == IR_LESS_EQUAL_F32
+        "(" + l + " <= " + r + ")"
+      elif op == IR_GREATER_NUMBER or op == IR_GREATER_FLOAT or op == IR_GREATER_F32
+        "(" + l + " > " + r + ")"
+      elif op == IR_GREATER_EQUAL_NUMBER or op == IR_GREATER_EQUAL_FLOAT or op == IR_GREATER_EQUAL_F32
+        "(" + l + " >= " + r + ")"
+      elif op == IR_AND
+        "(" + l + " && " + r + ")"
+      elif op == IR_OR
+        "(" + l + " || " + r + ")"
+      elif op == IR_BIT_AND
+        "(" + l + " & " + r + ")"
+      elif op == IR_BIT_OR
+        "(" + l + " | " + r + ")"
+      elif op == IR_BIT_XOR
+        "(" + l + " ^ " + r + ")"
+      elif op == IR_SHIFT_LEFT or op == IR_SHIFT_LEFT_FIXED
+        "(" + l + " << " + r + ")"
+      elif op == IR_SHIFT_RIGHT or op == IR_SHIFT_RIGHT_FIXED
+        "(" + l + " >> " + r + ")"
+      else
+        msl_failure(sp, "unsupported binary operator in Metal kernel")
+        "0"
+    IrConditional(c, y, n, _, _)
+      "(" + msl_emit_expr(c, ctx) + " ? " + msl_emit_expr(y, ctx) + " : " + msl_emit_expr(n, ctx) + ")"
+    IrCall(callee, args, vt, sp)
+      msl_emit_call(callee, args, vt, ctx, sp)
+    _
+      msl_failure(Span("", 1, 1, 1, 1), "unsupported expression in Metal kernel '" + ctx.short_name + "'")
+      "0"
+
+msl_emit_call(callee: IrExpr, args: List[IrExpr], vt: TypeNode, ctx: MslContext, sp: Span) -> String
+  cname = kernel_name(callee)
+  // 1. Typed buffer methods: x.len(), x[i], x.get(i), x.set(i, v)
+  if len(args) >= 1 and msl_typed_buf_of(args[0]) != ""
+    ctype = msl_typed_buf_of(args[0])
+    slot = msl_buf_expr_slot(args[0], ctx, sp)
+    bname = "buf" + number_text(slot)
+    if msl_ends_with(cname, ".len") and len(args) == 1
+      return "long(thea_params.buf_lens[" + number_text(slot) + "])"
+    elif (msl_ends_with(cname, ".get") or msl_ends_with(cname, ".index")) and len(args) == 2
+      idx = msl_emit_expr(args[1], ctx)
+      if ctype == "half"
+        return "float(" + bname + "[" + idx + "])"
+      else
+        return bname + "[" + idx + "]"
+    elif msl_ends_with(cname, ".set") and len(args) == 3
+      idx = msl_emit_expr(args[1], ctx)
+      val = msl_emit_expr(args[2], ctx)
+      if ctype == "half"
+        return "(" + bname + "[" + idx + "] = half(" + val + "), 0L)"
+      else
+        return "(" + bname + "[" + idx + "] = " + ctype + "(" + val + "), 0L)"
+  // 2. Explicit metal.* device intrinsics
+  api = msl_api_short(cname)
+  if api == "int_arg"
+    idx_arg = if len(args) == 2 then args[1] else args[0]
+    return "thea_params.ints[" + msl_emit_expr(idx_arg, ctx) + "]"
+  elif api == "float_arg"
+    idx_arg = if len(args) == 2 then args[1] else args[0]
+    return "thea_params.floats[" + msl_emit_expr(idx_arg, ctx) + "]"
+  elif api == "buffer_length"
+    slot_arg = if len(args) == 2 then args[1] else args[0]
+    return "long(thea_params.buf_lens[" + msl_emit_expr(slot_arg, ctx) + "])"
+  elif api == "load_f32" or api == "load_f16" or api == "load_u32" or api == "load_i32" or api == "load_i64" or api == "load_u64" or api == "load_u8"
+    slot_arg = if len(args) == 3 then args[1] else args[0]
+    idx_arg = if len(args) == 3 then args[2] else args[1]
+    slot = msl_const_slot(slot_arg, sp)
+    idx = msl_emit_expr(idx_arg, ctx)
+    bname = "buf" + number_text(slot)
+    if api == "load_f16"
+      return "float(" + bname + "[" + idx + "])"
+    else
+      return bname + "[" + idx + "]"
+  elif api == "store_f32" or api == "store_f16" or api == "store_u32" or api == "store_i32" or api == "store_i64" or api == "store_u64" or api == "store_u8"
+    slot_arg = if len(args) == 4 then args[1] else args[0]
+    idx_arg = if len(args) == 4 then args[2] else args[1]
+    val_arg = if len(args) == 4 then args[3] else args[2]
+    slot = msl_const_slot(slot_arg, sp)
+    idx = msl_emit_expr(idx_arg, ctx)
+    val = msl_emit_expr(val_arg, ctx)
+    bname = "buf" + number_text(slot)
+    if api == "store_f16"
+      return "(" + bname + "[" + idx + "] = half(" + val + "), 0L)"
+    elif api == "store_f32"
+      return "(" + bname + "[" + idx + "] = float(" + val + "), 0L)"
+    elif api == "store_u32"
+      return "(" + bname + "[" + idx + "] = uint(" + val + "), 0L)"
+    elif api == "store_i32"
+      return "(" + bname + "[" + idx + "] = int(" + val + "), 0L)"
+    elif api == "store_i64"
+      return "(" + bname + "[" + idx + "] = long(" + val + "), 0L)"
+    elif api == "store_u64"
+      return "(" + bname + "[" + idx + "] = ulong(" + val + "), 0L)"
+    else
+      return "(" + bname + "[" + idx + "] = uchar(" + val + "), 0L)"
+  elif api == "shared_load_f32"
+    idx_arg = if len(args) == 2 then args[1] else args[0]
+    return "((threadgroup float *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "]"
+  elif api == "shared_store_f32"
+    idx_arg = if len(args) == 3 then args[1] else args[0]
+    val_arg = if len(args) == 3 then args[2] else args[1]
+    return "(((threadgroup float *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "] = float(" + msl_emit_expr(val_arg, ctx) + "), 0L)"
+  elif api == "shared_load_u32"
+    idx_arg = if len(args) == 2 then args[1] else args[0]
+    return "((threadgroup uint *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "]"
+  elif api == "shared_store_u32"
+    idx_arg = if len(args) == 3 then args[1] else args[0]
+    val_arg = if len(args) == 3 then args[2] else args[1]
+    return "(((threadgroup uint *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "] = uint(" + msl_emit_expr(val_arg, ctx) + "), 0L)"
+  elif api == "shared_load_i32"
+    idx_arg = if len(args) == 2 then args[1] else args[0]
+    return "((threadgroup int *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "]"
+  elif api == "shared_store_i32"
+    idx_arg = if len(args) == 3 then args[1] else args[0]
+    val_arg = if len(args) == 3 then args[2] else args[1]
+    return "(((threadgroup int *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "] = int(" + msl_emit_expr(val_arg, ctx) + "), 0L)"
+  elif api == "barrier"
+    return "(threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device), 0L)"
+  elif api == "simd_barrier"
+    return "(simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device), 0L)"
+  elif api == "simd_sum_f32" or api == "simd_sum_u32"
+    v_arg = if len(args) == 2 then args[1] else args[0]
+    return "simd_sum(" + msl_emit_expr(v_arg, ctx) + ")"
+  elif api == "simd_min_f32" or api == "simd_min_u32"
+    v_arg = if len(args) == 2 then args[1] else args[0]
+    return "simd_min(" + msl_emit_expr(v_arg, ctx) + ")"
+  elif api == "simd_max_f32" or api == "simd_max_u32"
+    v_arg = if len(args) == 2 then args[1] else args[0]
+    return "simd_max(" + msl_emit_expr(v_arg, ctx) + ")"
+  elif api == "simd_broadcast_f32" or api == "simd_broadcast_u32"
+    v_arg = if len(args) == 3 then args[1] else args[0]
+    lane_arg = if len(args) == 3 then args[2] else args[1]
+    return "simd_broadcast(" + msl_emit_expr(v_arg, ctx) + ", ushort(" + msl_emit_expr(lane_arg, ctx) + "))"
+  elif api == "simd_shuffle_down_f32" or api == "simd_shuffle_down_u32"
+    v_arg = if len(args) == 3 then args[1] else args[0]
+    d_arg = if len(args) == 3 then args[2] else args[1]
+    return "simd_shuffle_down(" + msl_emit_expr(v_arg, ctx) + ", ushort(" + msl_emit_expr(d_arg, ctx) + "))"
+  elif api == "atomic_add_u32"
+    slot_arg = if len(args) == 4 then args[1] else args[0]
+    idx_arg = if len(args) == 4 then args[2] else args[1]
+    val_arg = if len(args) == 4 then args[3] else args[2]
+    slot = msl_const_slot(slot_arg, sp)
+    return "atomic_fetch_add_explicit((device atomic_uint *)&buf" + number_text(slot) + "[" + msl_emit_expr(idx_arg, ctx) + "], uint(" + msl_emit_expr(val_arg, ctx) + "), memory_order_relaxed)"
+  elif api == "shared_atomic_add_u32"
+    idx_arg = if len(args) == 3 then args[1] else args[0]
+    val_arg = if len(args) == 3 then args[2] else args[1]
+    return "atomic_fetch_add_explicit((threadgroup atomic_uint *)&((threadgroup uint *)thea_shared)[" + msl_emit_expr(idx_arg, ctx) + "], uint(" + msl_emit_expr(val_arg, ctx) + "), memory_order_relaxed)"
+  elif api == "f32"
+    return "float(" + msl_emit_expr(args[0], ctx) + ")"
+  elif api == "f16"
+    return "float(half(" + msl_emit_expr(args[0], ctx) + "))"
+  elif api == "trunc_int"
+    return "long(" + msl_emit_expr(args[0], ctx) + ")"
+  elif api == "fma"
+    return "fma(" + msl_emit_expr(args[0], ctx) + ", " + msl_emit_expr(args[1], ctx) + ", " + msl_emit_expr(args[2], ctx) + ")"
+  // 3. Builtin numeric casts and math
+  if cname == "Float" or cname == "F32"
+    return "float(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "Int" or cname == "trunc_int" or cname == "trunc_to_int"
+    return "long(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "floor_int" or cname == "floor_to_int"
+    return "long(floor(" + msl_emit_expr(args[0], ctx) + "))"
+  elif cname == "ceil_int" or cname == "ceil_to_int"
+    return "long(ceil(" + msl_emit_expr(args[0], ctx) + "))"
+  elif cname == "round_int" or cname == "round_to_int"
+    return "long(round(" + msl_emit_expr(args[0], ctx) + "))"
+  elif cname == "U32"
+    return "uint(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "I32"
+    return "int(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "U64"
+    return "ulong(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "I64"
+    return "long(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "U8" or cname == "Byte"
+    return "uchar(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "I8"
+    return "char(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "U16"
+    return "ushort(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "I16"
+    return "short(" + msl_emit_expr(args[0], ctx) + ")"
+  elif cname == "Bool"
+    return "bool(" + msl_emit_expr(args[0], ctx) + ")"
+  mfn = msl_math_fn(cname)
+  if mfn != ""
+    mut ab = byte_buffer()
+    mut i = 0
+    for a in args
+      if i > 0
+        ab = ab.append(", ")
+      ab = ab.append(msl_emit_expr(a, ctx))
+      i = i + 1
+    return mfn + "(" + ab.finish() + ")"
+  // 4. Same-file pure helper function
+  if kernel_member(cname, ctx.helper_names)
+    mut ab = byte_buffer()
+    mut i = 0
+    for a in args
+      if i > 0
+        ab = ab.append(", ")
+      ab = ab.append(msl_emit_expr(a, ctx))
+      i = i + 1
+    return msl_fn_ident(cname) + "(" + ab.finish() + ")"
+  msl_failure(sp, "unsupported function call in Metal kernel: " + cname)
+  "0"
+
+msl_emit_stmts(stmts: List[IrStmt], ctx: MslContext, indent: String, is_helper: Bool, helper_is_void: Bool) -> String
+  mut out = byte_buffer()
+  n = len(stmts)
+  mut idx = 0
+  while idx < n
+    s = stmts[idx]
+    is_last = idx == n - 1
+    match s
+      IrBind(name, expr, vt, sp)
+        if name == "_"
+          out = out.append(indent).append("(void)(").append(msl_emit_expr(expr, ctx)).append(");\n")
+        else
+          ctype = msl_scalar_ctype(vt, sp)
+          if ctype == "void"
+            out = out.append(indent).append("(void)(").append(msl_emit_expr(expr, ctx)).append(");\n")
+          else
+            out = out.append(indent).append(ctype).append(" ").append(msl_sanitize_ident(name)).append(" = ").append(msl_emit_expr(expr, ctx)).append(";\n")
+        unit
+      IrAssign(name, expr, _, _)
+        out = out.append(indent).append(msl_sanitize_ident(name)).append(" = ").append(msl_emit_expr(expr, ctx)).append(";\n")
+        unit
+      IrExprStmt(expr, _, _)
+        if is_helper and is_last and not helper_is_void
+          out = out.append(indent).append("return ").append(msl_emit_expr(expr, ctx)).append(";\n")
+        else
+          out = out.append(indent).append("(void)(").append(msl_emit_expr(expr, ctx)).append(");\n")
+        unit
+      IrIf(cond, body, alt, _, _)
+        out = out.append(indent).append("if (").append(msl_emit_expr(cond, ctx)).append(") {\n")
+        out = out.append(msl_emit_stmts(body, ctx, indent + "    ", is_helper and is_last, helper_is_void))
+        out = out.append(indent).append("}")
+        if len(alt) > 0
+          out = out.append(" else {\n")
+          out = out.append(msl_emit_stmts(alt, ctx, indent + "    ", is_helper and is_last, helper_is_void))
+          out = out.append(indent).append("}\n")
+        else
+          out = out.append("\n")
+        unit
+      IrWhile(cond, body, _, _)
+        out = out.append(indent).append("while (").append(msl_emit_expr(cond, ctx)).append(") {\n")
+        out = out.append(msl_emit_stmts(body, ctx, indent + "    ", false, true))
+        out = out.append(indent).append("}\n")
+        unit
+      IrReturn(expr, _, _)
+        if is_helper and not helper_is_void
+          out = out.append(indent).append("return ").append(msl_emit_expr(expr, ctx)).append(";\n")
+        else
+          out = out.append(indent).append("return;\n")
+        unit
+      IrBreak(_, _)
+        out = out.append(indent).append("break;\n")
+        unit
+      IrContinue(_, _)
+        out = out.append(indent).append("continue;\n")
+        unit
+      IrMatch(_, _, _, sp)
+        msl_failure(sp, "unsupported match statement in Metal kernel '" + ctx.short_name + "'")
+        unit
+      IrFunction(fname, _, _, _, _, sp)
+        msl_failure(sp, "nested function '" + fname + "' is unsupported in Metal kernel '" + ctx.short_name + "'")
+        unit
+      IrType(tname, _, _, _, sp)
+        msl_failure(sp, "type declaration '" + tname + "' is unsupported in Metal kernel '" + ctx.short_name + "'")
+        unit
+      _
+        msl_failure(Span("", 1, 1, 1, 1), "unsupported statement in Metal kernel '" + ctx.short_name + "'")
+        unit
+    idx = idx + 1
+  out.finish()
+
+msl_emit_helper(hname: String, ctx: MslContext, span: Span) -> String
+  match kernel_lookup(hname, ctx.functions)
+    NoKernelFunction()
+      ""
+    FoundKernelFunction(hfn)
+      ptypes = kernel_parameter_types(hfn.value_type)
+      ret_t = match hfn.value_type
+        FunctionType(_, r)
+          r
+        _
+          NominalType("Unit")
+      ret_c = msl_scalar_ctype(ret_t, span)
+      mut pbuf = byte_buffer()
+      mut i = 0
+      while i < len(hfn.params) and i < len(ptypes)
+        if i > 0
+          pbuf = pbuf.append(", ")
+        pbuf = pbuf.append(msl_scalar_ctype(ptypes[i], span)).append(" ").append(msl_sanitize_ident(hfn.params[i]))
+        i = i + 1
+      body = msl_emit_stmts(hfn.body, ctx, "    ", true, ret_c == "void")
+      "inline " + ret_c + " " + msl_fn_ident(hname) + "(" + pbuf.finish() + ") {\n" + body + "}\n\n"
+
+emit_metal_msl_kernel(fn: KernelFunction, functions: List[IrStmt], span: Span) -> String
+  short = msl_short_name(fn.name)
+  ptypes = kernel_parameter_types(fn.value_type)
+  if len(fn.params) < 1 or len(ptypes) < 1
+    msl_failure(span, "Metal kernel '" + short + "' must start with a metal.Thread parameter")
+  thread_param = fn.params[0]
+  mut buf_slots: List[MslBufSlot] = []
+  mut scalar_params: List[MslScalarParam] = []
+  mut next_buf = 0
+  mut next_int = 0
+  mut next_flt = 0
+  mut i = 1
+  while i < len(fn.params) and i < len(ptypes)
+    pname = fn.params[i]
+    pt = ptypes[i]
+    match pt
+      NominalType(n)
+        if n == "@module:metal:Bindings"
+          unit
+        else
+          bc = msl_typed_buf_ctype(n)
+          if bc != ""
+            buf_slots = buf_slots + [MslBufSlot(next_buf, pname, bc)]
+            next_buf = next_buf + 1
+          else
+            msl_failure(span, "unsupported Metal kernel parameter type: " + n)
+        unit
+      _
+        is_f = msl_is_float_type(pt)
+        sc = msl_scalar_ctype(pt, span)
+        if is_f
+          scalar_params = scalar_params + [MslScalarParam(pname, sc, true, next_flt)]
+          next_flt = next_flt + 1
+        else
+          scalar_params = scalar_params + [MslScalarParam(pname, sc, false, next_int)]
+          next_int = next_int + 1
+        unit
+    i = i + 1
+  scanned = msl_scan_stmts(fn.body, functions, MslScanRes(buf_slots, false, [], []))
+  ctx = MslContext(short, thread_param, scanned.slots, scalar_params, scanned.uses_shared, scanned.atomic_slots, functions, scanned.helpers)
+  // Determine highest buffer slot to bind contiguously 0..max_slot
+  mut max_slot = -1
+  for s in ctx.buf_slots
+    if s.slot > max_slot
+      max_slot = s.slot
+  mut out = byte_buffer()
+  out = out.append("// Generated by Thea compiler (explicit import metal)\n")
+  out = out.append("// Thea Metal kernel ").append(short).append("\n")
+  out = out.append("#include <metal_stdlib>\nusing namespace metal;\n\n")
+  out = out.append("struct TheaMetalParams {\n")
+  out = out.append("    long ints[32];\n")
+  out = out.append("    float floats[32];\n")
+  out = out.append("    ulong int_count;\n")
+  out = out.append("    ulong float_count;\n")
+  out = out.append("    ulong buf_lens[16];\n")
+  out = out.append("};\n\n")
+  out = out.append("struct TheaThread {\n")
+  out = out.append("    long x, y, z;\n")
+  out = out.append("    long local_x, local_y, local_z;\n")
+  out = out.append("    long group_x, group_y, group_z;\n")
+  out = out.append("    long threads_x, threads_y, threads_z;\n")
+  out = out.append("    long groups_x, groups_y, groups_z;\n")
+  out = out.append("    long simd_lane, simd_width, simd_group;\n")
+  out = out.append("};\n\n")
+  // Emit helper functions in reverse dependency order
+  mut hidx = len(ctx.helper_names) - 1
+  while hidx >= 0
+    out = out.append(msl_emit_helper(ctx.helper_names[hidx], ctx, span))
+    hidx = hidx - 1
+  out = out.append("kernel void ").append(short).append("(\n")
+  mut slot = 0
+  while slot <= max_slot
+    ct = msl_buf_ctype_for_slot(slot, ctx.buf_slots)
+    eff_ct = if ct != "" then ct else "uchar"
+    out = out.append("    device ").append(eff_ct).append(" *buf").append(number_text(slot)).append(" [[buffer(").append(number_text(slot)).append(")]],\n")
+    slot = slot + 1
+  out = out.append("    constant TheaMetalParams &thea_params [[buffer(16)]],\n")
+  if ctx.uses_shared
+    out = out.append("    threadgroup uchar *thea_shared [[threadgroup(0)]],\n")
+  out = out.append("    uint3 thea_gid [[thread_position_in_grid]],\n")
+  out = out.append("    uint3 thea_lid [[thread_position_in_threadgroup]],\n")
+  out = out.append("    uint3 thea_tgid [[threadgroup_position_in_grid]],\n")
+  out = out.append("    uint3 thea_tgsz [[threads_per_threadgroup]],\n")
+  out = out.append("    uint3 thea_ngrps [[threadgroups_per_grid]],\n")
+  out = out.append("    uint thea_lane [[thread_index_in_simdgroup]],\n")
+  out = out.append("    uint thea_sw [[threads_per_simdgroup]],\n")
+  out = out.append("    uint thea_sg [[simdgroup_index_in_threadgroup]]\n")
+  out = out.append(") {\n")
+  out = out.append("    TheaThread ").append(msl_sanitize_ident(thread_param)).append(" = {\n")
+  out = out.append("        long(thea_gid.x), long(thea_gid.y), long(thea_gid.z),\n")
+  out = out.append("        long(thea_lid.x), long(thea_lid.y), long(thea_lid.z),\n")
+  out = out.append("        long(thea_tgid.x), long(thea_tgid.y), long(thea_tgid.z),\n")
+  out = out.append("        long(thea_tgsz.x), long(thea_tgsz.y), long(thea_tgsz.z),\n")
+  out = out.append("        long(thea_ngrps.x), long(thea_ngrps.y), long(thea_ngrps.z),\n")
+  out = out.append("        long(thea_lane), long(thea_sw), long(thea_sg)\n")
+  out = out.append("    };\n")
+  out = out.append("    (void)").append(msl_sanitize_ident(thread_param)).append(";\n")
+  out = out.append("    (void)thea_params;\n")
+  for sparam in ctx.scalar_params
+    if sparam.is_float
+      out = out.append("    ").append(sparam.ctype).append(" ").append(msl_sanitize_ident(sparam.param_name)).append(" = thea_params.floats[").append(number_text(sparam.arg_index)).append("];\n")
+    else
+      out = out.append("    ").append(sparam.ctype).append(" ").append(msl_sanitize_ident(sparam.param_name)).append(" = ").append(sparam.ctype).append("(thea_params.ints[").append(number_text(sparam.arg_index)).append("]);\n")
+  out = out.append(msl_emit_stmts(fn.body, ctx, "    ", false, true))
+  out = out.append("}\n")
+  out.finish()

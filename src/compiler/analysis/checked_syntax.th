@@ -1,0 +1,408 @@
+from thea.compiler.analysis.type_system import *
+from thea.language.program.module_visibility import ModuleVisibility
+from thea.language.program.syntax import Expr, OptionalExpr, TypeRefNode, Stmt, ParameterNode, OptionalTypeRef, TypeBoundNode
+from thea.language.source_location import Diagnostic, Span
+
+type CheckedOptionalExpr
+  NoCheckedExpr()
+  SomeCheckedExpr(value: CheckedExpr)
+
+class CheckedNamedValue
+  name: String
+  index: Int
+  value: CheckedExpr
+  span: Span
+
+class LayoutInfo
+  enabled: Bool
+  offsets: List[Int]
+  sizes: List[Int]
+  fixed_lengths: List[Int]
+  size: Int
+  alignment: Int
+
+ordinary_layout_info() = LayoutInfo(false, [], [], [], 0, 1)
+
+type CheckedExpr
+  CheckedNumber(value: Int, value_type: TypeNode, span: Span)
+  CheckedFloat(text: String, value_type: TypeNode, span: Span)
+  CheckedBool(value: Int, value_type: TypeNode, span: Span)
+  CheckedString(value: String, value_type: TypeNode, span: Span)
+  CheckedList(elements: List[CheckedExpr], value_type: TypeNode, span: Span)
+  CheckedName(name: String, value_type: TypeNode, span: Span)
+  CheckedConstructor(type_name: String, name: String, field_names: List[String], layout: LayoutInfo, value_type: TypeNode, span: Span)
+  CheckedUnary(op: Int, right: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedBinary(op: Int, left: CheckedExpr, right: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedCall(callee: CheckedExpr, args: List[CheckedExpr], value_type: TypeNode, span: Span)
+  CheckedRecordBuild(base: CheckedOptionalExpr, type_name: String, name: String, field_names: List[String], values: List[CheckedNamedValue], layout: LayoutInfo, value_type: TypeNode, span: Span)
+  CheckedFieldAccess(target: CheckedExpr, index: Int, name: String, layout: LayoutInfo, value_type: TypeNode, span: Span)
+  CheckedIndex(target: CheckedExpr, index: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedSlice(target: CheckedExpr, start: CheckedOptionalExpr, end: CheckedOptionalExpr, value_type: TypeNode, span: Span)
+  CheckedConditional(condition: CheckedExpr, consequent: CheckedExpr, alternative: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedBlockExpr(body: List[CheckedStmt], value_type: TypeNode, span: Span)
+
+class CheckedField
+  name: String
+  value_type: TypeNode
+  span: Span
+
+class CheckedVariant
+  type_name: String
+  name: String
+  fields: List[CheckedField]
+  span: Span
+
+class CheckedMatchArm
+  variant: CheckedVariant
+  bindings: List[String]
+  body: List[CheckedStmt]
+  span: Span
+
+type CheckedStmt
+  CheckedBind(name: String, value: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedFunction(name: String, params: List[String], body: List[CheckedStmt], value_type: TypeNode, no_alloc: Bool, span: Span)
+  CheckedExprStmt(value: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedIf(condition: CheckedExpr, body: List[CheckedStmt], alternative: List[CheckedStmt], value_type: TypeNode, span: Span)
+  CheckedType(name: String, variants: List[CheckedVariant], layout: Bool, value_type: TypeNode, span: Span)
+  CheckedMatch(target: CheckedExpr, arms: List[CheckedMatchArm], value_type: TypeNode, span: Span)
+  CheckedMutBind(name: String, value: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedAssign(name: String, value: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedWhile(condition: CheckedExpr, body: List[CheckedStmt], value_type: TypeNode, span: Span)
+  CheckedFor(name: String, sequence: CheckedExpr, body: List[CheckedStmt], value_type: TypeNode, span: Span)
+  CheckedTypeAlias(name: String, value_type: TypeNode, span: Span)
+  CheckedReturn(value: CheckedExpr, value_type: TypeNode, span: Span)
+  CheckedBreak(value_type: TypeNode, span: Span)
+  CheckedContinue(value_type: TypeNode, span: Span)
+
+class CheckedProgram
+  statements: List[CheckedStmt]
+  state: TypeState
+
+class NameType
+  name: String
+  value_type: TypeNode
+  mutable: Bool
+
+class VariantEntry
+  type_name: String
+  name: String
+  value_type: TypeNode
+  field_names: List[String]
+  field_types: List[TypeNode]
+  layout: LayoutInfo
+
+type CompilerSymbol
+  GlobalSymbol(value_type: TypeNode)
+  InitializedSymbol()
+  NominalSymbol(value_type: TypeNode)
+  VariantSymbol(value: VariantEntry)
+  TypeVariantsSymbol(variants: List[String])
+  IndexSymbol(index: Int)
+
+class SymbolEntry
+  space: Int
+  name: String
+  value: CompilerSymbol
+
+// Immutable hash-radix map. The tree follows bits of a bounded string hash;
+// only genuine hash collisions remain in the tiny entry lists at its leaves.
+type SymbolMap
+  EmptySymbolMap()
+  SymbolMapNode(entries: List[SymbolEntry], zero: SymbolMap, one: SymbolMap)
+  SymbolMapNode8(entries: List[SymbolEntry], c0: SymbolMap, c1: SymbolMap, c2: SymbolMap, c3: SymbolMap, c4: SymbolMap, c5: SymbolMap, c6: SymbolMap, c7: SymbolMap)
+  // Internal lexical overlay. Writes and removals affect only primary;
+  // lookup falls through to fallback when primary has no matching entry.
+  LayeredSymbolMap(primary: SymbolMap, fallback: SymbolMap)
+
+type SymbolLookup
+  SymbolMissing()
+  SymbolFound(value: CompilerSymbol)
+
+class TypeAliasDefinition
+  name: String
+  params: List[String]
+  body: TypeRefNode
+
+class NominalMethodTemplate
+  symbol: String
+  owner: String
+  name: String
+  type_params: List[String]
+  params: List[ParameterNode]
+  result: OptionalTypeRef
+  body: List[Stmt]
+  span: Span
+  source_symbols: SymbolMap
+  ready: Bool
+  is_impl: Bool
+  impl_id: Int
+
+class NominalSourceTemplate
+  name: String
+  declaration: Stmt
+  source_symbols: SymbolMap
+  ready: Bool
+  used: Bool
+
+class NominalMethodFrame
+  template_symbol: String
+  symbol: String
+
+class NominalMethodInstance
+  template_symbol: String
+  owner_type: TypeNode
+  symbol: String
+  signature: TypeNode
+
+type NominalBodyState
+  NominalBodyPending()
+  NominalBodyChecked(value: CheckedStmt)
+
+type OptionalTypeNode
+  NoExpectedType()
+  SomeExpectedType(value: TypeNode)
+
+class NominalBodyJob
+  symbol: String
+  params: List[ParameterNode]
+  body: List[Stmt]
+  span: Span
+  type_names: List[String]
+  type_values: List[TypeNode]
+  source_owner: String
+  source_symbols: SymbolMap
+  ancestry: List[NominalMethodFrame]
+  prepared: Bool
+  emit: Bool
+  checked: NominalBodyState
+  self_type: OptionalTypeNode
+
+type NominalJobMap
+  EmptyNominalJobMap()
+  NominalJobMapNode8(entries: List[NominalBodyJob], c0: NominalJobMap, c1: NominalJobMap, c2: NominalJobMap, c3: NominalJobMap, c4: NominalJobMap, c5: NominalJobMap, c6: NominalJobMap, c7: NominalJobMap)
+
+class NominalWork
+  methods: List[NominalMethodTemplate]
+  sources: List[NominalSourceTemplate]
+  instances: List[NominalMethodInstance]
+  pending_instances: List[NominalMethodInstance]
+  instance_index: SymbolMap
+  jobs: List[NominalBodyJob]
+  job_map: NominalJobMap
+  completed_map: NominalJobMap
+  pending_count: Int
+  next_id: Int
+  next_generic_id: Int
+  active: List[NominalMethodFrame]
+  private_scope: SymbolMap
+  private_scope_jobs: Int
+
+empty_nominal_work() = NominalWork([], [], [], [], EmptySymbolMap(), [], EmptyNominalJobMap(), EmptyNominalJobMap(), 0, 0, 0, [], EmptySymbolMap(), 0)
+
+// A return is checked against the source result. Mutating methods also
+// return the final receiver to the caller, including on a postfix ? exit.
+type ReturnConvention
+  DirectReturn()
+  ReceiverReturn(self_type: TypeNode)
+  ReceiverValueReturn(self_type: TypeNode, value_type: TypeNode, pair_type: TypeNode)
+
+class ControlFlowState
+  expected_return: OptionalTypeNode
+  loop_depth: Int
+  cleanups: List[CheckedStmt]
+  cleanup_keys: List[String]
+  convention: ReturnConvention
+  check_block: (List[Stmt], List[NameType], Bool, CheckContext, Span) -> CheckedExprResult
+
+// Predeclaration contexts are also used outside the statement checker.
+unavailable_block(body: List[Stmt], environment: List[NameType], inside_function: Bool, context: CheckContext, sp: Span) -> CheckedExprResult
+  CheckedExprError(Diagnostic("block expression outside a program", sp))
+
+empty_control_flow() = ControlFlowState(NoExpectedType(), 0, [], [], DirectReturn(), unavailable_block)
+
+function_flow(outer: ControlFlowState, result: TypeNode, convention: ReturnConvention) -> ControlFlowState
+  ControlFlowState(SomeExpectedType(result), 0, [], [], convention, outer.check_block)
+
+class FunctionDefaultEntry
+  symbol: String
+  defaults: List[OptionalExpr]
+
+type FunctionDefaultsMap
+  EmptyDefaultsMap()
+  DefaultsMapNode8(entries: List[FunctionDefaultEntry], c0: FunctionDefaultsMap, c1: FunctionDefaultsMap, c2: FunctionDefaultsMap, c3: FunctionDefaultsMap, c4: FunctionDefaultsMap, c5: FunctionDefaultsMap, c6: FunctionDefaultsMap, c7: FunctionDefaultsMap)
+
+class TraitMethodSig
+  name: String
+  params: List[ParameterNode]
+  result: OptionalTypeRef
+  body: List[Stmt]
+  has_default: Bool
+  span: Span
+
+class TraitDef
+  name: String
+  display_name: String
+  methods: List[TraitMethodSig]
+  is_builtin: Bool
+  span: Span
+
+class ImplMethodRef
+  name: String
+  symbol: String
+  is_generic: Bool
+
+class ImplDef
+  id: Int
+  trait_name: String
+  type_params: List[String]
+  type_param_values: List[TypeNode]
+  bounds: List[TypeBoundNode]
+  target_type: TypeNode
+  target_head: String
+  methods: List[ImplMethodRef]
+  span: Span
+
+class GenericBoundSpec
+  owner: String
+  type_params: List[String]
+  bounds: List[TypeBoundNode]
+
+class TypeVarBound
+  var_id: Int
+  trait_name: String
+  span: Span
+
+class PendingBoundCheck
+  value_type: TypeNode
+  trait_name: String
+  span: Span
+
+class TraitState
+  defs: List[TraitDef]
+  impls: List[ImplDef]
+  generic_bounds: List[GenericBoundSpec]
+  var_bounds: List[TypeVarBound]
+  pending_checks: List[PendingBoundCheck]
+  next_impl_id: Int
+  checking_unused: Bool
+  list_helpers: List[CheckedStmt]
+  list_helper_names: List[String]
+
+empty_trait_state_with(defs: List[TraitDef]) = TraitState(defs, [], [], [], [], 0, false, [], [])
+
+class CheckContext
+  state: TypeState
+  symbols: SymbolMap
+  visibility: ModuleVisibility
+  aliases: List[TypeAliasDefinition]
+  nominal_work: NominalWork
+  defaults: FunctionDefaultsMap
+  flow: ControlFlowState
+  traits: TraitState
+
+type CheckResult
+  CheckOk(program: CheckedProgram)
+  CheckError(error: Diagnostic)
+  CheckErrors(errors: List[Diagnostic])
+
+type ContextResult
+  ContextOk(context: CheckContext)
+  ContextError(error: Diagnostic)
+
+type LayoutResult
+  LayoutOk(value: LayoutInfo)
+  LayoutError(error: Diagnostic)
+
+type LayoutUseResult
+  LayoutUseOk()
+  LayoutUseError(error: Diagnostic)
+
+type OpaqueUseResult
+  OpaqueUseOk()
+  OpaqueUseError(error: Diagnostic)
+
+type InstantiatedContextResult
+  InstantiatedContext(value: TypeNode, context: CheckContext)
+
+type FreshContextResult
+  ContextFresh(value: TypeNode, context: CheckContext)
+
+type FreshListContextResult
+  ContextFreshList(values: List[TypeNode], context: CheckContext)
+
+type LookupResult
+  LookupOk(value_type: TypeNode, context: CheckContext)
+  LookupError(error: Diagnostic)
+
+type FieldLookupResult
+  FieldLookupFound(index: Int, value_type: TypeNode)
+  FieldLookupMissing()
+
+type MemberTargetResult
+  MemberTargetOk(name: String)
+  MemberTargetError(error: Diagnostic)
+
+type CallTargetShape
+  RegularCallTarget(value: Expr)
+  MethodCallTarget(target: Expr, name: String, span: Span)
+
+type TypeRefResult
+  TypeRefOk(value_type: TypeNode)
+  TypeRefError(error: Diagnostic)
+
+type OptionalTypeRefResult
+  OptionalTypeRefOk(value_type: TypeNode, context: CheckContext)
+  OptionalTypeRefError(error: Diagnostic)
+
+type ParameterTypesResult
+  ParameterTypesOk(values: List[TypeNode], context: CheckContext)
+  ParameterTypesError(error: Diagnostic)
+
+type CheckedExprResult
+  CheckedExprOk(value: CheckedExpr, context: CheckContext)
+  CheckedExprError(error: Diagnostic)
+
+type CheckedExprListResult
+  CheckedExprListOk(values: List[CheckedExpr], types: List[TypeNode], context: CheckContext)
+  CheckedExprListError(error: Diagnostic)
+
+type CheckedNamedValueListResult
+  CheckedNamedValueListOk(values: List[CheckedNamedValue], context: CheckContext)
+  CheckedNamedValueListError(error: Diagnostic)
+
+type CheckedOptionalResult
+  CheckedOptionalOk(value: CheckedOptionalExpr, context: CheckContext)
+  CheckedOptionalError(error: Diagnostic)
+
+type BinaryTypeResult
+  BinaryTypeOk(value_type: TypeNode, context: CheckContext)
+  BinaryTypeError(error: Diagnostic)
+
+type CheckedStmtResult
+  CheckedStmtOk(value: CheckedStmt, environment: List[NameType], context: CheckContext)
+  CheckedStmtError(error: Diagnostic)
+
+type EnvironmentResult
+  EnvironmentOk(environment: List[NameType])
+  EnvironmentError(error: Diagnostic)
+
+type CheckedBlockResult
+  CheckedBlockOk(values: List[CheckedStmt], value_type: TypeNode, environment: List[NameType], context: CheckContext)
+  CheckedBlockError(error: Diagnostic)
+
+type CheckedStmtListResult
+  CheckedStmtListOk(values: List[CheckedStmt], context: CheckContext)
+  CheckedStmtListError(error: Diagnostic)
+  CheckedStmtListErrors(errors: List[Diagnostic])
+
+type CheckedVariantListResult
+  CheckedVariantListOk(values: List[CheckedVariant])
+  CheckedVariantListError(error: Diagnostic)
+
+type ResolvedFieldsResult
+  ResolvedFieldsOk(names: List[String], types: List[TypeNode])
+  ResolvedFieldsError(error: Diagnostic)
+
+type CheckedArmListResult
+  CheckedArmListOk(values: List[CheckedMatchArm], result_type: TypeNode, matched_type: String, seen: List[String], context: CheckContext)
+  CheckedArmListError(error: Diagnostic)

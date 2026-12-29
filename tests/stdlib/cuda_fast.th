@@ -1,0 +1,141 @@
+// Verify fast-FP32 specialization, read-only v2 vector loads, FMA/fast_rcp,
+// expanded shared memory, warp ballot compaction, and atomic_add_u32.
+import cuda
+from option import Result, Ok, Err
+from strings import contains
+from bytes import byte_buffer, encode_u32_le
+
+fast_pair_kernel(t: cuda.Thread) -> Unit
+  i = t.x
+  if i < cuda.int_arg(0)
+    idx = i * 2
+    x = cuda.load_ro_real(0, idx)
+    y = cuda.load_ro_real(0, idx + 1)
+    mut acc = 0.0
+    mut k = 0
+    while k < 4
+      inv = cuda.fast_rcp(y + Float(k) + 1.0)
+      acc = cuda.fma(x, inv, acc)
+      k = k + 1
+    out = if acc > 0.0 then acc / (y + 2.0) else 0.0
+    cuda.store_real(1, i, out)
+  unit
+
+compact_kernel(t: cuda.Thread) -> Unit
+  i = t.x
+  n = cuda.int_arg(0)
+  lid = t.local_x
+  if lid < 64
+    cuda.shared_store_real(128, lid, cuda.load_ro_real(0, lid))
+    cuda.shared_store_real(128, lid + 64, cuda.load_ro_real(0, lid) * 2.0)
+  cuda.barrier()
+  mut keep = false
+  if i < n
+    v = cuda.load_ro_real(0, i)
+    thresh = cuda.shared_load_real(128, 0)
+    keep = v > thresh
+  mask = cuda.warp_ballot(keep)
+  if mask != 0
+    lane = cuda.lane_id()
+    leader = cuda.ctz_u32(mask)
+    mut base = 0
+    if lane == leader
+      base = cuda.atomic_add_u32(1, 0, cuda.popc_u32(mask))
+    base = cuda.warp_broadcast_u32(base, leader)
+    if keep
+      rank = cuda.popc_u32(mask & ((1 << lane) - 1))
+      cuda.store_u32(2, base + rank, i)
+  unit
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(v)
+      v
+    Err(e)
+      abort(e)
+
+decode_u32(raw: String, i: Int) -> Int
+  off = 4 * i
+  byte_at(raw, off) + (byte_at(raw, off + 1) << 8) + (byte_at(raw, off + 2) << 16) + (byte_at(raw, off + 3) << 24)
+
+main() -> Unit
+  p_fast = cuda.ptx_f32_fast(fast_pair_kernel)
+  p_f64 = cuda.ptx(fast_pair_kernel)
+  p_comp = cuda.ptx_f32_fast(compact_kernel)
+  for part in ["ld.global.nc.v2.f32", "fma.rn.f32", "rcp.approx.ftz.f32", "div.approx.f32", "selp.f32", "setp.lt.u32"]
+    if not contains(p_fast, part)
+      abort("missing fast PTX instruction: " + part)
+  for part in ["ld.global.nc.v2.f64", "fma.rn.f64", "rcp.rn.f64", "div.rn.f64", "selp.f64"]
+    if not contains(p_f64, part)
+      abort("missing f64 upgraded PTX instruction: " + part)
+  for part in ["ld.shared.f32", "st.shared.f32", "vote.sync.ballot.b32", "popc.b32", "brev.b32", "clz.b32", "shfl.sync.idx.b32", "atom.global.add.u32"]
+    if not contains(p_comp, part)
+      abort("missing compaction PTX instruction: " + part)
+  print("ok  PTX fast FP32, v2 read-only loads, u32 counters, selp and warp compaction")
+
+  if arguments() == ["--cpu"]
+    return unit
+
+  dev = must(cuda.open(0))
+  // Test fast_pair_kernel on live GPU
+  n = 64
+  mut vals: List[Float] = []
+  for j in 0..(2 * n)
+    vals = vals + [Float(j + 1) * 0.5]
+  in_buf = must(cuda.alloc(dev, 2 * n, "f32"))
+  out_buf = must(cuda.alloc(dev, n, "f32"))
+  must(cuda.upload_f32(dev, in_buf, Array(vals)))
+  k1 = must(cuda.load_kernel(dev, cuda.kernel_f32_fast(fast_pair_kernel)))
+  must(cuda.launch(dev, k1, cuda.dim3(1, 1, 1), cuda.dim3(64, 1, 1), [in_buf, out_buf], [n]))
+  must(cuda.sync(dev))
+  got = must(cuda.download_f32(dev, out_buf))
+  for i in 0..n
+    x = vals[2 * i]
+    y = vals[2 * i + 1]
+    mut acc = 0.0
+    for k in 0..4
+      acc = acc + x / (y + Float(k) + 1.0)
+    expected = acc / (y + 2.0)
+    if abs_float(got[i] - expected) > 1e-5 * (1.0 + abs_float(expected))
+      abort("fast_pair_kernel mismatch at " + number_text(i))
+  cuda.close_kernel(dev, k1)
+  cuda.close_buffer(dev, out_buf)
+
+  // Test compact_kernel on ragged n = 97 (partial last warp!)
+  rn = 97
+  mut cv: List[Float] = []
+  for j in 0..rn
+    // Element 0 is 5.0 (threshold); keep every index where j % 3 == 1 (32 items)
+    cv = cv + [if j == 0 then 5.0 elif j % 3 == 1 then 10.0 else 1.0]
+  cin = must(cuda.alloc(dev, rn, "f32"))
+  cnt = must(cuda.alloc(dev, 1, "u32"))
+  q = must(cuda.alloc(dev, rn, "u32"))
+  must(cuda.upload_f32(dev, cin, Array(cv)))
+  must(cuda.zero_buffer(dev, cnt))
+  k2 = must(cuda.load_kernel(dev, cuda.kernel_f32_fast(compact_kernel)))
+  must(cuda.launch(dev, k2, cuda.dim3(2, 1, 1), cuda.dim3(64, 1, 1), [cin, cnt, q], [rn]))
+  must(cuda.sync(dev))
+  raw_cnt = must(cuda.download_bytes(dev, cnt))
+  kept = decode_u32(raw_cnt, 0)
+  if kept != 32
+    abort("expected 32 compacted lanes, got " + number_text(kept))
+  raw_q = must(cuda.download_bytes(dev, q))
+  mut sum = 0
+  for j in 0..kept
+    idx = decode_u32(raw_q, j)
+    if idx < 0 or idx >= rn or idx % 3 != 1
+      abort("invalid compacted lane " + number_text(idx))
+    sum = sum + idx
+  // Sum of 1, 4, 7, ..., 94 = 32 * (1 + 94) / 2 = 1520
+  if sum != 1520
+    abort("compacted lane sum mismatch: " + number_text(sum))
+  cuda.close_kernel(dev, k2)
+  cuda.close_buffer(dev, q)
+  cuda.close_buffer(dev, cnt)
+  cuda.close_buffer(dev, cin)
+  cuda.close_buffer(dev, in_buf)
+  cuda.close(dev)
+  print("ok  GPU fast FP32 math, v2 loads, shared memory and ragged warp compaction")
+  unit
+
+main()

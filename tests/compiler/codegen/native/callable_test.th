@@ -1,0 +1,96 @@
+from thea.compiler.codegen.native.macos.compile_program import *
+from thea.compiler.codegen.native.arch.aarch64.encode import *
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.checked_syntax import ordinary_layout_info
+from thea.language.source_location import Span
+import stdlib
+from stdlib import bytes
+
+// Exercise typed IR independently of source parsing. Source-level annotation
+// and callable field behavior has its own cross-backend oracle; this gate also
+// isolates transitive rendering restrictions and full-width displacements.
+test_print(value: IrExpr, at: Span)
+  value_type = ir_expr_type(value)
+  callee = IrName("print", FunctionType([value_type], value_type), at)
+  IrExprStmt(IrCall(callee, [value], value_type, at), value_type, at)
+
+test_function(name, operation, operand, at: Span)
+  integer = NumberType()
+  signature = FunctionType([integer], integer)
+  result = IrBinary(operation, IrName("value", integer, at), IrNumber(operand, integer, at), integer, at)
+  IrFunction(name, ["value"], [IrExprStmt(result, integer, at)], signature, false, at)
+
+test_render_denial(statements, value, at)
+  match compile_native_object(IrProgram(statements + [test_print(value, at)], empty_type_state()))
+    NativeObjectOk(object)
+      false
+    NativeObjectError(error)
+      error.message == "direct native callable printing is not implemented"
+
+test_displacement(target, pc, at)
+  signature = FunctionType([NumberType()], NumberType())
+  identity = native_callable_identity_data("function:far")
+  metadata_at = 4 + len(identity)
+  match native_compile_callable_value("far", signature, 0, native_functions([NativeFunctionLayout("far", target)]), pc, at)
+    NativeExprOk(code, next)
+      code[metadata_at + 8:metadata_at + 16] == bytes.encode_i64_le(target - (pc + metadata_at))
+    NativeExprError(error)
+      false
+
+// The compiler itself has thousands of functions. A right-fold sum once
+// exhausted the default 8 MiB stack at about 2,000 measured functions.
+test_function_sizes(index, count, reversed)
+  if index == count
+    reversed
+  else
+    test_function_sizes(index + 1, count, [NativeFunctionSize("measured", index + 1)] + reversed)
+
+test_function_size_total()
+  if native_function_sizes_total([]) != 0
+    abort("empty native function size total changed")
+  else
+    if native_function_sizes_total([NativeFunctionSize("first", 17), NativeFunctionSize("second", 29), NativeFunctionSize("last", 31)]) != 77
+      abort("native function size total changed")
+    else
+      if native_function_sizes_total(test_function_sizes(0, 10000, [])) != 50005000
+        abort("large native function size total changed")
+      else
+        0
+
+run(output_path: String)
+  test_function_size_total()
+  at = Span("native-callable-ir", 1, 1, 1, 1)
+  integer = NumberType()
+  signature = FunctionType([integer], integer)
+  holder = NominalType("Holder")
+  outer = NominalType("Outer")
+  layout = ordinary_layout_info()
+  holder_type = IrType("Holder", [IrVariant("Holder", "Holder", [IrField("callable", signature, at)], at)], false, holder, at)
+  outer_type = IrType("Outer", [IrVariant("Outer", "Outer", [IrField("holder", holder, at)], at)], false, outer, at)
+  constructor = IrConstructor("Holder", "Holder", ["callable"], layout, FunctionType([signature], holder), at)
+  constructed = IrCall(constructor, [IrName("increment", signature, at)], holder, at)
+  value = IrName("holder", holder, at)
+  second = IrName("second", holder, at)
+  access = IrFieldAccess(value, 0, "callable", layout, signature, at)
+  invoked = IrCall(access, [IrNumber(41, integer, at)], integer, at)
+  changed = IrRecordBuild(SomeIrExpr(value), "Holder", "Holder", ["callable"], [IrNamedValue("callable", 0, IrName("double", signature, at), at)], layout, holder, at)
+  changed_value = IrName("changed", holder, at)
+  changed_access = IrFieldAccess(changed_value, 0, "callable", layout, signature, at)
+  changed_invocation = IrCall(changed_access, [IrNumber(41, integer, at)], integer, at)
+  statements = [outer_type, holder_type, test_function("increment", IR_ADD_NUMBER, 1, at), test_function("double", IR_MUL_NUMBER, 2, at), IrBind("holder", constructed, holder, at), IrBind("second", constructed, holder, at), IrBind("changed", changed, holder, at)]
+  program = IrProgram(statements + [test_print(invoked, at), test_print(IrBinary(IR_EQUAL, value, second, BoolType(), at), at), test_print(changed_invocation, at), test_print(IrBinary(IR_EQUAL, value, changed_value, BoolType(), at), at)], empty_type_state())
+  match compile_native_object(program)
+    NativeObjectOk(object)
+      write_file(output_path, object)
+    NativeObjectError(error)
+      abort(error.message)
+  outer_constructor = IrConstructor("Outer", "Outer", ["holder"], layout, FunctionType([holder], outer), at)
+  print(test_render_denial(statements, value, at))
+  print(test_render_denial(statements, IrCall(outer_constructor, [value], outer, at), at))
+  print(native_i64_bytes(-1) == bytes.bytes_from_ints([255, 255, 255, 255, 255, 255, 255, 255]))
+  print(native_i64_bytes(-9223372036854775807 - 1) == bytes.bytes_from_ints([0, 0, 0, 0, 0, 0, 0, 128]))
+  print(test_displacement(4194304, 0, at))
+  print(test_displacement(0, 4194304, at))
+
+run(arguments()[0])

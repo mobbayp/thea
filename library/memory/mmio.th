@@ -1,0 +1,78 @@
+// Checked, naturally aligned native-width access to an already mapped
+// device window. This module does not acquire or own that mapping. The
+// caller must keep it live, with the device memory attributes and access
+// permissions that the hardware and OS require.
+from memory.bounded import bounded_ok
+
+private
+// The effective address, not necessarily the start of the window, must be
+// naturally aligned for the selected width. Zero is the failure sentinel:
+// bounded_ok rejects null, invalid extents, and unsigned address wrap
+// before the addition. Call only with width 1, 2, 4 or 8.
+no_alloc mmio_address(base: U64, extent: Int, at: Int, width: Int) -> U64
+  if not bounded_ok(base, extent, at, width)
+    return U64(0)
+  address = base + U64(at)
+  if (address & U64(width - 1)) != U64(0)
+    return U64(0)
+  address
+
+public
+// Use this separately if every register value, including the fallback,
+// is meaningful. A true result validates arithmetic and alignment only.
+no_alloc mmio_ok(base: U64, extent: Int, at: Int, width: Int) -> Bool
+  if width != 1 and width != 2 and width != 4 and width != 8
+    return false
+  mmio_address(base, extent, at, width) != U64(0)
+
+no_alloc mmio_read_u8_or(base: U64, extent: Int, at: Int, fallback: U8) -> U8
+  address = mmio_address(base, extent, at, 1)
+  if address == U64(0)
+    return fallback
+  volatile_read_u8(address)
+
+no_alloc mmio_read_u16_or(base: U64, extent: Int, at: Int, fallback: U16) -> U16
+  address = mmio_address(base, extent, at, 2)
+  if address == U64(0)
+    return fallback
+  volatile_read_u16(address)
+
+no_alloc mmio_read_u32_or(base: U64, extent: Int, at: Int, fallback: U32) -> U32
+  address = mmio_address(base, extent, at, 4)
+  if address == U64(0)
+    return fallback
+  volatile_read_u32(address)
+
+no_alloc mmio_read_u64_or(base: U64, extent: Int, at: Int, fallback: U64) -> U64
+  address = mmio_address(base, extent, at, 8)
+  if address == U64(0)
+    return fallback
+  volatile_read_u64(address)
+
+no_alloc mmio_write_u8(base: U64, extent: Int, at: Int, value: U8) -> Bool
+  address = mmio_address(base, extent, at, 1)
+  if address == U64(0)
+    return false
+  volatile_write_u8(address, value)
+  true
+
+no_alloc mmio_write_u16(base: U64, extent: Int, at: Int, value: U16) -> Bool
+  address = mmio_address(base, extent, at, 2)
+  if address == U64(0)
+    return false
+  volatile_write_u16(address, value)
+  true
+
+no_alloc mmio_write_u32(base: U64, extent: Int, at: Int, value: U32) -> Bool
+  address = mmio_address(base, extent, at, 4)
+  if address == U64(0)
+    return false
+  volatile_write_u32(address, value)
+  true
+
+no_alloc mmio_write_u64(base: U64, extent: Int, at: Int, value: U64) -> Bool
+  address = mmio_address(base, extent, at, 8)
+  if address == U64(0)
+    return false
+  volatile_write_u64(address, value)
+  true

@@ -1,0 +1,1355 @@
+// Pure-Thea RFC 9110/9112 HTTP/1.1 Parser/Serializer, Radix URL Router,
+// RFC 3986 Percent/Query Codec, and JSON/SSE Response Builders (`import http_router`).
+// 100% pure Thea Language v2 — zero C FFI, zero legacy visibility manifests,
+// strict anti-request-smuggling validation, and flat-array zero-copy segment routing.
+from bytes import byte_buffer, ByteBuffer
+from option import Optional, Some, None, Result, Ok, Err
+
+private
+
+HEX_UPPER = "0123456789ABCDEF"
+
+// HTTP method bitmasks for O(1) dispatch & canonical `Allow:` header generation
+M_GET = 1
+M_HEAD = 2
+M_POST = 4
+M_PUT = 8
+M_DELETE = 16
+M_PATCH = 32
+M_OPTIONS = 64
+
+NODE_STATIC = 0
+NODE_PARAM = 1
+NODE_WILDCARD = 2
+
+@inline
+is_alpha_upper(b: Int) -> Bool = b >= 65 and b <= 90
+
+@inline
+is_alpha_lower(b: Int) -> Bool = b >= 97 and b <= 122
+
+@inline
+is_digit(b: Int) -> Bool = b >= 48 and b <= 57
+
+@inline
+is_unreserved_uri(b: Int) -> Bool
+  is_alpha_upper(b) or is_alpha_lower(b) or is_digit(b) or b == 45 or b == 46 or b == 95 or b == 126
+
+// RFC 9110 Section 5.6.2 token character (`tchar`)
+@inline
+is_tchar(b: Int) -> Bool
+  if is_alpha_upper(b) or is_alpha_lower(b) or is_digit(b)
+    return true
+  b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+
+@inline
+hex_val(b: Int) -> Int
+  if b >= 48 and b <= 57
+    b - 48
+  elif b >= 65 and b <= 70
+    b - 65 + 10
+  elif b >= 97 and b <= 102
+    b - 97 + 10
+  else
+    -1
+
+@inline
+lower_byte(b: Int) -> Int = if b >= 65 and b <= 90 then b + 32 else b
+
+ascii_lower(s: String) -> String
+  n = len(s)
+  mut needs = false
+  mut i = 0
+  while i < n and not needs
+    b = byte_at(s, i)
+    if b >= 65 and b <= 90
+      needs = true
+    i = i + 1
+  if not needs
+    return s
+  mut bb = byte_buffer()
+  mut j = 0
+  while j < n
+    bb = bb.append_byte(lower_byte(byte_at(s, j)))
+    j = j + 1
+  bb.finish()
+
+eq_ignore_ascii_case(a: String, b: String) -> Bool
+  n = len(a)
+  if n != len(b)
+    return false
+  mut i = 0
+  while i < n
+    if lower_byte(byte_at(a, i)) != lower_byte(byte_at(b, i))
+      return false
+    i = i + 1
+  true
+
+valid_token(s: String) -> Bool
+  n = len(s)
+  if n == 0
+    return false
+  mut i = 0
+  while i < n
+    if not is_tchar(byte_at(s, i))
+      return false
+    i = i + 1
+  true
+
+has_ctl_crlf(s: String) -> Bool
+  n = len(s)
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 0 or b == 10 or b == 13
+      return true
+    i = i + 1
+  false
+
+// Validate HTTP header value: disallow NUL, CR, LF, and control chars except HTAB (9)
+valid_header_value(s: String) -> Bool
+  n = len(s)
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 0 or b == 10 or b == 13 or (b < 32 and b != 9) or b == 127
+      return false
+    i = i + 1
+  true
+
+// Validate HTTP request-target: non-empty and no whitespace/control bytes (<= 32 or == 127)
+valid_request_target(s: String) -> Bool
+  n = len(s)
+  if n == 0
+    return false
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b <= 32 or b == 127
+      return false
+    i = i + 1
+  true
+
+// Trim RFC 9110 OWS (SP=32, HTAB=9)
+trim_ows(s: String) -> String
+  n = len(s)
+  mut lo = 0
+  while lo < n and (byte_at(s, lo) == 32 or byte_at(s, lo) == 9)
+    lo = lo + 1
+  mut hi = n
+  while hi > lo and (byte_at(s, hi - 1) == 32 or byte_at(s, hi - 1) == 9)
+    hi = hi - 1
+  if lo == 0 and hi == n then s else s[lo:hi]
+
+parse_uint_decimal_strict(s: String, max_val: Int) -> Result[Int, String]
+  n = len(s)
+  if n == 0
+    return Err("empty decimal integer")
+  mut acc = 0
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b < 48 or b > 57
+      return Err("invalid decimal integer '" + s + "'")
+    d = b - 48
+    if d > max_val or acc > (max_val - d) / 10
+      return Err("decimal integer exceeds limit")
+    acc = acc * 10 + d
+    i = i + 1
+  Ok(acc)
+
+parse_hex_chunk_size(line: String, max_val: Int) -> Result[Int, String]
+  n = len(line)
+  if n == 0
+    return Err("empty chunk size line")
+  // Optional `;chunk-ext` per RFC 9112 Section 7.1.1
+  mut end_hex = n
+  mut k = 0
+  while k < n
+    if byte_at(line, k) == 59
+      end_hex = k
+      k = n
+    else
+      k = k + 1
+  if end_hex == 0
+    return Err("missing hex chunk size")
+  // Disallow leading/trailing spaces inside strict chunk-size hex digits
+  mut acc = 0
+  mut i = 0
+  while i < end_hex
+    hv = hex_val(byte_at(line, i))
+    if hv < 0
+      return Err("invalid hex digit in chunk size")
+    if hv > max_val or acc > (max_val - hv) / 16
+      return Err("chunk size exceeds limit")
+    acc = acc * 16 + hv
+    i = i + 1
+  Ok(acc)
+
+find_crlf(s: String, start: Int, limit: Int) -> Int
+  mut i = start
+  while i + 1 < limit
+    if byte_at(s, i) == 13 and byte_at(s, i + 1) == 10
+      return i
+    i = i + 1
+  -1
+
+find_header_end(s: String, limit: Int) -> Int
+  mut i = 0
+  while i + 3 < limit
+    if byte_at(s, i) == 13 and byte_at(s, i + 1) == 10 and byte_at(s, i + 2) == 13 and byte_at(s, i + 3) == 10
+      return i
+    i = i + 1
+  -1
+
+method_to_bit(m: String) -> Int
+  if m == "GET"
+    M_GET
+  elif m == "HEAD"
+    M_HEAD
+  elif m == "POST"
+    M_POST
+  elif m == "PUT"
+    M_PUT
+  elif m == "DELETE"
+    M_DELETE
+  elif m == "PATCH"
+    M_PATCH
+  elif m == "OPTIONS"
+    M_OPTIONS
+  else
+    0
+
+allow_header_from_mask(mask: Int) -> String
+  mut bb = byte_buffer()
+  mut first = true
+  if (mask & M_GET) != 0
+    bb = bb.append("GET")
+    first = false
+  if (mask & M_HEAD) != 0
+    if not first
+      bb = bb.append(", ")
+    bb = bb.append("HEAD")
+    first = false
+  if (mask & M_POST) != 0
+    if not first
+      bb = bb.append(", ")
+    bb = bb.append("POST")
+    first = false
+  if (mask & M_PUT) != 0
+    if not first
+      bb = bb.append(", ")
+    bb = bb.append("PUT")
+    first = false
+  if (mask & M_DELETE) != 0
+    if not first
+      bb = bb.append(", ")
+    bb = bb.append("DELETE")
+    first = false
+  if (mask & M_PATCH) != 0
+    if not first
+      bb = bb.append(", ")
+    bb = bb.append("PATCH")
+    first = false
+  if (mask & M_OPTIONS) != 0
+    if not first
+      bb = bb.append(", ")
+    bb = bb.append("OPTIONS")
+    first = false
+  bb.finish()
+
+grow_u8(buf: Array[U8], used: Int, cap: Int, extra: Int) -> (Array[U8], Int)
+  if extra <= 0 or extra <= cap - used
+    return (buf, cap)
+  min_c = used + extra
+  mut next_c = if cap > 0 then cap else 256
+  while next_c < min_c
+    next_c = next_c * 2
+  mut nb = array_filled(next_c, U8(0))
+  mut i = 0
+  while i < used
+    array_write(nb, i, buf[i])
+    i = i + 1
+  (nb, next_c)
+
+grow_int_arr(arr: Array[Int], used: Int, cap: Int, fill: Int) -> (Array[Int], Int)
+  if used < cap
+    return (arr, cap)
+  next_c = if cap > 0 then cap * 2 else 32
+  mut na = array_filled(next_c, fill)
+  mut i = 0
+  while i < used
+    array_write(na, i, arr[i])
+    i = i + 1
+  (na, next_c)
+
+@inline
+arena_eq_slice(arena: Array[U8], a_off: Int, a_len: Int, s: String, s_lo: Int, s_hi: Int) -> Bool
+  if a_len != s_hi - s_lo
+    return false
+  mut i = 0
+  while i < a_len
+    if Int(arena[a_off + i]) != byte_at(s, s_lo + i)
+      return false
+    i = i + 1
+  true
+
+arena_to_str(arena: Array[U8], off: Int, slen: Int) -> String
+  if slen == 0
+    return ""
+  mut bb = byte_buffer()
+  mut i = 0
+  while i < slen
+    bb = bb.append_byte(Int(arena[off + i]))
+    i = i + 1
+  bb.finish()
+
+public
+
+// ============================================================================
+// 1. RFC 3986 Percent-Encoding & Query-String Codec
+// ============================================================================
+
+percent_encode(s: String) -> String
+  n = len(s)
+  mut bb = byte_buffer()
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if is_unreserved_uri(b)
+      bb = bb.append_byte(b)
+    else
+      hi = (b >> 4) & 15
+      lo = b & 15
+      bb = bb.append_byte(37).append_byte(byte_at(HEX_UPPER, hi)).append_byte(byte_at(HEX_UPPER, lo))
+    i = i + 1
+  bb.finish()
+
+percent_decode(s: String) -> Result[String, String]
+  n = len(s)
+  mut has_pct = false
+  mut k = 0
+  while k < n and not has_pct
+    if byte_at(s, k) == 37
+      has_pct = true
+    k = k + 1
+  if not has_pct
+    return Ok(s)
+  mut bb = byte_buffer()
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 37
+      if i + 2 >= n
+        return Err("http_router.percent_decode: truncated percent escape")
+      h = hex_val(byte_at(s, i + 1))
+      l = hex_val(byte_at(s, i + 2))
+      if h < 0 or l < 0
+        return Err("http_router.percent_decode: invalid hex escape")
+      bb = bb.append_byte((h << 4) | l)
+      i = i + 3
+    else
+      bb = bb.append_byte(b)
+      i = i + 1
+  Ok(bb.finish())
+
+percent_decode_query(s: String) -> Result[String, String]
+  n = len(s)
+  mut needs = false
+  mut k = 0
+  while k < n and not needs
+    c = byte_at(s, k)
+    if c == 37 or c == 43
+      needs = true
+    k = k + 1
+  if not needs
+    return Ok(s)
+  mut bb = byte_buffer()
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b == 43
+      bb = bb.append_byte(32)
+      i = i + 1
+    elif b == 37
+      if i + 2 >= n
+        return Err("http_router.percent_decode_query: truncated percent escape")
+      h = hex_val(byte_at(s, i + 1))
+      l = hex_val(byte_at(s, i + 2))
+      if h < 0 or l < 0
+        return Err("http_router.percent_decode_query: invalid hex escape")
+      bb = bb.append_byte((h << 4) | l)
+      i = i + 3
+    else
+      bb = bb.append_byte(b)
+      i = i + 1
+  Ok(bb.finish())
+
+class QueryParam
+  key: String
+  value: String
+
+parse_query(raw_qs: String) -> Result[List[QueryParam], String]
+  n = len(raw_qs)
+  if n == 0
+    return Ok([])
+  mut pos = if byte_at(raw_qs, 0) == 63 then 1 else 0
+  if pos >= n
+    return Ok([])
+  mut out: List[QueryParam] = []
+  while pos <= n
+    mut amp = pos
+    while amp < n and byte_at(raw_qs, amp) != 38
+      amp = amp + 1
+    if amp > pos
+      mut eq = pos
+      while eq < amp and byte_at(raw_qs, eq) != 61
+        eq = eq + 1
+      raw_k = raw_qs[pos:eq]
+      raw_v = if eq < amp then raw_qs[eq + 1:amp] else ""
+      dk = match percent_decode_query(raw_k)
+        Err(e)
+          return Err(e)
+        Ok(v)
+          v
+      dv = match percent_decode_query(raw_v)
+        Err(e)
+          return Err(e)
+        Ok(v)
+          v
+      out = [QueryParam(dk, dv)] + out
+    pos = amp + 1
+  Ok(list_compact(list_reverse(out)))
+
+build_query(params: List[QueryParam]) -> String
+  mut bb = byte_buffer()
+  mut first = true
+  for p in params
+    if not first
+      bb = bb.append_byte(38)
+    bb = bb.append(percent_encode(p.key)).append_byte(61).append(percent_encode(p.value))
+    first = false
+  bb.finish()
+
+query_get(params: List[QueryParam], key: String) -> Optional[String]
+  for p in params
+    if p.key == key
+      return Some(p.value)
+  None()
+
+query_get_all(params: List[QueryParam], key: String) -> List[String]
+  mut out: List[String] = []
+  for p in params
+    if p.key == key
+      out = [p.value] + out
+  list_compact(list_reverse(out))
+
+// ============================================================================
+// 2. Strict RFC 9110 / RFC 9112 HTTP/1.1 Parser & Serializer
+// ============================================================================
+
+class HttpLimits
+  max_request_line: Int
+  max_headers: Int
+  max_header_bytes: Int
+  max_body_bytes: Int
+  max_chunks: Int
+
+default_limits() -> HttpLimits = HttpLimits(8192, 100, 65536, 16777216, 4096)
+
+class Header
+  name: String
+  value: String
+
+class HttpRequest
+  method: String
+  target: String
+  path: String
+  query: String
+  version: String
+  headers: List[Header]
+  body: String
+  consumed_bytes: Int
+
+  header(self, name: String) -> Optional[String]
+    for h in self.headers
+      if eq_ignore_ascii_case(h.name, name)
+        return Some(h.value)
+    None()
+
+  header_all(self, name: String) -> List[String]
+    mut out: List[String] = []
+    for h in self.headers
+      if eq_ignore_ascii_case(h.name, name)
+        out = [h.value] + out
+    list_compact(list_reverse(out))
+
+  query_params(self) -> Result[List[QueryParam], String] = parse_query(self.query)
+
+class HttpResponse
+  status: Int
+  reason: String
+  version: String
+  headers: List[Header]
+  body: String
+
+  header(self, name: String) -> Optional[String]
+    for h in self.headers
+      if eq_ignore_ascii_case(h.name, name)
+        return Some(h.value)
+    None()
+
+  with_header(self, name: String, value: String) -> HttpResponse
+    HttpResponse(self.status, self.reason, self.version, self.headers + [Header(name, value)], self.body)
+
+  serialize(self) -> Result[String, String]
+    if self.status < 100 or self.status > 599
+      return Err("http_router.HttpResponse.serialize: status code out of range 100..599")
+    if self.version != "HTTP/1.1" and self.version != "HTTP/1.0"
+      return Err("http_router.HttpResponse.serialize: unsupported HTTP version")
+    if not valid_header_value(self.reason)
+      return Err("http_router.HttpResponse.serialize: illegal byte in reason phrase")
+    mut has_cl = false
+    mut has_te = false
+    for h in self.headers
+      if not valid_token(h.name)
+        return Err("http_router.HttpResponse.serialize: invalid header name '" + h.name + "'")
+      if not valid_header_value(h.value)
+        return Err("http_router.HttpResponse.serialize: CR/LF/CTL injection in header '" + h.name + "'")
+      if eq_ignore_ascii_case(h.name, "content-length")
+        has_cl = true
+      elif eq_ignore_ascii_case(h.name, "transfer-encoding")
+        has_te = true
+    if has_cl and has_te
+      return Err("http_router.HttpResponse.serialize: cannot emit both Content-Length and Transfer-Encoding")
+    mut bb = byte_buffer()
+    bb = bb.append(self.version).append(" ").append(number_text(self.status)).append(" ").append(self.reason).append("\r\n")
+    for h in self.headers
+      bb = bb.append(h.name).append(": ").append(h.value).append("\r\n")
+    if not has_cl and not has_te and self.status >= 200 and self.status != 204 and self.status != 304
+      bb = bb.append("Content-Length: ").append(number_text(len(self.body))).append("\r\n")
+    bb = bb.append("\r\n").append(self.body)
+    Ok(bb.finish())
+
+serialize_request(req: HttpRequest) -> Result[String, String]
+  if not valid_token(req.method)
+    return Err("http_router.serialize_request: invalid method")
+  if not valid_request_target(req.target)
+    return Err("http_router.serialize_request: invalid request target")
+  if req.version != "HTTP/1.1" and req.version != "HTTP/1.0"
+    return Err("http_router.serialize_request: unsupported HTTP version")
+  mut has_cl = false
+  mut has_te = false
+  for h in req.headers
+    if not valid_token(h.name)
+      return Err("http_router.serialize_request: invalid header name")
+    if not valid_header_value(h.value)
+      return Err("http_router.serialize_request: invalid header value")
+    if eq_ignore_ascii_case(h.name, "content-length")
+      has_cl = true
+    elif eq_ignore_ascii_case(h.name, "transfer-encoding")
+      has_te = true
+  if has_cl and has_te
+    return Err("http_router.serialize_request: dual Content-Length and Transfer-Encoding")
+  mut bb = byte_buffer()
+  bb = bb.append(req.method).append(" ").append(req.target).append(" ").append(req.version).append("\r\n")
+  for h in req.headers
+    bb = bb.append(h.name).append(": ").append(h.value).append("\r\n")
+  if not has_cl and not has_te and len(req.body) > 0
+    bb = bb.append("Content-Length: ").append(number_text(len(req.body))).append("\r\n")
+  bb = bb.append("\r\n").append(req.body)
+  Ok(bb.finish())
+
+private
+
+decode_chunked_body(raw: String, start_off: Int, limits: HttpLimits) -> Result[(String, Int), String]
+  n = len(raw)
+  mut pos = start_off
+  mut total_body = 0
+  mut chunks = 0
+  mut bb = byte_buffer()
+
+  while true
+    crlf = find_crlf(raw, pos, n)
+    if crlf < 0
+      return Err("http_router.parse_request: truncated chunk size line")
+    // Reject NUL, bare CR/LF, and CTL bytes (except HTAB) inside chunk size / `;chunk-ext` line
+    mut scan = pos
+    while scan < crlf
+      cb = byte_at(raw, scan)
+      if cb == 0 or cb == 10 or cb == 13 or (cb < 32 and cb != 9) or cb == 127
+        return Err("http_router.parse_request: illegal control byte in chunk size/extension line")
+      scan = scan + 1
+    size_line = raw[pos:crlf]
+    chunk_size = match parse_hex_chunk_size(size_line, limits.max_body_bytes)
+      Err(e)
+        return Err("http_router.parse_request: " + e)
+      Ok(sz)
+        sz
+    pos = crlf + 2
+    if chunk_size == 0
+      // Consume optional trailer section terminated by empty CRLF line
+      mut trailer_count = 0
+      while true
+        if pos + 1 >= n
+          return Err("http_router.parse_request: truncated chunked trailer terminator")
+        if byte_at(raw, pos) == 13 and byte_at(raw, pos + 1) == 10
+          return Ok((bb.finish(), pos + 2))
+        tcrlf = find_crlf(raw, pos, n)
+        if tcrlf < 0
+          return Err("http_router.parse_request: unterminated chunked trailer header")
+        trailer_count = trailer_count + 1
+        if trailer_count > limits.max_headers
+          return Err("http_router.parse_request: too many chunked trailer headers")
+        tline = raw[pos:tcrlf]
+        // Validate trailer syntax `token: value`
+        mut colon = -1
+        mut ti = 0
+        while ti < len(tline) and colon < 0
+          if byte_at(tline, ti) == 58
+            colon = ti
+          ti = ti + 1
+        if colon <= 0 or not valid_token(tline[0:colon]) or not valid_header_value(tline[colon + 1:len(tline)])
+          return Err("http_router.parse_request: malformed chunked trailer header")
+        pos = tcrlf + 2
+    chunks = chunks + 1
+    if chunks > limits.max_chunks
+      return Err("http_router.parse_request: chunk count exceeds limit")
+    if chunk_size > limits.max_body_bytes - total_body
+      return Err("http_router.parse_request: chunked body exceeds max_body_bytes")
+    if chunk_size > n - pos - 2
+      return Err("http_router.parse_request: truncated chunk payload")
+    bb = bb.append(raw[pos:pos + chunk_size])
+    pos = pos + chunk_size
+    if byte_at(raw, pos) != 13 or byte_at(raw, pos + 1) != 10
+      return Err("http_router.parse_request: missing CRLF after chunk payload")
+    pos = pos + 2
+    total_body = total_body + chunk_size
+  Err("unreachable")
+
+public
+
+// Strict RFC 9110/9112 HTTP/1.1 request parser with full anti-smuggling guards.
+parse_request(raw: String, limits: HttpLimits = default_limits()) -> Result[HttpRequest, String]
+  n = len(raw)
+  if n == 0
+    return Err("http_router.parse_request: empty input")
+  if limits.max_header_bytes < 0 or limits.max_body_bytes < 0 or limits.max_chunks < 0 or limits.max_headers < 0
+    return Err("negative HTTP limit")
+  hdr_scan_lim = if limits.max_header_bytes >= n - 4 then n else limits.max_header_bytes + 4
+  hdr_end = find_header_end(raw, hdr_scan_lim)
+  if hdr_end < 0
+    if n > limits.max_header_bytes
+      return Err("http_router.parse_request: header block exceeds max_header_bytes")
+    return Err("http_router.parse_request: missing CRLFCRLF header terminator")
+  if hdr_end > limits.max_header_bytes
+    return Err("http_router.parse_request: header block exceeds max_header_bytes")
+
+  // Parse request line: METHOD SP target SP HTTP/1.x
+  req_crlf = find_crlf(raw, 0, hdr_end + 2)
+  if req_crlf < 0
+    return Err("http_router.parse_request: malformed request line")
+  if req_crlf > limits.max_request_line
+    return Err("http_router.parse_request: request line exceeds max_request_line")
+  // Reject bare LF or CR inside request line
+  mut rli = 0
+  while rli < req_crlf
+    c = byte_at(raw, rli)
+    if c == 0 or c == 10 or c == 13 or (c < 32) or c == 127
+      return Err("http_router.parse_request: illegal control byte in request line")
+    rli = rli + 1
+
+  mut sp1 = -1
+  mut sp2 = -1
+  mut si = 0
+  while si < req_crlf
+    if byte_at(raw, si) == 32
+      if sp1 < 0
+        sp1 = si
+      elif sp2 < 0
+        sp2 = si
+      else
+        return Err("http_router.parse_request: extra whitespace in request line")
+    si = si + 1
+  if sp1 <= 0 or sp2 <= sp1 + 1 or sp2 + 1 >= req_crlf
+    return Err("http_router.parse_request: malformed request line")
+
+  method = raw[0:sp1]
+  target = raw[sp1 + 1:sp2]
+  version = raw[sp2 + 1:req_crlf]
+  if not valid_token(method)
+    return Err("http_router.parse_request: invalid HTTP method token")
+  if version != "HTTP/1.1" and version != "HTTP/1.0"
+    return Err("http_router.parse_request: unsupported HTTP version '" + version + "'")
+
+  // Split request-target into path + raw query
+  mut q_idx = -1
+  mut ti = 0
+  tlen = len(target)
+  while ti < tlen and q_idx < 0
+    if byte_at(target, ti) == 63
+      q_idx = ti
+    ti = ti + 1
+  path = if q_idx >= 0 then target[0:q_idx] else target
+  query = if q_idx >= 0 then target[q_idx + 1:tlen] else ""
+
+  // Parse headers with strict anti-smuggling checks
+  mut headers: List[Header] = []
+  mut hdr_count = 0
+  mut has_host = false
+  mut has_cl = false
+  mut cl_val = 0
+  mut has_te = false
+  mut te_chunked = false
+
+  mut pos = req_crlf + 2
+  while pos < hdr_end
+    line_end = find_crlf(raw, pos, hdr_end + 2)
+    if line_end < 0
+      return Err("http_router.parse_request: bare LF or malformed header line")
+    hdr_count = hdr_count + 1
+    if hdr_count > limits.max_headers
+      return Err("http_router.parse_request: header count exceeds max_headers")
+    if line_end == pos
+      return Err("http_router.parse_request: unexpected blank line inside headers")
+    first_b = byte_at(raw, pos)
+    if first_b == 32 or first_b == 9
+      return Err("http_router.parse_request: obs-fold header continuation rejected")
+
+    mut colon = -1
+    mut hi = pos
+    while hi < line_end
+      cb = byte_at(raw, hi)
+      if cb == 10 or cb == 13 or cb == 0
+        return Err("http_router.parse_request: CR/LF/NUL injection inside header line")
+      if cb == 58 and colon < 0
+        colon = hi
+      hi = hi + 1
+    if colon <= pos
+      return Err("http_router.parse_request: header missing colon or empty name")
+    hname = raw[pos:colon]
+    // RFC 9112 §5.1: NO whitespace allowed before colon; every byte must be tchar!
+    if not valid_token(hname)
+      return Err("http_router.parse_request: invalid header name (whitespace/illegal byte before ':')")
+    hval = trim_ows(raw[colon + 1:line_end])
+    if not valid_header_value(hval)
+      return Err("http_router.parse_request: illegal control byte in header value")
+
+    lname = ascii_lower(hname)
+    if lname == "host"
+      if has_host or len(hval) == 0
+        return Err("http_router.parse_request: duplicate or empty Host header")
+      has_host = true
+    elif lname == "content-length"
+      if has_cl
+        return Err("http_router.parse_request: smuggling rejected (duplicate Content-Length)")
+      parsed_cl = match parse_uint_decimal_strict(hval, limits.max_body_bytes)
+        Err(e)
+          return Err("http_router.parse_request: invalid Content-Length: " + e)
+        Ok(v)
+          v
+      has_cl = true
+      cl_val = parsed_cl
+    elif lname == "transfer-encoding"
+      if has_te
+        return Err("http_router.parse_request: smuggling rejected (duplicate Transfer-Encoding)")
+      if ascii_lower(hval) != "chunked"
+        return Err("http_router.parse_request: unsupported or obfuscated Transfer-Encoding '" + hval + "'")
+      has_te = true
+      te_chunked = true
+
+    headers = [Header(hname, hval)] + headers
+    pos = line_end + 2
+
+  // RFC 9112 §3.2: HTTP/1.1 requests MUST include Host
+  if version == "HTTP/1.1" and not has_host
+    return Err("http_router.parse_request: HTTP/1.1 request missing Host header")
+
+  // RFC 9112 §6.3 #3: MUST reject both Content-Length and Transfer-Encoding (CL.TE / TE.CL smuggling!)
+  if has_cl and has_te
+    return Err("http_router.parse_request: smuggling rejected (both Content-Length and Transfer-Encoding present)")
+
+  body_start = hdr_end + 4
+  mut body = ""
+  mut consumed = body_start
+  if te_chunked
+    decoded = match decode_chunked_body(raw, body_start, limits)
+      Err(e)
+        return Err(e)
+      Ok(pair)
+        pair
+    body = decoded.0
+    consumed = decoded.1
+  elif has_cl
+    if cl_val > n - body_start
+      return Err("http_router.parse_request: truncated body (fewer bytes than Content-Length)")
+    body = raw[body_start:body_start + cl_val]
+    consumed = body_start + cl_val
+
+  Ok(HttpRequest(method, target, path, query, version, list_compact(list_reverse(headers)), body, consumed))
+
+// Strict HTTP/1.1 response parser (supports Content-Length and Transfer-Encoding: chunked)
+parse_response(raw: String, limits: HttpLimits = default_limits()) -> Result[HttpResponse, String]
+  parse_response_for("GET", raw, limits)
+
+// HEAD and 304 may carry the Content-Length of a representation not sent.
+parse_response_for(method: String, raw: String, limits: HttpLimits = default_limits()) -> Result[HttpResponse, String]
+  n = len(raw)
+  if n == 0
+    return Err("http_router.parse_response: empty input")
+  if limits.max_header_bytes < 0 or limits.max_body_bytes < 0 or limits.max_chunks < 0 or limits.max_headers < 0
+    return Err("negative HTTP limit")
+  hdr_scan_lim = if limits.max_header_bytes >= n - 4 then n else limits.max_header_bytes + 4
+  hdr_end = find_header_end(raw, hdr_scan_lim)
+  if hdr_end < 0
+    return Err("http_router.parse_response: missing CRLFCRLF header terminator")
+  sl_end = find_crlf(raw, 0, hdr_end + 2)
+  if sl_end < 12
+    return Err("http_router.parse_response: malformed status line")
+  version = raw[0:8]
+  if (version != "HTTP/1.1" and version != "HTTP/1.0") or byte_at(raw, 8) != 32
+    return Err("http_router.parse_response: unsupported HTTP version")
+  status_code = match parse_uint_decimal_strict(raw[9:12], 599)
+    Err(e)
+      return Err("http_router.parse_response: invalid status code: " + e)
+    Ok(v)
+      v
+  if status_code < 100
+    return Err("http_router.parse_response: status code < 100")
+  if sl_end > 12 and byte_at(raw, 12) != 32
+    return Err("http_router.parse_response: malformed status line (expected SP after status code)")
+  no_body = method == "HEAD" or status_code < 200 or status_code == 204 or status_code == 304
+  reason = if sl_end > 13 then raw[13:sl_end] else ""
+  if not valid_header_value(reason)
+    return Err("http_router.parse_response: illegal byte in reason phrase")
+
+  mut headers: List[Header] = []
+  mut hdr_count = 0
+  mut has_cl = false
+  mut cl_val = 0
+  mut has_te = false
+  mut te_chunked = false
+
+  mut pos = sl_end + 2
+  while pos < hdr_end
+    line_end = find_crlf(raw, pos, hdr_end + 2)
+    if line_end < 0
+      return Err("http_router.parse_response: malformed header line")
+    hdr_count = hdr_count + 1
+    if hdr_count > limits.max_headers
+      return Err("http_router.parse_response: too many headers")
+    mut colon = -1
+    mut hi = pos
+    while hi < line_end
+      cb = byte_at(raw, hi)
+      if cb == 10 or cb == 13 or cb == 0
+        return Err("http_router.parse_response: CR/LF/NUL in header")
+      if cb == 58 and colon < 0
+        colon = hi
+      hi = hi + 1
+    if colon <= pos
+      return Err("http_router.parse_response: malformed header")
+    hname = raw[pos:colon]
+    if not valid_token(hname)
+      return Err("http_router.parse_response: invalid header name")
+    hval = trim_ows(raw[colon + 1:line_end])
+    if not valid_header_value(hval)
+      return Err("http_router.parse_response: invalid header value")
+    lname = ascii_lower(hname)
+    if lname == "content-length"
+      if has_cl
+        return Err("http_router.parse_response: smuggling rejected (duplicate Content-Length)")
+      v = match parse_uint_decimal_strict(hval, if no_body then 9223372036854775807 else limits.max_body_bytes)
+        Err(e)
+          return Err("http_router.parse_response: invalid Content-Length: " + e)
+        Ok(x)
+          x
+      has_cl = true
+      cl_val = v
+    elif lname == "transfer-encoding"
+      if has_te
+        return Err("http_router.parse_response: smuggling rejected (duplicate Transfer-Encoding)")
+      if ascii_lower(hval) != "chunked"
+        return Err("http_router.parse_response: unsupported Transfer-Encoding")
+      has_te = true
+      te_chunked = true
+    headers = [Header(hname, hval)] + headers
+    pos = line_end + 2
+
+  if has_cl and has_te
+    return Err("http_router.parse_response: dual Content-Length and Transfer-Encoding")
+
+  body_start = hdr_end + 4
+  mut body = ""
+  if no_body
+    body = ""
+  elif te_chunked
+    decoded = match decode_chunked_body(raw, body_start, limits)
+      Err(e)
+        return Err(e)
+      Ok(pair)
+        pair
+    body = decoded.0
+  elif has_cl
+    if cl_val > n - body_start
+      return Err("http_router.parse_response: truncated body")
+    body = raw[body_start:body_start + cl_val]
+  else
+    if n - body_start > limits.max_body_bytes
+      return Err("http_router.parse_response: close-delimited body exceeds max_body_bytes")
+    body = raw[body_start:n]
+
+  Ok(HttpResponse(status_code, reason, version, list_compact(list_reverse(headers)), body))
+
+// ============================================================================
+// 3. Zero-Copy Parametric + Wildcard Segment Radix Router (`Router`)
+// ============================================================================
+
+class RouteParam
+  name: String
+  value: String
+
+type RouteOutcome
+  RouteMatched(handler_id: Int, handler_name: String, params: List[RouteParam])
+  RouteMethodNotAllowed(allow: String)
+  RouteNotFound()
+
+param_get(params: List[RouteParam], name: String) -> Optional[String]
+  for p in params
+    if p.name == name
+      return Some(p.value)
+  None()
+
+class Router
+  // Flat parallel trie node arrays (node 0 = root "/")
+  private node_count: Int
+  private node_cap: Int
+  private node_kind: Array[Int]
+  private node_seg_off: Array[Int]
+  private node_seg_len: Array[Int]
+  private node_first_child: Array[Int]
+  private node_next_sib: Array[Int]
+  private node_param_child: Array[Int]
+  private node_wild_child: Array[Int]
+  private node_method_mask: Array[Int]
+  private node_route_head: Array[Int]
+  // Flat route handler bindings
+  private rt_count: Int
+  private rt_cap: Int
+  private rt_method_bit: Array[Int]
+  private rt_method_off: Array[Int]
+  private rt_method_len: Array[Int]
+  private rt_handler_id: Array[Int]
+  private rt_handler_off: Array[Int]
+  private rt_handler_len: Array[Int]
+  private rt_next: Array[Int]
+  // Shared packed byte arena for segment literals, param names, methods & handler names
+  private arena: Array[U8]
+  private arena_used: Int
+  private arena_cap: Int
+
+  private alloc_str(mut self, s: String) -> (Int, Int)
+    n = len(s)
+    if n == 0
+      return (0, 0)
+    if n > self.arena_cap - self.arena_used
+      g = grow_u8(self.arena, self.arena_used, self.arena_cap, n)
+      self.arena = g.0
+      self.arena_cap = g.1
+    off = self.arena_used
+    mut i = 0
+    while i < n
+      array_write(self.arena, off + i, U8(byte_at(s, i)))
+      i = i + 1
+    self.arena_used = off + n
+    (off, n)
+
+  private new_node(mut self, kind: Int, seg: String) -> Int
+    if self.node_count >= self.node_cap
+      nc = self.node_cap * 2
+      self.node_kind = grow_int_arr(self.node_kind, self.node_count, self.node_cap, 0).0
+      self.node_seg_off = grow_int_arr(self.node_seg_off, self.node_count, self.node_cap, 0).0
+      self.node_seg_len = grow_int_arr(self.node_seg_len, self.node_count, self.node_cap, 0).0
+      self.node_first_child = grow_int_arr(self.node_first_child, self.node_count, self.node_cap, -1).0
+      self.node_next_sib = grow_int_arr(self.node_next_sib, self.node_count, self.node_cap, -1).0
+      self.node_param_child = grow_int_arr(self.node_param_child, self.node_count, self.node_cap, -1).0
+      self.node_wild_child = grow_int_arr(self.node_wild_child, self.node_count, self.node_cap, -1).0
+      self.node_method_mask = grow_int_arr(self.node_method_mask, self.node_count, self.node_cap, 0).0
+      self.node_route_head = grow_int_arr(self.node_route_head, self.node_count, self.node_cap, -1).0
+      self.node_cap = nc
+    nid = self.node_count
+    self.node_count = nid + 1
+    sp = self.alloc_str(seg)
+    array_write(self.node_kind, nid, kind)
+    array_write(self.node_seg_off, nid, sp.0)
+    array_write(self.node_seg_len, nid, sp.1)
+    array_write(self.node_first_child, nid, -1)
+    array_write(self.node_next_sib, nid, -1)
+    array_write(self.node_param_child, nid, -1)
+    array_write(self.node_wild_child, nid, -1)
+    array_write(self.node_method_mask, nid, 0)
+    array_write(self.node_route_head, nid, -1)
+    nid
+
+  private add_binding(mut self, nid: Int, method: String, handler_id: Int, handler_name: String) -> Result[Unit, String]
+    mbit = method_to_bit(method)
+    // Check duplicate method on same node
+    mut cur = self.node_route_head[nid]
+    while cur >= 0
+      if mbit != 0 and self.rt_method_bit[cur] == mbit
+        return Err("http_router.add_route: duplicate route for method " + method)
+      if mbit == 0 and arena_eq_slice(self.arena, self.rt_method_off[cur], self.rt_method_len[cur], method, 0, len(method))
+        return Err("http_router.add_route: duplicate route for method " + method)
+      cur = self.rt_next[cur]
+    if self.rt_count >= self.rt_cap
+      nc = self.rt_cap * 2
+      self.rt_method_bit = grow_int_arr(self.rt_method_bit, self.rt_count, self.rt_cap, 0).0
+      self.rt_method_off = grow_int_arr(self.rt_method_off, self.rt_count, self.rt_cap, 0).0
+      self.rt_method_len = grow_int_arr(self.rt_method_len, self.rt_count, self.rt_cap, 0).0
+      self.rt_handler_id = grow_int_arr(self.rt_handler_id, self.rt_count, self.rt_cap, 0).0
+      self.rt_handler_off = grow_int_arr(self.rt_handler_off, self.rt_count, self.rt_cap, 0).0
+      self.rt_handler_len = grow_int_arr(self.rt_handler_len, self.rt_count, self.rt_cap, 0).0
+      self.rt_next = grow_int_arr(self.rt_next, self.rt_count, self.rt_cap, -1).0
+      self.rt_cap = nc
+    rid = self.rt_count
+    self.rt_count = rid + 1
+    mp = self.alloc_str(method)
+    hp = self.alloc_str(handler_name)
+    array_write(self.rt_method_bit, rid, mbit)
+    array_write(self.rt_method_off, rid, mp.0)
+    array_write(self.rt_method_len, rid, mp.1)
+    array_write(self.rt_handler_id, rid, handler_id)
+    array_write(self.rt_handler_off, rid, hp.0)
+    array_write(self.rt_handler_len, rid, hp.1)
+    array_write(self.rt_next, rid, self.node_route_head[nid])
+    array_write(self.node_route_head, nid, rid)
+    array_write(self.node_method_mask, nid, self.node_method_mask[nid] | mbit)
+    Ok(unit)
+
+  add_route(mut self, method: String, pattern: String, handler_id: Int, handler_name: String = "") -> Result[Unit, String]
+    if not valid_token(method)
+      return Err("http_router.add_route: invalid HTTP method '" + method + "'")
+    plen = len(pattern)
+    if plen == 0 or byte_at(pattern, 0) != 47
+      return Err("http_router.add_route: pattern must start with '/'")
+    mut nid = 0
+    mut pos = 1
+    mut param_count = 0
+    while pos < plen
+      mut slash = pos
+      while slash < plen and byte_at(pattern, slash) != 47
+        slash = slash + 1
+      if slash > pos
+        b0 = byte_at(pattern, pos)
+        if b0 == 58
+          // Named parameter `:name`
+          param_count = param_count + 1
+          if param_count > 32
+            return Err("http_router.add_route: route exceeds 32 parameter limit")
+          pname = pattern[pos + 1:slash]
+          if len(pname) == 0
+            return Err("http_router.add_route: empty parameter name")
+          existing = self.node_param_child[nid]
+          if existing >= 0
+            if not arena_eq_slice(self.arena, self.node_seg_off[existing], self.node_seg_len[existing], pname, 0, len(pname))
+              return Err("http_router.add_route: conflicting param name ':" + pname + "'")
+            nid = existing
+          else
+            child = self.new_node(NODE_PARAM, pname)
+            array_write(self.node_param_child, nid, child)
+            nid = child
+        elif b0 == 42
+          // Wildcard tail `*name` — MUST be final segment!
+          if slash < plen
+            return Err("http_router.add_route: wildcard segment must be last")
+          param_count = param_count + 1
+          if param_count > 32
+            return Err("http_router.add_route: route exceeds 32 parameter limit")
+          wname = pattern[pos + 1:slash]
+          if len(wname) == 0
+            return Err("http_router.add_route: empty wildcard name")
+          existing = self.node_wild_child[nid]
+          if existing >= 0
+            if not arena_eq_slice(self.arena, self.node_seg_off[existing], self.node_seg_len[existing], wname, 0, len(wname))
+              return Err("http_router.add_route: conflicting wildcard name '*" + wname + "'")
+            nid = existing
+          else
+            child = self.new_node(NODE_WILDCARD, wname)
+            array_write(self.node_wild_child, nid, child)
+            nid = child
+        else
+          // Static segment
+          mut found = -1
+          mut sib = self.node_first_child[nid]
+          while sib >= 0 and found < 0
+            if arena_eq_slice(self.arena, self.node_seg_off[sib], self.node_seg_len[sib], pattern, pos, slash)
+              found = sib
+            sib = self.node_next_sib[sib]
+          if found >= 0
+            nid = found
+          else
+            child = self.new_node(NODE_STATIC, pattern[pos:slash])
+            array_write(self.node_next_sib, child, self.node_first_child[nid])
+            array_write(self.node_first_child, nid, child)
+            nid = child
+      pos = slash + 1
+    self.add_binding(nid, method, handler_id, handler_name)
+
+  get(mut self, pattern: String, handler_id: Int, handler_name: String = "") -> Result[Unit, String] = self.add_route("GET", pattern, handler_id, handler_name)
+  post(mut self, pattern: String, handler_id: Int, handler_name: String = "") -> Result[Unit, String] = self.add_route("POST", pattern, handler_id, handler_name)
+  put(mut self, pattern: String, handler_id: Int, handler_name: String = "") -> Result[Unit, String] = self.add_route("PUT", pattern, handler_id, handler_name)
+  delete(mut self, pattern: String, handler_id: Int, handler_name: String = "") -> Result[Unit, String] = self.add_route("DELETE", pattern, handler_id, handler_name)
+  patch(mut self, pattern: String, handler_id: Int, handler_name: String = "") -> Result[Unit, String] = self.add_route("PATCH", pattern, handler_id, handler_name)
+
+  private match_node_rec(self, nid: Int, path: String, pos: Int, plen: Int, p_noff: Array[Int], p_nlen: Array[Int], p_vlo: Array[Int], p_vhi: Array[Int], p_cnt: Int) -> (Int, Int)
+    // Skip any leading slash at pos
+    mut cur_pos = pos
+    if cur_pos < plen and byte_at(path, cur_pos) == 47
+      cur_pos = cur_pos + 1
+    if cur_pos >= plen
+      // End of path: check exact node, or wildcard child accepting empty tail
+      if self.node_route_head[nid] >= 0
+        return (nid, p_cnt)
+      wc = self.node_wild_child[nid]
+      if wc >= 0 and self.node_route_head[wc] >= 0 and p_cnt < 32
+        array_write(p_noff, p_cnt, self.node_seg_off[wc])
+        array_write(p_nlen, p_cnt, self.node_seg_len[wc])
+        array_write(p_vlo, p_cnt, plen)
+        array_write(p_vhi, p_cnt, plen)
+        return (wc, p_cnt + 1)
+      return (-1, 0)
+
+    mut slash = cur_pos
+    while slash < plen and byte_at(path, slash) != 47
+      slash = slash + 1
+
+    // 1. Static segment child (highest priority, zero-copy comparison against arena!)
+    mut sib = self.node_first_child[nid]
+    while sib >= 0
+      if arena_eq_slice(self.arena, self.node_seg_off[sib], self.node_seg_len[sib], path, cur_pos, slash)
+        res = self.match_node_rec(sib, path, slash, plen, p_noff, p_nlen, p_vlo, p_vhi, p_cnt)
+        if res.0 >= 0
+          return res
+      sib = self.node_next_sib[sib]
+
+    // 2. Named parameter child (`:param`) — never matches an empty `//` segment
+    pc = self.node_param_child[nid]
+    if pc >= 0 and slash > cur_pos and p_cnt < 32
+      array_write(p_noff, p_cnt, self.node_seg_off[pc])
+      array_write(p_nlen, p_cnt, self.node_seg_len[pc])
+      array_write(p_vlo, p_cnt, cur_pos)
+      array_write(p_vhi, p_cnt, slash)
+      res = self.match_node_rec(pc, path, slash, plen, p_noff, p_nlen, p_vlo, p_vhi, p_cnt + 1)
+      if res.0 >= 0
+        return res
+
+    // 3. Wildcard tail child (`*path`) captures entire remaining path from cur_pos..plen
+    wc = self.node_wild_child[nid]
+    if wc >= 0 and self.node_route_head[wc] >= 0 and p_cnt < 32
+      array_write(p_noff, p_cnt, self.node_seg_off[wc])
+      array_write(p_nlen, p_cnt, self.node_seg_len[wc])
+      array_write(p_vlo, p_cnt, cur_pos)
+      array_write(p_vhi, p_cnt, plen)
+      return (wc, p_cnt + 1)
+
+    (-1, 0)
+
+  private build_allow_for_node(self, nid: Int) -> String
+    mut base = allow_header_from_mask(self.node_method_mask[nid])
+    // Also include any custom non-standard method names if registered
+    mut cur = self.node_route_head[nid]
+    while cur >= 0
+      if self.rt_method_bit[cur] == 0
+        ms = arena_to_str(self.arena, self.rt_method_off[cur], self.rt_method_len[cur])
+        base = if len(base) == 0 then ms else base + ", " + ms
+      cur = self.rt_next[cur]
+    base
+
+  dispatch(self, method: String, raw_path: String) -> RouteOutcome
+    plen = len(raw_path)
+    if plen == 0 or byte_at(raw_path, 0) != 47
+      return RouteNotFound()
+    // Strip query string if caller passed raw request-target directly
+    mut eff_len = plen
+    mut qi = 0
+    while qi < plen
+      if byte_at(raw_path, qi) == 63
+        eff_len = qi
+        qi = plen
+      else
+        qi = qi + 1
+
+    mut p_noff = array_filled(32, 0)
+    mut p_nlen = array_filled(32, 0)
+    mut p_vlo = array_filled(32, 0)
+    mut p_vhi = array_filled(32, 0)
+    hit = self.match_node_rec(0, raw_path, 0, eff_len, p_noff, p_nlen, p_vlo, p_vhi, 0)
+    nid = hit.0
+    if nid < 0
+      return RouteNotFound()
+
+    mbit = method_to_bit(method)
+    mut cur = self.node_route_head[nid]
+    while cur >= 0
+      matched_method = if mbit != 0 then self.rt_method_bit[cur] == mbit else arena_eq_slice(self.arena, self.rt_method_off[cur], self.rt_method_len[cur], method, 0, len(method))
+      if matched_method
+        mut params: List[RouteParam] = []
+        mut pi = hit.1 - 1
+        while pi >= 0
+          pname = arena_to_str(self.arena, p_noff[pi], p_nlen[pi])
+          pval = raw_path[p_vlo[pi]:p_vhi[pi]]
+          params = [RouteParam(pname, pval)] + params
+          pi = pi - 1
+        hname = arena_to_str(self.arena, self.rt_handler_off[cur], self.rt_handler_len[cur])
+        return RouteMatched(self.rt_handler_id[cur], hname, list_compact(params))
+      cur = self.rt_next[cur]
+
+    RouteMethodNotAllowed(self.build_allow_for_node(nid))
+
+  // Fast numeric handler dispatch without building RouteParam/String lists (returns handler_id >= 0, -404, or -405)
+  dispatch_id(self, method: String, raw_path: String) -> Int
+    plen = len(raw_path)
+    if plen == 0 or byte_at(raw_path, 0) != 47
+      return -404
+    mut eff_len = plen
+    mut qi = 0
+    while qi < plen
+      if byte_at(raw_path, qi) == 63
+        eff_len = qi
+        qi = plen
+      else
+        qi = qi + 1
+    mut p_noff = array_filled(32, 0)
+    mut p_nlen = array_filled(32, 0)
+    mut p_vlo = array_filled(32, 0)
+    mut p_vhi = array_filled(32, 0)
+    hit = self.match_node_rec(0, raw_path, 0, eff_len, p_noff, p_nlen, p_vlo, p_vhi, 0)
+    nid = hit.0
+    if nid < 0
+      return -404
+    mbit = method_to_bit(method)
+    mut cur = self.node_route_head[nid]
+    while cur >= 0
+      matched_method = if mbit != 0 then self.rt_method_bit[cur] == mbit else arena_eq_slice(self.arena, self.rt_method_off[cur], self.rt_method_len[cur], method, 0, len(method))
+      if matched_method
+        return self.rt_handler_id[cur]
+      cur = self.rt_next[cur]
+    -405
+
+router() -> Router
+  cap = 32
+  rcap = 32
+  mut nk = array_filled(cap, 0)
+  mut nso = array_filled(cap, 0)
+  mut nsl = array_filled(cap, 0)
+  mut nfc = array_filled(cap, -1)
+  mut nns = array_filled(cap, -1)
+  mut npc = array_filled(cap, -1)
+  mut nwc = array_filled(cap, -1)
+  mut nmm = array_filled(cap, 0)
+  mut nrh = array_filled(cap, -1)
+  Router(
+    1, cap, nk, nso, nsl, nfc, nns, npc, nwc, nmm, nrh,
+    0, rcap,
+    array_filled(rcap, 0), array_filled(rcap, 0), array_filled(rcap, 0),
+    array_filled(rcap, 0), array_filled(rcap, 0), array_filled(rcap, 0), array_filled(rcap, -1),
+    array_filled(512, U8(0)), 0, 512
+  )
+
+// ============================================================================
+// 4. JSON & Server-Sent Events (SSE) Response Builders
+// ============================================================================
+
+reason_phrase(status: Int) -> String
+  if status == 200
+    "OK"
+  elif status == 201
+    "Created"
+  elif status == 202
+    "Accepted"
+  elif status == 204
+    "No Content"
+  elif status == 301
+    "Moved Permanently"
+  elif status == 302
+    "Found"
+  elif status == 304
+    "Not Modified"
+  elif status == 400
+    "Bad Request"
+  elif status == 401
+    "Unauthorized"
+  elif status == 403
+    "Forbidden"
+  elif status == 404
+    "Not Found"
+  elif status == 405
+    "Method Not Allowed"
+  elif status == 409
+    "Conflict"
+  elif status == 413
+    "Content Too Large"
+  elif status == 422
+    "Unprocessable Content"
+  elif status == 429
+    "Too Many Requests"
+  elif status == 500
+    "Internal Server Error"
+  elif status == 502
+    "Bad Gateway"
+  elif status == 503
+    "Service Unavailable"
+  else
+    "Status"
+
+response(status: Int, body: String, content_type: String = "text/plain; charset=utf-8") -> HttpResponse
+  HttpResponse(status, reason_phrase(status), "HTTP/1.1", [Header("Content-Type", content_type)], body)
+
+text_response(status: Int, body: String) -> HttpResponse = response(status, body, "text/plain; charset=utf-8")
+
+json_response(status: Int, json_body: String) -> HttpResponse = response(status, json_body, "application/json; charset=utf-8")
+
+response_404(message: String = "Not Found") -> HttpResponse = text_response(404, message)
+
+response_405(allow: String) -> HttpResponse
+  HttpResponse(405, "Method Not Allowed", "HTTP/1.1", [Header("Allow", allow), Header("Content-Type", "text/plain; charset=utf-8")], "Method Not Allowed")
+
+sse_response(events_body: String) -> HttpResponse
+  HttpResponse(
+    200, "OK", "HTTP/1.1",
+    [
+      Header("Content-Type", "text/event-stream; charset=utf-8"),
+      Header("Cache-Control", "no-cache"),
+      Header("Connection", "keep-alive")
+    ],
+    events_body
+  )
+
+// Format a WHATWG Server-Sent Event frame safely (handles multi-line data & rejects CR/LF injection in metadata).
+sse_event(data: String, event_name: String = "", id: String = "", retry_ms: Int = -1) -> Result[String, String]
+  if has_ctl_crlf(event_name) or has_ctl_crlf(id)
+    return Err("http_router.sse_event: CR/LF/NUL injection in SSE metadata")
+  mut bb = byte_buffer()
+  if len(id) > 0
+    bb = bb.append("id: ").append(id).append("\n")
+  if len(event_name) > 0
+    bb = bb.append("event: ").append(event_name).append("\n")
+  if retry_ms >= 0
+    bb = bb.append("retry: ").append(number_text(retry_ms)).append("\n")
+  // Prefix every line of `data` with `data: ` (normalizing CRLF -> LF per SSE spec)
+  n = len(data)
+  mut pos = 0
+  mut done = false
+  while not done
+    mut eol = pos
+    while eol < n and byte_at(data, eol) != 10 and byte_at(data, eol) != 13
+      eol = eol + 1
+    bb = bb.append("data: ").append(data[pos:eol]).append("\n")
+    if eol >= n
+      done = true
+    elif byte_at(data, eol) == 13 and eol + 1 < n and byte_at(data, eol + 1) == 10
+      pos = eol + 2
+    else
+      pos = eol + 1
+  bb = bb.append("\n")
+  Ok(bb.finish())

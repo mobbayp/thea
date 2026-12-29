@@ -1,0 +1,84 @@
+// Exercise the retained scene without a renderer, platform adapter or window.
+from ui.style import Rect, rect
+from ui.transform import xform_identity, xform_translate, xform_scale, xform_mul
+from ui.transform import xform_rotate_around, xform_apply_x, xform_apply_y, xform_inv_apply_x, xform_inv_apply_y
+from ui.scene import HitNode, scene_empty, scene_build, scene_merge, scene_resolve
+from ui.scene import scene_hit_allows, scene_scroll_allows, scene_cycle_focus, scene_accessibility_spec
+from ui.scene import Z_LAYER_BASE, Z_LAYER_POPUP, Z_LAYER_MODAL
+from strings import contains
+
+require(ok: Bool, reason: String) -> Int
+  if not ok
+    abort("retained UI scene: " + reason)
+  0
+
+node(id: String, z: Int, order: Int, focus: Bool, scroll: Bool, role: String) -> HitNode
+  xf = xform_identity()
+  HitNode(id, rect(0.0, 0.0, 50.0, 50.0), rect(0.0, 0.0, 100.0, 100.0), z, order, focus, scroll, true, role, id, "", xf, xf)
+
+run() -> Int
+  first = node("base_first", Z_LAYER_BASE, 0, true, false, "button")
+  second = node("base_second", Z_LAYER_BASE, 1, true, true, "slider")
+  popup = node("popup_item", Z_LAYER_POPUP, 0, true, false, "button")
+  bottom = scene_build([second, first])
+  mixed = scene_merge(bottom, scene_build([popup]))
+  require(not mixed.modal_active and len(mixed.focus_order) == 3, "nonmodal overlay keeps the base focus order")
+  require(scene_cycle_focus(mixed, "", false) == "base_first", "Tab into an ordinary scene")
+  require(scene_cycle_focus(mixed, "base_second", false) == "popup_item", "Tab to popup")
+  require(scene_cycle_focus(mixed, "base_first", true) == "popup_item", "reverse wrap across a popup")
+  require(contains(scene_accessibility_spec(mixed, "base_first"), "base_second\t"), "nonmodal overlay exposes background")
+
+  overlay = scene_build([], true)
+  blocked = scene_merge(mixed, overlay)
+  require(blocked.modal_active and len(blocked.nodes) == 3 and len(blocked.focus_order) == 0,
+              "empty modal stays active without deleting background nodes")
+  require(scene_cycle_focus(blocked, "base_first", false) == "", "empty modal removes the forward Tab target")
+  require(scene_cycle_focus(blocked, "popup_item", true) == "", "empty modal removes the reverse Tab target")
+  require(scene_accessibility_spec(blocked, "base_first") == "", "empty modal hides background accessibility actions")
+  resolved_base = scene_resolve(bottom, 10.0, 10.0)
+  merged_pointer = scene_merge(resolved_base, overlay)
+  require(merged_pointer.top_hit_id == "base_second" and merged_pointer.top_scroll_id == "base_second",
+          "empty modal scope does not change scene-level pointer routing")
+  reversed_merge = scene_merge(overlay, mixed)
+  require(reversed_merge.modal_active and len(reversed_merge.focus_order) == 0,
+              "empty modal flag survives a merge from either side")
+  require(scene_merge(scene_empty(), overlay).modal_active, "two empty scenes preserve the modal flag")
+  require(scene_cycle_focus(scene_empty(), "custom", false) == "custom", "nonmodal empty order preserves manual focus")
+
+  label = node("busy", Z_LAYER_MODAL, 0, false, false, "group")
+  primary = node("accept", Z_LAYER_MODAL, 1, true, false, "button")
+  close = node("cancel", Z_LAYER_MODAL, 2, true, false, "button")
+  active = scene_merge(mixed, scene_build([close, primary, label]))
+  require(active.modal_active and len(active.focus_order) == 2, "only modal controls take focus")
+  require(scene_cycle_focus(active, "base_first", false) == "accept", "forward entry after opening")
+  require(scene_cycle_focus(active, "popup_item", true) == "cancel", "reverse entry after opening")
+  require(scene_cycle_focus(active, "cancel", false) == "accept", "forward modal wrap")
+  require(scene_cycle_focus(active, "accept", true) == "cancel", "reverse modal wrap")
+  ax = scene_accessibility_spec(active, "accept")
+  expected_ax = "busy\tgroup\tbusy\t\t0\t0\t50\t50\t0\naccept\tbutton\taccept\t\t0\t0\t50\t50\t1\ncancel\tbutton\tcancel\t\t0\t0\t50\t50\t0\n"
+  require(ax == expected_ax, "modal accessibility output keeps descriptive roles and marks focus")
+  require(scene_cycle_focus(mixed, "", true) == "popup_item", "ordinary focus works again after modal dismissal")
+  print("ok  headless scene: empty/nonempty modals, Tab and Shift+Tab, and accessibility scope")
+
+  // A retained node and its clip may have different transforms.
+  xf = xform_mul(xform_translate(20.0, 5.0), xform_scale(2.0, 3.0))
+  child = HitNode("child", rect(0.0, 0.0, 10.0, 10.0), rect(0.0, 0.0, 9.0, 20.0),
+                  Z_LAYER_BASE, 2, false, true, true, "", "", "", xf, xform_translate(20.0, 5.0))
+  layers = scene_build([child, second, first])
+  resolved = scene_resolve(layers, 27.0, 15.0)
+  require(resolved.top_hit_id == "child" and scene_hit_allows(resolved, "child", Z_LAYER_BASE),
+              "pointer reaches the later painted transformed child")
+  require(scene_scroll_allows(resolved, "child") and not scene_scroll_allows(resolved, "base_second"),
+              "nested scrolling goes to the retained winner")
+  clipped = scene_resolve(layers, 32.0, 15.0)
+  require(clipped.top_hit_id == "base_second", "transformed clip rejects a point inside the transformed bounds")
+  rotated = xform_rotate_around(5.0, 5.0, 1.0)
+  px = xform_apply_x(rotated, 8.0, 3.0)
+  py = xform_apply_y(rotated, 8.0, 3.0)
+  require(abs_float(xform_inv_apply_x(rotated, px, py) - 8.0) < 1.0e-9 and
+              abs_float(xform_inv_apply_y(rotated, px, py) - 3.0) < 1.0e-9,
+              "affine transform and inverse round trip")
+  print("ok  headless scene: affine transforms, clipping, hit order and scroll routing")
+  0
+
+exit(run())

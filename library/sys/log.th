@@ -1,0 +1,304 @@
+// Synchronous hosted logging. Nothing opens or owns a sink implicitly.
+from bytes import byte_buffer
+from io import File, write_stderr
+from option import Result, Ok, Err
+from json import JsonValue, JsonNumber, JsonString, JsonBool, from_int, quote_string, JsonLimits, stringify_with_limits
+from os import now_unix_ms
+
+public
+DEBUG = 10
+INFO = 20
+WARN = 30
+ERROR = 40
+OFF = 50
+
+private
+no_block no_alloc valid_level(level: Int) -> Bool
+  level == DEBUG or level == INFO or level == WARN or level == ERROR
+
+public
+// Use before computing an expensive message: function arguments are eager.
+no_block no_alloc enabled(minimum: Int, level: Int) -> Bool
+  level >= minimum and valid_level(level)
+
+private
+level_prefix(level: Int) -> String
+  if level == DEBUG then "DEBUG " elif level == INFO then "INFO " elif level == WARN then "WARN " else "ERROR "
+
+valid_limit(limit: Int) -> Bool = limit >= 1 and limit <= 16777216
+
+encode_line(prefix: String, message: String, limit: Int) -> Result[String, String]
+  // Usual path detects control bytes without allocating any fragments.
+  left = limit - len(prefix) - 1
+  size = len(message)
+  if size > left
+    return Err("log write exceeds its byte limit")
+  mut i = 0
+  while i < size
+    c = byte_at(message, i)
+    if c < 32 or c == 127 or c == 92
+      break
+    i = i + 1
+  if i == size
+    return Ok(prefix + message + "\n")
+  mut out = byte_buffer().append(prefix)
+  mut start = 0
+  mut extra = left - size
+  hex = "0123456789abcdef"
+  while i < size
+    c = byte_at(message, i)
+    if c < 32 or c == 127 or c == 92
+      n = if c == 10 or c == 13 or c == 9 or c == 92 then 1 else 3
+      if extra < n
+        return Err("log write exceeds its byte limit")
+      extra = extra - n
+      escape = if c == 10 then "\\n" elif c == 13 then "\\r" elif c == 9 then "\\t" elif c == 92 then "\\\\" else "\\x" + hex[c / 16:c / 16 + 1] + hex[c % 16:c % 16 + 1]
+      out = out.append(message[start:i]).append(escape)
+      start = i + 1
+    i = i + 1
+  Ok(out.append(message[start:]).append("\n").finish())
+
+public
+write(file: File, minimum: Int, level: Int, message: String, max_bytes: Int = 65536) -> Result[Int, String]
+  if not enabled(minimum, level)
+    return Ok(0)
+  if not valid_limit(max_bytes)
+    return Err("log byte limit must be 1..16777216")
+  match encode_line(level_prefix(level), message, max_bytes)
+    Ok(line)
+      file.write_str(line)
+    Err(error)
+      Err(error)
+
+stderr(minimum: Int, level: Int, message: String, max_bytes: Int = 65536) -> Result[Int, String]
+  if not enabled(minimum, level)
+    return Ok(0)
+  if not valid_limit(max_bytes)
+    return Err("log byte limit must be 1..16777216")
+  match encode_line(level_prefix(level), message, max_bytes)
+    Ok(line)
+      write_stderr(line)
+    Err(error)
+      Err(error)
+
+write_batch(file: File, minimum: Int, level: Int, messages: List[String], max_bytes: Int = 65536) -> Result[Int, String]
+  if not enabled(minimum, level) or len(messages) == 0
+    return Ok(0)
+  if not valid_limit(max_bytes)
+    return Err("log byte limit must be 1..16777216")
+  prefix = level_prefix(level)
+  mut left = max_bytes
+  mut out = byte_buffer()
+  for message in messages
+    match encode_line(prefix, message, left)
+      Ok(line)
+        left = left - len(line)
+        out = out.append(line)
+      Err(error)
+        return Err(error)
+  file.write_str(out.finish())
+
+// A configured channel is immutable and does not own a sink.
+opaque class Logger
+  subsystem: String
+  minimum: Int
+  json_lines: Bool
+  timestamp: Bool
+  max_bytes: Int
+  json_subsystem: String
+
+  enabled(self, level: Int) -> Bool
+    level >= self.minimum and valid_level(level)
+
+class Field
+  name: String
+  value: JsonValue
+
+class Event
+  level: Int
+  message: String
+  fields: List[Field]
+
+event(level: Int, message: String, fields: List[Field] = []) -> Event
+  Event(level, message, fields)
+
+private
+// Keys stay compact in both renderers. Values are arbitrary UTF-8 text,
+// signed integers, or Booleans; no process state is populated implicitly.
+valid_name(name: String) -> Bool
+  n = len(name)
+  if n < 1 or n > 64
+    return false
+  mut i = 0
+  while i < n
+    c = byte_at(name, i)
+    if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46)
+      return false
+    i = i + 1
+  true
+
+public
+logger(subsystem: String, minimum: Int = 20, json_lines: Bool = false, timestamp: Bool = false, max_bytes: Int = 65536) -> Result[Logger, String]
+  if not valid_name(subsystem)
+    Err("log subsystem must be 1..64 ASCII letters, digits, dots, hyphens or underscores")
+  elif not valid_limit(max_bytes)
+    Err("log byte limit must be 1..16777216")
+  else
+    prefix = if json_lines and minimum <= ERROR then ",\"subsystem\":\"" + subsystem + "\",\"message\":" else ""
+    Ok(Logger(subsystem, minimum, json_lines, timestamp, max_bytes, prefix))
+
+text_field(name: String, value: String) -> Field = Field(name, JsonString(value))
+int_field(name: String, value: Int) -> Field = Field(name, from_int(value))
+bool_field(name: String, value: Bool) -> Field = Field(name, JsonBool(value))
+
+private
+level_text(level: Int) -> String
+  if level == DEBUG then "DEBUG" elif level == INFO then "INFO" elif level == WARN then "WARN" else "ERROR"
+
+
+quoted(value: String, limit: Int) -> Result[String, String]
+  match quote_string(value, limit)
+    Ok(line)
+      Ok(line)
+    Err(error)
+      Err(error.message)
+
+scalar(value: JsonValue, limit: Int) -> Result[String, String]
+  match value
+    JsonString(v)
+      quoted(v, limit)
+    JsonNumber(v)
+      // Field is public, so its number may be a caller-supplied lexeme.
+      if len(v) > limit
+        return Err("JSON output exceeds configured byte limit")
+      match stringify_with_limits(value, JsonLimits(limit, 0, 1, 0))
+        Ok(text) => Ok(text)
+        Err(error) => Err(error.message)
+    JsonBool(v)
+      Ok(if v then "true" else "false")
+    _
+      Err("unsupported log field value")
+
+render_fields(fields: List[Field], limit: Int) -> Result[String, String]
+  if limit < 2
+    return Err("JSON output exceeds configured byte limit")
+  mut keys: List[String] = []
+  mut out = byte_buffer()
+  mut left = limit - 2
+  for field in fields
+    if not valid_name(field.name)
+      return Err("log field key must be 1..64 ASCII letters, digits, dots, hyphens or underscores")
+    for key in keys
+      if field.name == key
+        return Err("duplicate JSON object key")
+    sep = if len(keys) == 0 then "" else ","
+    overhead = len(sep) + len(field.name) + 3
+    if overhead > left
+      return Err("JSON output exceeds configured byte limit")
+    match scalar(field.value, left - overhead)
+      Err(error)
+        return Err(error)
+      Ok(encoded)
+        if len(encoded) > left - overhead
+          return Err("JSON output exceeds configured byte limit")
+        out = out.append(sep + "\"" + field.name + "\":" + encoded)
+        left = left - overhead - len(encoded)
+    keys = [field.name] + keys
+  Ok("{" + out.finish() + "}")
+
+render_event(config: Logger, level: Int, message: String, fields: List[Field], limit: Int) -> Result[String, String]
+  if len(fields) > 32 or len(message) >= limit
+    return Err("log event exceeds its field or byte limit")
+  if config.json_lines
+    timed = if config.timestamp then "{\"timestamp_ms\":" + number_text(now_unix_ms()) + "," else "{"
+    prefix = timed + "\"level\":\"" + level_text(level) + "\"" + config.json_subsystem
+    left = limit - len(prefix) - 12
+    match quoted(message, left)
+      Err(error)
+        Err(error)
+      Ok(msg)
+        match render_fields(fields, left - len(msg))
+          Err(error)
+            Err(error)
+          Ok(typed_text)
+            Ok(prefix + msg + ",\"fields\":" + typed_text + "}\n")
+  else
+    prefix = level_prefix(level) + "[" + config.subsystem + "] "
+    timed_prefix = if config.timestamp then number_text(now_unix_ms()) + " " + prefix else prefix
+    if len(fields) == 0
+      return encode_line(timed_prefix, message, limit)
+    match render_fields(fields, limit)
+      Err(error)
+        Err(error)
+      Ok(typed_text)
+        match encode_line(timed_prefix, message, limit - len(typed_text) - 1)
+          Err(error)
+            Err(error)
+          Ok(line)
+            Ok(line[:len(line) - 1] + " " + typed_text + "\n")
+
+public
+write_event(file: File, config: Logger, level: Int, message: String, fields: List[Field] = []) -> Result[Int, String]
+  if not config.enabled(level)
+    return Ok(0)
+  match render_event(config, level, message, fields, config.max_bytes)
+    Ok(line)
+      file.write_str(line)
+    Err(error)
+      Err(error)
+
+private
+write_enabled_events(file: File, config: Logger, events: List[Event]) -> Result[Int, String]
+  mut left = config.max_bytes
+  mut out = byte_buffer()
+  for row in events
+    if config.enabled(row.level)
+      match render_event(config, row.level, row.message, row.fields, left)
+        Err(error)
+          return Err(error)
+        Ok(line)
+          left = left - len(line)
+          out = out.append(line)
+  if left == config.max_bytes then Ok(0) else file.write_str(out.finish())
+
+public
+// Do not construct a builder for a filtered-only batch. Stop scanning at the
+// first eligible event and let the normal ordered validation consume the tail.
+write_events(file: File, config: Logger, events: List[Event]) -> Result[Int, String]
+  if config.minimum > ERROR
+    return Ok(0)
+  mut remaining = events
+  while len(remaining) > 0
+    if config.enabled(head(remaining).level)
+      return write_enabled_events(file, config, remaining)
+    remaining = tail(remaining)
+  Ok(0)
+
+stderr_event(config: Logger, level: Int, message: String, fields: List[Field] = []) -> Result[Int, String]
+  if not config.enabled(level)
+    return Ok(0)
+  match render_event(config, level, message, fields, config.max_bytes)
+    Ok(line)
+      write_stderr(line)
+    Err(error)
+      Err(error)
+
+private
+crash_status(rc: Int) -> Result[Unit, String]
+  if rc == 0 then Ok(unit) elif rc == -1000 then Err("native crash capture is unavailable on this platform") else Err("native crash operation failed: errno " + number_text(-rc))
+
+public
+arm_crash(path: String) -> Result[Unit, String]
+  mut i = 0
+  while i < len(path)
+    if byte_at(path, i) == 0
+      return Err("crash path contains a NUL byte")
+    i = i + 1
+  crash_status(Int(c_call_i32("thea_sys_crash_arm", "s", path)))
+
+disarm_crash() -> Result[Unit, String]
+  crash_status(Int(c_call_i32("thea_sys_crash_disarm", "")))
+
+// No string data, environment or pointers are copied to crash files.
+breadcrumb(event: Int, detail: Int = 0) -> Bool
+  Int(c_call_i32("thea_sys_crash_mark", "ii", event, detail)) == 1

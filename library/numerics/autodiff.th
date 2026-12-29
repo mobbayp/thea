@@ -1,0 +1,573 @@
+// Reverse-mode automatic differentiation for Tensor programs. The graph is an
+// immutable Thea value; backward traversal accumulates one gradient per explicit
+// variable id. This is a correctness-first tape, not yet a mutable training
+// engine or fused accelerator graph.
+import numerics
+from numerics import tensor as tensor_module
+from tensor_module import *
+from collections.maps import HashMap, hash_map
+
+public
+opaque type ReverseTensor
+  ReverseVariable(variable: Int, value: Tensor)
+  ReverseConstant(value: Tensor)
+  ReverseAdd(value: Tensor, left: ReverseTensor, right: ReverseTensor)
+  ReverseSubtract(value: Tensor, left: ReverseTensor, right: ReverseTensor)
+  ReverseMultiply(value: Tensor, left: ReverseTensor, right: ReverseTensor)
+  ReverseDivide(value: Tensor, left: ReverseTensor, right: ReverseTensor)
+  ReverseMatmul(value: Tensor, left: ReverseTensor, right: ReverseTensor)
+  ReverseTransposeLastTwo(value: Tensor, source: ReverseTensor)
+  ReverseSqrt(value: Tensor, source: ReverseTensor)
+  ReverseExp(value: Tensor, source: ReverseTensor)
+  ReverseLn(value: Tensor, source: ReverseTensor)
+  ReverseTanh(value: Tensor, source: ReverseTensor)
+  ReverseRelu(value: Tensor, source: ReverseTensor)
+  ReverseGelu(value: Tensor, source: ReverseTensor)
+  ReverseSoftmax(value: Tensor, source: ReverseTensor)
+  ReverseLayerNorm(value: Tensor, inverse_scale: Tensor, source: ReverseTensor)
+
+opaque type ReverseFloat
+  ReverseSum(value: Float, source: ReverseTensor)
+  ReverseMean(value: Float, source: ReverseTensor)
+
+class TensorGradient
+  variable: Int
+  value: Tensor
+
+private
+reverse_append_dimension(shape: List[Int], dimension: Int) -> List[Int]
+  if len(shape) == 0
+    [dimension]
+  else
+    [head(shape)] + reverse_append_dimension(tail(shape), dimension)
+
+public
+reverse_value(value: ReverseTensor) -> Tensor
+  match value
+    ReverseVariable(variable, result)
+      result
+    ReverseConstant(result)
+      result
+    ReverseAdd(result, left, right)
+      result
+    ReverseSubtract(result, left, right)
+      result
+    ReverseMultiply(result, left, right)
+      result
+    ReverseDivide(result, left, right)
+      result
+    ReverseMatmul(result, left, right)
+      result
+    ReverseTransposeLastTwo(result, source)
+      result
+    ReverseSqrt(result, source)
+      result
+    ReverseExp(result, source)
+      result
+    ReverseLn(result, source)
+      result
+    ReverseTanh(result, source)
+      result
+    ReverseRelu(result, source)
+      result
+    ReverseGelu(result, source)
+      result
+    ReverseSoftmax(result, source)
+      result
+    ReverseLayerNorm(result, inverse_scale, source)
+      result
+
+reverse_float_value(value: ReverseFloat) -> Float
+  match value
+    ReverseSum(result, source)
+      result
+    ReverseMean(result, source)
+      result
+
+reverse_variable(variable: Int, value: Tensor) -> ReverseTensor
+  if variable < 0
+    abort("reverse-mode variable ids cannot be negative")
+  else
+    ReverseVariable(variable, value)
+
+reverse_constant(value: Tensor) -> ReverseTensor
+  ReverseConstant(value)
+
+reverse_add(left: ReverseTensor, right: ReverseTensor) -> ReverseTensor
+  ReverseAdd(tensor_add(reverse_value(left), reverse_value(right)), left, right)
+
+reverse_subtract(left: ReverseTensor, right: ReverseTensor) -> ReverseTensor
+  ReverseSubtract(tensor_subtract(reverse_value(left), reverse_value(right)), left, right)
+
+reverse_multiply(left: ReverseTensor, right: ReverseTensor) -> ReverseTensor
+  ReverseMultiply(tensor_multiply(reverse_value(left), reverse_value(right)), left, right)
+
+reverse_divide(left: ReverseTensor, right: ReverseTensor) -> ReverseTensor
+  ReverseDivide(tensor_divide(reverse_value(left), reverse_value(right)), left, right)
+
+reverse_matmul(left: ReverseTensor, right: ReverseTensor) -> ReverseTensor
+  ReverseMatmul(tensor_matmul(reverse_value(left), reverse_value(right)), left, right)
+
+reverse_transpose_last_two(source: ReverseTensor) -> ReverseTensor
+  ReverseTransposeLastTwo(tensor_transpose_last_two(reverse_value(source)), source)
+
+reverse_sqrt(source: ReverseTensor) -> ReverseTensor
+  ReverseSqrt(tensor_sqrt(reverse_value(source)), source)
+
+reverse_exp(source: ReverseTensor) -> ReverseTensor
+  ReverseExp(tensor_exp(reverse_value(source)), source)
+
+reverse_ln(source: ReverseTensor) -> ReverseTensor
+  ReverseLn(tensor_ln(reverse_value(source)), source)
+
+reverse_tanh(source: ReverseTensor) -> ReverseTensor
+  ReverseTanh(tensor_tanh(reverse_value(source)), source)
+
+reverse_relu(source: ReverseTensor) -> ReverseTensor
+  ReverseRelu(tensor_relu(reverse_value(source)), source)
+
+reverse_gelu(source: ReverseTensor) -> ReverseTensor
+  ReverseGelu(tensor_gelu(reverse_value(source)), source)
+
+reverse_softmax(source: ReverseTensor) -> ReverseTensor
+  ReverseSoftmax(tensor_softmax(reverse_value(source)), source)
+
+reverse_layer_norm_last(source: ReverseTensor, epsilon: Float) -> ReverseTensor
+  input = reverse_value(source)
+  if input.rank() == 0
+    abort("reverse layer normalization requires rank at least one")
+  else
+    if epsilon <= 0.0
+      abort("reverse layer normalization epsilon must be positive")
+    else
+      axis = input.rank() - 1
+      means = tensor_mean_axis(input, axis)
+      expanded_shape = reverse_append_dimension(means.dimensions(), 1)
+      centered = tensor_subtract(input, means.reshape(expanded_shape))
+      variances = tensor_mean_axis(tensor_multiply(centered, centered), axis)
+      inverse = tensor_divide(tensor_ones(variances.dimensions()), tensor_sqrt(tensor_add_scalar(variances, epsilon))).reshape(expanded_shape)
+      ReverseLayerNorm(tensor_multiply(centered, inverse), inverse, source)
+
+reverse_sum(source: ReverseTensor) -> ReverseFloat
+  ReverseSum(tensor_sum(reverse_value(source)), source)
+
+reverse_mean(source: ReverseTensor) -> ReverseFloat
+  ReverseMean(tensor_mean(reverse_value(source)), source)
+
+private
+reverse_add_gradient(gradients: List[TensorGradient], variable: Int, value: Tensor) -> List[TensorGradient]
+  if len(gradients) == 0
+    [TensorGradient(variable, value)]
+  else
+    current = head(gradients)
+    if current.variable == variable
+      [TensorGradient(variable, tensor_add(current.value, value))] + tail(gradients)
+    else
+      [current] + reverse_add_gradient(tail(gradients), variable, value)
+
+reverse_propagate(value: ReverseTensor, upstream: Tensor, gradients: List[TensorGradient]) -> List[TensorGradient]
+  if upstream.dimensions() != reverse_value(value).dimensions()
+    abort("reverse-mode upstream gradient shape differs from its value")
+  else
+    match value
+      ReverseVariable(variable, result)
+        reverse_add_gradient(gradients, variable, upstream)
+      ReverseConstant(result)
+        gradients
+      ReverseAdd(result, left, right)
+        left_gradient = tensor_sum_to_shape(upstream, reverse_value(left).dimensions())
+        right_gradient = tensor_sum_to_shape(upstream, reverse_value(right).dimensions())
+        after_left = reverse_propagate(left, left_gradient, gradients)
+        reverse_propagate(right, right_gradient, after_left)
+      ReverseSubtract(result, left, right)
+        left_gradient = tensor_sum_to_shape(upstream, reverse_value(left).dimensions())
+        right_gradient = tensor_sum_to_shape(tensor_negate(upstream), reverse_value(right).dimensions())
+        after_left = reverse_propagate(left, left_gradient, gradients)
+        reverse_propagate(right, right_gradient, after_left)
+      ReverseMultiply(result, left, right)
+        left_full = tensor_multiply(upstream, reverse_value(right))
+        right_full = tensor_multiply(upstream, reverse_value(left))
+        left_gradient = tensor_sum_to_shape(left_full, reverse_value(left).dimensions())
+        right_gradient = tensor_sum_to_shape(right_full, reverse_value(right).dimensions())
+        after_left = reverse_propagate(left, left_gradient, gradients)
+        reverse_propagate(right, right_gradient, after_left)
+      ReverseDivide(result, left, right)
+        right_value = reverse_value(right)
+        left_full = tensor_divide(upstream, right_value)
+        denominator = tensor_multiply(right_value, right_value)
+        right_full = tensor_negate(tensor_divide(tensor_multiply(upstream, reverse_value(left)), denominator))
+        left_gradient = tensor_sum_to_shape(left_full, reverse_value(left).dimensions())
+        right_gradient = tensor_sum_to_shape(right_full, right_value.dimensions())
+        after_left = reverse_propagate(left, left_gradient, gradients)
+        reverse_propagate(right, right_gradient, after_left)
+      ReverseMatmul(result, left, right)
+        left_full = tensor_matmul(upstream, tensor_transpose_last_two(reverse_value(right)))
+        right_full = tensor_matmul(tensor_transpose_last_two(reverse_value(left)), upstream)
+        left_gradient = tensor_sum_to_shape(left_full, reverse_value(left).dimensions())
+        right_gradient = tensor_sum_to_shape(right_full, reverse_value(right).dimensions())
+        after_left = reverse_propagate(left, left_gradient, gradients)
+        reverse_propagate(right, right_gradient, after_left)
+      ReverseTransposeLastTwo(result, source)
+        reverse_propagate(source, tensor_transpose_last_two(upstream), gradients)
+      ReverseSqrt(result, source)
+        source_gradient = tensor_divide(upstream, tensor_scale(result, 2.0))
+        reverse_propagate(source, source_gradient, gradients)
+      ReverseExp(result, source)
+        reverse_propagate(source, tensor_multiply(upstream, result), gradients)
+      ReverseLn(result, source)
+        reverse_propagate(source, tensor_divide(upstream, reverse_value(source)), gradients)
+      ReverseTanh(result, source)
+        slope = tensor_subtract(tensor_ones(result.dimensions()), tensor_multiply(result, result))
+        reverse_propagate(source, tensor_multiply(upstream, slope), gradients)
+      ReverseRelu(result, source)
+        slope = tensor_relu_derivative(reverse_value(source))
+        reverse_propagate(source, tensor_multiply(upstream, slope), gradients)
+      ReverseGelu(result, source)
+        slope = tensor_gelu_derivative(reverse_value(source))
+        reverse_propagate(source, tensor_multiply(upstream, slope), gradients)
+      ReverseSoftmax(result, source)
+        axis = result.rank() - 1
+        weighted = tensor_multiply(upstream, result)
+        reduced = tensor_sum_axis(weighted, axis)
+        correction = reduced.reshape(reverse_append_dimension(reduced.dimensions(), 1))
+        source_gradient = tensor_multiply(result, tensor_subtract(upstream, correction))
+        reverse_propagate(source, source_gradient, gradients)
+      ReverseLayerNorm(result, inverse_scale, source)
+        axis = result.rank() - 1
+        count = Float(result.dimensions()[axis])
+        summed = tensor_sum_axis(upstream, axis)
+        weighted = tensor_sum_axis(tensor_multiply(upstream, result), axis)
+        expanded_shape = reverse_append_dimension(summed.dimensions(), 1)
+        centered = tensor_subtract(tensor_scale(upstream, count), summed.reshape(expanded_shape))
+        adjusted = tensor_subtract(centered, tensor_multiply(result, weighted.reshape(expanded_shape)))
+        source_gradient = tensor_scale(tensor_multiply(adjusted, inverse_scale), 1.0 / count)
+        reverse_propagate(source, source_gradient, gradients)
+
+public
+reverse_gradients_from(value: ReverseTensor, upstream: Tensor) -> List[TensorGradient]
+  reverse_propagate(value, upstream, [])
+
+reverse_gradients(value: ReverseFloat) -> List[TensorGradient]
+  match value
+    ReverseSum(result, source)
+      reverse_propagate(source, tensor_ones(reverse_value(source).dimensions()), [])
+    ReverseMean(result, source)
+      source_value = reverse_value(source)
+      seed = tensor_filled(source_value.dimensions(), 1.0 / Float(source_value.size()))
+      reverse_propagate(source, seed, [])
+
+reverse_gradient(gradients: List[TensorGradient], variable: Int, shape: List[Int]) -> Tensor
+  if len(gradients) == 0
+    tensor_zeros(shape)
+  else
+    current = head(gradients)
+    if current.variable == variable
+      current.value
+    else
+      reverse_gradient(tail(gradients), variable, shape)
+
+reverse_derivative(value: ReverseFloat, variable: ReverseTensor) -> Tensor
+  match variable
+    ReverseVariable(id, source)
+      reverse_gradient(reverse_gradients(value), id, source.dimensions())
+    ReverseConstant(source)
+      abort("reverse derivative target is not a variable")
+    ReverseAdd(result, left, right)
+      abort("reverse derivative target is not a variable")
+    ReverseSubtract(result, left, right)
+      abort("reverse derivative target is not a variable")
+    ReverseMultiply(result, left, right)
+      abort("reverse derivative target is not a variable")
+    ReverseDivide(result, left, right)
+      abort("reverse derivative target is not a variable")
+    ReverseMatmul(result, left, right)
+      abort("reverse derivative target is not a variable")
+    ReverseTransposeLastTwo(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseSqrt(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseExp(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseLn(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseTanh(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseRelu(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseGelu(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseSoftmax(result, source)
+      abort("reverse derivative target is not a variable")
+    ReverseLayerNorm(result, inverse_scale, source)
+      abort("reverse derivative target is not a variable")
+
+private
+// ============================================================================
+// DAG tape. Sum incoming gradients by node id and visit each node once.
+// ============================================================================
+
+TAPE_OP_VAR = 0
+TAPE_OP_CONST = 1
+TAPE_OP_ADD = 2
+TAPE_OP_SUB = 3
+TAPE_OP_MUL = 4
+TAPE_OP_DIV = 5
+TAPE_OP_MATMUL = 6
+TAPE_OP_TRANSPOSE = 7
+TAPE_OP_SQRT = 8
+TAPE_OP_EXP = 9
+TAPE_OP_LN = 10
+TAPE_OP_TANH = 11
+TAPE_OP_RELU = 12
+TAPE_OP_GELU = 13
+TAPE_OP_SOFTMAX = 14
+TAPE_OP_LAYERNORM = 15
+TAPE_OP_SUM = 16
+TAPE_OP_MEAN = 17
+
+class TapeNode
+  op: Int
+  value: Tensor
+  left: Int
+  right: Int
+  aux: Tensor
+
+public
+class TapeStep
+  tape: Tape
+  id: Int
+
+private
+class TapeGradSlot
+  value: Tensor
+  valid: Bool
+
+public
+class TapeGrads
+  entries: List[TapeGradSlot]
+  nodes: List[TapeNode]
+
+  get(self, id: Int) -> Tensor
+    slot = self.entries[id]
+    if slot.valid then slot.value else tensor_zeros(self.nodes[id].value.dimensions())
+
+class Tape
+  nodes_rev: List[TapeNode]
+  count: Int
+  zero: Tensor
+
+  len(self) -> Int = self.count
+
+  ordered(self) -> List[TapeNode] = list_compact(list_reverse(self.nodes_rev))
+
+  push(self, op: Int, val: Tensor, left: Int, right: Int, aux: Tensor) -> TapeStep
+    TapeStep(Tape([TapeNode(op, val, left, right, aux)] + self.nodes_rev, self.count + 1, self.zero), self.count)
+
+  variable(self, val: Tensor) -> TapeStep = self.push(TAPE_OP_VAR, val, -1, -1, self.zero)
+  constant(self, val: Tensor) -> TapeStep = self.push(TAPE_OP_CONST, val, -1, -1, self.zero)
+
+  value(self, id: Int) -> Tensor
+    ns = self.ordered()
+    ns[id].value
+
+  add(self, a: Int, b: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_ADD, tensor_add(ns[a].value, ns[b].value), a, b, self.zero)
+
+  sub(self, a: Int, b: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_SUB, tensor_subtract(ns[a].value, ns[b].value), a, b, self.zero)
+
+  mul(self, a: Int, b: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_MUL, tensor_multiply(ns[a].value, ns[b].value), a, b, self.zero)
+
+  div(self, a: Int, b: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_DIV, tensor_divide(ns[a].value, ns[b].value), a, b, self.zero)
+
+  matmul(self, a: Int, b: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_MATMUL, tensor_matmul(ns[a].value, ns[b].value), a, b, self.zero)
+
+  transpose(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_TRANSPOSE, tensor_transpose_last_two(ns[a].value), a, -1, self.zero)
+
+  sqrt(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_SQRT, tensor_sqrt(ns[a].value), a, -1, self.zero)
+
+  exp(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_EXP, tensor_exp(ns[a].value), a, -1, self.zero)
+
+  ln(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_LN, tensor_ln(ns[a].value), a, -1, self.zero)
+
+  tanh(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_TANH, tensor_tanh(ns[a].value), a, -1, self.zero)
+
+  relu(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_RELU, tensor_relu(ns[a].value), a, -1, self.zero)
+
+  gelu(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_GELU, tensor_gelu(ns[a].value), a, -1, self.zero)
+
+  softmax(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_SOFTMAX, tensor_softmax(ns[a].value), a, -1, self.zero)
+
+  layer_norm(self, a: Int, epsilon: Float = 0.00001) -> TapeStep
+    ns = self.ordered()
+    input = ns[a].value
+    if input.rank() == 0
+      abort("tape layer normalization requires rank at least one")
+    if epsilon <= 0.0
+      abort("tape layer normalization epsilon must be positive")
+    axis = input.rank() - 1
+    means = tensor_mean_axis(input, axis)
+    expanded_shape = reverse_append_dimension(means.dimensions(), 1)
+    centered = tensor_subtract(input, means.reshape(expanded_shape))
+    variances = tensor_mean_axis(tensor_multiply(centered, centered), axis)
+    inverse = tensor_divide(tensor_ones(variances.dimensions()), tensor_sqrt(tensor_add_scalar(variances, epsilon))).reshape(expanded_shape)
+    self.push(TAPE_OP_LAYERNORM, tensor_multiply(centered, inverse), a, -1, inverse)
+
+  sum(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_SUM, tensor_filled([1], tensor_sum(ns[a].value)), a, -1, self.zero)
+
+  mean(self, a: Int) -> TapeStep
+    ns = self.ordered()
+    self.push(TAPE_OP_MEAN, tensor_filled([1], tensor_mean(ns[a].value)), a, -1, self.zero)
+
+  backward_from(self, root_id: Int, upstream: Tensor) -> TapeGrads
+    ns = self.ordered()
+    n = len(ns)
+    z = self.zero
+    if root_id < 0 or root_id >= n
+      abort("tape root id out of bounds")
+    if upstream.dimensions() != ns[root_id].value.dimensions()
+      abort("tape upstream shape mismatch")
+    // Keep sparse contributions as immutable tensors, including views.
+    // A repeated edge contributes again but never repeats the parent sweep.
+    accum(grads: HashMap[Int, Tensor], id: Int, delta: Tensor) -> HashMap[Int, Tensor]
+      if id < 0 or ns[id].op == TAPE_OP_CONST
+        return grads
+      match grads.get(id)
+        None()
+          grads.set(id, delta)
+        Some(cur)
+          grads.set(id, tensor_add(cur, delta))
+    empty: HashMap[Int, Tensor] = hash_map()
+    mut grads = accum(empty, root_id, upstream)
+    mut i = root_id
+    while i >= 0
+      match grads.get(i)
+        None()
+          unit
+        Some(up)
+          s = ns[i]
+          if s.op == TAPE_OP_ADD
+            la = ns[s.left].value
+            rb = ns[s.right].value
+            grads = accum(grads, s.left, tensor_sum_to_shape(up, la.dimensions()))
+            grads = accum(grads, s.right, tensor_sum_to_shape(up, rb.dimensions()))
+            unit
+          elif s.op == TAPE_OP_SUB
+            la = ns[s.left].value
+            rb = ns[s.right].value
+            grads = accum(grads, s.left, tensor_sum_to_shape(up, la.dimensions()))
+            grads = accum(grads, s.right, tensor_sum_to_shape(tensor_negate(up), rb.dimensions()))
+            unit
+          elif s.op == TAPE_OP_MUL
+            la = ns[s.left].value
+            rb = ns[s.right].value
+            grads = accum(grads, s.left, tensor_sum_to_shape(tensor_multiply(up, rb), la.dimensions()))
+            grads = accum(grads, s.right, tensor_sum_to_shape(tensor_multiply(up, la), rb.dimensions()))
+            unit
+          elif s.op == TAPE_OP_DIV
+            la = ns[s.left].value
+            rb = ns[s.right].value
+            denom = tensor_multiply(rb, rb)
+            grads = accum(grads, s.left, tensor_sum_to_shape(tensor_divide(up, rb), la.dimensions()))
+            grads = accum(grads, s.right, tensor_sum_to_shape(tensor_negate(tensor_divide(tensor_multiply(up, la), denom)), rb.dimensions()))
+            unit
+          elif s.op == TAPE_OP_MATMUL
+            la = ns[s.left].value
+            rb = ns[s.right].value
+            grads = accum(grads, s.left, tensor_sum_to_shape(tensor_matmul(up, tensor_transpose_last_two(rb)), la.dimensions()))
+            grads = accum(grads, s.right, tensor_sum_to_shape(tensor_matmul(tensor_transpose_last_two(la), up), rb.dimensions()))
+            unit
+          elif s.op == TAPE_OP_TRANSPOSE
+            grads = accum(grads, s.left, tensor_transpose_last_two(up))
+            unit
+          elif s.op == TAPE_OP_SQRT
+            grads = accum(grads, s.left, tensor_divide(up, tensor_scale(s.value, 2.0)))
+            unit
+          elif s.op == TAPE_OP_EXP
+            grads = accum(grads, s.left, tensor_multiply(up, s.value))
+            unit
+          elif s.op == TAPE_OP_LN
+            grads = accum(grads, s.left, tensor_divide(up, ns[s.left].value))
+            unit
+          elif s.op == TAPE_OP_TANH
+            slope = tensor_subtract(tensor_ones(s.value.dimensions()), tensor_multiply(s.value, s.value))
+            grads = accum(grads, s.left, tensor_multiply(up, slope))
+            unit
+          elif s.op == TAPE_OP_RELU
+            slope = tensor_relu_derivative(ns[s.left].value)
+            grads = accum(grads, s.left, tensor_multiply(up, slope))
+            unit
+          elif s.op == TAPE_OP_GELU
+            slope = tensor_gelu_derivative(ns[s.left].value)
+            grads = accum(grads, s.left, tensor_multiply(up, slope))
+            unit
+          elif s.op == TAPE_OP_SOFTMAX
+            axis = s.value.rank() - 1
+            weighted = tensor_multiply(up, s.value)
+            reduced = tensor_sum_axis(weighted, axis)
+            corr = reduced.reshape(reverse_append_dimension(reduced.dimensions(), 1))
+            grads = accum(grads, s.left, tensor_multiply(s.value, tensor_subtract(up, corr)))
+            unit
+          elif s.op == TAPE_OP_LAYERNORM
+            axis = s.value.rank() - 1
+            count = Float(s.value.dimensions()[axis])
+            summed = tensor_sum_axis(up, axis)
+            weighted = tensor_sum_axis(tensor_multiply(up, s.value), axis)
+            exp_shape = reverse_append_dimension(summed.dimensions(), 1)
+            centered = tensor_subtract(tensor_scale(up, count), summed.reshape(exp_shape))
+            adjusted = tensor_subtract(centered, tensor_multiply(s.value, weighted.reshape(exp_shape)))
+            grads = accum(grads, s.left, tensor_scale(tensor_multiply(adjusted, s.aux), 1.0 / count))
+            unit
+          elif s.op == TAPE_OP_SUM
+            src = ns[s.left].value
+            grads = accum(grads, s.left, tensor_filled(src.dimensions(), up.at([0])))
+            unit
+          elif s.op == TAPE_OP_MEAN
+            src = ns[s.left].value
+            grads = accum(grads, s.left, tensor_filled(src.dimensions(), up.at([0]) / Float(src.size())))
+            unit
+          else
+            unit
+      i -= 1
+    mut slots: List[TapeGradSlot] = buffer()
+    for id in 0..n
+      slot = match grads.get(id)
+        Some(g)
+          TapeGradSlot(g, true)
+        None()
+          TapeGradSlot(z, false)
+      slots = buffer_push(slots, slot)
+    TapeGrads(list_compact(freeze(slots)), ns)
+
+  backward(self, loss_id: Int) -> TapeGrads
+    ns = self.ordered()
+    self.backward_from(loss_id, tensor_ones(ns[loss_id].value.dimensions()))
+
+tape() -> Tape
+  Tape([], 0, tensor_zeros([1]))

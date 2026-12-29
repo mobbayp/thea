@@ -1,0 +1,183 @@
+from collections.sets import HashSet, hash_set
+from option import Optional, Some, None
+
+// Int list algorithms. No implicit mutation or comparator coercion.
+
+private
+reverse_into(values: List[Int], output: List[Int]) -> List[Int]
+  if len(values) == 0 then output else reverse_into(tail(values), [head(values)] + output)
+
+public
+reverse(values: List[Int]) -> List[Int] = list_reverse(values)
+
+private
+merge(left: List[Int], right: List[Int], less: (Int, Int) -> Bool) -> List[Int]
+  mut l = left
+  mut r = right
+  mut out: List[Int] = []
+  while len(l) > 0 and len(r) > 0
+    if less(head(r), head(l))
+      out = [head(r)] + out
+      r = tail(r)
+    else
+      out = [head(l)] + out
+      l = tail(l)
+  list_reverse(out) + (if len(l) > 0 then l else r)
+
+public
+// Stable merge sort. `less` must be a strict ordering. Equal keys keep input order.
+sort_by(values: List[Int], less: (Int, Int) -> Bool) -> List[Int]
+  compact = list_compact(values)
+  if len(compact) < 2
+    compact
+  else
+    middle = len(compact) / 2
+    merge(sort_by(compact[:middle], less), sort_by(compact[middle:], less), less)
+
+private
+ascending(left: Int, right: Int) -> Bool = left < right
+
+public
+sort(values: List[Int]) -> List[Int] = sort_by(values, ascending)
+
+// Generic operations retain left-to-right callback evaluation. Predicate
+// queries stop at the first decisive item; fold_left never reorders a fold.
+reverse_values[T](values: List[T]) -> List[T] = list_reverse(values)
+
+map_values[T, U](values: List[T], fn: (T) -> U) -> List[U]
+  mut out = []
+  for value in values
+    out = [fn(value)] + out
+  list_reverse(out)
+
+filter[T](values: List[T], predicate: (T) -> Bool) -> List[T]
+  mut out = []
+  for value in values
+    if predicate(value)
+      out = [value] + out
+  list_reverse(out)
+
+fold_left[T, A](values: List[T], initial: A, combine: (A, T) -> A) -> A
+  mut accumulated = initial
+  for value in values
+    accumulated = combine(accumulated, value)
+  accumulated
+
+find[T](values: List[T], predicate: (T) -> Bool) -> Optional[T]
+  mut remaining = values
+  mut found = false
+  mut result = None()
+  while len(remaining) > 0 and not found
+    value = head(remaining)
+    if predicate(value)
+      result = Some(value)
+      found = true
+      ()
+    remaining = tail(remaining)
+  result
+
+any_match[T](values: List[T], predicate: (T) -> Bool) -> Bool
+  mut remaining = values
+  mut found = false
+  while len(remaining) > 0 and not found
+    found = predicate(head(remaining))
+    remaining = tail(remaining)
+  found
+
+all_match[T](values: List[T], predicate: (T) -> Bool) -> Bool
+  mut remaining = values
+  mut valid = true
+  while len(remaining) > 0 and valid
+    valid = predicate(head(remaining))
+    remaining = tail(remaining)
+  valid
+
+// Negative counts are errors. Counts above length clamp to the entire list.
+take[T](values: List[T], count: Int) -> List[T]
+  if count < 0 then abort("take count cannot be negative") else values[:count]
+
+drop[T](values: List[T], count: Int) -> List[T]
+  if count < 0 then abort("drop count cannot be negative") else values[count:]
+
+private
+merge_values[T](left: List[T], right: List[T], less: (T, T) -> Bool) -> List[T]
+  mut l = left
+  mut r = right
+  mut out: List[T] = []
+  while len(l) > 0 and len(r) > 0
+    if less(head(r), head(l))
+      out = [head(r)] + out
+      r = tail(r)
+    else
+      out = [head(l)] + out
+      l = tail(l)
+  list_reverse(out) + (if len(l) > 0 then l else r)
+
+public
+// Stable O(n log n) comparison sort. Equal elements preserve source order.
+stable_sort_by[T](values: List[T], less: (T, T) -> Bool) -> List[T]
+  compact = list_compact(values)
+  if len(compact) < 2
+    compact
+  else
+    middle = len(compact) / 2
+    merge_values(stable_sort_by(compact[:middle], less), stable_sort_by(compact[middle:], less), less)
+
+// Stop at the shorter input. Both operations preserve input order.
+zip[T, U](left: List[T], right: List[U]) -> List[(T, U)]
+  mut out: List[(T, U)] = []
+  mut remaining = right
+  for item in left
+    if len(remaining) == 0
+      break
+    out = [(item, head(remaining))] + out
+    remaining = tail(remaining)
+  list_reverse(out)
+
+enumerate[T](values: List[T]) -> List[(Int, T)]
+  mut out: List[(Int, T)] = []
+  for value in values
+    out = [(len(out), value)] + out
+  list_reverse(out)
+
+chunk[T](values: List[T], size: Int) -> List[List[T]]
+  if size <= 0
+    abort("chunk size must be positive")
+  compact = list_compact(values)
+  mut parts: List[List[T]] = []
+  mut start = 0
+  while start < len(compact)
+    end = if size >= len(compact) - start then len(compact) else start + size
+    parts = [compact[start:end]] + parts
+    start = end
+  list_reverse(parts)
+
+flatten[T](parts: List[List[T]]) -> List[T]
+  mut out: List[T] = []
+  for part in parts
+    for item in part
+      out = [item] + out
+  list_reverse(out)
+
+// Keep the first occurrence of each value.
+unique[T: Eq + Hash](values: List[T]) -> List[T]
+  mut seen: HashSet[T] = hash_set()
+  mut out: List[T] = []
+  for value in values
+    if not seen.contains(value)
+      out = [value] + out
+      seen = seen.add(value)
+  list_reverse(out)
+
+// Return the first equal index in an ascending list.
+binary_search[T: Ord](values: List[T], target: T) -> Optional[Int]
+  compact = list_compact(values)
+  mut lo = 0
+  mut hi = len(compact)
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    if compact[mid].cmp(target) < 0
+      lo = mid + 1
+    else
+      hi = mid
+  if lo < len(compact) and compact[lo].cmp(target) == 0 then Some(lo) else None()

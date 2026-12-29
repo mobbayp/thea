@@ -1,0 +1,422 @@
+// Bounded byte-pair training, followed by encoding a separate corpus.
+// For 128 merges, all IDs lie in [0, 384). Use a sparse map instead for
+// large vocabularies where the square table would be too expensive.
+import arena
+import os
+
+private
+
+@inline
+splitmix64(x_in: U64) -> U64
+  inc = (U64(0x9e3779b9) << 32) | U64(0x7f4a7c15)
+  mul1 = (U64(0xbf58476d) << 32) | U64(0x1ce4e5b9)
+  mul2 = (U64(0x94d049bb) << 32) | U64(0x133111eb)
+  mut x = x_in + inc
+  x = (x ^ (x >> 30)) * mul1
+  x = (x ^ (x >> 27)) * mul2
+  x ^ (x >> 31)
+
+@inline
+fnv_mix(h: U64, v: U64) -> U64
+  (h ^ v) * U64(1099511628211)
+
+parse_pos_int(s: String, fallback: Int) -> Int
+  n = len(s)
+  if n == 0
+    return fallback
+  mut acc = 0
+  mut i = 0
+  while i < n
+    b = byte_at(s, i)
+    if b < 48 or b > 57
+      return fallback
+    acc = acc * 10 + (b - 48)
+    i += 1
+  if acc > 0 then acc else fallback
+
+corpus_template(idx: Int) -> String
+  match idx
+    0 => "The compiler lowers unboxed layout structs directly into LLVM registers without heap allocation."
+    1 => "fn parse_request(buf: ByteSlice) -> Status { match method { GET => 1, POST => 2, _ => 0 } }"
+    2 => "2026-12-26T09:30:00Z INFO http.worker request_id=48291 latency_us=142 status=200 path=/api/v2/tokens"
+    3 => "In-place mutation updates self.counts[slot] += 1 and keeps L1 cache lines hot during BPE training."
+    4 => "for (key, value) in entries { tree.insert(key, value); checksum = fnv_mix(checksum, value); }"
+    5 => "WARNING: memory pressure detected on shard_04; compacting open-addressed hash table generation."
+    6 => "Vector integration computes diff = pj - pi; inv = 1.0 / sqrt(diff.norm2() + eps2); acc += diff * inv."
+    7 => "Zero-allocation HTTP/1.1 parsing scans request lines, headers, content-length, and chunked flags."
+    8 => "trait IndexMut { index_set(mut self, i: Int, v: Int) } // ergonomic operator overloading in Thea v2"
+    9 => "ERROR [TH203] cannot mutate immutable binding; fix_hint: declare variable with `mut` keyword."
+    10 => "Raytracing evaluates primary rays, shadow occlusion tests, specular highlights, and four reflections."
+    11 => "defer arena.destroy() guarantees LIFO cleanup across normal exits, early returns, break, and continue."
+    12 => "SELECT token_id, frequency FROM bpe_merges WHERE frequency >= 2 ORDER BY frequency DESC, pair ASC;"
+    13 => "OrcV2 LLJIT overlaps LLVM-C.dll loading with compiler IR pipe emission for sub-40ms cold execution."
+    14 => "if let Some(best) = freq_map.find_best() { rules.push(best); tokens.apply_merge(best.l, best.r); }"
+    _ => "Systems benchmarks verify 100% bit-exact 64-bit FNV-1a parity between Thea LLVM 23 and Clang 23 C++20."
+
+public
+
+class TokenBuf
+  data: Array[U16]
+  length: Int
+
+  @inline
+  len_tokens(self) -> Int = self.length
+
+impl Index for TokenBuf
+  @inline
+  index(self, i: Int) -> Int = Int(self.data[i])
+
+// Keep each distinct edge in the work list once. A zero slot has never
+// been seen. Otherwise the slot holds frequency + 1, so removing and
+// re-adding an edge within one round cannot duplicate its entry.
+class PairIndex
+  width: Int
+  counts: Array[U32]
+  active: Array[U32]
+
+  @inline
+  add(self, key: Int, used: Int) -> Int
+    table = self.counts
+    old = table[key]
+    if old == U32(0)
+      array_write(self.active, used, U32(key))
+      array_write(table, key, U32(2))
+      used + 1
+    else
+      array_write(table, key, old + U32(1))
+      used
+
+  @inline
+  drop(self, key: Int)
+    table = self.counts
+    array_write(table, key, table[key] - U32(1))
+
+  best(self, used: Int) -> (Int, Int, Int)
+    keys = self.active
+    table = self.counts
+    mut kept = 0
+    mut rank = U64(0)
+    mut k = 0
+    if used > len(keys)
+      abort("invalid edge count")
+    while k < used
+      candidate = keys[k]
+      count = table[Int(candidate)]
+      array_write(keys, kept, candidate)
+      kept += if count > U32(1) then 1 else 0
+      // Higher frequency wins. Invert the low word to prefer smaller keys.
+      score = (U64(Int(count)) << 32) | U64(Int(~candidate))
+      rank = if score > rank then score else rank
+      k += 1
+    if kept == 0
+      return (-1, 0, 0)
+    (Int((~rank) & U64(0xffffffff)), Int(rank >> 32) - 1, kept)
+
+// Positions stay fixed while before/after link the live neighbors. Each
+// token ID owns one contiguous, sorted range of positions. Initial IDs
+// live in original, merged IDs in introduced. Positions consumed as right
+// endpoints are skipped when that ID is next visited.
+class Occurrences
+  before: Array[U32]
+  after: Array[U32]
+  // The next live ID, or 65535 for a deleted position or the final token.
+  neighbors: Array[U16]
+  original: Array[U32]
+  introduced: Array[U32]
+  starts: Array[U32]
+  ends: Array[U32]
+
+  @inline
+  apply(self, data: Array[U16], n: Int, pairs: PairIndex, used_in: Int, left: Int, right: Int, new_id: Int, train: Bool) -> Int
+    introduced = self.introduced
+    order = if left < 256 then self.original else introduced
+    before = self.before
+    after = self.after
+    neighbors = self.neighbors
+    width = pairs.width
+    mut used = used_in
+    mut keep = self.starts[left]
+    mut append = self.starts[new_id]
+    mut read = Int(keep)
+    stop = Int(self.ends[left])
+    if stop > len(order)
+      abort("invalid position range")
+    while read < stop
+      i = Int(order[read])
+      read += 1
+      successor = Int(neighbors[i])
+      // Compact the list in place. The write stays behind the read, and
+      // only live positions with a successor can still start an edge.
+      array_write(order, Int(keep), U32(i))
+      if successor == right
+        j = Int(after[i])
+        // Replace i,j by the new token at i. Only the three edges
+        // touching these two positions can change their frequency.
+        q = Int(after[j])
+        if i > 0
+          p = Int(before[i])
+          array_write(neighbors, p, U16(new_id))
+          if train
+            row = Int(data[p]) * width
+            pairs.drop(row + left)
+            used = pairs.add(row + new_id, used)
+        if train and q < n
+          col = Int(neighbors[j])
+          pairs.drop(right * width + col)
+          used = pairs.add(new_id * width + col, used)
+        array_write(neighbors, i, neighbors[j])
+        array_write(neighbors, j, U16(65535))
+        array_write(data, i, U16(new_id))
+        array_write(data, j, U16(65535))
+        array_write(after, i, U32(q))
+        if q < n
+          array_write(before, q, U32(i))
+        array_write(introduced, Int(append), U32(i))
+        append += U32(1)
+      else
+        keep += if successor != 65535 then U32(1) else U32(0)
+    array_write(self.ends, left, keep)
+    array_write(self.ends, new_id, append)
+    array_write(self.starts, new_id + 1, append)
+    used
+
+  finish(self, data: Array[U16], n: Int) -> Int
+    mut i = 0
+    mut w = 0
+    // w never exceeds i, so the write cannot clobber unread tokens.
+    // A deleted token leaves w unchanged and the next survivor replaces it.
+    while i < n
+      token = data[i]
+      array_write(data, w, token)
+      w += if token != U16(65535) then 1 else 0
+      i += 1
+    w
+
+  @inline
+  reset(self, data: Array[U16], n: Int)
+    before = self.before
+    after = self.after
+    neighbors = self.neighbors
+    starts = self.starts
+    ends = self.ends
+    original = self.original
+    // Initialize links separately so the compiler can vectorize them.
+    mut id = 0
+    while id < 256
+      array_write(ends, id, U32(0))
+      id += 1
+    mut position = 0
+    while position < n
+      array_write(before, position, if position == 0 then U32(0) else U32(position - 1))
+      array_write(after, position, U32(position + 1))
+      position += 1
+    // Count initial byte IDs and scatter in reverse for stable forward ranges.
+    mut p = 0
+    while p < n
+      token = Int(data[p])
+      array_write(ends, token, ends[token] + U32(1))
+      p += 1
+    mut offset = U32(0)
+    mut b = 0
+    while b < 256
+      offset += ends[b]
+      array_write(ends, b, offset)
+      array_write(starts, b, offset)
+      b += 1
+    array_write(starts, 256, U32(0))
+    mut next = U16(65535)
+    mut i = n - 1
+    while i >= 0
+      token = Int(data[i])
+      cursor = starts[token] - U32(1)
+      array_write(starts, token, cursor)
+      array_write(original, Int(cursor), U32(i))
+      array_write(neighbors, i, next)
+      next = data[i]
+      i -= 1
+
+scratch_for(n: Int, width: Int) -> Occurrences
+  if n > 4294967295
+    abort("token positions exceed 32 bits")
+  // A replacement removes one token, so fewer than n new positions
+  // are introduced across all rounds. Reuse these arrays for encoding.
+  before = array_filled(n, U32(0))
+  after = array_filled(n, U32(0))
+  neighbors = array_filled(n, U16(0))
+  original = array_filled(n, U32(0))
+  introduced = array_filled(n, U32(0))
+  Occurrences(before, after, neighbors, original, introduced, array_filled(width + 1, U32(0)), array_filled(width, U32(0)))
+
+build_pairs(pairs: PairIndex, data: Array[U16], n: Int) -> Int
+  mut used = 0
+  mut i = 0
+  while i + 1 < n
+    key = Int(data[i]) * pairs.width + Int(data[i + 1])
+    used = pairs.add(key, used)
+    i += 1
+  used
+
+index_for(n: Int, width: Int) -> PairIndex
+  // Frequencies include a bias of one. At most n-1 real edges exist.
+  // ID 65535 marks deleted tokens throughout training and encoding.
+  if n < 0 or n > 4294967295 or width < 256 or width > 65535
+    abort("tokenizer dimensions exceed the packed representation")
+  capacity = width * width
+  // At most n-1 initial edges and two new keys per replacement. After
+  // compaction each round starts with fewer than n edges, and every new
+  // edge contains the fresh ID. This adds at most two rows of keys.
+  keys = if n * 3 < capacity then n * 3 else capacity
+  limit = if n + 2 * width < keys then n + 2 * width else keys
+  PairIndex(width, array_filled(capacity, U32(0)), array_filled(limit, U32(0)))
+
+@inline
+build_corpus_tokens(num_lines: Int, seed: U64) -> TokenBuf
+  max_bytes = num_lines * 136
+  staging = c_alloc_zero(max_bytes)
+  defer c_free(staging)
+  mut s = seed
+  mut pos = 0
+  mut line = 0
+  while line < num_lines
+    s = splitmix64(s)
+    tmpl = corpus_template(Int(s & U64(15)))
+    tlen = len(tmpl)
+    if tlen > 130
+      abort("corpus line and its six-byte tag exceed the staging buffer")
+    mut j = 0
+    unsafe
+      while j < tlen
+        c_store_u8(staging, pos, U8(byte_at(tmpl, j)))
+        pos += 1
+        j += 1
+      tag_num = Int((s >> 8) & U64(63))
+      c_store_u8(staging, pos, U8(32))
+      c_store_u8(staging, pos + 1, U8(91))
+      c_store_u8(staging, pos + 2, U8(48 + (tag_num / 10)))
+      c_store_u8(staging, pos + 3, U8(48 + (tag_num % 10)))
+      c_store_u8(staging, pos + 4, U8(93))
+      c_store_u8(staging, pos + 5, U8(10))
+      pos += 6
+    line += 1
+  data = array_filled(pos, U16(0))
+  mut i = 0
+  while i < pos
+    b = unsafe
+      Int(c_load_u8(staging, i))
+    array_write(data, i, U16(b))
+    i += 1
+  TokenBuf(data, pos)
+
+class BpeResult
+  checksum: U64
+  train_orig_len: Int
+  train_final_len: Int
+  test_orig_len: Int
+  test_final_len: Int
+  merges_learned: Int
+
+run_bpe_benchmark(num_merges: Int) -> BpeResult
+  scratch = arena.tlab_mark()
+  train_seed = (U64(0x12345678) << 32) | U64(0x9ABCDEF0)
+  test_seed = (U64(0x13579BDF) << 32) | U64(0x2468ACE0)
+  mut train_buf = build_corpus_tokens(512, train_seed)
+  mut test_buf = build_corpus_tokens(256, test_seed)
+  train_orig = train_buf.len_tokens()
+  test_orig = test_buf.len_tokens()
+
+  width = 256 + num_merges
+  freq_map = index_for(train_orig, width)
+  positions = scratch_for(if train_orig > test_orig then train_orig else test_orig, width)
+  positions.reset(train_buf.data, train_orig)
+  mut used = build_pairs(freq_map, train_buf.data, train_orig)
+  keys = array_filled(num_merges, 0)
+  frequencies = array_filled(num_merges, 0)
+  mut m = 0
+  while m < num_merges
+    best = freq_map.best(used)
+    if best.0 < 0
+      break
+    l = best.0 / width
+    r = best.0 % width
+    nid = 256 + m
+    used = positions.apply(train_buf.data, train_orig, freq_map, best.2, l, r, nid, true)
+    // Every selected edge disappears, including overlapping occurrences.
+    // Record its biased zero once after all adjacent-edge updates.
+    array_write(freq_map.counts, best.0, U32(1))
+    array_write(keys, m, best.0)
+    array_write(frequencies, m, best.1)
+    m += 1
+  train_buf.length = positions.finish(train_buf.data, train_orig)
+  // The test corpus has independent positions and uses the frozen rules.
+  positions.reset(test_buf.data, test_orig)
+  mut k = 0
+  while k < m
+    key = keys[k]
+    _ = positions.apply(test_buf.data, test_orig, freq_map, 0, key / width, key % width, 256 + k, false)
+    k += 1
+  test_buf.length = positions.finish(test_buf.data, test_orig)
+
+  mut h = U64(1469598103934665603)
+  mut rule_count = 0
+  while rule_count < m
+    key = keys[rule_count]
+    h = fnv_mix(h, U64(key / width))
+    h = fnv_mix(h, U64(key % width))
+    h = fnv_mix(h, U64(256 + rule_count))
+    h = fnv_mix(h, U64(frequencies[rule_count]))
+    rule_count += 1
+  h = fnv_mix(h, U64(train_buf.len_tokens()))
+  mut ti = 0
+  while ti < train_buf.len_tokens()
+    h = fnv_mix(h, U64(train_buf[ti]))
+    ti += 1
+  h = fnv_mix(h, U64(test_buf.len_tokens()))
+  mut ei = 0
+  while ei < test_buf.len_tokens()
+    h = fnv_mix(h, U64(test_buf[ei]))
+    ei += 1
+  // Carry only scalars across the rewind, regardless of the backend's
+  // choice of representation for BpeResult.
+  train_final = train_buf.len_tokens()
+  test_final = test_buf.len_tokens()
+  arena.tlab_rewind(scratch)
+  BpeResult(h, train_orig, train_final, test_orig, test_final, rule_count)
+
+args = arguments()
+trials = if len(args) > 0 then parse_pos_int(head(args), 1) else 1
+warmup = if trials > 1 then 1 else 0
+
+mut w = 0
+mut ref_res = BpeResult(U64(0), 0, 0, 0, 0, 0)
+while w < warmup
+  ref_res = run_bpe_benchmark(128)
+  w += 1
+
+mut times = array_filled(trials, 0)
+mut t = 0
+while t < trials
+  t0 = os.monotonic_ns()
+  res = run_bpe_benchmark(128)
+  t1 = os.monotonic_ns()
+  array_write(times, t, t1 - t0)
+  if t == 0 and warmup == 0
+    ref_res = res
+  elif res.checksum != ref_res.checksum
+    abort("non-deterministic BPE checksum")
+  t += 1
+
+// Insertion sort trial times for median
+mut si = 1
+while si < trials
+  key = times[si]
+  mut sj = si - 1
+  while sj >= 0 and times[sj] > key
+    array_write(times, sj + 1, times[sj])
+    sj -= 1
+  array_write(times, sj + 1, key)
+  si += 1
+
+med_ns = times[trials / 2]
+print("bench=bpe_tokenizer checksum=" + number_text(Int(ref_res.checksum >> 32)) + ":" + number_text(Int(ref_res.checksum & U64(0xFFFFFFFF))) + " u64=" + number_text(ref_res.train_orig_len) + "->" + number_text(ref_res.train_final_len) + " test=" + number_text(ref_res.test_orig_len) + "->" + number_text(ref_res.test_final_len) + " merges=" + number_text(ref_res.merges_learned))
+print(ref_res.checksum)
+print("kernel_ns=" + number_text(med_ns))

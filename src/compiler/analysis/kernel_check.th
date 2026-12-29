@@ -1,0 +1,55 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.language.source_location import Span
+
+// Shared device-kernel IR lookup helpers consumed by explicit CUDA/Metal/HIP emitters.
+class KernelFunction
+  name: String
+  params: List[String]
+  body: List[IrStmt]
+  value_type: TypeNode
+  span: Span
+
+type KernelLookup
+  NoKernelFunction()
+  FoundKernelFunction(value: KernelFunction)
+
+kernel_failure(span: Span, message: String) -> Never
+  abort(span.location() + ": device kernel: " + message)
+
+kernel_name(value: IrExpr) -> String
+  match value
+    IrName(name, _, _)
+      name
+    _
+      ""
+
+kernel_member(name: String, names: List[String]) -> Bool
+  for item in names
+    if item == name
+      return true
+  false
+
+kernel_lookup(name: String, statements: List[IrStmt]) -> KernelLookup
+  for stmt in statements
+    match stmt
+      IrFunction(candidate, params, body, value_type, _, span)
+        if candidate == name
+          return FoundKernelFunction(KernelFunction(candidate, params, body, value_type, span))
+      _
+        unit
+  NoKernelFunction()
+
+kernel_parameter_types(value: TypeNode) -> List[TypeNode]
+  match value
+    FunctionType(params, _)
+      params
+    _
+      []
+
+kernel_result_type(value: TypeNode, span: Span) -> TypeNode
+  match value
+    FunctionType(_, result)
+      result
+    _
+      kernel_failure(span, "expected a named kernel function")

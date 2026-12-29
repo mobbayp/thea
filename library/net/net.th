@@ -1,0 +1,597 @@
+// Monolithic networking: DNS resolution, TCP client/server with TB4/high-throughput
+// socket tuning (TCP_NODELAY, SO_RCVBUF/SO_SNDBUF, SIGPIPE-safe writes), UDP sockets,
+// multi-fd readiness polling (kqueue/epoll/WSAPoll), and default turnkey verified TLS
+// (Security.framework on macOS, OpenSSL on Linux, Schannel on Windows).
+from option import Optional, Some, None, Result, Ok, Err
+from bytes import byte_buffer
+
+public
+POLL_READ = 1
+POLL_WRITE = 2
+POLL_ERR = 4
+POLL_HUP = 8
+
+private
+net_has_nul(s: String) -> Bool
+  mut i = 0
+  n = len(s)
+  while i < n
+    if byte_at(s, i) == 0
+      return true
+    i = i + 1
+  false
+net_errno_message(code: Int) -> String
+  buf = c_call_ptr("thea_sys_errno_text", "I", I32(code))
+  msg = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  msg
+
+net_split_nul(raw: String) -> List[String]
+  mut out: List[String] = []
+  mut start = 0
+  mut i = 0
+  n = len(raw)
+  while i < n
+    if byte_at(raw, i) == 0
+      out = [raw[start:i]] + out
+      start = i + 1
+    i = i + 1
+  if start < n
+    out = [raw[start:n]] + out
+  list_reverse(out)
+
+sock_set_nodelay(fd: Int, enabled: Bool) -> Result[Unit, String]
+  rc = Int(c_call_i32("thea_sys_sock_set_nodelay", "iI", fd, I32(if enabled then 1 else 0)))
+  if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+sock_get_nodelay(fd: Int) -> Result[Bool, String]
+  rc = Int(c_call_i32("thea_sys_sock_get_nodelay", "i", fd))
+  if rc < 0 then Err(net_errno_message(rc)) else Ok(rc != 0)
+
+sock_set_buffer_sizes(fd: Int, recv_bytes: Int, send_bytes: Int) -> Result[Unit, String]
+  if recv_bytes < 0 or send_bytes < 0 or recv_bytes > 2147483647 or send_bytes > 2147483647
+    return Err("net.set_buffer_sizes: buffer sizes must be in 0..2147483647")
+  if recv_bytes == 0 and send_bytes == 0
+    return Err("net.set_buffer_sizes: at least one buffer size must be > 0")
+  rc = Int(c_call_i32("thea_sys_sock_set_buf_sizes", "iII", fd, I32(recv_bytes), I32(send_bytes)))
+  if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+sock_get_buffer_sizes(fd: Int) -> Result[(Int, Int), String]
+  rv = Int(c_call_i32("thea_sys_sock_get_buf_size", "iI", fd, I32(0)))
+  if rv < 0
+    return Err(net_errno_message(rv))
+  sv = Int(c_call_i32("thea_sys_sock_get_buf_size", "iI", fd, I32(1)))
+  if sv < 0
+    return Err(net_errno_message(sv))
+  Ok((rv, sv))
+
+sock_tune_high_throughput(fd: Int, buf_bytes: Int) -> Result[Unit, String]
+  if buf_bytes <= 0 or buf_bytes > 2147483647
+    return Err("net.tune_high_throughput: buf_bytes must be in 1..2147483647")
+  match sock_set_nodelay(fd, true)
+    Err(e)
+      return Err(e)
+    Ok(_)
+      unit
+  sock_set_buffer_sizes(fd, buf_bytes, buf_bytes)
+
+net_find_crlfcrlf(s: String, start_at: Int) -> Int
+  n = len(s)
+  mut i = if start_at > 0 then start_at else 0
+  while i + 3 < n
+    if byte_at(s, i) == 13 and byte_at(s, i + 1) == 10 and byte_at(s, i + 2) == 13 and byte_at(s, i + 3) == 10
+      return i
+    i = i + 1
+  -1
+
+net_ascii_lower(b: Int) -> Int
+  if b >= 65 and b <= 90 then b + 32 else b
+
+net_is_tchar(b: Int) -> Bool
+  if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    return true
+  b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+
+net_eq_ci_slice(s: String, start: Int, end: Int, lower_lit: String) -> Bool
+  n = len(lower_lit)
+  if end - start != n
+    return false
+  mut i = 0
+  while i < n
+    if net_ascii_lower(byte_at(s, start + i)) != byte_at(lower_lit, i)
+      return false
+    i = i + 1
+  true
+
+// Strictly validates RFC 9112 HTTP/1.1 header framing in `s[0..hdr_end]`.
+// Rejects NUL, bare LF, bare CR, obs-fold leading whitespace, whitespace/invalid bytes
+// before ':', Transfer-Encoding (unsupported / CL.TE smuggling guard), and duplicate,
+// negative, non-numeric, or overflowing Content-Length values.
+// Returns Ok(-1) if no Content-Length, Ok(cl >= 0) if valid single Content-Length, or Err(...).
+net_scan_http_headers(s: String, hdr_end: Int) -> Result[Int, String]
+  if hdr_end <= 0
+    return Err("net.read_http_request: empty HTTP header block")
+
+  // Pass 1: reject NUL, bare CR, and bare LF anywhere in `s[0..hdr_end]`
+  mut idx = 0
+  while idx < hdr_end
+    b = byte_at(s, idx)
+    if b == 0
+      return Err("net.read_http_request: illegal NUL byte in headers")
+    elif b == 13
+      if idx + 1 >= hdr_end or byte_at(s, idx + 1) != 10
+        return Err("net.read_http_request: bare CR in headers")
+      idx = idx + 2
+    elif b == 10
+      return Err("net.read_http_request: bare LF in headers")
+    else
+      idx = idx + 1
+
+  // Validate request line (must be non-empty, no CTL bytes)
+  mut pos = 0
+  while pos + 1 < hdr_end and not (byte_at(s, pos) == 13 and byte_at(s, pos + 1) == 10)
+    b = byte_at(s, pos)
+    if b < 32 or b == 127
+      return Err("net.read_http_request: illegal control byte in request line")
+    pos = pos + 1
+  if pos == 0
+    return Err("net.read_http_request: empty request line")
+  if pos + 1 >= hdr_end
+    return Ok(-1)
+  pos = pos + 2
+
+  // Pass 2: validate every header line strictly
+  mut found_cl = -1
+  while pos < hdr_end
+    mut line_end = pos
+    while line_end + 1 < hdr_end and not (byte_at(s, line_end) == 13 and byte_at(s, line_end + 1) == 10)
+      line_end = line_end + 1
+    if line_end + 1 >= hdr_end
+      line_end = hdr_end
+    if line_end == pos
+      return Err("net.read_http_request: unexpected empty header line")
+
+    first_b = byte_at(s, pos)
+    if first_b == 32 or first_b == 9
+      return Err("net.read_http_request: obs-fold leading whitespace in header line")
+
+    // Scan header field name up to ':' — strictly RFC 9110 tchar (blocks whitespace before ':')
+    mut colon = pos
+    while colon < line_end and byte_at(s, colon) != 58
+      if not net_is_tchar(byte_at(s, colon))
+        return Err("net.read_http_request: invalid header name or whitespace before colon")
+      colon = colon + 1
+    if colon == pos or colon >= line_end
+      return Err("net.read_http_request: malformed header line missing colon")
+
+    // Validate header value bytes (no CTL except HTAB)
+    mut vi = colon + 1
+    while vi < line_end
+      vb = byte_at(s, vi)
+      if (vb < 32 and vb != 9) or vb == 127
+        return Err("net.read_http_request: illegal control byte in header value")
+      vi = vi + 1
+
+    if net_eq_ci_slice(s, pos, colon, "transfer-encoding")
+      return Err("net.read_http_request: Transfer-Encoding is not supported")
+
+    if net_eq_ci_slice(s, pos, colon, "content-length")
+      if found_cl >= 0
+        return Err("net.read_http_request: duplicate Content-Length header")
+      mut vp = colon + 1
+      while vp < line_end and (byte_at(s, vp) == 32 or byte_at(s, vp) == 9)
+        vp = vp + 1
+      mut ve = line_end
+      while ve > vp and (byte_at(s, ve - 1) == 32 or byte_at(s, ve - 1) == 9)
+        ve = ve - 1
+      if vp >= ve
+        return Err("net.read_http_request: empty Content-Length header")
+      mut val = 0
+      mut k = vp
+      while k < ve
+        d = byte_at(s, k)
+        if d < 48 or d > 57
+          return Err("net.read_http_request: malformed Content-Length header")
+        if val > 92233720368547758
+          return Err("net.read_http_request: Content-Length overflow")
+        val = val * 10 + (d - 48)
+        k = k + 1
+      found_cl = val
+
+    pos = line_end + 2
+  Ok(found_cl)
+
+public
+resolve(host: String) -> Result[List[String], String]
+  buf = c_call_ptr("thea_sys_net_resolve", "s", host)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  raw = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  if st < 0 then Err(raw) else Ok(net_split_nul(raw))
+
+poll_fd(fd: Int, want_events: Int, timeout_ms: Int) -> Result[Int, String]
+  rc = Int(c_call_i32("thea_sys_net_poll_one", "iII", fd, I32(want_events), I32(timeout_ms)))
+  if rc < 0 then Err(net_errno_message(rc)) else Ok(rc)
+
+// Multi-FD readiness polling backed by kqueue (macOS), epoll (Linux), or WSAPoll (Windows).
+// Returns a ready event bitmask (POLL_READ | POLL_WRITE | POLL_ERR | POLL_HUP) per input fd.
+poll_many(fds: List[Int], want_masks: List[Int], timeout_ms: Int = 1000) -> Result[List[Int], String]
+  n = len(fds)
+  if n != len(want_masks)
+    return Err("net.poll_many: fds and want_masks must have equal length")
+  if n > 65536
+    return Err("net.poll_many: too many file descriptors (max 65536)")
+  if timeout_ms < -1 or timeout_ms > 2147483647
+    return Err("net.poll_many: timeout_ms must be in -1..2147483647")
+  if n == 0
+    return Ok([])
+  mut i = 0
+  while i < n
+    if fds[i] < 0
+      return Err("net.poll_many: negative file descriptor")
+    i = i + 1
+  fds_buf = c_alloc_zero(n * 8)
+  ev_buf = c_alloc_zero(n * 4)
+  out_buf = c_alloc_zero(n * 4)
+  if fds_buf == U64(0) or ev_buf == U64(0) or out_buf == U64(0)
+    if fds_buf != U64(0)
+      c_free(fds_buf)
+    if ev_buf != U64(0)
+      c_free(ev_buf)
+    if out_buf != U64(0)
+      c_free(out_buf)
+    return Err("net.poll_many: out of memory")
+  i = 0
+  while i < n
+    c_store_i64(fds_buf, i * 8, fds[i])
+    c_store_i32(ev_buf, i * 4, want_masks[i])
+    i = i + 1
+  rc = Int(c_call_i32("thea_sys_poll_many", "ppiIp", fds_buf, ev_buf, n, I32(timeout_ms), out_buf))
+  if rc < 0
+    c_free(fds_buf)
+    c_free(ev_buf)
+    c_free(out_buf)
+    return Err(net_errno_message(rc))
+  mut rev: List[Int] = []
+  i = 0
+  while i < n
+    rev = [c_load_i32(out_buf, i * 4)] + rev
+    i = i + 1
+  c_free(fds_buf)
+  c_free(ev_buf)
+  c_free(out_buf)
+  Ok(list_reverse(rev))
+
+class PollEvent
+  fd: Int
+  events: Int
+
+opaque class Poller
+  raw_handle: Int
+
+  register(self, fd: Int, want_events: Int) -> Result[Unit, String]
+    if fd < 0
+      return Err("net.Poller.register: negative file descriptor")
+    rc = Int(c_call_i32("thea_sys_poller_set", "iiI", self.raw_handle, fd, I32(want_events)))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+  unregister(self, fd: Int) -> Result[Unit, String]
+    if fd < 0
+      return Err("net.Poller.unregister: negative file descriptor")
+    rc = Int(c_call_i32("thea_sys_poller_remove", "ii", self.raw_handle, fd))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+  wait(self, timeout_ms: Int = 1000, max_events: Int = 64) -> Result[List[PollEvent], String]
+    if timeout_ms < -1 or timeout_ms > 2147483647
+      return Err("net.Poller.wait: timeout_ms must be in -1..2147483647")
+    if max_events < 0 or max_events > 65536
+      return Err("net.Poller.wait: max_events must be in 0..65536")
+    if max_events == 0
+      return Ok([])
+    fds_out = c_alloc_zero(max_events * 8)
+    ev_out = c_alloc_zero(max_events * 4)
+    if fds_out == U64(0) or ev_out == U64(0)
+      if fds_out != U64(0)
+        c_free(fds_out)
+      if ev_out != U64(0)
+        c_free(ev_out)
+      return Err("net.Poller.wait: out of memory")
+    nready = Int(c_call_i32("thea_sys_poller_wait", "iIppi", self.raw_handle, I32(timeout_ms), fds_out, ev_out, max_events))
+    if nready < 0
+      c_free(fds_out)
+      c_free(ev_out)
+      return Err(net_errno_message(nready))
+    mut out: List[PollEvent] = []
+    mut i = 0
+    while i < nready
+      out = [PollEvent(c_load_i64(fds_out, i * 8), c_load_i32(ev_out, i * 4))] + out
+      i = i + 1
+    c_free(fds_out)
+    c_free(ev_out)
+    Ok(list_reverse(out))
+
+  close(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_poller_close", "i", self.raw_handle))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+poller_new() -> Result[Poller, String]
+  h = c_call_i64("thea_sys_poller_new", "")
+  if h < 0 then Err(net_errno_message(h)) else Ok(Poller(h))
+
+opaque class TcpStream
+  raw_fd: Int
+
+  fd(self) -> Int = self.raw_fd
+
+  read(self, max_bytes: Int = 65536, timeout_ms: Int = 10000) -> Result[String, String]
+    buf = c_call_ptr("thea_sys_tcp_read", "iiI", self.raw_fd, max_bytes, I32(timeout_ms))
+    st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+    if st < 0
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Err(net_errno_message(st))
+    else
+      data = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Ok(data)
+
+  read_exact(self, count: Int, timeout_ms: Int = 10000) -> Result[String, String]
+    if count < 0
+      return Err("net.read_exact: negative byte count")
+    if count == 0
+      return Ok("")
+    mut out = byte_buffer()
+    mut got = 0
+    while got < count
+      rem = count - got
+      req = if rem > 524288 then 524288 else rem
+      match self.read(req, timeout_ms)
+        Err(e)
+          return Err(e)
+        Ok(chunk)
+          if len(chunk) == 0
+            return Err("unexpected EOF on TCP stream")
+          out = out.append(chunk)
+          got = got + len(chunk)
+    Ok(out.finish())
+
+  // Reads a complete HTTP/1.1 request (headers through "\r\n\r\n" + Content-Length body if present)
+  // in strictly O(N) time/memory with strict RFC 9112 anti-smuggling validation,
+  // suitable for handing straight to `http_router.parse_request`.
+  read_http_request(self, max_header_bytes: Int = 65536, max_body_bytes: Int = 16777216, timeout_ms: Int = 10000) -> Result[String, String]
+    if max_header_bytes < 16 or max_body_bytes < 0
+      return Err("net.read_http_request: invalid limits")
+    mut acc = byte_buffer()
+    mut total_len = 0
+    mut overlap = ""
+    mut hdr_end = -1
+    while hdr_end < 0
+      if total_len >= max_header_bytes
+        return Err("net.read_http_request: headers exceed max_header_bytes")
+      rem_hdr = max_header_bytes - total_len
+      want = if rem_hdr > 4096 then 4096 else rem_hdr
+      chunk = match self.read(want, timeout_ms)
+        Err(e)
+          return Err(e)
+        Ok(c)
+          c
+      if len(chunk) == 0
+        return Err("net.read_http_request: unexpected EOF before headers complete")
+      window = overlap + chunk
+      rel = net_find_crlfcrlf(window, 0)
+      if rel >= 0
+        hdr_end = (total_len - len(overlap)) + rel
+      acc = acc.append(chunk)
+      total_len = total_len + len(chunk)
+      wlen = len(window)
+      overlap = if wlen >= 3 then window[wlen - 3:wlen] else window
+    if hdr_end + 4 > max_header_bytes
+      return Err("net.read_http_request: headers exceed max_header_bytes")
+    raw = acc.finish()
+    cl = match net_scan_http_headers(raw, hdr_end)
+      Err(e)
+        return Err(e)
+      Ok(v)
+        v
+    if cl > max_body_bytes
+      return Err("net.read_http_request: body exceeds max_body_bytes")
+    if cl <= 0
+      return Ok(raw[0:hdr_end + 4])
+    total_needed = hdr_end + 4 + cl
+    if len(raw) >= total_needed
+      return Ok(raw[0:total_needed])
+    rest = match self.read_exact(total_needed - len(raw), timeout_ms)
+      Err(e)
+        return Err(e)
+      Ok(r)
+        r
+    Ok(raw + rest)
+
+  read_some(self, max_bytes: Int = 65536) -> Result[Optional[String], String]
+    buf = c_call_ptr("thea_sys_tcp_read_some", "ii", self.raw_fd, max_bytes)
+    st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+    if st < 0
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Err(net_errno_message(st))
+    else
+      code = Int(c_call_i32("thea_sys_buf_code", "p", buf))
+      if code != 0
+        c_call_void("thea_sys_buf_free", "p", buf)
+        Ok(None())
+      else
+        data = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+        c_call_void("thea_sys_buf_free", "p", buf)
+        Ok(Some(data))
+
+  write_some(self, data: String) -> Result[Int, String]
+    rc = c_call_i64("thea_sys_tcp_write_some", "iSi", self.raw_fd, data, len(data))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(rc)
+
+  write_all(self, data: String) -> Result[Int, String]
+    rc = c_call_i64("thea_sys_tcp_write", "iSi", self.raw_fd, data, len(data))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(rc)
+
+  set_nodelay(self, enabled: Bool) -> Result[Unit, String]
+    sock_set_nodelay(self.raw_fd, enabled)
+
+  nodelay(self) -> Result[Bool, String]
+    sock_get_nodelay(self.raw_fd)
+
+  set_buffer_sizes(self, recv_bytes: Int, send_bytes: Int) -> Result[Unit, String]
+    sock_set_buffer_sizes(self.raw_fd, recv_bytes, send_bytes)
+
+  buffer_sizes(self) -> Result[(Int, Int), String]
+    sock_get_buffer_sizes(self.raw_fd)
+
+  tune_high_throughput(self, buf_bytes: Int = 4194304) -> Result[Unit, String]
+    sock_tune_high_throughput(self.raw_fd, buf_bytes)
+
+  set_nonblocking(self, enabled: Bool) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_sock_set_nonblocking", "iI", self.raw_fd, I32(if enabled then 1 else 0)))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+  poll(self, want_events: Int, timeout_ms: Int) -> Result[Int, String]
+    poll_fd(self.raw_fd, want_events, timeout_ms)
+
+  close(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_sock_close", "i", self.raw_fd))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+tcp_connect(host: String, port: Int, timeout_ms: Int = 10000) -> Result[TcpStream, String]
+  fd = c_call_i64("thea_sys_tcp_connect", "sII", host, I32(port), I32(timeout_ms))
+  if fd < 0 then Err(net_errno_message(fd)) else Ok(TcpStream(fd))
+
+class TcpListener
+  raw_fd: Int
+
+  fd(self) -> Int = self.raw_fd
+
+  local_port(self) -> Result[Int, String]
+    p = Int(c_call_i32("thea_sys_sock_local_port", "i", self.raw_fd))
+    if p < 0 then Err(net_errno_message(p)) else Ok(p)
+
+  accept(self, timeout_ms: Int = 10000) -> Result[TcpStream, String]
+    cfd = c_call_i64("thea_sys_tcp_accept", "iI", self.raw_fd, I32(timeout_ms))
+    if cfd < 0 then Err(net_errno_message(cfd)) else Ok(TcpStream(cfd))
+
+  set_nodelay(self, enabled: Bool) -> Result[Unit, String]
+    sock_set_nodelay(self.raw_fd, enabled)
+
+  nodelay(self) -> Result[Bool, String]
+    sock_get_nodelay(self.raw_fd)
+
+  set_buffer_sizes(self, recv_bytes: Int, send_bytes: Int) -> Result[Unit, String]
+    sock_set_buffer_sizes(self.raw_fd, recv_bytes, send_bytes)
+
+  buffer_sizes(self) -> Result[(Int, Int), String]
+    sock_get_buffer_sizes(self.raw_fd)
+
+  tune_high_throughput(self, buf_bytes: Int = 4194304) -> Result[Unit, String]
+    sock_tune_high_throughput(self.raw_fd, buf_bytes)
+
+  set_nonblocking(self, enabled: Bool) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_sock_set_nonblocking", "iI", self.raw_fd, I32(if enabled then 1 else 0)))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+  poll(self, want_events: Int, timeout_ms: Int) -> Result[Int, String]
+    poll_fd(self.raw_fd, want_events, timeout_ms)
+
+  close(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_sock_close", "i", self.raw_fd))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+tcp_listen(host: String = "127.0.0.1", port: Int = 0, backlog: Int = 128) -> Result[TcpListener, String]
+  fd = c_call_i64("thea_sys_tcp_listen", "sII", host, I32(port), I32(backlog))
+  if fd < 0 then Err(net_errno_message(fd)) else Ok(TcpListener(fd))
+
+class UdpPacket
+  data: String
+  host: String
+  port: Int
+
+class UdpSocket
+  raw_fd: Int
+
+  fd(self) -> Int = self.raw_fd
+
+  local_port(self) -> Result[Int, String]
+    p = Int(c_call_i32("thea_sys_sock_local_port", "i", self.raw_fd))
+    if p < 0 then Err(net_errno_message(p)) else Ok(p)
+
+  send_to(self, host: String, port: Int, data: String) -> Result[Int, String]
+    rc = c_call_i64("thea_sys_udp_send_to", "isISi", self.raw_fd, host, I32(port), data, len(data))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(rc)
+
+  recv_from(self, max_bytes: Int = 65536, timeout_ms: Int = 10000) -> Result[UdpPacket, String]
+    buf = c_call_ptr("thea_sys_udp_recv_from", "iiI", self.raw_fd, max_bytes, I32(timeout_ms))
+    st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+    if st < 0
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Err(net_errno_message(st))
+    else
+      data = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+      peer_host = c_copy_string(c_call_ptr("thea_sys_buf_extra_data", "p", buf), c_call_i64("thea_sys_buf_extra_len", "p", buf))
+      peer_port = Int(c_call_i32("thea_sys_buf_code", "p", buf))
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Ok(UdpPacket(data, peer_host, peer_port))
+
+  close(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_sock_close", "i", self.raw_fd))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+udp_bind(host: String = "127.0.0.1", port: Int = 0) -> Result[UdpSocket, String]
+  fd = c_call_i64("thea_sys_udp_bind", "sI", host, I32(port))
+  if fd < 0 then Err(net_errno_message(fd)) else Ok(UdpSocket(fd))
+
+opaque class TlsStream
+  handle: U64
+
+  read(self, max_bytes: Int = 65536) -> Result[String, String]
+    buf = c_call_ptr("thea_sys_tls_read", "ui", self.handle, max_bytes)
+    st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+    if st < 0
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Err(net_errno_message(st))
+    else
+      data = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+      c_call_void("thea_sys_buf_free", "p", buf)
+      Ok(data)
+
+  write_all(self, data: String) -> Result[Int, String]
+    rc = c_call_i64("thea_sys_tls_write", "uSi", self.handle, data, len(data))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(rc)
+
+  close(self) -> Result[Unit, String]
+    rc = Int(c_call_i32("thea_sys_tls_close", "u", self.handle))
+    if rc < 0 then Err(net_errno_message(rc)) else Ok(unit)
+
+tls_connect(host: String, port: Int = 443, timeout_ms: Int = 10000, ca_bundle: String = "") -> Result[TlsStream, String]
+  if len(host) == 0 or net_has_nul(host) or net_has_nul(ca_bundle)
+    return Err("net.tls_connect: invalid host or CA bundle path")
+  if port < 1 or port > 65535 or timeout_ms < 0 or timeout_ms > 2147483647
+    return Err("net.tls_connect: invalid port or timeout_ms")
+  buf = c_call_ptr("thea_sys_tls_connect", "sIIs", host, I32(port), I32(timeout_ms), ca_bundle)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if st < 0
+    elen = c_call_i64("thea_sys_buf_len", "p", buf)
+    msg = if elen > 0 then c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), elen) else net_errno_message(st)
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(msg)
+  else
+    h = U64(c_call_i64("thea_sys_buf_extra_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(TlsStream(h))
+
+tls_accept(stream: TcpStream, cert_p12_path: String, passphrase: String = "") -> Result[TlsStream, String]
+  if len(cert_p12_path) == 0 or net_has_nul(cert_p12_path) or net_has_nul(passphrase)
+    return Err("net.tls_accept: invalid certificate path or passphrase")
+  buf = c_call_ptr("thea_sys_tls_accept", "iss", stream.raw_fd, cert_p12_path, passphrase)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  if st < 0
+    elen = c_call_i64("thea_sys_buf_len", "p", buf)
+    msg = if elen > 0 then c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), elen) else net_errno_message(st)
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Err(msg)
+  else
+    h = U64(c_call_i64("thea_sys_buf_extra_len", "p", buf))
+    c_call_void("thea_sys_buf_free", "p", buf)
+    Ok(TlsStream(h))

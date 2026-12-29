@@ -1,0 +1,213 @@
+from option import Optional, Some, None
+
+public
+// Generic persistent AVL map. `less` must be a pure strict weak ordering.
+// Equivalent keys retain their first representative; adding replaces its value.
+// Updates copy O(log n) nodes. Existing maps and their aliases never change.
+class MapEntry[K, V]
+  key: K
+  value: V
+
+private
+type OrderedNodes[K, V]
+  EmptyOrdered()
+  OrderedBranch(key: K, value: V, left: OrderedNodes[K, V], right: OrderedNodes[K, V], height: Int, count: Int)
+
+public
+opaque class OrderedMap[K, V]
+  nodes: OrderedNodes[K, V]
+  less: (K, K) -> Bool
+
+  length(self) -> Int = ordered_count(self.nodes)
+  is_empty(self) -> Bool = ordered_count(self.nodes) == 0
+  height(self) -> Int = ordered_height(self.nodes)
+  valid(self) -> Bool = ordered_valid(self.nodes) and ordered_bst(self.nodes, self.less, [], [])
+  get(self, key: K) -> Optional[V] = ordered_get(self.nodes, key, self.less)
+  contains(self, key: K) -> Bool = ordered_has(self.nodes, key, self.less)
+  add(self, key: K, value: V) -> OrderedMap[K, V]
+    OrderedMap(ordered_insert(self.nodes, key, value, self.less), self.less)
+  remove(self, key: K) -> OrderedMap[K, V]
+    OrderedMap(ordered_remove(self.nodes, key, self.less), self.less)
+  entries(self) -> List[MapEntry[K, V]] = ordered_entries(self.nodes, [])
+  keys(self) -> List[K] = ordered_keys(self.nodes, [])
+  values(self) -> List[V] = ordered_values(self.nodes, [])
+  at(self, index: Int) -> Optional[MapEntry[K, V]]
+    if index < 0 or index >= ordered_count(self.nodes) then None() else ordered_at(self.nodes, index)
+  rank(self, key: K) -> Int = ordered_rank(self.nodes, key, self.less)
+  lower_bound(self, key: K) -> Optional[MapEntry[K, V]]
+    self.at(self.rank(key))
+
+ordered_map[K, V](less: (K, K) -> Bool) -> OrderedMap[K, V]
+  OrderedMap(EmptyOrdered(), less)
+
+ordered_from_entries[K, V](entries: List[MapEntry[K, V]], less: (K, K) -> Bool) -> OrderedMap[K, V]
+  mut result = ordered_map(less)
+  for entry in entries
+    result = result.add(entry.key, entry.value)
+  result
+
+private
+ordered_height[K, V](nodes: OrderedNodes[K, V]) -> Int
+  match nodes
+    EmptyOrdered()
+      0
+    OrderedBranch(key, value, left, right, height, count)
+      height
+
+ordered_count[K, V](nodes: OrderedNodes[K, V]) -> Int
+  match nodes
+    EmptyOrdered()
+      0
+    OrderedBranch(key, value, left, right, height, count)
+      count
+
+ordered_node[K, V](key: K, value: V, left: OrderedNodes[K, V], right: OrderedNodes[K, V]) -> OrderedNodes[K, V]
+  lh = ordered_height(left)
+  rh = ordered_height(right)
+  OrderedBranch(key, value, left, right, 1 + (if lh > rh then lh else rh), 1 + ordered_count(left) + ordered_count(right))
+
+ordered_balance[K, V](key: K, value: V, left: OrderedNodes[K, V], right: OrderedNodes[K, V]) -> OrderedNodes[K, V]
+  difference = ordered_height(left) - ordered_height(right)
+  if difference > 1
+    match left
+      EmptyOrdered()
+        abort("internal: invalid AVL left height")
+      OrderedBranch(lk, lv, ll, lr, lh, lc)
+        if ordered_height(ll) >= ordered_height(lr)
+          ordered_node(lk, lv, ll, ordered_node(key, value, lr, right))
+        else
+          match lr
+            EmptyOrdered()
+              abort("internal: invalid AVL inner height")
+            OrderedBranch(mk, mv, ml, mr, mh, mc)
+              ordered_node(mk, mv, ordered_node(lk, lv, ll, ml), ordered_node(key, value, mr, right))
+  elif difference < -1
+    match right
+      EmptyOrdered()
+        abort("internal: invalid AVL right height")
+      OrderedBranch(rk, rv, rl, rr, rh, rc)
+        if ordered_height(rr) >= ordered_height(rl)
+          ordered_node(rk, rv, ordered_node(key, value, left, rl), rr)
+        else
+          match rl
+            EmptyOrdered()
+              abort("internal: invalid AVL inner height")
+            OrderedBranch(mk, mv, ml, mr, mh, mc)
+              ordered_node(mk, mv, ordered_node(key, value, left, ml), ordered_node(rk, rv, mr, rr))
+  else
+    ordered_node(key, value, left, right)
+
+ordered_insert[K, V](nodes: OrderedNodes[K, V], key: K, value: V, less: (K, K) -> Bool) -> OrderedNodes[K, V]
+  match nodes
+    EmptyOrdered()
+      ordered_node(key, value, nodes, nodes)
+    OrderedBranch(previous, stored, left, right, height, count)
+      if less(key, previous)
+        ordered_balance(previous, stored, ordered_insert(left, key, value, less), right)
+      elif less(previous, key)
+        ordered_balance(previous, stored, left, ordered_insert(right, key, value, less))
+      else
+        ordered_node(previous, value, left, right)
+
+ordered_first[K, V](nodes: OrderedNodes[K, V]) -> MapEntry[K, V]
+  match nodes
+    EmptyOrdered()
+      abort("internal: empty AVL minimum")
+    OrderedBranch(key, value, left, right, height, count)
+      if ordered_count(left) == 0 then MapEntry(key, value) else ordered_first(left)
+
+ordered_without_first[K, V](nodes: OrderedNodes[K, V]) -> OrderedNodes[K, V]
+  match nodes
+    EmptyOrdered()
+      abort("internal: empty AVL minimum removal")
+    OrderedBranch(key, value, left, right, height, count)
+      if ordered_count(left) == 0 then right else ordered_balance(key, value, ordered_without_first(left), right)
+
+ordered_remove[K, V](nodes: OrderedNodes[K, V], key: K, less: (K, K) -> Bool) -> OrderedNodes[K, V]
+  match nodes
+    EmptyOrdered()
+      nodes
+    OrderedBranch(previous, value, left, right, height, count)
+      if less(key, previous)
+        ordered_balance(previous, value, ordered_remove(left, key, less), right)
+      elif less(previous, key)
+        ordered_balance(previous, value, left, ordered_remove(right, key, less))
+      elif ordered_count(left) == 0
+        right
+      elif ordered_count(right) == 0
+        left
+      else
+        successor = ordered_first(right)
+        ordered_balance(successor.key, successor.value, left, ordered_without_first(right))
+
+ordered_get[K, V](nodes: OrderedNodes[K, V], key: K, less: (K, K) -> Bool) -> Optional[V]
+  match nodes
+    EmptyOrdered()
+      None()
+    OrderedBranch(previous, value, left, right, height, count)
+      if less(key, previous) then ordered_get(left, key, less) elif less(previous, key) then ordered_get(right, key, less) else Some(value)
+
+ordered_has[K, V](nodes: OrderedNodes[K, V], key: K, less: (K, K) -> Bool) -> Bool
+  match nodes
+    EmptyOrdered()
+      false
+    OrderedBranch(previous, value, left, right, height, count)
+      if less(key, previous) then ordered_has(left, key, less) elif less(previous, key) then ordered_has(right, key, less) else true
+
+ordered_entries[K, V](nodes: OrderedNodes[K, V], after: List[MapEntry[K, V]]) -> List[MapEntry[K, V]]
+  match nodes
+    EmptyOrdered()
+      after
+    OrderedBranch(key, value, left, right, height, count)
+      ordered_entries(left, [MapEntry(key, value)] + ordered_entries(right, after))
+
+ordered_keys[K, V](nodes: OrderedNodes[K, V], after: List[K]) -> List[K]
+  match nodes
+    EmptyOrdered()
+      after
+    OrderedBranch(key, value, left, right, height, count)
+      ordered_keys(left, [key] + ordered_keys(right, after))
+
+ordered_values[K, V](nodes: OrderedNodes[K, V], after: List[V]) -> List[V]
+  match nodes
+    EmptyOrdered()
+      after
+    OrderedBranch(key, value, left, right, height, count)
+      ordered_values(left, [value] + ordered_values(right, after))
+
+ordered_at[K, V](nodes: OrderedNodes[K, V], index: Int) -> Optional[MapEntry[K, V]]
+  match nodes
+    EmptyOrdered()
+      None()
+    OrderedBranch(key, value, left, right, height, count)
+      before = ordered_count(left)
+      if index < before then ordered_at(left, index) elif index == before then Some(MapEntry(key, value)) else ordered_at(right, index - before - 1)
+
+ordered_rank[K, V](nodes: OrderedNodes[K, V], key: K, less: (K, K) -> Bool) -> Int
+  match nodes
+    EmptyOrdered()
+      0
+    OrderedBranch(previous, value, left, right, height, count)
+      if less(previous, key)
+        ordered_count(left) + 1 + ordered_rank(right, key, less)
+      elif less(key, previous)
+        ordered_rank(left, key, less)
+      else
+        ordered_count(left)
+
+ordered_valid[K, V](nodes: OrderedNodes[K, V]) -> Bool
+  match nodes
+    EmptyOrdered()
+      true
+    OrderedBranch(key, value, left, right, height, count)
+      lh = ordered_height(left)
+      rh = ordered_height(right)
+      height == 1 + (if lh > rh then lh else rh) and count == 1 + ordered_count(left) + ordered_count(right) and lh - rh <= 1 and rh - lh <= 1 and ordered_valid(left) and ordered_valid(right)
+
+// Verify global ordering bounds as well as cached AVL metadata.
+ordered_bst[K, V](nodes: OrderedNodes[K, V], less: (K, K) -> Bool, lower: List[K], upper: List[K]) -> Bool
+  match nodes
+    EmptyOrdered()
+      true
+    OrderedBranch(key, value, left, right, height, count)
+      (len(lower) == 0 or less(head(lower), key)) and (len(upper) == 0 or less(key, head(upper))) and ordered_bst(left, less, lower, [key]) and ordered_bst(right, less, [key], upper)

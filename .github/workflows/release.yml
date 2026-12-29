@@ -1,0 +1,370 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0); defaults to tag or 0.1.0"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LLVM_LINUX_VERSION: "23.1.8"
+  LLVM_LINUX_X64_SHA256: "086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e"
+  LLVM_LINUX_ARM64_SHA256: "958455419baa6365f0cf410432cc909787a39a23ad36a94b1feef65fef7f5b2b"
+  LLVM_WIN_VERSION: "23.1.7"
+  LLVM_WIN64_ASSET: "clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0"
+  LLVM_WIN64_DIR: 'C:\llvm-23'
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  build-and-package:
+    name: Build & Package (${{ matrix.target_os }}-${{ matrix.target_arch }})
+    runs-on: ${{ matrix.runs_on }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: darwin-arm64
+            runs_on: macos-15
+            target_os: darwin
+            target_arch: arm64
+            build_script: tools/build_macos.py
+            llvm_asset: ""
+            llvm_sha256: ""
+          - name: linux-x86_64
+            runs_on: ubuntu-latest
+            target_os: linux
+            target_arch: x86_64
+            build_script: tools/build_linux.py
+            llvm_asset: LLVM-23.1.8-Linux-X64.tar.xz
+            llvm_sha256: 086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e
+          - name: linux-arm64
+            runs_on: ubuntu-24.04-arm
+            target_os: linux
+            target_arch: arm64
+            build_script: tools/build_linux.py
+            llvm_asset: LLVM-23.1.8-Linux-ARM64.tar.xz
+            llvm_sha256: 958455419baa6365f0cf410432cc909787a39a23ad36a94b1feef65fef7f5b2b
+          - name: windows-x86_64
+            runs_on: windows-latest
+            target_os: windows
+            target_arch: x86_64
+            build_script: tools/build_windows.py
+            llvm_asset: clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz
+            llvm_sha256: 3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Resolve release version and reproducible epoch
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION}" ]; then
+            ver="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="0.1.0"
+          fi
+          ver="${ver#v}"
+          ver="${ver#V}"
+          if [[ ! "${ver}" =~ ^[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid release version string: ${ver}" >&2
+            exit 1
+          fi
+          printf 'RELEASE_VERSION=%s\n' "${ver}" >> "${GITHUB_ENV}"
+          printf 'SOURCE_DATE_EPOCH=0\n' >> "${GITHUB_ENV}"
+
+      # ---- macOS ARM64 LLVM 23 setup ----
+      - name: Cache Homebrew bottle downloads (macOS)
+        if: matrix.target_os == 'darwin'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-bottles-llvm-23-macos-15-v2
+
+      - name: Install LLVM 23 via Homebrew (macOS)
+        if: matrix.target_os == 'darwin'
+        run: |
+          set -euo pipefail
+          if [ ! -x /opt/homebrew/opt/llvm/bin/clang ] || ! /opt/homebrew/opt/llvm/bin/clang --version 2>/dev/null | grep -q "version 23\."; then
+            brew update
+            if brew list --formula llvm >/dev/null 2>&1; then
+              brew upgrade llvm || brew reinstall llvm
+            else
+              brew install llvm
+            fi
+          fi
+          echo "/opt/homebrew/opt/llvm/bin" >> "${GITHUB_PATH}"
+          echo "THEA_MAC_CC=/opt/homebrew/opt/llvm/bin/clang" >> "${GITHUB_ENV}"
+          /opt/homebrew/opt/llvm/bin/clang --version
+          /opt/homebrew/opt/llvm/bin/clang --version | grep -q "version 23\."
+          test -f /opt/homebrew/opt/llvm/lib/libLTO.dylib
+
+      # ---- Linux x86-64 / ARM64 LLVM 23.1.8 setup ----
+      - name: Free Linux runner disk space for LLVM 23 toolchain
+        if: matrix.target_os == 'linux'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Linux system dependencies
+        if: matrix.target_os == 'linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          xml_pkg="libxml2"
+          if apt-cache show libxml2-16 >/dev/null 2>&1; then
+            xml_pkg="libxml2-16"
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils libsqlite3-dev libcurl4-openssl-dev libssl-dev libncurses6 "${xml_pkg}" libedit2
+
+      - name: Cache LLVM 23.1.8 Linux toolchain
+        if: matrix.target_os == 'linux'
+        id: cache-llvm-linux
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-23.1.8-linux-${{ matrix.target_arch }}-v1
+
+      - name: Install LLVM 23.1.8 Linux (user-space, SHA-256 verified)
+        if: matrix.target_os == 'linux' && steps.cache-llvm-linux.outputs.cache-hit != 'true'
+        env:
+          MATRIX_LLVM_ASSET: ${{ matrix.llvm_asset }}
+          MATRIX_LLVM_SHA256: ${{ matrix.llvm_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/${MATRIX_LLVM_ASSET}"
+          stage="${HOME}/.local/llvm-23.stage"
+          curl -fSL --retry 3 \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_LINUX_VERSION}/${MATRIX_LLVM_ASSET}" \
+            -o "${archive}"
+          printf '%s  %s\n' "${MATRIX_LLVM_SHA256}" "${archive}" | sha256sum -c -
+          rm -rf "${stage}" "${HOME}/.local/llvm-23"
+          mkdir -p "${stage}" "${HOME}/.local"
+          tar -xJf "${archive}" --strip-components=1 -C "${stage}"
+          mv "${stage}" "${HOME}/.local/llvm-23"
+          rm -f "${archive}"
+
+      - name: Verify Linux LLVM 23.1.8 Clang & LLD
+        if: matrix.target_os == 'linux'
+        run: |
+          set -euo pipefail
+          echo "${HOME}/.local/llvm-23/bin" >> "${GITHUB_PATH}"
+          echo "THEA_LINUX_CC=${HOME}/.local/llvm-23/bin/clang" >> "${GITHUB_ENV}"
+          "${HOME}/.local/llvm-23/bin/clang" --version
+          "${HOME}/.local/llvm-23/bin/ld.lld" --version
+
+      # ---- Windows x86-64 LLVM 23.1.7 setup ----
+      - name: Cache LLVM 23.1.7 Windows x86-64 toolchain
+        if: matrix.target_os == 'windows'
+        id: cache-llvm-win
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\llvm-23
+          key: llvm-23.1.7-windows-x64-v1
+
+      - name: Install LLVM 23.1.7 Windows x86-64 (SHA-256 verified)
+        if: matrix.target_os == 'windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ASSET
+          # Stage on the same drive as LLVM_WIN64_DIR so Move-Item never fails across volumes (D: -> C:).
+          $stage = "$($env:LLVM_WIN64_DIR).stage"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_WIN_VERSION)/$($env:LLVM_WIN64_ASSET)"
+          curl.exe -fSL --retry 3 $url -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM archive from $url" }
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch: expected $($env:LLVM_WIN64_SHA256), got $actual"
+          }
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $env:LLVM_WIN64_DIR) { Remove-Item -Recurse -Force $env:LLVM_WIN64_DIR }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          tar.exe -xf $archive --strip-components=1 -C $stage
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe extraction failed" }
+          Move-Item -Path $stage -Destination $env:LLVM_WIN64_DIR
+          Remove-Item -Force $archive
+
+      - name: Configure Windows LLVM environment
+        if: matrix.target_os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $llvmBin = Join-Path $env:LLVM_WIN64_DIR 'bin'
+          $clang = Join-Path $llvmBin 'clang.exe'
+          $lld = Join-Path $llvmBin 'lld-link.exe'
+          $llvmDll = Join-Path $llvmBin 'LLVM-C.dll'
+          if (-not (Test-Path $clang)) { throw "Missing clang.exe at $clang" }
+          if (-not (Test-Path $lld)) { throw "Missing lld-link.exe at $lld" }
+          if (-not (Test-Path $llvmDll)) { throw "Missing LLVM-C.dll at $llvmDll" }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -Path $env:GITHUB_ENV -Value "THEA_WIN_CC=$clang"
+          & $clang --version
+          if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed (rc=$LASTEXITCODE)" }
+          & $lld --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link.exe --version failed (rc=$LASTEXITCODE)" }
+
+      # ---- Self-host build, package & standalone verify ----
+      - name: Build 3-stage self-hosted compiler & tooling (Unix)
+        if: matrix.target_os != 'windows'
+        env:
+          MATRIX_BUILD_SCRIPT: ${{ matrix.build_script }}
+        run: |
+          set -euo pipefail
+          python3 "${MATRIX_BUILD_SCRIPT}" --self-host
+
+      - name: Build 3-stage self-hosted compiler & tooling (Windows)
+        if: matrix.target_os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools\build_windows.py --self-host
+          if ($LASTEXITCODE -ne 0) { throw "build_windows.py --self-host failed (rc=$LASTEXITCODE)" }
+
+      - name: Verify the shipped library layout before packaging (Unix)
+        if: matrix.target_os != 'windows'
+        run: python3 tests/stdlib/layout.py
+
+      - name: Verify the shipped library layout before packaging (Windows)
+        if: matrix.target_os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests\stdlib\layout.py
+          if ($LASTEXITCODE -ne 0) { throw "tests\stdlib\layout.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Package & verify standalone release archive (Unix)
+        if: matrix.target_os != 'windows'
+        env:
+          MATRIX_TARGET_OS: ${{ matrix.target_os }}
+          MATRIX_TARGET_ARCH: ${{ matrix.target_arch }}
+        run: |
+          set -euo pipefail
+          python3 tools/package_release.py \
+            --version "${RELEASE_VERSION}" \
+            --os "${MATRIX_TARGET_OS}" \
+            --arch "${MATRIX_TARGET_ARCH}" \
+            --output-dir dist \
+            --verify
+
+      - name: Package & verify standalone release archive (Windows)
+        if: matrix.target_os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools\package_release.py --version $env:RELEASE_VERSION --os windows --arch x86_64 --output-dir dist --verify
+          if ($LASTEXITCODE -ne 0) { throw "package_release.py --verify failed (rc=$LASTEXITCODE)" }
+
+      # Native CPU test builds can replace cached bootstrap runtime objects.
+      # Package first and gate uploads on both the standalone and compiler checks.
+      - name: Verify compiler modes and cache invalidation (Unix)
+        if: matrix.target_os != 'windows'
+        run: python3 tests/compiler/release_matrix.py
+
+      - name: Verify compiler modes and cache invalidation (Windows)
+        if: matrix.target_os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/compiler/release_matrix.py
+          if ($LASTEXITCODE -ne 0) { throw "tests/compiler/release_matrix.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Upload release archive & checksum artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            dist/thea-v*.tar.gz
+            dist/thea-v*.zip
+            dist/thea-v*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Aggregate SHA256SUMS & Publish GitHub Release
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+
+    steps:
+      - name: Download all release archives and checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify individual checksums and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd release-assets
+          sumfiles=(*.sha256)
+          if [ "${#sumfiles[@]}" -lt 4 ]; then
+            echo "Expected at least 4 .sha256 files, found ${#sumfiles[@]}" >&2
+            exit 1
+          fi
+          for sumfile in "${sumfiles[@]}"; do
+            sha256sum -c "${sumfile}"
+          done
+          archives=(thea-v*.tar.gz thea-v*.zip)
+          if [ "${#archives[@]}" -lt 4 ]; then
+            echo "Expected at least 4 release archives, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          mapfile -t sorted_archives < <(printf '%s\n' "${archives[@]}" | LC_ALL=C sort)
+          sha256sum -- "${sorted_archives[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload aggregated SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-sha256sums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.ref_name != 'v'
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

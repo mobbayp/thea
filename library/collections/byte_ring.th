@@ -1,0 +1,101 @@
+// Allocation-free single-thread byte FIFO in caller-owned storage, for Anor
+// and host code. O(1) operations without a heap or locking.
+// The caller serializes every call on a ring, including against interrupt
+// handlers, other CPUs and devices. Nothing here is a concurrency primitive.
+//
+// `ring` is 8-byte aligned and owns `size` bytes, header included:
+//   0  base address used at initialization
+//   8  capacity = size - 32, at least one byte
+//   16 index of the oldest byte, below capacity
+//   24 number of stored bytes, at most capacity
+//   32 capacity data bytes
+// Every call revalidates the header and returns BYTE_RING_INVALID, writing
+// nothing, when a field is out of range. Pass the original allocation size
+// on every call. A damaged header cannot expand that span.
+// Bytes come back as 0..255 and every status is negative, so a stored 0xff
+// can never be confused with BYTE_RING_EMPTY.
+
+public
+BYTE_RING_HEADER_BYTES = U64(32)
+// 2^62 keeps index sums and Int results far from the sign bit.
+BYTE_RING_MAX_BYTES = U64(0x4000000000000000)
+BYTE_RING_EMPTY = -1
+BYTE_RING_FULL = -2
+BYTE_RING_INVALID = -3
+
+private
+no_alloc valid_storage(ring: U64, size: U64) -> Bool
+  ring != U64(0) and ring % U64(8) == U64(0) and size > BYTE_RING_HEADER_BYTES and size <= BYTE_RING_MAX_BYTES and size <= ~ring
+
+// Validate the address and allocation before reading any header fields.
+no_alloc valid_ring(ring: U64, size: U64) -> Bool
+  if not valid_storage(ring, size)
+    return false
+  capacity = size - BYTE_RING_HEADER_BYTES
+  volatile_read_u64(ring) == ring and volatile_read_u64(ring + U64(8)) == capacity and volatile_read_u64(ring + U64(16)) < capacity and volatile_read_u64(ring + U64(24)) <= capacity
+
+public
+no_alloc byte_ring_init(ring: U64, size: U64) -> Bool
+  if not valid_storage(ring, size)
+    return false
+  capacity = size - BYTE_RING_HEADER_BYTES
+  volatile_write_u64(ring, U64(0))
+  volatile_write_u64(ring + U64(8), capacity)
+  volatile_write_u64(ring + U64(16), U64(0))
+  volatile_write_u64(ring + U64(24), U64(0))
+  volatile_write_u64(ring, ring)
+  true
+
+// 0 when stored. BYTE_RING_FULL or BYTE_RING_INVALID change nothing.
+no_alloc byte_ring_push(ring: U64, size: U64, value: U8) -> Int
+  if not valid_ring(ring, size)
+    return BYTE_RING_INVALID
+  capacity = size - BYTE_RING_HEADER_BYTES
+  start = volatile_read_u64(ring + U64(16))
+  count = volatile_read_u64(ring + U64(24))
+  if count == capacity
+    return BYTE_RING_FULL
+  // Both terms are below capacity, so one subtraction wraps the slot.
+  offset = start + count
+  slot = if offset >= capacity then offset - capacity else offset
+  volatile_write_u8(ring + BYTE_RING_HEADER_BYTES + slot, value)
+  volatile_write_u64(ring + U64(24), count + U64(1))
+  0
+
+// Removes and returns the oldest byte as 0..255, or a negative status.
+no_alloc byte_ring_pop(ring: U64, size: U64) -> Int
+  if not valid_ring(ring, size)
+    return BYTE_RING_INVALID
+  capacity = size - BYTE_RING_HEADER_BYTES
+  start = volatile_read_u64(ring + U64(16))
+  count = volatile_read_u64(ring + U64(24))
+  if count == U64(0)
+    return BYTE_RING_EMPTY
+  value = Int(volatile_read_u8(ring + BYTE_RING_HEADER_BYTES + start))
+  after = start + U64(1)
+  volatile_write_u64(ring + U64(16), if after == capacity then U64(0) else after)
+  volatile_write_u64(ring + U64(24), count - U64(1))
+  value
+
+// Returns the oldest byte as 0..255 without removing it, or a negative status.
+no_alloc byte_ring_peek(ring: U64, size: U64) -> Int
+  if not valid_ring(ring, size)
+    return BYTE_RING_INVALID
+  start = volatile_read_u64(ring + U64(16))
+  count = volatile_read_u64(ring + U64(24))
+  if count == U64(0)
+    return BYTE_RING_EMPTY
+  Int(volatile_read_u8(ring + BYTE_RING_HEADER_BYTES + start))
+
+// Stored bytes. Equal to byte_ring_capacity exactly when full.
+no_alloc byte_ring_length(ring: U64, size: U64) -> Int
+  if not valid_ring(ring, size)
+    return BYTE_RING_INVALID
+  count = volatile_read_u64(ring + U64(24))
+  Int(count)
+
+no_alloc byte_ring_capacity(ring: U64, size: U64) -> Int
+  if not valid_ring(ring, size)
+    return BYTE_RING_INVALID
+  capacity = size - BYTE_RING_HEADER_BYTES
+  Int(capacity)

@@ -1,0 +1,1412 @@
+// Explicit NVIDIA CUDA PTX ISA 7.8 (sm_70) acceleration backend (`import cuda`).
+// The 25 base compute kernels are written in pure Thea and lowered directly by Thea's
+// compiler to valid PTX ISA 7.8 assembly (inspectable on any host via
+// `compile_cuda_kernels()` / `cuda_kernel_ptx_map()`, and executable on Linux
+// NVIDIA GPUs through dynamic `libcuda.so.1` driver bindings).
+import cuda
+from bytes import byte_buffer
+from option import Result, Ok, Err, Optional, Some, None
+from thorch.cuda_mma import cuda_bf16_kernel, cuda_bf16_tiled_kernel
+from thorch.tensor import Tensor, tensor_from_array, shapes_equal
+from thorch.safetensors import encode_f32_le_bytes, decode_f32_le_bytes
+
+private
+// ============================================================================
+// Same-File Thea Compute Kernels -> PTX ISA 7.8 (sm_70)
+// The PTX ABI orders buffers, integer arguments and floating-point arguments
+// by slot within each group, matching cuda.launch_with_floats.
+// ============================================================================
+
+cuda_k_add_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    a = cuda.load_f32(0, t.x)
+    b = cuda.load_f32(1, t.x)
+    cuda.store_f32(2, t.x, a + b)
+    unit
+  else
+    unit
+
+cuda_k_sub_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    a = cuda.load_f32(0, t.x)
+    b = cuda.load_f32(1, t.x)
+    cuda.store_f32(2, t.x, a - b)
+    unit
+  else
+    unit
+
+cuda_k_mul_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    a = cuda.load_f32(0, t.x)
+    b = cuda.load_f32(1, t.x)
+    cuda.store_f32(2, t.x, a * b)
+    unit
+  else
+    unit
+
+cuda_k_scale_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  alpha = cuda.float_arg(0)
+  if t.x < n
+    x = cuda.load_f32(0, t.x)
+    cuda.store_f32(1, t.x, alpha * x)
+    unit
+  else
+    unit
+
+cuda_k_relu_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    v = cuda.load_f32(0, t.x)
+    mut out_v = 0.0
+    if v > 0.0
+      out_v = v
+    cuda.store_f32(1, t.x, out_v)
+    unit
+  else
+    unit
+
+cuda_k_relu_bwd_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    xv = cuda.load_f32(0, t.x)
+    dyv = cuda.load_f32(1, t.x)
+    mut dxv = 0.0
+    if xv > 0.0
+      dxv = dyv
+    cuda.store_f32(2, t.x, dxv)
+    unit
+  else
+    unit
+
+// Smooth tanh-approximation GELU forward using the GPU exponential
+cuda_k_gelu_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    x = cuda.load_f32(0, t.x)
+    z = 0.7978845608028654 * (x + 0.044715 * x * x * x)
+    ex = cuda.fast_exp(0.0 - 2.0 * abs_float(z))
+    mut th = (1.0 - ex) / (1.0 + ex)
+    if z < 0.0
+      th = 0.0 - th
+    cuda.store_f32(1, t.x, 0.5 * x * (1.0 + th))
+    unit
+  else
+    unit
+
+// Smooth tanh-approximation GELU backward
+cuda_k_gelu_bwd_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    x = cuda.load_f32(0, t.x)
+    dy = cuda.load_f32(1, t.x)
+    x2 = x * x
+    z = 0.7978845608028654 * (x + 0.044715 * x2 * x)
+    ex = cuda.fast_exp(0.0 - 2.0 * abs_float(z))
+    mut th = (1.0 - ex) / (1.0 + ex)
+    if z < 0.0
+      th = 0.0 - th
+    sech2 = 1.0 - th * th
+    dz = 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * x2)
+    grad = 0.5 * (1.0 + th) + 0.5 * x * sech2 * dz
+    cuda.store_f32(2, t.x, dy * grad)
+    unit
+  else
+    unit
+
+// SiLU forward: x * sigmoid(x)
+cuda_k_silu_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    x = cuda.load_f32(0, t.x)
+    ex = cuda.fast_exp(0.0 - abs_float(x))
+    mut sig = 1.0 / (1.0 + ex)
+    if x < 0.0
+      sig = ex / (1.0 + ex)
+    cuda.store_f32(1, t.x, x * sig)
+    unit
+  else
+    unit
+
+// SwiGLU forward: silu(gate) * up
+cuda_k_swiglu_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  if t.x < n
+    g = cuda.load_f32(0, t.x)
+    u = cuda.load_f32(1, t.x)
+    ex = cuda.fast_exp(0.0 - abs_float(g))
+    mut sig = 1.0 / (1.0 + ex)
+    if g < 0.0
+      sig = ex / (1.0 + ex)
+    cuda.store_f32(2, t.x, g * sig * u)
+    unit
+  else
+    unit
+
+// C[M, N] = A[M, K] @ B[K, N] (t.y = row, t.x = col)
+cuda_k_matmul_f32(t: cuda.Thread) -> Unit
+  m = cuda.int_arg(0)
+  n = cuda.int_arg(1)
+  k = cuda.int_arg(2)
+  row = t.y
+  col = t.x
+  if row < m and col < n
+    mut acc = 0.0
+    mut ki = 0
+    while ki < k
+      av = cuda.load_f32(0, row * k + ki)
+      bv = cuda.load_f32(1, ki * n + col)
+      acc = acc + av * bv
+      ki = ki + 1
+    cuda.store_f32(2, row * n + col, acc)
+    unit
+  else
+    unit
+
+// C[K, N] = A^T[K, M] @ B[M, N]  (A is [M, K], B is [M, N])
+cuda_k_matmul_at_b_f32(t: cuda.Thread) -> Unit
+  m = cuda.int_arg(0)
+  n = cuda.int_arg(1)
+  k = cuda.int_arg(2)
+  row = t.y
+  col = t.x
+  if row < k and col < n
+    mut acc = 0.0
+    mut mi = 0
+    while mi < m
+      av = cuda.load_f32(0, mi * k + row)
+      bv = cuda.load_f32(1, mi * n + col)
+      acc = acc + av * bv
+      mi = mi + 1
+    cuda.store_f32(2, row * n + col, acc)
+    unit
+  else
+    unit
+
+// C[M, K] = A[M, N] @ B^T[N, K]  (A is [M, N], B is [K, N])
+cuda_k_matmul_a_bt_f32(t: cuda.Thread) -> Unit
+  m = cuda.int_arg(0)
+  n = cuda.int_arg(1)
+  k = cuda.int_arg(2)
+  row = t.y
+  col = t.x
+  if row < m and col < k
+    mut acc = 0.0
+    mut ni = 0
+    while ni < n
+      av = cuda.load_f32(0, row * n + ni)
+      bv = cuda.load_f32(1, col * n + ni)
+      acc = acc + av * bv
+      ni = ni + 1
+    cuda.store_f32(2, row * k + col, acc)
+    unit
+  else
+    unit
+
+// Fast path for complete 32 x 32 tiles. Each of the 256 lanes stages one
+// element of each operand and computes a 2 x 2 register tile. Traverse K in
+// the same order and precision as the scalar kernels. No transpose buffers.
+cuda_k_matmul_tiled(t: cuda.Thread) -> Unit
+  m = cuda.int_arg(0)
+  n = cuda.int_arg(1)
+  k = cuda.int_arg(2)
+  ta = cuda.int_arg(3)
+  tb = cuda.int_arg(4)
+  lane = t.local_x
+  row = t.group_y * 32
+  col = t.group_x * 32
+  // The contiguous dimension in device memory is either K (8-wide)
+  // or the outer dimension (32-wide). Pad each shared row to 36 so
+  // transposing four 8-element runs scatters across the shared banks.
+  outer = lane / 8
+  inner = lane % 8
+  strip = lane / 32
+  channel = lane % 32
+  a_slot = if ta == 1 then strip * 36 + channel else inner * 36 + outer
+  b_slot = if tb == 1 then inner * 36 + outer else strip * 36 + channel
+  mut ia = if ta == 1 then strip * m + row + channel else (row + outer) * k + inner
+  mut ib = if tb == 1 then (col + outer) * k + inner else strip * n + col + channel
+  da = if ta == 1 then 8 * m else 8
+  db = if tb == 1 then 8 else 8 * n
+  y = lane / 16
+  x = lane % 16
+  mut c00 = 0.0
+  mut c01 = 0.0
+  mut c10 = 0.0
+  mut c11 = 0.0
+  mut start = 0
+  while start < k
+    av = cuda.load_f32(0, ia)
+    bv = cuda.load_f32(1, ib)
+    cuda.shared_store_f64(576, a_slot, av)
+    cuda.shared_store_f64(576, 288 + b_slot, bv)
+    cuda.barrier()
+    mut offset = 0
+    while offset < 288
+      a0 = cuda.shared_load_f64(576, offset + y)
+      a1 = cuda.shared_load_f64(576, offset + y + 16)
+      b0 = cuda.shared_load_f64(576, 288 + offset + x)
+      b1 = cuda.shared_load_f64(576, 288 + offset + x + 16)
+      c00 = c00 + a0 * b0
+      c01 = c01 + a0 * b1
+      c10 = c10 + a1 * b0
+      c11 = c11 + a1 * b1
+      offset = offset + 36
+    cuda.barrier()
+    ia = ia + da
+    ib = ib + db
+    start = start + 8
+  out = (row + y) * n + col + x
+  cuda.store_f32(2, out, c00)
+  cuda.store_f32(2, out + 16, c01)
+  cuda.store_f32(2, out + 16 * n, c10)
+  cuda.store_f32(2, out + 16 * n + 16, c11)
+  unit
+
+// One block per row, with 32 to 256 lanes. Each lane handles strided
+// columns. Inactive lanes contribute the identity and join every barrier.
+// Finish reading shared[0] before reusing the scratch space for another sum.
+// Per-row RMSNorm: out[row, c] = x[row, c] / sqrt(mean(x[row]^2) + eps) * w[c]
+cuda_k_rmsnorm_f32(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  inv_cols = cuda.float_arg(0)
+  eps = cuda.float_arg(1)
+  row = t.group_x
+  lane = t.local_x
+  width = t.threads_x
+  if row < rows
+    base = row * cols
+    mut ss = 0.0
+    mut c0 = lane
+    while c0 < cols
+      xv0 = cuda.load_f32(0, base + c0)
+      ss = ss + xv0 * xv0
+      c0 = c0 + width
+    cuda.shared_store_f64(256, lane, ss)
+    cuda.barrier()
+    mut stride = width / 2
+    while stride > 0
+      if lane < stride
+        left_ss = cuda.shared_load_f64(256, lane)
+        right_ss = cuda.shared_load_f64(256, lane + stride)
+        cuda.shared_store_f64(256, lane, left_ss + right_ss)
+      cuda.barrier()
+      stride = stride / 2
+    total_ss = cuda.shared_load_f64(256, 0)
+    inv_rms = 1.0 / sqrt(total_ss * inv_cols + eps)
+    mut c1 = lane
+    while c1 < cols
+      xv1 = cuda.load_f32(0, base + c1)
+      wv = cuda.load_f32(1, c1)
+      cuda.store_f32(2, base + c1, xv1 * inv_rms * wv)
+      c1 = c1 + width
+    unit
+  else
+    unit
+
+// Per-row RMSNorm backward: dx[row, c] = dy[row, c]*w[c]*inv - x[row, c]*coeff
+cuda_k_rmsnorm_bwd_f32(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  inv_cols = cuda.float_arg(0)
+  eps = cuda.float_arg(1)
+  row = t.group_x
+  lane = t.local_x
+  width = t.threads_x
+  if row < rows
+    base = row * cols
+    mut ss = 0.0
+    mut dot = 0.0
+    mut c0 = lane
+    while c0 < cols
+      xv = cuda.load_f32(0, base + c0)
+      ss = ss + xv * xv
+      dot = dot + cuda.load_f32(2, base + c0) * cuda.load_f32(1, c0) * xv
+      c0 = c0 + width
+    cuda.shared_store_f64(512, lane, ss)
+    cuda.shared_store_f64(512, lane + 256, dot)
+    cuda.barrier()
+    mut stride = width / 2
+    while stride > 0
+      if lane < stride
+        a = cuda.shared_load_f64(512, lane) + cuda.shared_load_f64(512, lane + stride)
+        d = cuda.shared_load_f64(512, lane + 256) + cuda.shared_load_f64(512, lane + 256 + stride)
+        cuda.shared_store_f64(512, lane, a)
+        cuda.shared_store_f64(512, lane + 256, d)
+      cuda.barrier()
+      stride = stride / 2
+    inv_rms = 1.0 / sqrt(cuda.shared_load_f64(512, 0) * inv_cols + eps)
+    total_dot = cuda.shared_load_f64(512, 256)
+    coeff = total_dot * inv_rms * inv_rms * inv_rms * inv_cols
+    mut c2 = lane
+    while c2 < cols
+      xv2 = cuda.load_f32(0, base + c2)
+      wv2 = cuda.load_f32(1, c2)
+      dy2 = cuda.load_f32(2, base + c2)
+      cuda.store_f32(3, base + c2, dy2 * wv2 * inv_rms - xv2 * coeff)
+      c2 = c2 + width
+    unit
+  else
+    unit
+
+// Per-row LayerNorm: out[row, c] = (x[row, c] - mean) / sqrt(var + eps) * gain[c] + bias[c]
+cuda_k_layernorm_f32(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  inv_cols = cuda.float_arg(0)
+  eps = cuda.float_arg(1)
+  row = t.group_x
+  lane = t.local_x
+  width = t.threads_x
+  if row < rows
+    base = row * cols
+    mut sm = 0.0
+    mut c0 = lane
+    while c0 < cols
+      sm = sm + cuda.load_f32(0, base + c0)
+      c0 = c0 + width
+    cuda.shared_store_f64(256, lane, sm)
+    cuda.barrier()
+    mut stride = width / 2
+    while stride > 0
+      if lane < stride
+        left_sm = cuda.shared_load_f64(256, lane)
+        right_sm = cuda.shared_load_f64(256, lane + stride)
+        cuda.shared_store_f64(256, lane, left_sm + right_sm)
+      cuda.barrier()
+      stride = stride / 2
+    total = cuda.shared_load_f64(256, 0)
+    cuda.barrier()
+    mean_v = total * inv_cols
+    mut sv = 0.0
+    mut c1 = lane
+    while c1 < cols
+      diff = cuda.load_f32(0, base + c1) - mean_v
+      sv = sv + diff * diff
+      c1 = c1 + width
+    cuda.shared_store_f64(256, lane, sv)
+    cuda.barrier()
+    mut offset = width / 2
+    while offset > 0
+      if lane < offset
+        left_sv = cuda.shared_load_f64(256, lane)
+        right_sv = cuda.shared_load_f64(256, lane + offset)
+        cuda.shared_store_f64(256, lane, left_sv + right_sv)
+      cuda.barrier()
+      offset = offset / 2
+    variance_sum = cuda.shared_load_f64(256, 0)
+    inv_std = 1.0 / sqrt(variance_sum * inv_cols + eps)
+    mut c2 = lane
+    while c2 < cols
+      xv2 = cuda.load_f32(0, base + c2)
+      gv2 = cuda.load_f32(1, c2)
+      bv2 = cuda.load_f32(2, c2)
+      cuda.store_f32(3, base + c2, (xv2 - mean_v) * inv_std * gv2 + bv2)
+      c2 = c2 + width
+    unit
+  else
+    unit
+
+// Per-row numerically stable max-shifted Softmax
+cuda_k_softmax_f32(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  row = t.group_x
+  lane = t.local_x
+  width = t.threads_x
+  if row < rows
+    base = row * cols
+    mut mx = cuda.load_f32(0, base)
+    mut c0 = lane
+    while c0 < cols
+      v0 = cuda.load_f32(0, base + c0)
+      if v0 > mx
+        mx = v0
+      c0 = c0 + width
+    cuda.shared_store_f64(256, lane, mx)
+    cuda.barrier()
+    mut stride = width / 2
+    while stride > 0
+      if lane < stride
+        left_mx = cuda.shared_load_f64(256, lane)
+        right_mx = cuda.shared_load_f64(256, lane + stride)
+        cuda.shared_store_f64(256, lane, if right_mx > left_mx then right_mx else left_mx)
+      cuda.barrier()
+      stride = stride / 2
+    peak = cuda.shared_load_f64(256, 0)
+    cuda.barrier()
+    mut sum_e = 0.0
+    mut c1 = lane
+    while c1 < cols
+      ev = cuda.fast_exp(cuda.load_f32(0, base + c1) - peak)
+      cuda.store_f32(1, base + c1, ev)
+      sum_e = sum_e + ev
+      c1 = c1 + width
+    cuda.shared_store_f64(256, lane, sum_e)
+    cuda.barrier()
+    mut offset = width / 2
+    while offset > 0
+      if lane < offset
+        left_sum_e = cuda.shared_load_f64(256, lane)
+        right_sum_e = cuda.shared_load_f64(256, lane + offset)
+        cuda.shared_store_f64(256, lane, left_sum_e + right_sum_e)
+      cuda.barrier()
+      offset = offset / 2
+    denom = cuda.shared_load_f64(256, 0)
+    inv_s = 1.0 / denom
+    mut c2 = lane
+    while c2 < cols
+      pv = cuda.load_f32(1, base + c2) * inv_s
+      cuda.store_f32(1, base + c2, pv)
+      c2 = c2 + width
+    unit
+  else
+    unit
+
+// Fused Softmax + Cross-Entropy loss + dlogits
+// buf0: logits[rows, cols] f32, buf1: targets[rows] u32, buf2: dlogits[rows, cols] f32, buf3: losses[rows] f32
+cuda_k_ce_loss_grad_f32(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  inv_rows = cuda.float_arg(0)
+  row = t.group_x
+  lane = t.local_x
+  width = t.threads_x
+  if row < rows
+    base = row * cols
+    mut mx = cuda.load_f32(0, base)
+    mut c0 = lane
+    while c0 < cols
+      v0 = cuda.load_f32(0, base + c0)
+      if v0 > mx
+        mx = v0
+      c0 = c0 + width
+    tgt = cuda.load_u32(1, row)
+    cuda.shared_store_f64(256, lane, mx)
+    cuda.barrier()
+    mut stride = width / 2
+    while stride > 0
+      if lane < stride
+        left_mx = cuda.shared_load_f64(256, lane)
+        right_mx = cuda.shared_load_f64(256, lane + stride)
+        cuda.shared_store_f64(256, lane, if right_mx > left_mx then right_mx else left_mx)
+      cuda.barrier()
+      stride = stride / 2
+    peak = cuda.shared_load_f64(256, 0)
+    cuda.barrier()
+    mut sum_e = 0.0
+    mut c1 = lane
+    while c1 < cols
+      ev = cuda.fast_exp(cuda.load_f32(0, base + c1) - peak)
+      cuda.store_f32(2, base + c1, ev)
+      sum_e = sum_e + ev
+      c1 = c1 + width
+    cuda.shared_store_f64(256, lane, sum_e)
+    cuda.barrier()
+    mut offset = width / 2
+    while offset > 0
+      if lane < offset
+        left_sum_e = cuda.shared_load_f64(256, lane)
+        right_sum_e = cuda.shared_load_f64(256, lane + offset)
+        cuda.shared_store_f64(256, lane, left_sum_e + right_sum_e)
+      cuda.barrier()
+      offset = offset / 2
+    denom = cuda.shared_load_f64(256, 0)
+    inv_s = 1.0 / denom
+    mut c2 = lane
+    while c2 < cols
+      prob = cuda.load_f32(2, base + c2) * inv_s
+      mut ind = 0.0
+      if c2 == tgt
+        ind = 1.0
+      cuda.store_f32(2, base + c2, (prob - ind) * inv_rows)
+      c2 = c2 + width
+    if lane == 0
+      // Pure FP64 range-reduced ln(sum_e)
+      mut mv = denom
+      mut log_acc = 0.0
+      while mv > 1.4142135623730951
+        mv = mv * 0.5
+        log_acc = log_acc + 0.6931471805599453
+      while mv < 0.7071067811865476
+        mv = mv * 2.0
+        log_acc = log_acc - 0.6931471805599453
+      uv = (mv - 1.0) / (mv + 1.0)
+      u2 = uv * uv
+      ln_m = 2.0 * uv * (1.0 + u2 * (0.3333333333333333 + u2 * (0.2 + u2 * (0.14285714285714285 + u2 * 0.1111111111111111))))
+      ln_sum = log_acc + ln_m
+      tgt_logit = cuda.load_f32(0, base + tgt)
+      cuda.store_f32(3, row, ln_sum - (tgt_logit - peak))
+    unit
+  else
+    unit
+
+// Token Embedding lookup: out[s, d] = weight[tokens[s], d]
+// buf0: tokens[seq_len] u32, buf1: weight[vocab, dim] f32, buf2: out[seq_len, dim] f32
+cuda_k_embed_fwd_f32(t: cuda.Thread) -> Unit
+  seq_len = cuda.int_arg(0)
+  dim = cuda.int_arg(1)
+  total = seq_len * dim
+  if t.x < total
+    s = t.x / dim
+    d = t.x % dim
+    tok = cuda.load_u32(0, s)
+    wv = cuda.load_f32(1, tok * dim + d)
+    cuda.store_f32(2, t.x, wv)
+    unit
+  else
+    unit
+
+// In-place gradient scaling: grad[i] = grad[i] * scale
+cuda_k_grad_scale_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  sc = cuda.float_arg(0)
+  if t.x < n
+    gv = cuda.load_f32(0, t.x)
+    cuda.store_f32(0, t.x, gv * sc)
+    unit
+  else
+    unit
+
+// Row-wise bias add: out[i] = a[i] + bias[i % cols]
+cuda_k_col_bias_add_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  if t.x < n
+    av = cuda.load_f32(0, t.x)
+    bv = cuda.load_f32(1, t.x % cols)
+    cuda.store_f32(2, t.x, av + bv)
+    unit
+  else
+    unit
+
+// Column sum reduction for bias gradients: out[col] = sum_r a[r * cols + col]
+cuda_k_col_sum_f32(t: cuda.Thread) -> Unit
+  rows = cuda.int_arg(0)
+  cols = cuda.int_arg(1)
+  col = t.x
+  if col < cols
+    mut acc = 0.0
+    mut r = 0
+    while r < rows
+      acc = acc + cuda.load_f32(0, r * cols + col)
+      r = r + 1
+    cuda.store_f32(1, col, acc)
+    unit
+  else
+    unit
+
+// grad[i] = (2.0 / N) * (pred[i] - target[i])
+cuda_k_mse_grad_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  scale_2_over_n = cuda.float_arg(0)
+  if t.x < n
+    pv = cuda.load_f32(0, t.x)
+    tv = cuda.load_f32(1, t.x)
+    cuda.store_f32(2, t.x, scale_2_over_n * (pv - tv))
+    unit
+  else
+    unit
+
+// Decoupled SGD step: p[i] = p[i] * (1.0 - lr * wd) - lr * g[i]
+cuda_k_sgd_step_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  lr = cuda.float_arg(0)
+  wd = cuda.float_arg(1)
+  if t.x < n
+    pv = cuda.load_f32(0, t.x)
+    gv = cuda.load_f32(1, t.x)
+    p_next = pv * (1.0 - lr * wd) - lr * gv
+    cuda.store_f32(0, t.x, p_next)
+    unit
+  else
+    unit
+
+// Full bias-corrected decoupled AdamW step on GPU
+cuda_k_adamw_step_f32(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  lr = cuda.float_arg(0)
+  b1 = cuda.float_arg(1)
+  b2 = cuda.float_arg(2)
+  inv_bc1 = cuda.float_arg(3)
+  inv_bc2 = cuda.float_arg(4)
+  eps = cuda.float_arg(5)
+  wd = cuda.float_arg(6)
+  if t.x < n
+    pv = cuda.load_f32(0, t.x)
+    gv = cuda.load_f32(1, t.x)
+    m0 = cuda.load_f32(2, t.x)
+    v0 = cuda.load_f32(3, t.x)
+    m1 = b1 * m0 + (1.0 - b1) * gv
+    v1 = b2 * v0 + (1.0 - b2) * gv * gv
+    m_hat = m1 * inv_bc1
+    v_hat = v1 * inv_bc2
+    p_next = pv - lr * wd * pv - lr * m_hat / (sqrt(v_hat) + eps)
+    cuda.store_f32(2, t.x, m1)
+    cuda.store_f32(3, t.x, v1)
+    cuda.store_f32(0, t.x, p_next)
+    unit
+  else
+    unit
+
+public
+// ============================================================================
+// Compiled Kernel Set (Inspectable PTX ISA 7.8 on any host, including macOS)
+// ============================================================================
+
+class CudaKernelSet
+  k_add: cuda.Kernel
+  k_sub: cuda.Kernel
+  k_mul: cuda.Kernel
+  k_scale: cuda.Kernel
+  k_relu: cuda.Kernel
+  k_relu_bwd: cuda.Kernel
+  k_gelu: cuda.Kernel
+  k_gelu_bwd: cuda.Kernel
+  k_silu: cuda.Kernel
+  k_swiglu: cuda.Kernel
+  k_matmul: cuda.Kernel
+  k_matmul_at_b: cuda.Kernel
+  k_matmul_a_bt: cuda.Kernel
+  k_rmsnorm: cuda.Kernel
+  k_rmsnorm_bwd: cuda.Kernel
+  k_layernorm: cuda.Kernel
+  k_softmax: cuda.Kernel
+  k_ce_loss_grad: cuda.Kernel
+  k_embed_fwd: cuda.Kernel
+  k_grad_scale: cuda.Kernel
+  k_col_bias_add: cuda.Kernel
+  k_col_sum: cuda.Kernel
+  k_mse_grad: cuda.Kernel
+  k_sgd_step: cuda.Kernel
+  k_adamw_step: cuda.Kernel
+
+compile_cuda_kernels() -> CudaKernelSet
+  CudaKernelSet(
+    cuda.kernel(cuda_k_add_f32),
+    cuda.kernel(cuda_k_sub_f32),
+    cuda.kernel(cuda_k_mul_f32),
+    cuda.kernel(cuda_k_scale_f32),
+    cuda.kernel(cuda_k_relu_f32),
+    cuda.kernel(cuda_k_relu_bwd_f32),
+    cuda.kernel(cuda_k_gelu_f32),
+    cuda.kernel(cuda_k_gelu_bwd_f32),
+    cuda.kernel(cuda_k_silu_f32),
+    cuda.kernel(cuda_k_swiglu_f32),
+    cuda.kernel(cuda_k_matmul_f32),
+    cuda.kernel(cuda_k_matmul_at_b_f32),
+    cuda.kernel(cuda_k_matmul_a_bt_f32),
+    cuda.kernel(cuda_k_rmsnorm_f32),
+    cuda.kernel(cuda_k_rmsnorm_bwd_f32),
+    cuda.kernel(cuda_k_layernorm_f32),
+    cuda.kernel(cuda_k_softmax_f32),
+    cuda.kernel(cuda_k_ce_loss_grad_f32),
+    cuda.kernel(cuda_k_embed_fwd_f32),
+    cuda.kernel(cuda_k_grad_scale_f32),
+    cuda.kernel(cuda_k_col_bias_add_f32),
+    cuda.kernel(cuda_k_col_sum_f32),
+    cuda.kernel(cuda_k_mse_grad_f32),
+    cuda.kernel(cuda_k_sgd_step_f32),
+    cuda.kernel(cuda_k_adamw_step_f32)
+  )
+
+cuda_kernel_ptx_map() -> List[(String, String)]
+  ks = compile_cuda_kernels()
+  [
+    (cuda.kernel_name(ks.k_add), cuda.kernel_ptx(ks.k_add)),
+    (cuda.kernel_name(ks.k_sub), cuda.kernel_ptx(ks.k_sub)),
+    (cuda.kernel_name(ks.k_mul), cuda.kernel_ptx(ks.k_mul)),
+    (cuda.kernel_name(ks.k_scale), cuda.kernel_ptx(ks.k_scale)),
+    (cuda.kernel_name(ks.k_relu), cuda.kernel_ptx(ks.k_relu)),
+    (cuda.kernel_name(ks.k_relu_bwd), cuda.kernel_ptx(ks.k_relu_bwd)),
+    (cuda.kernel_name(ks.k_gelu), cuda.kernel_ptx(ks.k_gelu)),
+    (cuda.kernel_name(ks.k_gelu_bwd), cuda.kernel_ptx(ks.k_gelu_bwd)),
+    (cuda.kernel_name(ks.k_silu), cuda.kernel_ptx(ks.k_silu)),
+    (cuda.kernel_name(ks.k_swiglu), cuda.kernel_ptx(ks.k_swiglu)),
+    (cuda.kernel_name(ks.k_matmul), cuda.kernel_ptx(ks.k_matmul)),
+    (cuda.kernel_name(ks.k_matmul_at_b), cuda.kernel_ptx(ks.k_matmul_at_b)),
+    (cuda.kernel_name(ks.k_matmul_a_bt), cuda.kernel_ptx(ks.k_matmul_a_bt)),
+    (cuda.kernel_name(ks.k_rmsnorm), cuda.kernel_ptx(ks.k_rmsnorm)),
+    (cuda.kernel_name(ks.k_rmsnorm_bwd), cuda.kernel_ptx(ks.k_rmsnorm_bwd)),
+    (cuda.kernel_name(ks.k_layernorm), cuda.kernel_ptx(ks.k_layernorm)),
+    (cuda.kernel_name(ks.k_softmax), cuda.kernel_ptx(ks.k_softmax)),
+    (cuda.kernel_name(ks.k_ce_loss_grad), cuda.kernel_ptx(ks.k_ce_loss_grad)),
+    (cuda.kernel_name(ks.k_embed_fwd), cuda.kernel_ptx(ks.k_embed_fwd)),
+    (cuda.kernel_name(ks.k_grad_scale), cuda.kernel_ptx(ks.k_grad_scale)),
+    (cuda.kernel_name(ks.k_col_bias_add), cuda.kernel_ptx(ks.k_col_bias_add)),
+    (cuda.kernel_name(ks.k_col_sum), cuda.kernel_ptx(ks.k_col_sum)),
+    (cuda.kernel_name(ks.k_mse_grad), cuda.kernel_ptx(ks.k_mse_grad)),
+    (cuda.kernel_name(ks.k_sgd_step), cuda.kernel_ptx(ks.k_sgd_step)),
+    (cuda.kernel_name(ks.k_adamw_step), cuda.kernel_ptx(ks.k_adamw_step))
+  ]
+
+// ============================================================================
+// CUDA Runtime Context, GPU-Resident CudaTensor & High-Level Ops
+// ============================================================================
+
+cuda_tiled_kernel() -> cuda.Kernel
+  cuda.kernel(cuda_k_matmul_tiled)
+
+class CudaContext
+  dev: cuda.Device
+  kernels: CudaKernelSet
+  mma: Optional[cuda.Kernel]
+  tiled: cuda.Kernel
+
+class CudaTensor
+  buf: cuda.Buffer
+  shape: List[Int]
+  numel: Int
+
+private
+cuda_ceil_div(n: Int, d: Int) -> Int
+  if n <= 0 then 1 else (n + d - 1) / d
+
+encode_u32_le_bytes(vals: List[Int]) -> String
+  mut bb = byte_buffer()
+  for v in vals
+    if v < 0
+      abort("CUDA u32 index cannot be negative")
+    bb = bb.append_byte(v & 255)
+    bb = bb.append_byte((v >> 8) & 255)
+    bb = bb.append_byte((v >> 16) & 255)
+    bb = bb.append_byte((v >> 24) & 255)
+  bb.finish()
+
+cuda_upload_u32(ctx: CudaContext, vals: List[Int]) -> Result[cuda.Buffer, String]
+  n = len(vals)
+  buf = match cuda.alloc(ctx.dev, n, "u32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  raw = encode_u32_le_bytes(vals)
+  match cuda.upload_bytes(ctx.dev, buf, raw)
+    Ok(_u)
+      Ok(buf)
+    Err(e)
+      cuda.close_buffer(ctx.dev, buf)
+      Err(e)
+
+cuda_load_or_close(dev: cuda.Device, k: cuda.Kernel) -> Result[cuda.Kernel, String]
+  match cuda.load_kernel(dev, k)
+    Ok(loaded)
+      Ok(loaded)
+    Err(e)
+      cuda.close(dev)
+      Err("loading " + cuda.kernel_name(k) + ": " + e)
+
+public
+// BF16 is opt-in. Failed JIT on an older device is an error, never a
+// silent switch of numerical precision during training. Thorch uses the
+// default stream. Pass ordered=false when mixing with nonblocking streams.
+cuda_open(device_id: Int = 0, bf16: Bool = false, ordered: Bool = true) -> Result[CudaContext, String]
+  device = if ordered then cuda.open_ordered(device_id) else cuda.open(device_id)
+  dev = match device
+    Ok(d)
+      d
+    Err(e)
+      return Err(e)
+  ks = compile_cuda_kernels()
+  k_add = match cuda_load_or_close(dev, ks.k_add)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_sub = match cuda_load_or_close(dev, ks.k_sub)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_mul = match cuda_load_or_close(dev, ks.k_mul)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_scale = match cuda_load_or_close(dev, ks.k_scale)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_relu = match cuda_load_or_close(dev, ks.k_relu)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_relu_bwd = match cuda_load_or_close(dev, ks.k_relu_bwd)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_gelu = match cuda_load_or_close(dev, ks.k_gelu)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_gelu_bwd = match cuda_load_or_close(dev, ks.k_gelu_bwd)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_silu = match cuda_load_or_close(dev, ks.k_silu)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_swiglu = match cuda_load_or_close(dev, ks.k_swiglu)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_matmul = match cuda_load_or_close(dev, ks.k_matmul)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_matmul_at_b = match cuda_load_or_close(dev, ks.k_matmul_at_b)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_matmul_a_bt = match cuda_load_or_close(dev, ks.k_matmul_a_bt)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_rmsnorm = match cuda_load_or_close(dev, ks.k_rmsnorm)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_rmsnorm_bwd = match cuda_load_or_close(dev, ks.k_rmsnorm_bwd)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_layernorm = match cuda_load_or_close(dev, ks.k_layernorm)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_softmax = match cuda_load_or_close(dev, ks.k_softmax)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_ce_loss_grad = match cuda_load_or_close(dev, ks.k_ce_loss_grad)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_embed_fwd = match cuda_load_or_close(dev, ks.k_embed_fwd)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_grad_scale = match cuda_load_or_close(dev, ks.k_grad_scale)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_col_bias_add = match cuda_load_or_close(dev, ks.k_col_bias_add)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_col_sum = match cuda_load_or_close(dev, ks.k_col_sum)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_mse_grad = match cuda_load_or_close(dev, ks.k_mse_grad)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_sgd_step = match cuda_load_or_close(dev, ks.k_sgd_step)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  k_adamw_step = match cuda_load_or_close(dev, ks.k_adamw_step)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  mut mma: Optional[cuda.Kernel] = None()
+  if bf16
+    match cuda_load_or_close(dev, cuda_bf16_kernel())
+      Ok(k)
+        mma = Some(k)
+      Err(e)
+        return Err(e)
+  tiled = cuda_load_or_close(dev, if bf16 then cuda_bf16_tiled_kernel() else cuda_tiled_kernel())?
+  Ok(CudaContext(
+    dev,
+    CudaKernelSet(
+      k_add, k_sub, k_mul, k_scale, k_relu, k_relu_bwd,
+      k_gelu, k_gelu_bwd, k_silu, k_swiglu,
+      k_matmul, k_matmul_at_b, k_matmul_a_bt,
+      k_rmsnorm, k_rmsnorm_bwd, k_layernorm, k_softmax,
+      k_ce_loss_grad, k_embed_fwd, k_grad_scale, k_col_bias_add, k_col_sum,
+      k_mse_grad, k_sgd_step, k_adamw_step
+    ),
+    mma, tiled
+  ))
+
+cuda_close(ctx: CudaContext) -> Unit
+  cuda.close(ctx.dev)
+
+cuda_upload(ctx: CudaContext, t: Tensor) -> Result[CudaTensor, String]
+  buf = match cuda.alloc(ctx.dev, t.numel, "f32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  raw = encode_f32_le_bytes(t.data)
+  match cuda.upload_bytes(ctx.dev, buf, raw)
+    Ok(_u)
+      Ok(CudaTensor(buf, t.shape, t.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, buf)
+      Err(e)
+
+cuda_download(ctx: CudaContext, ct: CudaTensor) -> Result[Tensor, String]
+  match cuda.sync(ctx.dev)
+    Ok(_u)
+      unit
+    Err(e)
+      return Err(e)
+  match cuda.download_bytes(ctx.dev, ct.buf)
+    Ok(raw)
+      Ok(tensor_from_array(ct.shape, decode_f32_le_bytes(raw)))
+    Err(e)
+      Err(e)
+
+cuda_free(ctx: CudaContext, ct: CudaTensor) -> Unit
+  cuda.close_buffer(ctx.dev, ct.buf)
+
+private
+cuda_unary_op(ctx: CudaContext, k: cuda.Kernel, x: CudaTensor) -> Result[CudaTensor, String]
+  out_buf = match cuda.alloc(ctx.dev, x.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(x.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, k, grid, block, [x.buf, out_buf], [x.numel], [])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, x.shape, x.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_bin_op(ctx: CudaContext, k: cuda.Kernel, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  if not shapes_equal(a.shape, b.shape)
+    return Err("CUDA elementwise op requires matching shapes")
+  out_buf = match cuda.alloc(ctx.dev, a.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(a.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, k, grid, block, [a.buf, b.buf, out_buf], [a.numel], [])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, a.shape, a.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+public
+cuda_add(ctx: CudaContext, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  cuda_bin_op(ctx, ctx.kernels.k_add, a, b)
+
+cuda_sub(ctx: CudaContext, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  cuda_bin_op(ctx, ctx.kernels.k_sub, a, b)
+
+cuda_mul(ctx: CudaContext, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  cuda_bin_op(ctx, ctx.kernels.k_mul, a, b)
+
+cuda_scale(ctx: CudaContext, x: CudaTensor, alpha: Float) -> Result[CudaTensor, String]
+  out_buf = match cuda.alloc(ctx.dev, x.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(x.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_scale, grid, block, [x.buf, out_buf], [x.numel], [alpha])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, x.shape, x.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_relu(ctx: CudaContext, x: CudaTensor) -> Result[CudaTensor, String]
+  cuda_unary_op(ctx, ctx.kernels.k_relu, x)
+
+cuda_relu_bwd(ctx: CudaContext, x: CudaTensor, dy: CudaTensor) -> Result[CudaTensor, String]
+  cuda_bin_op(ctx, ctx.kernels.k_relu_bwd, x, dy)
+
+cuda_gelu(ctx: CudaContext, x: CudaTensor) -> Result[CudaTensor, String]
+  cuda_unary_op(ctx, ctx.kernels.k_gelu, x)
+
+cuda_gelu_bwd(ctx: CudaContext, x: CudaTensor, dy: CudaTensor) -> Result[CudaTensor, String]
+  cuda_bin_op(ctx, ctx.kernels.k_gelu_bwd, x, dy)
+
+cuda_silu(ctx: CudaContext, x: CudaTensor) -> Result[CudaTensor, String]
+  cuda_unary_op(ctx, ctx.kernels.k_silu, x)
+
+cuda_swiglu(ctx: CudaContext, gate: CudaTensor, up: CudaTensor) -> Result[CudaTensor, String]
+  cuda_bin_op(ctx, ctx.kernels.k_swiglu, gate, up)
+
+private
+// Logical shape MxK @ KxN. Both backward products are strided views,
+// so the Tensor Core path needs neither padded nor transposed temporaries.
+cuda_product(ctx: CudaContext, a: CudaTensor, b: CudaTensor, ta: Bool, tb: Bool) -> Result[CudaTensor, String]
+  if len(a.shape) != 2 or len(b.shape) != 2
+    return Err("cuda_matmul requires 2D tensors")
+  m = if ta then a.shape[1] else a.shape[0]
+  k = if ta then a.shape[0] else a.shape[1]
+  n = if tb then b.shape[0] else b.shape[1]
+  if (if tb then b.shape[1] else b.shape[0]) != k
+    return Err("cuda_matmul inner dimension mismatch")
+  if m <= 0 or n <= 0 or k <= 0
+    return Err("cuda_matmul requires positive dimensions")
+  // Fast kernels rely on complete tiles. Validate the public tensor views
+  // before multiplying sizes or constructing any device addresses.
+  if m > 2305843009213693951 / n or m > cuda.buffer_length(a.buf) / 4 / k or n > cuda.buffer_length(b.buf) / 4 / k
+    return Err("cuda_matmul dimensions exceed buffer capacity")
+  if a.numel != m * k or b.numel != k * n
+    return Err("cuda_matmul shape and element count disagree")
+  out = match cuda.alloc(ctx.dev, m * n, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  buffers = [a.buf, b.buf, out]
+  result = match ctx.mma
+    Some(kernel)
+      strides = [if ta then 1 else k, if ta then m else 1, if tb then 1 else n, if tb then k else 1]
+      // The larger warp tiles save loads but expose fewer independent warps.
+      // Use at least 256 blocks. Smaller projections favor the 16 x 8 kernel.
+      if m % 32 == 0 and n % 64 == 0 and k % 16 == 0 and m * n >= 524288
+        cuda.launch(ctx.dev, ctx.tiled, cuda.dim3(n / 64, m / 32, 1), cuda.dim3(64, 1, 1), buffers, [m, n, k] + strides)
+      else
+        grid = cuda.dim3(cuda_ceil_div(n, 8), cuda_ceil_div(m, 16), 1)
+        cuda.launch(ctx.dev, kernel, grid, cuda.dim3(32, 1, 1), buffers, [m, n, k] + strides)
+    None()
+      if m % 32 == 0 and n % 32 == 0 and k % 8 == 0
+        dims = [m, n, k, if ta then 1 else 0, if tb then 1 else 0]
+        cuda.launch(ctx.dev, ctx.tiled, cuda.dim3(n / 32, m / 32, 1), cuda.dim3(256, 1, 1), buffers, dims)
+      else
+        kernel = if ta then ctx.kernels.k_matmul_at_b elif tb then ctx.kernels.k_matmul_a_bt else ctx.kernels.k_matmul
+        dims = if ta then [k, n, m] elif tb then [m, k, n] else [m, n, k]
+        grid = cuda.dim3(cuda_ceil_div(n, 16), cuda_ceil_div(m, 16), 1)
+        cuda.launch(ctx.dev, kernel, grid, cuda.dim3(16, 16, 1), buffers, dims)
+  match result
+    Ok(_)
+      Ok(CudaTensor(out, [m, n], m * n))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out)
+      Err(e)
+
+public
+cuda_matmul(ctx: CudaContext, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  cuda_product(ctx, a, b, false, false)
+
+cuda_matmul_at_b(ctx: CudaContext, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  cuda_product(ctx, a, b, true, false)
+
+cuda_matmul_a_bt(ctx: CudaContext, a: CudaTensor, b: CudaTensor) -> Result[CudaTensor, String]
+  cuda_product(ctx, a, b, false, true)
+
+private
+row_block(cols: Int) -> cuda.Dim3
+  width = if cols <= 32 then 32 elif cols <= 64 then 64 elif cols <= 128 then 128 else 256
+  cuda.dim3(width, 1, 1)
+
+public
+cuda_rmsnorm(ctx: CudaContext, x: CudaTensor, weight: CudaTensor, eps: Float = 0.000001) -> Result[CudaTensor, String]
+  r = len(x.shape)
+  if r == 0
+    return Err("cuda_rmsnorm requires rank >= 1")
+  cols = x.shape[r - 1]
+  if cols <= 0
+    return Err("CUDA reduction requires a non-empty last axis")
+  if weight.numel != cols
+    return Err("cuda_rmsnorm weight size mismatch")
+  rows = x.numel / cols
+  out_buf = match cuda.alloc(ctx.dev, x.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(rows, 1, 1)
+  block = row_block(cols)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_rmsnorm, grid, block, [x.buf, weight.buf, out_buf], [rows, cols], [1.0 / Float(cols), eps])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, x.shape, x.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_rmsnorm_bwd(ctx: CudaContext, x: CudaTensor, weight: CudaTensor, dy: CudaTensor, eps: Float = 0.000001) -> Result[CudaTensor, String]
+  if not shapes_equal(x.shape, dy.shape)
+    return Err("cuda_rmsnorm_bwd x and dy shape mismatch")
+  r = len(x.shape)
+  if r == 0
+    return Err("cuda_rmsnorm_bwd requires rank >= 1")
+  cols = x.shape[r - 1]
+  if cols <= 0
+    return Err("CUDA reduction requires a non-empty last axis")
+  if weight.numel != cols
+    return Err("cuda_rmsnorm_bwd weight size mismatch")
+  rows = x.numel / cols
+  out_buf = match cuda.alloc(ctx.dev, x.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(rows, 1, 1)
+  block = row_block(cols)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_rmsnorm_bwd, grid, block, [x.buf, weight.buf, dy.buf, out_buf], [rows, cols], [1.0 / Float(cols), eps])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, x.shape, x.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_layernorm(ctx: CudaContext, x: CudaTensor, gain: CudaTensor, bias: CudaTensor, eps: Float = 0.00001) -> Result[CudaTensor, String]
+  r = len(x.shape)
+  if r == 0
+    return Err("cuda_layernorm requires rank >= 1")
+  cols = x.shape[r - 1]
+  if cols <= 0
+    return Err("CUDA reduction requires a non-empty last axis")
+  if gain.numel != cols or bias.numel != cols
+    return Err("cuda_layernorm gain/bias size mismatch")
+  rows = x.numel / cols
+  out_buf = match cuda.alloc(ctx.dev, x.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(rows, 1, 1)
+  block = row_block(cols)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_layernorm, grid, block, [x.buf, gain.buf, bias.buf, out_buf], [rows, cols], [1.0 / Float(cols), eps])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, x.shape, x.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_softmax(ctx: CudaContext, x: CudaTensor) -> Result[CudaTensor, String]
+  r = len(x.shape)
+  if r == 0
+    return Err("cuda_softmax requires rank >= 1")
+  cols = x.shape[r - 1]
+  if cols <= 0
+    return Err("CUDA reduction requires a non-empty last axis")
+  rows = x.numel / cols
+  out_buf = match cuda.alloc(ctx.dev, x.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(rows, 1, 1)
+  block = row_block(cols)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_softmax, grid, block, [x.buf, out_buf], [rows, cols], [])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, x.shape, x.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_ce_loss_grad(ctx: CudaContext, logits: CudaTensor, targets: List[Int]) -> Result[(CudaTensor, Float), String]
+  if len(logits.shape) != 2
+    return Err("cuda_ce_loss_grad requires 2D logits [N, C]")
+  rows = logits.shape[0]
+  cols = logits.shape[1]
+  if len(targets) != rows
+    return Err("cuda_ce_loss_grad targets length mismatch")
+  if rows <= 0 or cols <= 0
+    return Err("cuda_ce_loss_grad requires non-empty logits")
+  for target in targets
+    if target < 0 or target >= cols or target > 4294967295
+      return Err("cuda_ce_loss_grad target out of range")
+  t_buf = match cuda_upload_u32(ctx, targets)
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  dl_buf = match cuda.alloc(ctx.dev, logits.numel, "f32")
+    Ok(b)
+      b
+    Err(e)
+      cuda.close_buffer(ctx.dev, t_buf)
+      return Err(e)
+  loss_buf = match cuda.alloc(ctx.dev, rows, "f32")
+    Ok(b)
+      b
+    Err(e)
+      cuda.close_buffer(ctx.dev, t_buf)
+      cuda.close_buffer(ctx.dev, dl_buf)
+      return Err(e)
+  grid = cuda.dim3(rows, 1, 1)
+  block = row_block(cols)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_ce_loss_grad, grid, block, [logits.buf, t_buf, dl_buf, loss_buf], [rows, cols], [1.0 / Float(rows)])
+    Ok(_u)
+      unit
+    Err(e)
+      cuda.close_buffer(ctx.dev, t_buf)
+      cuda.close_buffer(ctx.dev, dl_buf)
+      cuda.close_buffer(ctx.dev, loss_buf)
+      return Err(e)
+  loss_t = match cuda_download(ctx, CudaTensor(loss_buf, [rows], rows))
+    Ok(t)
+      t
+    Err(e)
+      cuda.close_buffer(ctx.dev, t_buf)
+      cuda.close_buffer(ctx.dev, dl_buf)
+      cuda.close_buffer(ctx.dev, loss_buf)
+      return Err(e)
+  cuda.close_buffer(ctx.dev, t_buf)
+  cuda.close_buffer(ctx.dev, loss_buf)
+  mut acc = 0.0
+  mut i = 0
+  while i < rows
+    acc = acc + loss_t.data[i]
+    i = i + 1
+  Ok((CudaTensor(dl_buf, logits.shape, logits.numel), acc / Float(rows)))
+
+cuda_embed_fwd(ctx: CudaContext, weight: CudaTensor, tokens: List[Int]) -> Result[CudaTensor, String]
+  if len(weight.shape) != 2
+    return Err("cuda_embed_fwd requires 2D weight [V, D]")
+  seq_len = len(tokens)
+  dim = weight.shape[1]
+  for token in tokens
+    if token < 0 or token >= weight.shape[0] or token > 4294967295
+      return Err("cuda_embed_fwd token out of range")
+  t_buf = match cuda_upload_u32(ctx, tokens)
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  out_buf = match cuda.alloc(ctx.dev, seq_len * dim, "f32")
+    Ok(b)
+      b
+    Err(e)
+      cuda.close_buffer(ctx.dev, t_buf)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(seq_len * dim, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_embed_fwd, grid, block, [t_buf, weight.buf, out_buf], [seq_len, dim], [])
+    Ok(_u)
+      cuda.close_buffer(ctx.dev, t_buf)
+      Ok(CudaTensor(out_buf, [seq_len, dim], seq_len * dim))
+    Err(e)
+      cuda.close_buffer(ctx.dev, t_buf)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_grad_scale(ctx: CudaContext, grad: CudaTensor, scale: Float) -> Result[Unit, String]
+  grid = cuda.dim3(cuda_ceil_div(grad.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  cuda.launch_with_floats(ctx.dev, ctx.kernels.k_grad_scale, grid, block, [grad.buf], [grad.numel], [scale])
+
+cuda_col_bias_add(ctx: CudaContext, a: CudaTensor, bias: CudaTensor) -> Result[CudaTensor, String]
+  if len(a.shape) != 2 or bias.numel != a.shape[1]
+    return Err("cuda_col_bias_add requires [M, N] + [N]")
+  cols = a.shape[1]
+  out_buf = match cuda.alloc(ctx.dev, a.numel, "f32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(a.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_col_bias_add, grid, block, [a.buf, bias.buf, out_buf], [a.numel, cols], [])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, a.shape, a.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_col_sum(ctx: CudaContext, a: CudaTensor) -> Result[CudaTensor, String]
+  if len(a.shape) != 2
+    return Err("cuda_col_sum requires 2D tensor [M, N]")
+  rows = a.shape[0]
+  cols = a.shape[1]
+  out_buf = match cuda.alloc(ctx.dev, cols, "f32")
+    Ok(b)
+      b
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(cols, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_col_sum, grid, block, [a.buf, out_buf], [rows, cols], [])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, [cols], cols))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_mse_grad(ctx: CudaContext, pred: CudaTensor, target: CudaTensor) -> Result[CudaTensor, String]
+  if not shapes_equal(pred.shape, target.shape)
+    return Err("cuda_mse_grad requires matching shapes")
+  out_buf = match cuda.alloc(ctx.dev, pred.numel, "f32")
+    Ok(buf)
+      buf
+    Err(e)
+      return Err(e)
+  grid = cuda.dim3(cuda_ceil_div(pred.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  match cuda.launch_with_floats(ctx.dev, ctx.kernels.k_mse_grad, grid, block, [pred.buf, target.buf, out_buf], [pred.numel], [2.0 / Float(pred.numel)])
+    Ok(_u)
+      Ok(CudaTensor(out_buf, pred.shape, pred.numel))
+    Err(e)
+      cuda.close_buffer(ctx.dev, out_buf)
+      Err(e)
+
+cuda_sgd_step(ctx: CudaContext, param: CudaTensor, grad: CudaTensor, lr: Float, weight_decay: Float = 0.0) -> Result[Unit, String]
+  if not shapes_equal(param.shape, grad.shape)
+    return Err("cuda_sgd_step param/grad shape mismatch")
+  grid = cuda.dim3(cuda_ceil_div(param.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  cuda.launch_with_floats(ctx.dev, ctx.kernels.k_sgd_step, grid, block, [param.buf, grad.buf], [param.numel], [lr, weight_decay])
+
+cuda_adamw_step(
+    ctx: CudaContext,
+    param: CudaTensor,
+    grad: CudaTensor,
+    m_buf: CudaTensor,
+    v_buf: CudaTensor,
+    step: Int,
+    lr: Float,
+    beta1: Float = 0.9,
+    beta2: Float = 0.999,
+    eps: Float = 0.00000001,
+    weight_decay: Float = 0.01
+) -> Result[Unit, String]
+  if not shapes_equal(param.shape, grad.shape)
+    return Err("cuda_adamw_step param/grad shape mismatch")
+  inv_bc1 = 1.0 / (1.0 - pow(beta1, Float(step)))
+  inv_bc2 = 1.0 / (1.0 - pow(beta2, Float(step)))
+  grid = cuda.dim3(cuda_ceil_div(param.numel, 256), 1, 1)
+  block = cuda.dim3(256, 1, 1)
+  cuda.launch_with_floats(
+    ctx.dev,
+    ctx.kernels.k_adamw_step,
+    grid,
+    block,
+    [param.buf, grad.buf, m_buf.buf, v_buf.buf],
+    [param.numel],
+    [lr, beta1, beta2, inv_bc1, inv_bc2, eps, weight_decay]
+  )

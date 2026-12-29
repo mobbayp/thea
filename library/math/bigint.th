@@ -1,0 +1,493 @@
+// Arbitrary-precision signed integers (base 10^9 little-endian limbs).
+// Supports exact arithmetic, division/remainder, pow, gcd, comparisons,
+// and Add/Sub/Mul/Div/Rem/Neg/Eq/Ord/Display traits. As for Int, division
+// truncates toward zero and the remainder has the sign of the dividend.
+// The public record constructor is raw. Operations normalize redundant zeroes
+// and carry oversized limbs. Use bigint_from_limbs for checked construction.
+from option import Optional, Some, None, Result, Ok, Err
+from bytes import byte_buffer
+
+private
+BIGINT_BASE = 1000000000
+
+public
+class BigInt
+  negative: Bool
+  limbs: List[Int]
+
+  is_zero(self) -> Bool = len(canonical(self).limbs) == 0
+
+  to_hex(self) -> String = bigint_to_hex(self)
+
+  bit_length(self) -> Int = bigint_bit_length(self)
+
+  to_string(self) -> String
+    value = canonical(self)
+    if len(value.limbs) == 0
+      "0"
+    else
+      rev = list_reverse(value.limbs)
+      mut buf = byte_buffer()
+      if value.negative
+        buf = buf.append("-")
+      buf = buf.append(number_text(head(rev)))
+      for limb in tail(rev)
+        s = number_text(limb)
+        pad = 9 - len(s)
+        mut k = 0
+        while k < pad
+          buf = buf.append("0")
+          k += 1
+        buf = buf.append(s)
+      buf.finish()
+
+  to_int(self) -> Result[Int, String]
+    value = bigint_from_limbs(self.negative, self.limbs)?
+    n_limbs = len(value.limbs)
+    if n_limbs == 0
+      Ok(0)
+    elif n_limbs == 1
+      v = value.limbs[0]
+      Ok(if value.negative then 0 - v else v)
+    elif n_limbs == 2
+      v = value.limbs[1] * BIGINT_BASE + value.limbs[0]
+      Ok(if value.negative then 0 - v else v)
+    elif n_limbs > 3
+      Err("BigInt exceeds 64-bit Int range")
+    else
+      l0 = value.limbs[0]
+      l1 = value.limbs[1]
+      l2 = value.limbs[2]
+      // INT64_MAX = 9*10^18 + 223372036*10^9 + 854775807
+      // INT64_MIN = -(9*10^18 + 223372036*10^9 + 854775808)
+      if l2 > 9
+        Err("BigInt exceeds 64-bit Int range")
+      elif l2 == 9 and l1 > 223372036
+        Err("BigInt exceeds 64-bit Int range")
+      elif l2 == 9 and l1 == 223372036 and value.negative and l0 > 854775808
+        Err("BigInt exceeds 64-bit Int range")
+      elif l2 == 9 and l1 == 223372036 and (not value.negative) and l0 > 854775807
+        Err("BigInt exceeds 64-bit Int range")
+      elif value.negative and l2 == 9 and l1 == 223372036 and l0 == 854775808
+        Ok(-9223372036854775807 - 1)
+      else
+        mag = l2 * 1000000000000000000 + l1 * BIGINT_BASE + l0
+        Ok(if value.negative then 0 - mag else mag)
+
+private
+bigint_trim(limbs: List[Int]) -> List[Int]
+  mut end = len(limbs)
+  while end > 0 and limbs[end - 1] == 0
+    end -= 1
+  if end == len(limbs) then limbs else limbs[:end]
+
+bigint_make(neg: Bool, limbs: List[Int]) -> BigInt
+  trimmed = bigint_trim(limbs)
+  BigInt(neg and len(trimmed) > 0, trimmed)
+
+canonical(value: BigInt) -> BigInt
+  match bigint_from_limbs(value.negative, value.limbs)
+    Ok(n) => n
+    Err(e) => abort(e)
+
+public
+bigint_from_limbs(negative: Bool, limbs: List[Int]) -> Result[BigInt, String]
+  mut needs_carry = false
+  for limb in limbs
+    if limb < 0
+      return Err("BigInt limbs must be nonnegative")
+    if limb >= BIGINT_BASE
+      needs_carry = true
+  if not needs_carry
+    return Ok(bigint_make(negative, limbs))
+  mut rev: List[Int] = []
+  mut carry = 0
+  for limb in limbs
+    // Split before adding so even consecutive Int.max limbs fit.
+    low = limb % BIGINT_BASE + carry
+    rev = [low % BIGINT_BASE] + rev
+    carry = limb / BIGINT_BASE + low / BIGINT_BASE
+  while carry > 0
+    rev = [carry % BIGINT_BASE] + rev
+    carry = carry / BIGINT_BASE
+  Ok(bigint_make(negative, list_reverse(rev)))
+
+bigint_zero() -> BigInt = BigInt(false, [])
+bigint_one() -> BigInt = BigInt(false, [1])
+
+bigint_from_int(n: Int) -> BigInt
+  if n == 0
+    BigInt(false, [])
+  elif n == -9223372036854775807 - 1
+    // -2^63 = -9223372036854775808 = -(9*10^18 + 223372036*10^9 + 854775808)
+    BigInt(true, [854775808, 223372036, 9])
+  else
+    neg = n < 0
+    mut v = if neg then -n else n
+    mut limbs: List[Int] = []
+    while v > 0
+      limbs = [v % BIGINT_BASE] + limbs
+      v = v / BIGINT_BASE
+    BigInt(neg, list_reverse(limbs))
+
+bigint_parse(text: String) -> Result[BigInt, String]
+  n = len(text)
+  if n == 0
+    return Err("empty BigInt string")
+  mut neg = false
+  mut start = 0
+  c0 = byte_at(text, 0)
+  if c0 == 45
+    neg = true
+    start = 1
+  elif c0 == 43
+    start = 1
+  if start >= n
+    return Err("invalid BigInt string: " + text)
+  mut i = start
+  while i < n
+    b = byte_at(text, i)
+    if b < 48 or b > 57
+      return Err("invalid digit in BigInt: " + text)
+    i += 1
+  mut limbs: List[Int] = []
+  mut end = n
+  while end > start
+    lo = if end - 9 > start then end - 9 else start
+    chunk = text[lo:end]
+    limbs = [parse_number(chunk)] + limbs
+    end = lo
+  Ok(bigint_make(neg, list_reverse(limbs)))
+
+private
+bigint_cmp_mag(a: List[Int], b: List[Int]) -> Int
+  la = len(a)
+  lb = len(b)
+  if la != lb
+    if la < lb then -1 else 1
+  else
+    mut i = la - 1
+    while i >= 0
+      ai = a[i]
+      bi = b[i]
+      if ai != bi
+        return if ai < bi then -1 else 1
+      i -= 1
+    0
+
+public
+bigint_compare(a: BigInt, b: BigInt) -> Int
+  compare_normalized(canonical(a), canonical(b))
+
+private
+compare_normalized(a: BigInt, b: BigInt) -> Int
+  if a.negative != b.negative
+    if a.negative then -1 else 1
+  else
+    c = bigint_cmp_mag(a.limbs, b.limbs)
+    if a.negative then -c else c
+
+private
+bigint_add_mag(a: List[Int], b: List[Int]) -> List[Int]
+  la = len(a)
+  lb = len(b)
+  n = if la > lb then la else lb
+  mut out: List[Int] = []
+  mut carry = 0
+  mut i = 0
+  while i < n or carry > 0
+    av = if i < la then a[i] else 0
+    bv = if i < lb then b[i] else 0
+    s = av + bv + carry
+    if s >= BIGINT_BASE
+      out = [s - BIGINT_BASE] + out
+      carry = 1
+    else
+      out = [s] + out
+      carry = 0
+    i += 1
+  list_reverse(out)
+
+// Requires mag(a) >= mag(b)
+bigint_sub_mag(a: List[Int], b: List[Int]) -> List[Int]
+  la = len(a)
+  lb = len(b)
+  mut out: List[Int] = []
+  mut borrow = 0
+  mut i = 0
+  while i < la
+    av = a[i]
+    bv = if i < lb then b[i] else 0
+    mut d = av - bv - borrow
+    if d < 0
+      d = d + BIGINT_BASE
+      borrow = 1
+    else
+      borrow = 0
+    out = [d] + out
+    i += 1
+  bigint_trim(list_reverse(out))
+
+bigint_neg(a: BigInt) -> BigInt
+  if len(a.limbs) == 0 then a else BigInt(not a.negative, a.limbs)
+
+public
+bigint_abs(a: BigInt) -> BigInt = BigInt(false, canonical(a).limbs)
+
+private
+bigint_add(a: BigInt, b: BigInt) -> BigInt
+  if a.negative == b.negative
+    bigint_make(a.negative, bigint_add_mag(a.limbs, b.limbs))
+  else
+    c = bigint_cmp_mag(a.limbs, b.limbs)
+    if c == 0
+      bigint_zero()
+    elif c > 0
+      bigint_make(a.negative, bigint_sub_mag(a.limbs, b.limbs))
+    else
+      bigint_make(b.negative, bigint_sub_mag(b.limbs, a.limbs))
+
+bigint_sub(a: BigInt, b: BigInt) -> BigInt
+  bigint_add(a, bigint_neg(b))
+
+bigint_mul_mag(a: List[Int], b: List[Int]) -> List[Int]
+  la = len(a)
+  lb = len(b)
+  if la == 0 or lb == 0
+    return []
+  mut acc = array_filled(la + lb, 0)
+  mut i = 0
+  while i < la
+    ai = a[i]
+    mut carry = 0
+    mut j = 0
+    while j < lb
+      cur = acc[i + j] + ai * b[j] + carry
+      acc[i + j] = cur % BIGINT_BASE
+      carry = cur / BIGINT_BASE
+      j += 1
+    mut k = i + lb
+    while carry > 0
+      cur = acc[k] + carry
+      acc[k] = cur % BIGINT_BASE
+      carry = cur / BIGINT_BASE
+      k += 1
+    i += 1
+  mut out: List[Int] = []
+  mut idx = 0
+  while idx < la + lb
+    out = [acc[idx]] + out
+    idx += 1
+  bigint_trim(list_reverse(out))
+
+bigint_mul(a: BigInt, b: BigInt) -> BigInt
+  if len(a.limbs) == 0 or len(b.limbs) == 0
+    bigint_zero()
+  else
+    bigint_make(a.negative != b.negative, bigint_mul_mag(a.limbs, b.limbs))
+
+bigint_mul_small(a: List[Int], m: Int, addend: Int = 0) -> List[Int]
+  mut out: List[Int] = []
+  mut carry = addend
+  for limb in a
+    p = limb * m + carry
+    out = [p % BIGINT_BASE] + out
+    carry = p / BIGINT_BASE
+  if carry > 0
+    out = [carry] + out
+  list_reverse(out)
+
+// divisor <= BIGINT_BASE keeps all intermediates below 10^18.
+div_small(a: List[Int], divisor: Int) -> (List[Int], Int)
+  mut q: List[Int] = []
+  mut rem = 0
+  for digit in list_reverse(a)
+    part = rem * BIGINT_BASE + digit
+    q = [part / divisor] + q
+    rem = part % divisor
+  (bigint_trim(q), rem)
+
+// Long division of non-negative magnitudes (base 10^9) using binary search per quotient limb
+bigint_divmod_mag(a: List[Int], b: List[Int]) -> (List[Int], List[Int])
+  if len(b) == 0
+    abort("BigInt division by zero")
+  c = bigint_cmp_mag(a, b)
+  if c < 0
+    return ([], a)
+  if c == 0
+    return ([1], [])
+  if len(b) == 1
+    quotient, residue = div_small(a, b[0])
+    return (quotient, if residue == 0 then [] else [residue])
+  la = len(a)
+  mut q_rev: List[Int] = []
+  mut rem: List[Int] = []
+  mut i = la - 1
+  while i >= 0
+    rem = bigint_trim([a[i]] + rem)
+    // Binary search largest digit q in [0, BIGINT_BASE - 1] with b * q <= rem
+    mut lo = 0
+    mut hi = BIGINT_BASE - 1
+    mut best = 0
+    if bigint_cmp_mag(rem, b) >= 0
+      top = len(b) - 1
+      prefix = if len(rem) == len(b) then rem[top] else rem[top + 1] * BIGINT_BASE + rem[top]
+      bound = prefix / b[top]
+      if bound < hi
+        hi = bound
+      while lo <= hi
+        mid = lo + (hi - lo) / 2
+        prod = bigint_mul_small(b, mid)
+        cmp = bigint_cmp_mag(prod, rem)
+        if cmp <= 0
+          best = mid
+          lo = mid + 1
+        else
+          hi = mid - 1
+      rem = bigint_sub_mag(rem, bigint_mul_small(b, best))
+    q_rev = [best] + q_rev
+    i -= 1
+  (bigint_trim(q_rev), bigint_trim(rem))
+
+bigint_div(a: BigInt, b: BigInt) -> BigInt
+  if len(b.limbs) == 0
+    abort("BigInt division by zero")
+  q, _r = bigint_divmod_mag(a.limbs, b.limbs)
+  bigint_make(a.negative != b.negative, q)
+
+bigint_rem(a: BigInt, b: BigInt) -> BigInt
+  if len(b.limbs) == 0
+    abort("BigInt remainder by zero")
+  _q, r = bigint_divmod_mag(a.limbs, b.limbs)
+  bigint_make(a.negative, r)
+
+public
+bigint_pow(base: BigInt, power: Int) -> BigInt
+  if power < 0
+    abort("BigInt negative exponent")
+  mut result = bigint_one()
+  mut b = canonical(base)
+  mut e = power
+  while e > 0
+    if (e & 1) == 1
+      result = bigint_mul(result, b)
+    e = e >> 1
+    if e > 0
+      b = bigint_mul(b, b)
+  result
+
+bigint_gcd(a: BigInt, b: BigInt) -> BigInt
+  mut x = bigint_abs(a)
+  mut y = bigint_abs(b)
+  while not y.is_zero()
+    r = bigint_rem(x, y)
+    x = y
+    y = r
+  x
+
+// Nonnegative exponent, nonzero modulus. As in Python pow(a, e, m),
+// the result is zero or has the sign of m, including for negative bases.
+bigint_pow_mod(base: BigInt, power: Int, modulus: BigInt) -> BigInt
+  if power < 0
+    abort("BigInt negative exponent")
+  m = canonical(modulus)
+  if len(m.limbs) == 0
+    abort("BigInt zero modulus")
+  mut result = bigint_rem(bigint_one(), m)
+  mut b = bigint_rem(canonical(base), m)
+  mut e = power
+  while e > 0
+    if (e & 1) == 1
+      result = bigint_rem(bigint_mul(result, b), m)
+    e = e >> 1
+    if e > 0
+      b = bigint_rem(bigint_mul(b, b), m)
+  if len(result.limbs) > 0 and result.negative != m.negative then bigint_add(result, m) else result
+
+// Sign and 0x prefix are optional. Consume seven digits at a time so the
+// radix and carry each fit in one decimal limb.
+bigint_from_hex(text: String) -> Result[BigInt, String]
+  neg = len(text) > 0 and byte_at(text, 0) == 45
+  mut i = if neg or (len(text) > 0 and byte_at(text, 0) == 43) then 1 else 0
+  if text[i:i + 2] == "0x" or text[i:i + 2] == "0X"
+    i += 2
+  if i >= len(text)
+    return Err("expected BigInt hex digits")
+  mut limbs: List[Int] = []
+  while i < len(text)
+    mut factor = 1
+    mut chunk = 0
+    while i < len(text) and factor < 268435456
+      c = byte_at(text, i)
+      digit = if c >= 48 and c <= 57 then c - 48 elif c >= 65 and c <= 70 then c - 55 elif c >= 97 and c <= 102 then c - 87 else -1
+      if digit < 0
+        return Err("invalid BigInt hex digit")
+      chunk = chunk * 16 + digit
+      factor *= 16
+      i += 1
+    limbs = bigint_mul_small(limbs, factor, chunk)
+  Ok(bigint_make(neg, limbs))
+
+// Lowercase magnitude without a prefix, with a leading minus when negative.
+bigint_to_hex(value: BigInt) -> String
+  n = canonical(value)
+  mut limbs = n.limbs
+  if len(limbs) == 0
+    return "0"
+  digits = "0123456789abcdef"
+  mut chunks: List[String] = []
+  while len(limbs) > 0
+    q, r = div_small(limbs, 268435456)
+    limbs = q
+    mut part = ""
+    mut v = r
+    while v > 0 or (len(q) > 0 and len(part) < 7)
+      d = v & 15
+      part = digits[d:d + 1] + part
+      v = v >> 4
+    chunks = [part] + chunks
+  mut buf = byte_buffer()
+  if n.negative
+    buf = buf.append("-")
+  for chunk in chunks
+    buf = buf.append(chunk)
+  buf.finish()
+
+bigint_bit_length(value: BigInt) -> Int
+  mut limbs = canonical(value).limbs
+  mut width = 0
+  while len(limbs) > 1
+    limbs = div_small(limbs, 268435456).0
+    width += 28
+  mut high = if len(limbs) == 0 then 0 else head(limbs)
+  while high > 0
+    width += 1
+    high = high >> 1
+  width
+
+impl Add for BigInt
+  add(self, other: BigInt) -> BigInt = bigint_add(canonical(self), canonical(other))
+
+impl Sub for BigInt
+  sub(self, other: BigInt) -> BigInt = bigint_sub(canonical(self), canonical(other))
+
+impl Mul for BigInt
+  mul(self, other: BigInt) -> BigInt = bigint_mul(canonical(self), canonical(other))
+
+impl Div for BigInt
+  div(self, other: BigInt) -> BigInt = bigint_div(canonical(self), canonical(other))
+
+impl Rem for BigInt
+  rem(self, other: BigInt) -> BigInt = bigint_rem(canonical(self), canonical(other))
+
+impl Neg for BigInt
+  neg(self) -> BigInt = bigint_neg(canonical(self))
+
+impl Eq for BigInt
+  eq(self, other: BigInt) -> Bool = bigint_compare(self, other) == 0
+
+impl Ord for BigInt
+  cmp(self, other: BigInt) -> Int = bigint_compare(self, other)
+
+impl Display for BigInt
+  display(self) -> String = self.to_string()

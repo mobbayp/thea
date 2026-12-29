@@ -1,0 +1,56 @@
+from thea.compiler.codegen.native.scalar_nonallocation import *
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.language.source_location import Span
+
+selected(name: String) -> Bool = name == "known"
+unselected(name: String) -> Bool = false
+
+run()
+  at = Span("nonallocation-contract", 3, 5, 3, 29)
+  ty = NumberType()
+  truth = BoolType()
+  condition = IrBool(1, truth, at)
+  value = IrName("value", ty, at)
+  known = IrName("known", FunctionType([ty], ty), at)
+  call = IrCall(known, [value], ty, at)
+  update = IrAssign("value", call, ty, at)
+  if not native_scalar_nonalloc_loop(condition, [update], selected)
+    abort("selected direct scalar leaf was rejected")
+  if native_scalar_nonalloc_loop(condition, [update], unselected)
+    abort("unselected/debug fallback body was trusted")
+  nested = IrCall(known, [call], ty, at)
+  if not native_scalar_nonalloc_loop(condition, [IrAssign("value", nested, ty, at)], selected)
+    abort("nested selected arguments were rejected")
+  unknown = IrCall(IrName("unknown", FunctionType([ty], ty), at), [value], ty, at)
+  if native_scalar_nonalloc_loop(condition, [IrAssign("value", IrCall(known, [unknown], ty, at), ty, at)], selected)
+    abort("unknown nested argument was ignored")
+  shadow = IrBind("known", known, FunctionType([ty], ty), at)
+  if native_scalar_nonalloc_loop(condition, [shadow, update], selected)
+    abort("loop declaration/alias bypassed callee resolution")
+  branch = IrIf(condition, [shadow, update], [update], ty, at)
+  if native_scalar_nonalloc_loop(condition, [branch], selected)
+    abort("branch-local callee shadow was trusted")
+  if not native_scalar_nonalloc_loop(condition, [IrIf(condition, [update], [update], ty, at), IrWhile(condition, [update], ty, at)], selected)
+    abort("structured scalar control flow was rejected")
+  allocation = IrList([value], ListType(ty), at)
+  if native_scalar_nonalloc_loop(condition, [IrBind("keep", allocation, ListType(ty), at), update], selected)
+    abort("managed allocation was ignored")
+  foreign = IrCall(IrName("foreign", FunctionType([ty], ty), at), [value], ty, at)
+  if native_scalar_nonalloc_loop(condition, [IrExprStmt(foreign, ty, at)], selected)
+    abort("foreign/indirect unknown call was trusted")
+  bad = IrBinary(999, call, value, ty, at)
+  if native_scalar_nonalloc_loop(condition, [IrExprStmt(bad, ty, at)], selected)
+    abort("unknown opcode was trusted")
+  mut body = []
+  mut index = 0
+  while index < 255
+    body = body + [IrExprStmt(IrNumber(index, ty, at), ty, at)]
+    index = index + 1
+  if not native_scalar_nonalloc_loop(condition, body, selected)
+    abort("bounded nonallocation walk stopped too early")
+  if native_scalar_nonalloc_loop(condition, body + [IrExprStmt(value, ty, at)], selected)
+    abort("nonallocation walk exceeded its structural budget")
+  print("selected scalar nonallocation contract PASS")
+
+run()

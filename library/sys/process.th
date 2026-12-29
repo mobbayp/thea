@@ -1,0 +1,257 @@
+// Process creation is deliberately explicit: no shell, no command-string
+// interpolation, and no ambient PATH search. Arguments cross the host boundary
+// as a checked argv vector, and the result keeps exit and signal states apart.
+// Extended capture/env/cwd/kill APIs use the auto-linked src/bridge/ffi/sys.c adapter.
+from option import Result, Ok, Err
+from bytes import byte_buffer
+
+public
+opaque class Process
+  token: Int
+
+type ProcessStart
+  ProcessStarted(process: Process)
+  ProcessStartFailed(error_code: Int)
+
+type ProcessPoll
+  ProcessPending()
+  ProcessFinished(status: ProcessStatus)
+
+class ProcessStatus
+  started: Bool
+  exited: Bool
+  exit_code: Int
+  signal: Int
+  error_code: Int
+
+  success(self) -> Bool
+    self.started and self.exited and self.exit_code == 0
+
+private
+process_text_has_nul(text: String, index: Int) -> Bool
+  if index == len(text)
+    false
+  else
+    if byte_at(text, index) == 0
+      true
+    else
+      process_text_has_nul(text, index + 1)
+
+require_process_text(text: String, label: String) -> String
+  if process_text_has_nul(text, 0)
+    abort(label + " contains a NUL byte")
+  else
+    text
+
+require_process_arguments(values: List[String], index: Int) -> List[String]
+  if index == len(values)
+    values
+  else
+    checked = require_process_text(values[index], "process argument")
+    require_process_arguments(values, index + 1)
+
+decode_process_status(raw_status: Int) -> ProcessStatus
+  if raw_status < 0
+    failure = 0 - raw_status
+    if failure <= 255
+      ProcessStatus(false, false, -1, 0, failure)
+    else
+      ProcessStatus(true, false, -1, 0, failure - 256)
+  else
+    signal = raw_status & 127
+    if signal == 0
+      ProcessStatus(true, true, (raw_status >> 8) & 255, 0, 0)
+    else
+      ProcessStatus(true, false, -1, signal, 0)
+
+public
+run_process(executable: String, process_arguments: List[String]) -> ProcessStatus
+  checked_executable = require_process_text(executable, "process executable")
+  checked_arguments = require_process_arguments(process_arguments, 0)
+  decode_process_status(host_process_wait(checked_executable, checked_arguments))
+
+// Each child has its own heap. Its streams and environment are inherited;
+// arguments remain an argv vector, with no implicit shell or PATH search.
+start_process(executable: String, process_arguments: List[String]) -> ProcessStart
+  checked_executable = require_process_text(executable, "process executable")
+  checked_arguments = require_process_arguments(process_arguments, 0)
+  token = host_process_start(checked_executable, checked_arguments)
+  if token < 0 then ProcessStartFailed(0 - token) else ProcessStarted(Process(token))
+
+poll_process(process: Process) -> ProcessPoll
+  status = host_process_status(process.token, 0)
+  if status == 65536 then ProcessPending() else ProcessFinished(decode_process_status(status))
+
+// Waiting is repeatable; closing reaps, releases bookkeeping, and invalidates
+// every alias. An old token never acquires a new child, even after PID reuse.
+wait_process(process: Process) -> ProcessStatus
+  decode_process_status(host_process_status(process.token, 1))
+
+close_process(process: Process) -> ProcessStatus
+  decode_process_status(host_process_status(process.token, 2))
+
+// ============================================================================
+// Extended Subprocess Capture, Environment, Working Directory, and Signals
+// ============================================================================
+
+SIGINT = 2
+SIGKILL = 9
+SIGTERM = 15
+
+class ProcessOutput
+  status: ProcessStatus
+  stdout: String
+  stderr: String
+
+class ProcessSpec
+  executable: String
+  arguments: List[String]
+  env: List[(String, String)]
+  inherit_env: Bool
+  cwd: String
+  stdin_data: String
+
+private
+pack_nul_strings(items: List[String], label: String) -> String
+  mut buf = byte_buffer()
+  for item in items
+    checked = require_process_text(item, label)
+    buf = buf.append(checked).append(byte_text(0))
+  buf.finish()
+
+pack_nul_env(pairs: List[(String, String)]) -> String
+  mut buf = byte_buffer()
+  for pair in pairs
+    k = require_process_text(pair.0, "process env key")
+    v = require_process_text(pair.1, "process env value")
+    buf = buf.append(k).append("=").append(v).append(byte_text(0))
+  buf.finish()
+
+process_errno_message(code: Int) -> String
+  buf = c_call_ptr("thea_sys_errno_text", "I", I32(code))
+  msg = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  msg
+
+public
+type CaptureEnd
+  CaptureComplete()
+  CaptureTimedOut()
+  CaptureOutputLimit()
+  CaptureFailed()
+
+class ProcessCapture
+  output: ProcessOutput
+  end: CaptureEnd
+
+  success(self) -> Bool
+    match self.end
+      CaptureComplete()
+        self.output.status.success()
+      CaptureTimedOut()
+        false
+      CaptureOutputLimit()
+        false
+      CaptureFailed()
+        false
+
+private
+process_capture_result(res: U64) -> ProcessCapture
+  st = Int(c_call_i32("thea_sys_buf_status", "p", res))
+  if st < 0
+    c_call_void("thea_sys_buf_free", "p", res)
+    ProcessCapture(ProcessOutput(ProcessStatus(false, false, -1, 0, 0 - st), "", ""), CaptureFailed())
+  else
+    code = Int(c_call_i32("thea_sys_buf_code", "p", res))
+    sig = Int(c_call_i32("thea_sys_buf_sig", "p", res))
+    stop = Int(c_call_i32("thea_sys_proc_capture_end", "p", res))
+    out_s = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", res), c_call_i64("thea_sys_buf_len", "p", res))
+    err_s = c_copy_string(c_call_ptr("thea_sys_buf_extra_data", "p", res), c_call_i64("thea_sys_buf_extra_len", "p", res))
+    c_call_void("thea_sys_buf_free", "p", res)
+    status = if st == 1 then ProcessStatus(true, true, code, 0, 0) else ProcessStatus(true, false, -1, sig, 0)
+    ended = if stop == 1 then CaptureTimedOut() else if stop == 2 then CaptureOutputLimit() else CaptureComplete()
+    ProcessCapture(ProcessOutput(status, out_s, err_s), ended)
+
+public
+run_with(spec: ProcessSpec) -> ProcessOutput
+  exe = require_process_text(spec.executable, "process executable")
+  cwd = require_process_text(spec.cwd, "process cwd")
+  argv_raw = pack_nul_strings(spec.arguments, "process argument")
+  has_env = if spec.inherit_env then 0 else 1
+  env_raw = if spec.inherit_env then "" else pack_nul_env(spec.env)
+  res = c_call_ptr("thea_sys_proc_run", "sSiSiIsSi", exe, argv_raw, len(argv_raw), env_raw, len(env_raw), I32(has_env), cwd, spec.stdin_data, len(spec.stdin_data))
+  process_capture_result(res).output
+
+// Explicit argv and byte-preserving capture, with a monotonic deadline and
+// independent stdout/stderr limits. No shell or path search is implied.
+run_bounded(spec: ProcessSpec, timeout_ms: Int = 30000, stdout_limit: Int = 1048576, stderr_limit: Int = 1048576) -> ProcessCapture
+  exe = require_process_text(spec.executable, "process executable")
+  cwd = require_process_text(spec.cwd, "process cwd")
+  argv_raw = pack_nul_strings(spec.arguments, "process argument")
+  has_env = if spec.inherit_env then 0 else 1
+  env_raw = if spec.inherit_env then "" else pack_nul_env(spec.env)
+  res = c_call_ptr("thea_sys_proc_run_bounded", "sSiSiIsSiiii", exe, argv_raw, len(argv_raw), env_raw, len(env_raw), I32(has_env), cwd, spec.stdin_data, len(spec.stdin_data), timeout_ms, stdout_limit, stderr_limit)
+  process_capture_result(res)
+
+run_capture(executable: String, args: List[String], stdin_data: String = "") -> ProcessOutput
+  run_with(ProcessSpec(executable, args, [], true, "", stdin_data))
+
+opaque class SpawnedProcess
+  pid: Int
+
+spawn_with(spec: ProcessSpec) -> Result[SpawnedProcess, Int]
+  exe = require_process_text(spec.executable, "process executable")
+  cwd = require_process_text(spec.cwd, "process cwd")
+  argv_raw = pack_nul_strings(spec.arguments, "process argument")
+  has_env = if spec.inherit_env then 0 else 1
+  env_raw = if spec.inherit_env then "" else pack_nul_env(spec.env)
+  pid = c_call_i64("thea_sys_proc_spawn_pid", "sSiSiIs", exe, argv_raw, len(argv_raw), env_raw, len(env_raw), I32(has_env), cwd)
+  if pid < 0 then Err(0 - pid) else Ok(SpawnedProcess(pid))
+
+kill_spawned(proc: SpawnedProcess, signal: Int = 15) -> Result[Unit, Int]
+  rc = Int(c_call_i32("thea_sys_proc_kill_pid", "iI", proc.pid, I32(signal)))
+  if rc < 0 then Err(0 - rc) else Ok(unit)
+
+poll_spawned(proc: SpawnedProcess) -> ProcessPoll
+  res = c_call_ptr("thea_sys_proc_wait_pid", "iI", proc.pid, I32(1))
+  st = Int(c_call_i32("thea_sys_buf_status", "p", res))
+  code = Int(c_call_i32("thea_sys_buf_code", "p", res))
+  sig = Int(c_call_i32("thea_sys_buf_sig", "p", res))
+  c_call_void("thea_sys_buf_free", "p", res)
+  if st == 0
+    ProcessPending()
+  elif st < 0
+    ProcessFinished(ProcessStatus(true, false, -1, 0, 0 - st))
+  elif st == 1
+    ProcessFinished(ProcessStatus(true, true, code, 0, 0))
+  else
+    ProcessFinished(ProcessStatus(true, false, -1, sig, 0))
+
+wait_spawned(proc: SpawnedProcess) -> ProcessStatus
+  res = c_call_ptr("thea_sys_proc_wait_pid", "iI", proc.pid, I32(0))
+  st = Int(c_call_i32("thea_sys_buf_status", "p", res))
+  code = Int(c_call_i32("thea_sys_buf_code", "p", res))
+  sig = Int(c_call_i32("thea_sys_buf_sig", "p", res))
+  c_call_void("thea_sys_buf_free", "p", res)
+  if st < 0
+    ProcessStatus(true, false, -1, 0, 0 - st)
+  elif st == 1
+    ProcessStatus(true, true, code, 0, 0)
+  else
+    ProcessStatus(true, false, -1, sig, 0)
+
+exec_replace(executable: String, process_arguments: List[String]) -> Result[Unit, String]
+  if process_text_has_nul(executable, 0)
+    return Err("process executable contains a NUL byte")
+  for item in process_arguments
+    if process_text_has_nul(item, 0)
+      return Err("process argument contains a NUL byte")
+  argv_raw = pack_nul_strings(process_arguments, "process argument")
+  rc = Int(c_call_i32("thea_sys_proc_exec", "sSi", executable, argv_raw, len(argv_raw)))
+  if rc < 0 then Err(process_errno_message(rc)) else Ok(unit)
+
+run_inherit_in(executable: String, process_arguments: List[String], cwd: String) -> ProcessStatus
+  exe = require_process_text(executable, "process executable")
+  work_dir = require_process_text(cwd, "process cwd")
+  argv_raw = pack_nul_strings(process_arguments, "process argument")
+  decode_process_status(c_call_i64("thea_sys_proc_run_inherit", "sSis", exe, argv_raw, len(argv_raw), work_dir))

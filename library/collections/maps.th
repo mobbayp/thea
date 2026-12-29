@@ -1,0 +1,377 @@
+// Persistent String-to-String association and generic HashMap[K: Eq + Hash, V].
+// A bounded radix tree avoids whole-map scans; collision buckets preserve exact keys.
+from option import Optional, Some, None
+
+public
+type MapLookup
+  MissingKey()
+  Present(value: String)
+
+private
+class Entry
+  key: String
+  value: String
+
+type StringNodes
+  NoStrings()
+  StringBranch(left: StringNodes, right: StringNodes)
+  StringBucket(entries: List[Entry])
+
+public
+opaque class StringMap
+  nodes: StringNodes
+
+  contains(self, key: String) -> Bool
+    has(self.nodes, key, hash_text(key, 0, 0), 0)
+
+  get(self, key: String) -> MapLookup
+    lookup(self.nodes, key, hash_text(key, 0, 0), 0)
+
+  add(self, key: String, value: String) -> StringMap
+    StringMap(insert(self.nodes, key, value, hash_text(key, 0, 0), 0))
+
+string_map() -> StringMap = StringMap(NoStrings())
+
+private
+hash_text(text: String, index: Int, code: Int) -> Int
+  if index == len(text) then code & 4095 else hash_text(text, index + 1, (code * 131 + byte_at(text, index)) & 2147483647)
+
+bucket_has(entries: List[Entry], key: String) -> Bool
+  len(entries) > 0 and (head(entries).key == key or bucket_has(tail(entries), key))
+
+bucket_get(entries: List[Entry], key: String) -> MapLookup
+  if len(entries) == 0
+    MissingKey()
+  else
+    if head(entries).key == key then Present(head(entries).value) else bucket_get(tail(entries), key)
+
+bucket_replace(entries: List[Entry], key: String, value: String) -> List[Entry]
+  if len(entries) == 0
+    [Entry(key, value)]
+  else
+    if head(entries).key == key
+      [Entry(key, value)] + tail(entries)
+    else
+      [head(entries)] + bucket_replace(tail(entries), key, value)
+
+has(nodes: StringNodes, key: String, code: Int, depth: Int) -> Bool
+  match nodes
+    NoStrings()
+      false
+    StringBucket(entries)
+      bucket_has(entries, key)
+    StringBranch(left, right)
+      if (code & (1 << depth)) == 0 then has(left, key, code, depth + 1) else has(right, key, code, depth + 1)
+
+lookup(nodes: StringNodes, key: String, code: Int, depth: Int) -> MapLookup
+  match nodes
+    NoStrings()
+      MissingKey()
+    StringBucket(entries)
+      bucket_get(entries, key)
+    StringBranch(left, right)
+      if (code & (1 << depth)) == 0 then lookup(left, key, code, depth + 1) else lookup(right, key, code, depth + 1)
+
+insert(nodes: StringNodes, key: String, value: String, code: Int, depth: Int) -> StringNodes
+  match nodes
+    NoStrings()
+      if depth == 12
+        StringBucket([Entry(key, value)])
+      else
+        if (code & (1 << depth)) == 0
+          StringBranch(insert(nodes, key, value, code, depth + 1), nodes)
+        else
+          StringBranch(nodes, insert(nodes, key, value, code, depth + 1))
+    StringBucket(entries)
+      if bucket_has(entries, key) then StringBucket(bucket_replace(entries, key, value)) else StringBucket([Entry(key, value)] + entries)
+    StringBranch(left, right)
+      if (code & (1 << depth)) == 0
+        StringBranch(insert(left, key, value, code, depth + 1), right)
+      else
+        StringBranch(left, insert(right, key, value, code, depth + 1))
+
+// ============================================================================
+// Generic Persistent HashMap[K: Eq + Hash, V]
+// ============================================================================
+
+class HashMapEntry[K, V]
+  key: K
+  value: V
+
+type HashMapNodes[K, V]
+  NoHashEntries()
+  HashMapBranch(zero: HashMapNodes[K, V], one: HashMapNodes[K, V])
+  HashMapBucket(entries: List[HashMapEntry[K, V]])
+
+class HashMapInsertResult[K, V]
+  nodes: HashMapNodes[K, V]
+  added: Bool
+
+class HashMapRemoveResult[K, V]
+  nodes: HashMapNodes[K, V]
+  removed: Bool
+
+hm_hash_code[K: Hash](key: K) -> Int
+  h = key.hash()
+  (h ^ (h >> 16) ^ (h >> 32)) & 4095
+
+hm_bucket_has[K: Eq, V](entries: List[HashMapEntry[K, V]], key: K) -> Bool
+  for entry in entries
+    if entry.key.eq(key)
+      return true
+  false
+
+hm_bucket_get[K: Eq, V](entries: List[HashMapEntry[K, V]], key: K) -> Optional[V]
+  for entry in entries
+    if entry.key.eq(key)
+      return Some(entry.value)
+  None()
+
+hm_bucket_set[K: Eq, V](entries: List[HashMapEntry[K, V]], key: K, value: V) -> HashMapInsertResult[K, V]
+  mut out: List[HashMapEntry[K, V]] = []
+  mut replaced = false
+  for entry in entries
+    if entry.key.eq(key)
+      out = [HashMapEntry(key, value)] + out
+      replaced = true
+      unit
+    else
+      out = [entry] + out
+      unit
+  if replaced
+    HashMapInsertResult(HashMapBucket(list_reverse(out)), false)
+  else
+    HashMapInsertResult(HashMapBucket([HashMapEntry(key, value)] + entries), true)
+
+hm_bucket_remove[K: Eq, V](entries: List[HashMapEntry[K, V]], key: K) -> HashMapRemoveResult[K, V]
+  mut out: List[HashMapEntry[K, V]] = []
+  mut removed = false
+  for entry in entries
+    if entry.key.eq(key)
+      removed = true
+      unit
+    else
+      out = [entry] + out
+      unit
+  if not removed
+    HashMapRemoveResult(HashMapBucket(entries), false)
+  elif len(out) == 0
+    HashMapRemoveResult(NoHashEntries(), true)
+  else
+    HashMapRemoveResult(HashMapBucket(list_reverse(out)), true)
+
+hm_has[K: Eq, V](nodes: HashMapNodes[K, V], key: K, code: Int, depth: Int) -> Bool
+  match nodes
+    NoHashEntries()
+      false
+    HashMapBucket(entries)
+      hm_bucket_has(entries, key)
+    HashMapBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        hm_has(zero, key, code, depth + 1)
+      else
+        hm_has(one, key, code, depth + 1)
+
+hm_lookup[K: Eq, V](nodes: HashMapNodes[K, V], key: K, code: Int, depth: Int) -> Optional[V]
+  match nodes
+    NoHashEntries()
+      None()
+    HashMapBucket(entries)
+      hm_bucket_get(entries, key)
+    HashMapBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        hm_lookup(zero, key, code, depth + 1)
+      else
+        hm_lookup(one, key, code, depth + 1)
+
+hm_insert[K: Eq, V](nodes: HashMapNodes[K, V], key: K, value: V, code: Int, depth: Int) -> HashMapInsertResult[K, V]
+  match nodes
+    NoHashEntries()
+      if depth == 12
+        HashMapInsertResult(HashMapBucket([HashMapEntry(key, value)]), true)
+      elif (code & (1 << depth)) == 0
+        sub = hm_insert(nodes, key, value, code, depth + 1)
+        HashMapInsertResult(HashMapBranch(sub.nodes, nodes), sub.added)
+      else
+        sub = hm_insert(nodes, key, value, code, depth + 1)
+        HashMapInsertResult(HashMapBranch(nodes, sub.nodes), sub.added)
+    HashMapBucket(entries)
+      hm_bucket_set(entries, key, value)
+    HashMapBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        sub = hm_insert(zero, key, value, code, depth + 1)
+        HashMapInsertResult(HashMapBranch(sub.nodes, one), sub.added)
+      else
+        sub = hm_insert(one, key, value, code, depth + 1)
+        HashMapInsertResult(HashMapBranch(zero, sub.nodes), sub.added)
+
+hm_node_is_empty[K, V](nodes: HashMapNodes[K, V]) -> Bool
+  match nodes
+    NoHashEntries()
+      true
+    HashMapBranch(zero, one)
+      false
+    HashMapBucket(entries)
+      len(entries) == 0
+
+hm_prune_branch[K, V](zero: HashMapNodes[K, V], one: HashMapNodes[K, V]) -> HashMapNodes[K, V]
+  if hm_node_is_empty(zero) and hm_node_is_empty(one)
+    NoHashEntries()
+  else
+    HashMapBranch(zero, one)
+
+hm_remove[K: Eq, V](nodes: HashMapNodes[K, V], key: K, code: Int, depth: Int) -> HashMapRemoveResult[K, V]
+  match nodes
+    NoHashEntries()
+      HashMapRemoveResult(nodes, false)
+    HashMapBucket(entries)
+      hm_bucket_remove(entries, key)
+    HashMapBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        sub = hm_remove(zero, key, code, depth + 1)
+        if not sub.removed
+          HashMapRemoveResult(nodes, false)
+        else
+          HashMapRemoveResult(hm_prune_branch(sub.nodes, one), true)
+      else
+        sub = hm_remove(one, key, code, depth + 1)
+        if not sub.removed
+          HashMapRemoveResult(nodes, false)
+        else
+          HashMapRemoveResult(hm_prune_branch(zero, sub.nodes), true)
+
+hm_collect_keys[K, V](nodes: HashMapNodes[K, V], acc: List[K]) -> List[K]
+  match nodes
+    NoHashEntries()
+      acc
+    HashMapBucket(entries)
+      mut out = acc
+      for entry in entries
+        out = [entry.key] + out
+      out
+    HashMapBranch(zero, one)
+      hm_collect_keys(one, hm_collect_keys(zero, acc))
+
+hm_collect_values[K, V](nodes: HashMapNodes[K, V], acc: List[V]) -> List[V]
+  match nodes
+    NoHashEntries()
+      acc
+    HashMapBucket(entries)
+      mut out = acc
+      for entry in entries
+        out = [entry.value] + out
+      out
+    HashMapBranch(zero, one)
+      hm_collect_values(one, hm_collect_values(zero, acc))
+
+hm_collect_entries[K, V](nodes: HashMapNodes[K, V], acc: List[(K, V)]) -> List[(K, V)]
+  match nodes
+    NoHashEntries()
+      acc
+    HashMapBucket(entries)
+      mut out = acc
+      for entry in entries
+        out = [(entry.key, entry.value)] + out
+      out
+    HashMapBranch(zero, one)
+      hm_collect_entries(one, hm_collect_entries(zero, acc))
+
+public
+class HashMap[K: Eq + Hash, V]
+  private nodes: HashMapNodes[K, V]
+  private count: Int
+
+  len(self) -> Int = self.count
+
+  is_empty(self) -> Bool = self.count == 0
+
+  contains(self, key: K) -> Bool
+    hm_has(self.nodes, key, hm_hash_code(key), 0)
+
+  get(self, key: K) -> Optional[V]
+    hm_lookup(self.nodes, key, hm_hash_code(key), 0)
+
+  get_or(self, key: K, fallback: V) -> V
+    match self.get(key)
+      Some(value)
+        value
+      None()
+        fallback
+
+  at(self, key: K) -> V
+    match self.get(key)
+      Some(value)
+        value
+      None()
+        abort("key not found in HashMap")
+
+  set(self, key: K, value: V) -> HashMap[K, V]
+    res = hm_insert(self.nodes, key, value, hm_hash_code(key), 0)
+    next_count = if res.added then self.count + 1 else self.count
+    HashMap(res.nodes, next_count)
+
+  remove(self, key: K) -> HashMap[K, V]
+    res = hm_remove(self.nodes, key, hm_hash_code(key), 0)
+    if res.removed
+      HashMap(res.nodes, self.count - 1)
+    else
+      self
+
+  keys(self) -> List[K]
+    list_reverse(hm_collect_keys(self.nodes, []))
+
+  values(self) -> List[V]
+    list_reverse(hm_collect_values(self.nodes, []))
+
+  entries(self) -> List[(K, V)]
+    list_reverse(hm_collect_entries(self.nodes, []))
+
+  merge(self, other: HashMap[K, V]) -> HashMap[K, V]
+    mut out = self
+    for pair in other.entries()
+      out = out.set(pair.0, pair.1)
+    out
+
+  equals(self, other: HashMap[K, V]) -> Bool
+    if self.count != other.count
+      return false
+    for pair in self.entries()
+      match other.get(pair.0)
+        Some(other_val)
+          if pair.1 != other_val
+            return false
+        None()
+          return false
+    true
+
+hash_map[K: Eq + Hash, V]() -> HashMap[K, V] = HashMap(NoHashEntries(), 0)
+
+hash_map_from_pairs[K: Eq + Hash, V](pairs: List[(K, V)]) -> HashMap[K, V]
+  mut out: HashMap[K, V] = hash_map()
+  for pair in pairs
+    out = out.set(pair.0, pair.1)
+  out
+
+impl[K: Eq + Hash, V: Eq] Eq for HashMap[K, V]
+  eq(self, other: Self) -> Bool
+    if self.len() != other.len()
+      return false
+    for pair in self.entries()
+      match other.get(pair.0)
+        Some(other_val)
+          if not pair.1.eq(other_val)
+            return false
+        None()
+          return false
+    true
+
+impl[K: Eq + Hash + Display, V: Display] Display for HashMap[K, V]
+  display(self) -> String
+    mut out = "{"
+    mut first = true
+    for pair in self.entries()
+      if not first
+        out = out + ", "
+      out = out + pair.0.display() + ": " + pair.1.display()
+      first = false
+    out + "}"

@@ -1,0 +1,173 @@
+// FP64 prefix sums in packed NumThea order. The plan borrows the device
+// and array plan. Only the two kernel modules belong to the scan plan.
+import cuda
+import numthea.backend_cuda as nc
+from option import Result, Ok, Err
+
+public
+opaque class Plan
+  dev: cuda.Device
+  arrays: nc.Plan
+  scan: cuda.Kernel
+  add: cuda.Kernel
+
+private
+// Blelloch scan of 512 elements. Each lane holds its original two inputs
+// until output, so exact in-place scans need no separate copy. Tail lanes
+// contribute zero and participate in every level of both trees.
+scan_tiles(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  base = cuda.int_arg(1)
+  sums = cuda.int_arg(2)
+  exclusive = cuda.int_arg(3)
+  step = cuda.int_arg(4)
+  lane = t.local_x
+  mut tile = t.group_x
+  while tile * 512 < n
+    i = tile * 512 + lane
+    mut a = 0.0
+    mut b = 0.0
+    if i < n
+      a = cuda.load_f64(0, base + i)
+    if i + 256 < n
+      b = cuda.load_f64(0, base + i + 256)
+    cuda.shared_store_f64(512, lane, a)
+    cuda.shared_store_f64(512, lane + 256, b)
+    cuda.barrier()
+
+    // Build subtree sums at the rightmost leaf of each subtree.
+    mut stride = 1
+    while stride < 512
+      right = (lane + 1) * 2 * stride - 1
+      if right < 512
+        left_sum = cuda.shared_load_f64(512, right - stride)
+        right_sum = cuda.shared_load_f64(512, right)
+        cuda.shared_store_f64(512, right, left_sum + right_sum)
+      cuda.barrier()
+      stride = stride * 2
+
+    if lane == 0
+      cuda.store_f64(2, sums + tile, cuda.shared_load_f64(512, 511))
+      cuda.shared_store_f64(512, 511, 0.0)
+    cuda.barrier()
+
+    // The left child inherits its parent's prefix. The right child also
+    // includes the left subtree sum. At the leaves the scan is exclusive.
+    mut half = 256
+    while half > 0
+      end = (lane + 1) * 2 * half - 1
+      if end < 512
+        old = cuda.shared_load_f64(512, end - half)
+        prefix = cuda.shared_load_f64(512, end)
+        cuda.shared_store_f64(512, end - half, prefix)
+        cuda.shared_store_f64(512, end, prefix + old)
+      cuda.barrier()
+      half = half / 2
+
+    if i < n
+      x = cuda.shared_load_f64(512, lane)
+      cuda.store_f64(1, base + i, if exclusive == 1 then x else x + a)
+    if i + 256 < n
+      y = cuda.shared_load_f64(512, lane + 256)
+      cuda.store_f64(1, base + i + 256, if exclusive == 1 then y else y + b)
+    tile = tile + step
+  unit
+
+// The first tile already has the correct prefix. Every subsequent tile
+// receives the exclusive prefix of its own total from the next level.
+add_offsets(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  base = cuda.int_arg(1)
+  sums = cuda.int_arg(2)
+  step = cuda.int_arg(3)
+  mut tile = t.group_x + 1
+  while tile * 512 < n
+    offset = cuda.load_f64(1, sums + tile)
+    i = tile * 512 + t.local_x
+    if i < n
+      cuda.store_f64(0, base + i, offset + cuda.load_f64(0, base + i))
+    if i + 256 < n
+      cuda.store_f64(0, base + i + 256, offset + cuda.load_f64(0, base + i + 256))
+    tile = tile + step
+  unit
+
+public
+modules() -> List[String] = [cuda.ptx(scan_tiles), cuda.ptx(add_offsets)]
+
+open(dev: cuda.Device, arrays: nc.Plan) -> Result[Plan, String]
+  scan = cuda.load_kernel(dev, cuda.kernel(scan_tiles))?
+  match cuda.load_kernel(dev, cuda.kernel(add_offsets))
+    Ok(add)
+      Ok(Plan(dev, arrays, scan, add))
+    Err(e)
+      cuda.close_kernel(dev, scan)
+      Err(e)
+
+close(p: Plan) -> Unit
+  cuda.close_kernel(p.dev, p.add)
+  cuda.close_kernel(p.dev, p.scan)
+
+// The workspace packs each level's totals immediately after the previous
+// level. The top-level tile writes one final sum. Counts are FP64 elements.
+workspace_size(n: Int) -> Result[Int, String]
+  if n < 0 or n > 1152921504606846975
+    return Err("CUDA scan size exceeds FP64 array limits")
+  mut tiles = (n + 511) / 512
+  mut total = tiles
+  while tiles > 1
+    tiles = (tiles + 511) / 512
+    total = total + tiles
+  Ok(total)
+
+private
+// All inter-block dependencies are kernel boundaries on the same stream.
+// Higher levels operate on disjoint regions of the same workspace buffer.
+enqueue(p: Plan, s: cuda.Stream, src: cuda.Buffer, dst: cuda.Buffer, work: cuda.Buffer, n: Int, base: Int, sums: Int, exclusive: Bool) -> Result[Unit, String]
+  tiles = (n + 511) / 512
+  groups = if tiles > 65535 then 65535 else tiles
+  block = cuda.dim3(256, 1, 1)
+  args = [n, base, sums, if exclusive then 1 else 0, groups]
+  cuda.launch_on_stream(s, p.scan, cuda.dim3(groups, 1, 1), block, [src, dst, work], args)?
+  if tiles > 1
+    enqueue(p, s, work, work, work, tiles, sums, sums + tiles, true)?
+    blocks = if tiles - 1 > 65535 then 65535 else tiles - 1
+    cuda.launch_on_stream(s, p.add, cuda.dim3(blocks, 1, 1), block, [dst, work], [n, base, sums, blocks])?
+  Ok(unit)
+
+public
+// Enqueue only. The caller owns all three arrays and may reuse scratch for
+// sequential scans. The output always has shape [size(x)], like nd.cumsum.
+cumsum_into(p: Plan, stream: cuda.Stream, x: nc.DeviceArray, scratch: nc.DeviceArray, out: nc.DeviceArray, exclusive: Bool = false) -> Result[Unit, String]
+  n = nc.size(x)
+  needed = workspace_size(n)?
+  if nc.shape(out) != [n] or nc.size(scratch) < needed
+    return Err("CUDA scan needs a flat output of the input size and sufficient workspace")
+  if n == 0
+    return Ok(unit)
+  src = nc.borrow_buffer(x)?
+  dst = nc.borrow_buffer(out)?
+  work = nc.borrow_buffer(scratch)?
+  if cuda.same_buffer(work, src) or cuda.same_buffer(work, dst)
+    return Err("CUDA scan workspace must be separate from input and output")
+  enqueue(p, stream, src, dst, work, n, 0, 0, exclusive)
+
+cumsum(p: Plan, x: nc.DeviceArray, exclusive: Bool = false) -> Result[nc.DeviceArray, String]
+  n = nc.size(x)
+  needed = workspace_size(n)?
+  out = nc.empty(p.arrays, [n])?
+  if n == 0
+    return Ok(out)
+  scratch = match nc.empty(p.arrays, [needed])
+    Ok(value)
+      value
+    Err(e)
+      nc.free(out)
+      return Err(e)
+  result = cumsum_into(p, cuda.default_stream(p.dev), x, scratch, out, exclusive)
+  nc.free(scratch)
+  match result
+    Ok(_)
+      Ok(out)
+    Err(e)
+      nc.free(out)
+      Err(e)

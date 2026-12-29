@@ -1,0 +1,389 @@
+// C FFI direct/indirect/varargs calls, callbacks, thread entries,
+// and inline unaligned foreign memory operations for the LLVM backend.
+from bytes import byte_buffer
+from thea.compiler.analysis.type_system import *
+from thea.compiler.codegen.llvm.llvm_debug import *
+from thea.compiler.codegen.llvm.llvm_runtime import *
+from thea.compiler.codegen.llvm.llvm_types import *
+from thea.compiler.ir.typed_ir import *
+from thea.language.program.builtins import *
+
+ll_marshal_c_arg(code: String, val: String, val_ty: String, val_node: TypeNode, st: LlvmFnState) -> LlvmExprRes
+  state = st.mod.state
+  if code == "i" or code == "u"
+    ll_coerce(val, val_ty, "i64", llvm_is_unsigned_type(val_node, state), st)
+  elif code == "I" or code == "U"
+    ll_coerce(val, val_ty, "i32", llvm_is_unsigned_type(val_node, state), st)
+  elif code == "d"
+    ll_coerce(val, val_ty, "double", false, st)
+  elif code == "F"
+    ll_coerce(val, val_ty, "float", false, st)
+  elif code == "p"
+    if val_ty == "ptr"
+      LlvmExprRes(val, "ptr", st)
+    else
+      c64 = ll_coerce(val, val_ty, "i64", true, st)
+      reg = "%cp" + number_text(c64.st.next_id)
+      s1 = ll_emit(c64.st.with(next_id = c64.st.next_id + 1), "  " + reg + " = inttoptr i64 " + c64.val + " to ptr\n")
+      LlvmExprRes(reg, "ptr", s1)
+  elif code == "s"
+    reg = "%cs" + number_text(st.next_id)
+    s1 = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = call ptr @thea_ll_c_str(ptr " + val + ")\n")
+    LlvmExprRes(reg, "ptr", s1)
+  elif code == "S" or code == "b" or code == "f"
+    // Raw payload pointer is at offset 8 of both TheaLlvmString and TheaLlvmArray!
+    r1 = "%cb_p" + number_text(st.next_id)
+    r2 = "%cb" + number_text(st.next_id + 1)
+    s1 = st.with(next_id = st.next_id + 2)
+    s2 = ll_emit(s1, "  " + r1 + " = getelementptr inbounds i8, ptr " + val + ", i64 8\n")
+    s3 = ll_emit(s2, "  " + r2 + " = load ptr, ptr " + r1 + ", align 8" + LL_MD_INVARIANT_PTR + "\n")
+    LlvmExprRes(r2, "ptr", s3)
+  else
+    abort("unsupported C FFI argument code: " + code)
+    LlvmExprRes("0", "i64", st)
+
+ll_emit_c_direct_call_ev(intrinsic: String, args: List[IrExpr], eval_args: LlvmExprListRes, ret_node: TypeNode) -> LlvmExprRes
+  symbol = match args[0]
+    IrString(txt, _, _)
+      txt
+    _
+      abort("C FFI call requires literal symbol name")
+      ""
+  metadata = match args[1]
+    IrString(txt, _, _)
+      txt
+    _
+      abort("C FFI call requires literal signature")
+      ""
+  flat = thea_c_ffi_flat_signature(metadata)
+  is_va = thea_c_varargs_name(intrinsic)
+  fixed_n = if is_va then thea_c_ffi_fixed_count(metadata, 0) else len(flat)
+  if eval_args.st.terminated
+    rty = llvm_type_of(ret_node, eval_args.st.mod.state)
+    return LlvmExprRes(llvm_zero_value(rty), rty, eval_args.st)
+  mut s = eval_args.st
+  mut call_arg_buf = byte_buffer()
+  mut i = 0
+  while i < len(flat)
+    code = flat[i:i + 1]
+    m = ll_marshal_c_arg(code, eval_args.vals[i], eval_args.tys[i], ir_expr_type(args[i + 2]), s)
+    s = m.st
+    if i > 0
+      call_arg_buf = call_arg_buf.append(", ")
+    call_arg_buf = call_arg_buf.append(m.ll_ty).append(" ").append(m.val)
+    i = i + 1
+  c_ret = llvm_c_ffi_ret_type(intrinsic)
+  // For varargs calls in LLVM IR, specify the function type explicitly: call ret (fixed..., ...) @sym(...)
+  mut fn_sig_str = ""
+  if is_va
+    mut fparams = byte_buffer()
+    mut j = 0
+    while j < fixed_n
+      if j > 0
+        fparams = fparams.append(", ")
+      fparams = fparams.append(llvm_c_ffi_arg_type(flat[j:j + 1]))
+      j = j + 1
+    if fixed_n > 0
+      fparams = fparams.append(", ")
+    fparams = fparams.append("...")
+    fn_sig_str = " (" + fparams.finish() + ")"
+  if c_ret == "void"
+    s = ll_emit(s, "  call void" + fn_sig_str + " @" + symbol + "(" + call_arg_buf.finish() + ")\n")
+    LlvmExprRes("0", "i64", s)
+  else
+    raw = "%cr" + number_text(s.next_id)
+    s = ll_emit(s.with(next_id = s.next_id + 1), "  " + raw + " = call " + c_ret + fn_sig_str + " @" + symbol + "(" + call_arg_buf.finish() + ")\n")
+    expected_ty = llvm_type_of(ret_node, s.mod.state)
+    ll_coerce(raw, c_ret, expected_ty, llvm_is_unsigned_type(ret_node, s.mod.state), s)
+
+ll_emit_c_indirect_call_ev(intrinsic: String, args: List[IrExpr], fp_res: LlvmExprRes, eval_args: LlvmExprListRes, ret_node: TypeNode) -> LlvmExprRes
+  sig = match args[1]
+    IrString(txt, _, _)
+      txt
+    _
+      abort("C indirect call requires literal signature")
+      ""
+  if eval_args.st.terminated
+    rty = llvm_type_of(ret_node, eval_args.st.mod.state)
+    return LlvmExprRes(llvm_zero_value(rty), rty, eval_args.st)
+  mut s = eval_args.st
+  // Null check on function pointer
+  fp64 = ll_coerce(fp_res.val, fp_res.ll_ty, "i64", true, s)
+  s = fp64.st
+  id_s = number_text(s.next_id)
+  s = s.with(next_id = s.next_id + 1)
+  s = ll_emit(s, "  %ind_null_" + id_s + " = icmp eq i64 " + fp64.val + ", 0\n")
+  s = ll_emit(s, "  br i1 %ind_null_" + id_s + ", label %ind_trap_" + id_s + ", label %ind_ok_" + id_s + LL_PROF_TRAP_TRUE + "\n")
+  s = ll_emit_label(s, "ind_trap_" + id_s)
+  s = ll_emit(s, ll_trap_inst("@.ll.err.nullfn", s.mod.include_main))
+  s = ll_emit(s, "  unreachable\n")
+  s = ll_emit_label(s, "ind_ok_" + id_s)
+  fp_ptr = "%ind_fp_" + id_s
+  s = ll_emit(s, "  " + fp_ptr + " = inttoptr i64 " + fp64.val + " to ptr\n")
+
+  mut call_arg_buf = byte_buffer()
+  mut i = 0
+  while i < len(sig)
+    code = sig[i:i + 1]
+    m = ll_marshal_c_arg(code, eval_args.vals[i], eval_args.tys[i], ir_expr_type(args[i + 2]), s)
+    s = m.st
+    if i > 0
+      call_arg_buf = call_arg_buf.append(", ")
+    call_arg_buf = call_arg_buf.append(m.ll_ty).append(" ").append(m.val)
+    i = i + 1
+  c_ret = llvm_c_ffi_ret_type(intrinsic)
+  if c_ret == "void"
+    s = ll_emit(s, "  call void " + fp_ptr + "(" + call_arg_buf.finish() + ")\n")
+    LlvmExprRes("0", "i64", s)
+  else
+    raw = "%ind_r_" + id_s
+    s = ll_emit(s, "  " + raw + " = call " + c_ret + " " + fp_ptr + "(" + call_arg_buf.finish() + ")\n")
+    expected_ty = llvm_type_of(ret_node, s.mod.state)
+    // Note: c_call_indirect_i32 returns Int (i64), so sign-extend i32 -> i64!
+    is_u = intrinsic == "c_call_indirect_u32" or intrinsic == "c_call_indirect_u64" or intrinsic == "c_call_indirect_ptr"
+    ll_coerce(raw, c_ret, expected_ty, is_u, s)
+
+// Direct inline unaligned foreign memory loads & stores (align 1, ZERO call overhead!)
+ll_emit_c_mem_offset(addr_val: String, addr_ty: String, has_off: Bool, off_val: String, off_ty: String, st: LlvmFnState) -> LlvmExprRes
+  a64 = ll_coerce(addr_val, addr_ty, "i64", true, st)
+  mut s = a64.st
+  id_s = number_text(s.next_id)
+  s = s.with(next_id = s.next_id + 1)
+  s = ll_emit(s, "  %cm_null_" + id_s + " = icmp eq i64 " + a64.val + ", 0\n")
+  s = ll_emit(s, "  br i1 %cm_null_" + id_s + ", label %cm_trap_" + id_s + ", label %cm_ok_" + id_s + LL_PROF_TRAP_TRUE + "\n")
+  s = ll_emit_label(s, "cm_trap_" + id_s)
+  s = ll_emit(s, ll_trap_inst("@.ll.err.nullmem", s.mod.include_main))
+  s = ll_emit(s, "  unreachable\n")
+  s = ll_emit_label(s, "cm_ok_" + id_s)
+  base_p = "%cm_base_" + id_s
+  s = ll_emit(s, "  " + base_p + " = inttoptr i64 " + a64.val + " to ptr\n")
+  if not has_off
+    LlvmExprRes(base_p, "ptr", s)
+  else
+    o64 = ll_coerce(off_val, off_ty, "i64", false, s)
+    s = o64.st
+    eff_p = "%cm_ptr_" + id_s
+    s = ll_emit(s, "  " + eff_p + " = getelementptr i8, ptr " + base_p + ", i64 " + o64.val + "\n")
+    LlvmExprRes(eff_p, "ptr", s)
+
+ll_emit_c_memory_ev(name: String, ev: LlvmExprListRes, ret_node: TypeNode) -> LlvmExprRes
+  if ev.st.terminated
+    rty = llvm_type_of(ret_node, ev.st.mod.state)
+    return LlvmExprRes(llvm_zero_value(rty), rty, ev.st)
+  mut s = ev.st
+  if name == "c_load_ptr"
+    p = ll_emit_c_mem_offset(ev.vals[0], ev.tys[0], false, "0", "i64", s)
+    reg = "%ld" + number_text(p.st.next_id)
+    s1 = ll_emit(p.st.with(next_id = p.st.next_id + 1), "  " + reg + " = load i64, ptr " + p.val + ", align 1\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif name == "c_ptr_add"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    o64 = ll_coerce(ev.vals[1], ev.tys[1], "i64", false, a64.st)
+    reg = "%pa" + number_text(o64.st.next_id)
+    s1 = ll_emit(o64.st.with(next_id = o64.st.next_id + 1), "  " + reg + " = add i64 " + a64.val + ", " + o64.val + "\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif name == "c_ptr_is_null"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    reg = "%pn" + number_text(a64.st.next_id)
+    s1 = ll_emit(a64.st.with(next_id = a64.st.next_id + 1), "  " + reg + " = icmp eq i64 " + a64.val + ", 0\n")
+    LlvmExprRes(reg, "i1", s1)
+  elif name == "c_load_u8" or name == "c_load_u16" or name == "c_load_u32" or name == "c_load_u64" or name == "c_load_i8" or name == "c_load_i16" or name == "c_load_i32" or name == "c_load_i64" or name == "c_load_f32" or name == "c_load_f64"
+    mem_ty = if name == "c_load_u8" or name == "c_load_i8"
+      "i8"
+    elif name == "c_load_u16" or name == "c_load_i16"
+      "i16"
+    elif name == "c_load_u32" or name == "c_load_i32"
+      "i32"
+    elif name == "c_load_f32"
+      "float"
+    elif name == "c_load_f64"
+      "double"
+    else
+      "i64"
+    p = ll_emit_c_mem_offset(ev.vals[0], ev.tys[0], true, ev.vals[1], ev.tys[1], s)
+    raw = "%ld" + number_text(p.st.next_id)
+    s1 = ll_emit(p.st.with(next_id = p.st.next_id + 1), "  " + raw + " = load " + mem_ty + ", ptr " + p.val + ", align 1\n")
+    exp_ty = llvm_type_of(ret_node, s1.mod.state)
+    is_u = name == "c_load_u8" or name == "c_load_u16" or name == "c_load_u32" or name == "c_load_u64"
+    ll_coerce(raw, mem_ty, exp_ty, is_u, s1)
+  elif name == "c_store_ptr" or name == "c_store_u8" or name == "c_store_u16" or name == "c_store_u32" or name == "c_store_u64" or name == "c_store_i8" or name == "c_store_i16" or name == "c_store_i32" or name == "c_store_i64" or name == "c_store_f32" or name == "c_store_f64"
+    mem_ty = if name == "c_store_u8" or name == "c_store_i8"
+      "i8"
+    elif name == "c_store_u16" or name == "c_store_i16"
+      "i16"
+    elif name == "c_store_u32" or name == "c_store_i32"
+      "i32"
+    elif name == "c_store_f32"
+      "float"
+    elif name == "c_store_f64"
+      "double"
+    else
+      "i64"
+    p = ll_emit_c_mem_offset(ev.vals[0], ev.tys[0], true, ev.vals[1], ev.tys[1], s)
+    v_adj = ll_coerce(ev.vals[2], ev.tys[2], mem_ty, false, p.st)
+    s1 = ll_emit(v_adj.st, "  store " + mem_ty + " " + v_adj.val + ", ptr " + p.val + ", align 1\n")
+    LlvmExprRes("0", "i64", s1)
+  elif name == "c_alloc_zero"
+    n64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", false, s)
+    reg = "%ca" + number_text(n64.st.next_id)
+    s1 = ll_emit(n64.st.with(next_id = n64.st.next_id + 1), "  " + reg + " = call i64 @thea_ll_c_alloc_zero(i64 " + n64.val + ")\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif name == "c_free"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    s1 = ll_emit(a64.st, "  call void @thea_ll_c_free(i64 " + a64.val + ")\n")
+    LlvmExprRes("0", "i64", s1)
+  elif name == "c_cell_u32" or name == "c_cell_u64"
+    reg = "%cc" + number_text(s.next_id)
+    s1 = ll_emit(s.with(next_id = s.next_id + 1), "  " + reg + " = call i64 @thea_ll_c_cell()\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif name == "c_copy_bytes_from"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    n64 = ll_coerce(ev.vals[1], ev.tys[1], "i64", false, a64.st)
+    reg = "%cbf" + number_text(n64.st.next_id)
+    s1 = ll_emit(n64.st.with(next_id = n64.st.next_id + 1), "  " + reg + " = call ptr @thea_ll_c_copy_bytes_from(i64 " + a64.val + ", i64 " + n64.val + ")\n")
+    LlvmExprRes(reg, "ptr", s1)
+  elif name == "c_copy_bytes_to"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    reg = "%cbt" + number_text(a64.st.next_id)
+    s1 = ll_emit(a64.st.with(next_id = a64.st.next_id + 1), "  " + reg + " = call i64 @thea_ll_c_copy_bytes_to(i64 " + a64.val + ", ptr " + ev.vals[1] + ")\n")
+    LlvmExprRes(reg, "i64", s1)
+  elif name == "c_copy_string"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    n64 = ll_coerce(ev.vals[1], ev.tys[1], "i64", false, a64.st)
+    reg = "%ccs" + number_text(n64.st.next_id)
+    s1 = ll_emit(n64.st.with(next_id = n64.st.next_id + 1), "  " + reg + " = call ptr @thea_ll_c_copy_string(i64 " + a64.val + ", i64 " + n64.val + ")\n")
+    LlvmExprRes(reg, "ptr", s1)
+  elif name == "c_copy_floats"
+    a64 = ll_coerce(ev.vals[0], ev.tys[0], "i64", true, s)
+    n64 = ll_coerce(ev.vals[1], ev.tys[1], "i64", false, a64.st)
+    reg = "%ccf" + number_text(n64.st.next_id)
+    s1 = ll_emit(n64.st.with(next_id = n64.st.next_id + 1), "  " + reg + " = call ptr @thea_ll_c_copy_floats(i64 " + a64.val + ", i64 " + n64.val + ")\n")
+    LlvmExprRes(reg, "ptr", s1)
+  else
+    abort("unsupported C memory intrinsic in LLVM backend: " + name)
+    LlvmExprRes("0", "i64", s)
+
+// C-ABI callback wrapper calling an internal fastcc user function
+ll_emit_c_callback(args: List[IrExpr], st: LlvmFnState) -> LlvmExprRes
+  cb_sig = match args[0]
+    IrString(v, _, _)
+      v
+    _
+      ""
+  cb_ret = match args[1]
+    IrString(v, _, _)
+      v
+    _
+      "v"
+  cb_fn = match args[2]
+    IrName(v, _, _)
+      v
+    _
+      abort("c_callback requires a statically named module function")
+      ""
+  cb_sym = "@thea_cb_" + llvm_mangle(cb_fn + ":" + cb_sig + ":" + cb_ret)
+  mut s0 = st
+  if not ll_has_thunk(cb_sym, s0)
+    sig_hit = llvm_lookup_func_in(cb_fn, s0.mod)
+    if len(sig_hit) == 0
+      abort("c_callback target function not found: " + cb_fn)
+    fsig = head(sig_hit)
+    f_ret_ty = ll_ty_of(fsig.ret_type, s0.mod)
+    c_ret_ty = if cb_ret == "v" then "void" else llvm_c_ffi_arg_type(cb_ret)
+    mut pdecl = byte_buffer()
+    mut conv = byte_buffer()
+    mut cargs = byte_buffer()
+    mut ci = 0
+    while ci < len(cb_sig)
+      code = cb_sig[ci:ci + 1]
+      cty = llvm_c_ffi_arg_type(code)
+      an = "%a" + number_text(ci)
+      if ci > 0
+        pdecl = pdecl.append(", ")
+        cargs = cargs.append(", ")
+      pdecl = pdecl.append(cty).append(" ").append(an)
+      pty = if ci < len(fsig.param_types) then ll_ty_of(fsig.param_types[ci], s0.mod) else cty
+      if cty == "ptr" and pty == "i64"
+        cn = "%ca" + number_text(ci)
+        conv = conv.append("  ").append(cn).append(" = ptrtoint ptr ").append(an).append(" to i64\n")
+        cargs = cargs.append("i64 ").append(cn)
+      elif cty != pty and llvm_int_bits(cty) > 0 and llvm_int_bits(pty) > 0
+        cn = "%ca" + number_text(ci)
+        op = if llvm_int_bits(cty) < llvm_int_bits(pty) then (if code == "U" or code == "u" then "zext" else "sext") else "trunc"
+        conv = conv.append("  ").append(cn).append(" = ").append(op).append(" ").append(cty).append(" ").append(an).append(" to ").append(pty).append("\n")
+        cargs = cargs.append(pty).append(" ").append(cn)
+      else
+        cargs = cargs.append(pty).append(" ").append(an)
+      ci = ci + 1
+    mut tb = byte_buffer()
+    tb = tb.append("define internal ").append(c_ret_ty).append(" ").append(cb_sym).append("(").append(pdecl.finish()).append(") nounwind uwtable {\nentry:\n")
+    tb = tb.append(conv.finish())
+    tb = tb.append("  %r = call fastcc ").append(f_ret_ty).append(" ").append(llvm_fn_sym(cb_fn)).append("(").append(cargs.finish()).append(")\n")
+    if c_ret_ty == "void"
+      tb = tb.append("  ret void\n}\n")
+    elif c_ret_ty == f_ret_ty
+      tb = tb.append("  ret ").append(c_ret_ty).append(" %r\n}\n")
+    elif c_ret_ty == "ptr" and f_ret_ty == "i64"
+      tb = tb.append("  %rp = inttoptr i64 %r to ptr\n  ret ptr %rp\n}\n")
+    else
+      op = if llvm_int_bits(f_ret_ty) < llvm_int_bits(c_ret_ty) then (if cb_ret == "u" or cb_ret == "U" then "zext" else "sext") else "trunc"
+      tb = tb.append("  %rc = ").append(op).append(" ").append(f_ret_ty).append(" %r to ").append(c_ret_ty).append("\n  ret ").append(c_ret_ty).append(" %rc\n}\n")
+    s0 = ll_add_thunk(s0, cb_sym, tb.finish())
+  reg = "%cb" + number_text(s0.next_id)
+  s1 = ll_emit(s0.with(next_id = s0.next_id + 1), "  " + reg + " = ptrtoint ptr " + cb_sym + " to i64\n")
+  LlvmExprRes(reg, "i64", s1)
+
+// Native symbols remain the default. On isolated workers the bridge maps
+// scalar globals to the job's own snapshot and rejects managed globals.
+ll_global_address(g: LlvmGlobalInfo, st: LlvmFnState) -> LlvmExprRes
+  if st.mod.thread_slots < 0
+    return LlvmExprRes(llvm_global_sym(g.name), "ptr", st)
+  reg = "%gp" + number_text(st.next_id)
+  s = ll_emit(st.with(next_id = st.next_id + 1), "  " + reg + " = call ptr @thea_ll_thread_global(ptr " + llvm_global_sym(g.name) + ", i64 " + number_text(g.thread_slot) + ")\n")
+  LlvmExprRes(reg, "ptr", s)
+
+ll_thread_snapshot(mod: LlvmModuleInfo) -> String
+  mut tb = byte_buffer()
+  tb = tb.append("define internal i64 @thea_ll_snapshot(ptr %dst) nounwind {\nentry:\n")
+  for g in mod.globals
+    if g.thread_slot >= 0
+      idx = number_text(g.thread_slot)
+      tb = tb.append("  %v" + idx + " = load " + g.ll_ty + ", ptr " + llvm_global_sym(g.name) + "\n")
+      tb = tb.append("  %d" + idx + " = getelementptr i64, ptr %dst, i64 " + idx + "\n")
+      tb = tb.append("  store " + g.ll_ty + " %v" + idx + ", ptr %d" + idx + "\n")
+  tb.append("  %ready = load i64, ptr @thea_ll_initialized_scalars\n  ret i64 %ready\n}\n").finish()
+
+// The bridge dispatches a registered entry with an opaque task pointer.
+// Only scalar data crosses heaps. A reusable worker gets a fresh
+// allocation scope for each invocation, including byte queue jobs.
+ll_emit_c_thread_entry(args: List[IrExpr], st: LlvmFnState) -> LlvmExprRes
+  te_fn = match args[0]
+    IrName(v, _, _)
+      v
+    _
+      abort("c_thread_entry requires a statically named module function")
+      ""
+  te_sym = "@thea_te_" + llvm_mangle(te_fn)
+  mut s0 = st
+  if not ll_has_thunk(te_sym, s0)
+    sig_hit = llvm_lookup_func_in(te_fn, s0.mod)
+    if len(sig_hit) == 0
+      abort("c_thread_entry target function not found: " + te_fn)
+    fsig = head(sig_hit)
+    f_ret_ty = ll_ty_of(fsig.ret_type, s0.mod)
+    mut tb = byte_buffer()
+    tb = tb.append("define internal i64 ").append(te_sym).append("(ptr %task) nounwind uwtable {\nentry:\n")
+    tb = tb.append("  %payload = call i64 @thea_thread_payload(ptr %task)\n")
+    tb = tb.append("  %scope = call i64 @thea_ll_worker_enter()\n")
+    tb = tb.append("  %r = call fastcc ").append(f_ret_ty).append(" ").append(llvm_fn_sym(te_fn)).append("(i64 %payload)\n")
+    tb = tb.append("  call void @thea_ll_worker_leave(i64 %scope)\n")
+    tb = tb.append("  ret i64 %r\n}\n")
+    s0 = ll_add_thunk(s0, te_sym, tb.finish())
+  reg = "%te" + number_text(s0.next_id)
+  if s0.mod.thread_slots > 0
+    if not ll_has_thunk("@thea_ll_snapshot", s0)
+      s0 = ll_add_thunk(s0, "@thea_ll_snapshot", ll_thread_snapshot(s0.mod))
+    s1 = ll_emit(s0.with(next_id = s0.next_id + 1), "  " + reg + " = call i64 @thea_ll_thread_register(ptr " + te_sym + ", ptr @thea_ll_snapshot, i64 " + number_text(s0.mod.thread_slots) + ")\n")
+    return LlvmExprRes(reg, "i64", s1)
+  s1 = ll_emit(s0.with(next_id = s0.next_id + 1), "  " + reg + " = call i64 @thea_thread_register_entry(ptr " + te_sym + ", ptr null, i64 0)\n")
+  LlvmExprRes(reg, "i64", s1)

@@ -1,0 +1,262 @@
+// Persistent String membership and generic HashSet[T: Eq + Hash].
+// A bounded radix tree avoids whole-set scans; collision buckets preserve exact membership.
+
+private
+type StringNodes
+  NoStrings()
+  StringBranch(left: StringNodes, right: StringNodes)
+  StringBucket(values: List[String])
+
+public
+opaque class StringSet
+  nodes: StringNodes
+
+  contains(self, text: String) -> Bool
+    has(self.nodes, text, hash_text(text, 0, 0), 0)
+
+  add(self, text: String) -> StringSet
+    StringSet(insert(self.nodes, text, hash_text(text, 0, 0), 0))
+
+string_set() -> StringSet = StringSet(NoStrings())
+
+private
+hash_text(text: String, index: Int, code: Int) -> Int
+  if index == len(text) then code & 4095 else hash_text(text, index + 1, (code * 131 + byte_at(text, index)) & 2147483647)
+
+bucket_has(values: List[String], text: String) -> Bool
+  len(values) > 0 and (head(values) == text or bucket_has(tail(values), text))
+
+has(nodes: StringNodes, text: String, code: Int, depth: Int) -> Bool
+  match nodes
+    NoStrings()
+      false
+    StringBucket(values)
+      bucket_has(values, text)
+    StringBranch(left, right)
+      if (code & (1 << depth)) == 0 then has(left, text, code, depth + 1) else has(right, text, code, depth + 1)
+
+insert(nodes: StringNodes, text: String, code: Int, depth: Int) -> StringNodes
+  match nodes
+    NoStrings()
+      if depth == 12
+        StringBucket([text])
+      else
+        if (code & (1 << depth)) == 0
+          StringBranch(insert(nodes, text, code, depth + 1), nodes)
+        else
+          StringBranch(nodes, insert(nodes, text, code, depth + 1))
+    StringBucket(values)
+      if bucket_has(values, text) then nodes else StringBucket([text] + values)
+    StringBranch(left, right)
+      if (code & (1 << depth)) == 0
+        StringBranch(insert(left, text, code, depth + 1), right)
+      else
+        StringBranch(left, insert(right, text, code, depth + 1))
+
+// ============================================================================
+// Generic Persistent HashSet[T: Eq + Hash]
+// ============================================================================
+
+type HashSetNodes[T]
+  NoHashItems()
+  HashSetBranch(zero: HashSetNodes[T], one: HashSetNodes[T])
+  HashSetBucket(items: List[T])
+
+class HashSetInsertResult[T]
+  nodes: HashSetNodes[T]
+  added: Bool
+
+class HashSetRemoveResult[T]
+  nodes: HashSetNodes[T]
+  removed: Bool
+
+hs_hash_code[T: Hash](value: T) -> Int
+  h = value.hash()
+  (h ^ (h >> 16) ^ (h >> 32)) & 4095
+
+hs_bucket_has[T: Eq](items: List[T], value: T) -> Bool
+  for item in items
+    if item.eq(value)
+      return true
+  false
+
+hs_bucket_add[T: Eq](items: List[T], value: T) -> HashSetInsertResult[T]
+  if hs_bucket_has(items, value)
+    HashSetInsertResult(HashSetBucket(items), false)
+  else
+    HashSetInsertResult(HashSetBucket([value] + items), true)
+
+hs_bucket_remove[T: Eq](items: List[T], value: T) -> HashSetRemoveResult[T]
+  mut out: List[T] = []
+  mut removed = false
+  for item in items
+    if item.eq(value)
+      removed = true
+      unit
+    else
+      out = [item] + out
+      unit
+  if not removed
+    HashSetRemoveResult(HashSetBucket(items), false)
+  elif len(out) == 0
+    HashSetRemoveResult(NoHashItems(), true)
+  else
+    HashSetRemoveResult(HashSetBucket(list_reverse(out)), true)
+
+hs_has[T: Eq](nodes: HashSetNodes[T], value: T, code: Int, depth: Int) -> Bool
+  match nodes
+    NoHashItems()
+      false
+    HashSetBucket(items)
+      hs_bucket_has(items, value)
+    HashSetBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        hs_has(zero, value, code, depth + 1)
+      else
+        hs_has(one, value, code, depth + 1)
+
+hs_insert[T: Eq](nodes: HashSetNodes[T], value: T, code: Int, depth: Int) -> HashSetInsertResult[T]
+  match nodes
+    NoHashItems()
+      if depth == 12
+        HashSetInsertResult(HashSetBucket([value]), true)
+      elif (code & (1 << depth)) == 0
+        sub = hs_insert(nodes, value, code, depth + 1)
+        HashSetInsertResult(HashSetBranch(sub.nodes, nodes), sub.added)
+      else
+        sub = hs_insert(nodes, value, code, depth + 1)
+        HashSetInsertResult(HashSetBranch(nodes, sub.nodes), sub.added)
+    HashSetBucket(items)
+      hs_bucket_add(items, value)
+    HashSetBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        sub = hs_insert(zero, value, code, depth + 1)
+        HashSetInsertResult(HashSetBranch(sub.nodes, one), sub.added)
+      else
+        sub = hs_insert(one, value, code, depth + 1)
+        HashSetInsertResult(HashSetBranch(zero, sub.nodes), sub.added)
+
+hs_node_is_empty[T](nodes: HashSetNodes[T]) -> Bool
+  match nodes
+    NoHashItems()
+      true
+    HashSetBranch(zero, one)
+      false
+    HashSetBucket(items)
+      len(items) == 0
+
+hs_prune_branch[T](zero: HashSetNodes[T], one: HashSetNodes[T]) -> HashSetNodes[T]
+  if hs_node_is_empty(zero) and hs_node_is_empty(one)
+    NoHashItems()
+  else
+    HashSetBranch(zero, one)
+
+hs_remove[T: Eq](nodes: HashSetNodes[T], value: T, code: Int, depth: Int) -> HashSetRemoveResult[T]
+  match nodes
+    NoHashItems()
+      HashSetRemoveResult(nodes, false)
+    HashSetBucket(items)
+      hs_bucket_remove(items, value)
+    HashSetBranch(zero, one)
+      if (code & (1 << depth)) == 0
+        sub = hs_remove(zero, value, code, depth + 1)
+        if not sub.removed
+          HashSetRemoveResult(nodes, false)
+        else
+          HashSetRemoveResult(hs_prune_branch(sub.nodes, one), true)
+      else
+        sub = hs_remove(one, value, code, depth + 1)
+        if not sub.removed
+          HashSetRemoveResult(nodes, false)
+        else
+          HashSetRemoveResult(hs_prune_branch(zero, sub.nodes), true)
+
+hs_collect[T](nodes: HashSetNodes[T], acc: List[T]) -> List[T]
+  match nodes
+    NoHashItems()
+      acc
+    HashSetBucket(items)
+      mut out = acc
+      for item in items
+        out = [item] + out
+      out
+    HashSetBranch(zero, one)
+      hs_collect(one, hs_collect(zero, acc))
+
+public
+class HashSet[T: Eq + Hash]
+  private nodes: HashSetNodes[T]
+  private count: Int
+
+  len(self) -> Int = self.count
+
+  is_empty(self) -> Bool = self.count == 0
+
+  contains(self, value: T) -> Bool
+    hs_has(self.nodes, value, hs_hash_code(value), 0)
+
+  add(self, value: T) -> HashSet[T]
+    res = hs_insert(self.nodes, value, hs_hash_code(value), 0)
+    next_count = if res.added then self.count + 1 else self.count
+    HashSet(res.nodes, next_count)
+
+  remove(self, value: T) -> HashSet[T]
+    res = hs_remove(self.nodes, value, hs_hash_code(value), 0)
+    if res.removed
+      HashSet(res.nodes, self.count - 1)
+    else
+      self
+
+  to_list(self) -> List[T]
+    list_reverse(hs_collect(self.nodes, []))
+
+  union(self, other: HashSet[T]) -> HashSet[T]
+    mut out = self
+    for item in other.to_list()
+      out = out.add(item)
+    out
+
+  intersect(self, other: HashSet[T]) -> HashSet[T]
+    mut out: HashSet[T] = hash_set()
+    for item in self.to_list()
+      if other.contains(item)
+        out = out.add(item)
+    out
+
+  difference(self, other: HashSet[T]) -> HashSet[T]
+    mut out: HashSet[T] = hash_set()
+    for item in self.to_list()
+      if not other.contains(item)
+        out = out.add(item)
+    out
+
+  equals(self, other: HashSet[T]) -> Bool
+    if self.count != other.count
+      return false
+    for item in self.to_list()
+      if not other.contains(item)
+        return false
+    true
+
+hash_set[T: Eq + Hash]() -> HashSet[T] = HashSet(NoHashItems(), 0)
+
+hash_set_from_list[T: Eq + Hash](values: List[T]) -> HashSet[T]
+  mut out: HashSet[T] = hash_set()
+  for value in values
+    out = out.add(value)
+  out
+
+impl[T: Eq + Hash] Eq for HashSet[T]
+  eq(self, other: Self) -> Bool
+    self.equals(other)
+
+impl[T: Eq + Hash + Display] Display for HashSet[T]
+  display(self) -> String
+    mut out = "{"
+    mut first = true
+    for item in self.to_list()
+      if not first
+        out = out + ", "
+      out = out + item.display()
+      first = false
+    out + "}"

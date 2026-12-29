@@ -1,0 +1,827 @@
+// Float tensor values are immutable views over one packed Array[Float]. Shape,
+// strides, and offset are ordinary Thea values; reshape/transpose/slice share
+// the Array rather than copying it. Materializing operations allocate one
+// unpublished Array, write unique slots, then publish it. Successive axis
+// reductions into a target shape write one output buffer rather than retaining
+// intermediate Tensors.
+
+private
+tensor_shape_valid_from(shape: List[Int], index: Int) -> Bool
+  if index == len(shape)
+    true
+  else
+    shape[index] >= 0 and tensor_shape_valid_from(shape, index + 1)
+
+tensor_checked_product(left: Int, right: Int) -> Int
+  if left < 0 or right < 0
+    abort("Tensor dimensions cannot be negative")
+  else
+    if left != 0 and right > 9223372036854775807 / left
+      abort("Tensor size or stride exceeds Int range")
+    else
+      left * right
+
+tensor_checked_offset(base: Int, coordinate: Int, stride: Int) -> Int
+  delta = tensor_checked_product(coordinate, stride)
+  if base < 0 or base > 9223372036854775807 - delta
+    abort("Tensor offset exceeds Int range")
+  else
+    base + delta
+
+tensor_shape_product_from(shape: List[Int], index: Int) -> Int
+  if index == len(shape)
+    1
+  else
+    tensor_checked_product(shape[index], tensor_shape_product_from(shape, index + 1))
+
+tensor_shape_product(shape: List[Int]) -> Int
+  tensor_shape_product_from(shape, 0)
+
+tensor_strides_from(shape: List[Int], index: Int) -> List[Int]
+  if index == len(shape)
+    []
+  else
+    [tensor_shape_product_from(shape, index + 1)] + tensor_strides_from(shape, index + 1)
+
+tensor_contiguous_from(shape: List[Int], strides: List[Int], index: Int) -> Bool
+  if index == len(shape)
+    true
+  else
+    strides[index] == tensor_shape_product_from(shape, index + 1) and tensor_contiguous_from(shape, strides, index + 1)
+
+tensor_index_offset(shape: List[Int], strides: List[Int], indices: List[Int], index: Int, offset: Int) -> Int
+  if index == len(shape)
+    offset
+  else
+    coordinate = indices[index]
+    if coordinate < 0 or coordinate >= shape[index]
+      abort("Tensor index is out of bounds")
+    else
+      tensor_index_offset(shape, strides, indices, index + 1, tensor_checked_offset(offset, coordinate, strides[index]))
+
+tensor_swap_ints(values: List[Int], left: Int, right: Int, index: Int) -> List[Int]
+  if index == len(values)
+    []
+  else
+    if index == left
+      [values[right]] + tensor_swap_ints(values, left, right, index + 1)
+    else
+      if index == right
+        [values[left]] + tensor_swap_ints(values, left, right, index + 1)
+      else
+        [values[index]] + tensor_swap_ints(values, left, right, index + 1)
+
+tensor_slice_shape(shape: List[Int], axis: Int, start: Int, end: Int, index: Int) -> List[Int]
+  if index == len(shape)
+    []
+  else
+    if index == axis
+      [end - start] + tensor_slice_shape(shape, axis, start, end, index + 1)
+    else
+      [shape[index]] + tensor_slice_shape(shape, axis, start, end, index + 1)
+
+public
+opaque class Tensor
+  values: Array[Float]
+  shape: List[Int]
+  strides: List[Int]
+  offset: Int
+
+  dimensions(self) -> List[Int]
+    self.shape
+
+  rank(self) -> Int
+    len(self.shape)
+
+  size(self) -> Int
+    tensor_shape_product(self.shape)
+
+  contiguous(self) -> Bool
+    self.offset == 0 and tensor_contiguous_from(self.shape, self.strides, 0)
+
+  at(self, indices: List[Int]) -> Float
+    if len(indices) != len(self.shape)
+      abort("Tensor index rank differs from Tensor rank")
+    else
+      position = tensor_index_offset(self.shape, self.strides, indices, 0, self.offset)
+      self.values[position]
+
+  reshape(self, shape: List[Int]) -> Tensor
+    if not tensor_shape_valid_from(shape, 0)
+      abort("Tensor dimensions cannot be negative")
+    else
+      if not self.contiguous()
+        abort("Tensor reshape requires contiguous storage")
+      else
+        if tensor_shape_product(shape) != self.size()
+          abort("Tensor reshape changes the element count")
+        else
+          Tensor(self.values, shape, tensor_strides_from(shape, 0), 0)
+
+  transpose(self, left: Int, right: Int) -> Tensor
+    if left < 0 or right < 0 or left >= self.rank() or right >= self.rank()
+      abort("Tensor transpose axis is out of bounds")
+    else
+      shape = tensor_swap_ints(self.shape, left, right, 0)
+      strides = tensor_swap_ints(self.strides, left, right, 0)
+      Tensor(self.values, shape, strides, self.offset)
+
+  slice(self, axis: Int, start: Int, end: Int) -> Tensor
+    if axis < 0 or axis >= self.rank()
+      abort("Tensor slice axis is out of bounds")
+    else
+      if start < 0 or end < start or end > self.shape[axis]
+        abort("Tensor slice bounds are invalid")
+      else
+        shape = tensor_slice_shape(self.shape, axis, start, end, 0)
+        Tensor(self.values, shape, self.strides, tensor_checked_offset(self.offset, start, self.strides[axis]))
+
+tensor_from_array(values: Array[Float], shape: List[Int]) -> Tensor
+  if not tensor_shape_valid_from(shape, 0)
+    abort("Tensor dimensions cannot be negative")
+  else
+    if len(values) != tensor_shape_product(shape)
+      abort("Tensor values do not match its shape")
+    else
+      Tensor(values, shape, tensor_strides_from(shape, 0), 0)
+
+tensor(values: List[Float], shape: List[Int]) -> Tensor
+  tensor_from_array(Array(values), shape)
+
+tensor_filled(shape: List[Int], value: Float) -> Tensor
+  if not tensor_shape_valid_from(shape, 0)
+    abort("Tensor dimensions cannot be negative")
+  else
+    tensor_from_array(array_filled(tensor_shape_product(shape), value), shape)
+
+tensor_zeros(shape: List[Int]) -> Tensor
+  tensor_filled(shape, 0.0)
+
+tensor_ones(shape: List[Int]) -> Tensor
+  tensor_filled(shape, 1.0)
+
+private
+tensor_linear_offset(shape: List[Int], strides: List[Int], linear: Int, index: Int, offset: Int) -> Int
+  if index == len(shape)
+    offset
+  else
+    logical_stride = tensor_shape_product_from(shape, index + 1)
+    coordinate = (linear / logical_stride) % shape[index]
+    tensor_linear_offset(shape, strides, linear, index + 1, tensor_checked_offset(offset, coordinate, strides[index]))
+
+tensor_value_at_linear(value: Tensor, linear: Int) -> Float
+  position = tensor_linear_offset(value.shape, value.strides, linear, 0, value.offset)
+  value.values[position]
+
+tensor_broadcast_dimension(left: Int, right: Int) -> Int
+  if left == right
+    left
+  else
+    if left == 1
+      right
+    else
+      if right == 1
+        left
+      else
+        abort("Tensor shapes cannot broadcast")
+
+tensor_padded_dimension(shape: List[Int], rank: Int, index: Int) -> Int
+  start = rank - len(shape)
+  if index < start
+    1
+  else
+    shape[index - start]
+
+tensor_larger_int(left: Int, right: Int) -> Int
+  if left > right
+    left
+  else
+    right
+
+tensor_broadcast_shape_from(left: List[Int], right: List[Int], rank: Int, index: Int) -> List[Int]
+  if index == rank
+    []
+  else
+    left_dimension = tensor_padded_dimension(left, rank, index)
+    right_dimension = tensor_padded_dimension(right, rank, index)
+    dimension = tensor_broadcast_dimension(left_dimension, right_dimension)
+    [dimension] + tensor_broadcast_shape_from(left, right, rank, index + 1)
+
+tensor_broadcast_shape(left: List[Int], right: List[Int]) -> List[Int]
+  rank = tensor_larger_int(len(left), len(right))
+  tensor_broadcast_shape_from(left, right, rank, 0)
+
+tensor_broadcast_coordinate(dimension: Int, coordinate: Int) -> Int
+  if dimension == 1
+    0
+  else
+    coordinate
+
+tensor_broadcast_offset_from(output_shape: List[Int], source_shape: List[Int], source_strides: List[Int], linear: Int, index: Int, offset: Int) -> Int
+  if index == len(output_shape)
+    offset
+  else
+    source_start = len(output_shape) - len(source_shape)
+    source_index = index - source_start
+    if source_index < 0
+      tensor_broadcast_offset_from(output_shape, source_shape, source_strides, linear, index + 1, offset)
+    else
+      logical_stride = tensor_shape_product_from(output_shape, index + 1)
+      coordinate = (linear / logical_stride) % output_shape[index]
+      source_coordinate = tensor_broadcast_coordinate(source_shape[source_index], coordinate)
+      next_offset = tensor_checked_offset(offset, source_coordinate, source_strides[source_index])
+      tensor_broadcast_offset_from(output_shape, source_shape, source_strides, linear, index + 1, next_offset)
+
+TENSOR_BINARY_ADD = 0
+TENSOR_BINARY_SUBTRACT = 1
+TENSOR_BINARY_MULTIPLY = 2
+TENSOR_BINARY_DIVIDE = 3
+
+tensor_apply_binary(op: Int, left: Float, right: Float) -> Float
+  if op == TENSOR_BINARY_ADD
+    left + right
+  else
+    if op == TENSOR_BINARY_SUBTRACT
+      left - right
+    else
+      if op == TENSOR_BINARY_MULTIPLY
+        left * right
+      else
+        if op == TENSOR_BINARY_DIVIDE
+          left / right
+        else
+          abort("unknown Tensor binary operation")
+
+tensor_binary_write(left: Tensor, right: Tensor, shape: List[Int], op: Int, index: Int, dest: Array[Float]) -> Array[Float]
+  if index == tensor_shape_product(shape)
+    dest
+  else
+    left_offset = tensor_broadcast_offset_from(shape, left.shape, left.strides, index, 0, left.offset)
+    right_offset = tensor_broadcast_offset_from(shape, right.shape, right.strides, index, 0, right.offset)
+    result = tensor_apply_binary(op, left.values[left_offset], right.values[right_offset])
+    array_write(dest, index, result)
+    tensor_binary_write(left, right, shape, op, index + 1, dest)
+
+tensor_binary(left: Tensor, right: Tensor, op: Int) -> Tensor
+  shape = tensor_broadcast_shape(left.shape, right.shape)
+  dest = array_filled(tensor_shape_product(shape), 0.0)
+  tensor_from_array(tensor_binary_write(left, right, shape, op, 0, dest), shape)
+
+public
+tensor_add(left: Tensor, right: Tensor) -> Tensor
+  tensor_binary(left, right, TENSOR_BINARY_ADD)
+
+tensor_subtract(left: Tensor, right: Tensor) -> Tensor
+  tensor_binary(left, right, TENSOR_BINARY_SUBTRACT)
+
+tensor_multiply(left: Tensor, right: Tensor) -> Tensor
+  tensor_binary(left, right, TENSOR_BINARY_MULTIPLY)
+
+tensor_divide(left: Tensor, right: Tensor) -> Tensor
+  tensor_binary(left, right, TENSOR_BINARY_DIVIDE)
+
+private
+tensor_scalar_write(value: Tensor, scalar: Float, op: Int, index: Int, dest: Array[Float]) -> Array[Float]
+  if index == value.size()
+    dest
+  else
+    result = tensor_apply_binary(op, tensor_value_at_linear(value, index), scalar)
+    array_write(dest, index, result)
+    tensor_scalar_write(value, scalar, op, index + 1, dest)
+
+public
+tensor_scale(value: Tensor, scalar: Float) -> Tensor
+  dest = array_filled(value.size(), 0.0)
+  tensor_from_array(tensor_scalar_write(value, scalar, TENSOR_BINARY_MULTIPLY, 0, dest), value.shape)
+
+tensor_add_scalar(value: Tensor, scalar: Float) -> Tensor
+  dest = array_filled(value.size(), 0.0)
+  tensor_from_array(tensor_scalar_write(value, scalar, TENSOR_BINARY_ADD, 0, dest), value.shape)
+
+private
+TENSOR_UNARY_NEGATE = 0
+TENSOR_UNARY_SQRT = 1
+TENSOR_UNARY_EXP = 2
+TENSOR_UNARY_LN = 3
+TENSOR_UNARY_TANH = 4
+TENSOR_UNARY_RELU = 5
+TENSOR_UNARY_GELU = 6
+TENSOR_UNARY_RELU_DERIVATIVE = 7
+TENSOR_UNARY_GELU_DERIVATIVE = 8
+
+tensor_apply_unary(op: Int, value: Float) -> Float
+  if op == TENSOR_UNARY_NEGATE
+    0.0 - value
+  else
+    if op == TENSOR_UNARY_SQRT
+      sqrt(value)
+    else
+      if op == TENSOR_UNARY_EXP
+        exp(value)
+      else
+        if op == TENSOR_UNARY_LN
+          ln(value)
+        else
+          if op == TENSOR_UNARY_TANH
+            tanh(value)
+          else
+            if op == TENSOR_UNARY_RELU
+              if value > 0.0
+                value
+              else
+                0.0
+            else
+              if op == TENSOR_UNARY_GELU
+                0.5 * value * (1.0 + erf(value / sqrt(2.0)))
+              else
+                if op == TENSOR_UNARY_RELU_DERIVATIVE
+                  if value > 0.0
+                    1.0
+                  else
+                    0.0
+                else
+                  if op == TENSOR_UNARY_GELU_DERIVATIVE
+                    normal = exp(-0.5 * value * value) / sqrt(2.0 * 3.141592653589793)
+                    0.5 * (1.0 + erf(value / sqrt(2.0))) + value * normal
+                  else
+                    abort("unknown Tensor unary operation")
+
+tensor_unary_write(value: Tensor, op: Int, index: Int, dest: Array[Float]) -> Array[Float]
+  if index == value.size()
+    dest
+  else
+    result = tensor_apply_unary(op, tensor_value_at_linear(value, index))
+    array_write(dest, index, result)
+    tensor_unary_write(value, op, index + 1, dest)
+
+tensor_unary(value: Tensor, op: Int) -> Tensor
+  dest = array_filled(value.size(), 0.0)
+  tensor_from_array(tensor_unary_write(value, op, 0, dest), value.shape)
+
+public
+tensor_negate(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_NEGATE)
+
+tensor_sqrt(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_SQRT)
+
+tensor_exp(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_EXP)
+
+tensor_ln(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_LN)
+
+tensor_tanh(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_TANH)
+
+tensor_relu(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_RELU)
+
+tensor_gelu(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_GELU)
+
+tensor_relu_derivative(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_RELU_DERIVATIVE)
+
+tensor_gelu_derivative(value: Tensor) -> Tensor
+  tensor_unary(value, TENSOR_UNARY_GELU_DERIVATIVE)
+
+private
+tensor_sum_from(value: Tensor, index: Int, total: Float) -> Float
+  if index == value.size()
+    total
+  else
+    tensor_sum_from(value, index + 1, total + tensor_value_at_linear(value, index))
+
+public
+tensor_sum(value: Tensor) -> Float
+  tensor_sum_from(value, 0, 0.0)
+
+tensor_mean(value: Tensor) -> Float
+  if value.size() == 0
+    abort("Tensor mean requires at least one value")
+  else
+    tensor_sum(value) / Float(value.size())
+
+private
+tensor_dest_index_from(source_shape: List[Int], target_shape: List[Int], linear: Int, source_index: Int, dest: Int) -> Int
+  if source_index == len(source_shape)
+    dest
+  else
+    logical_stride = tensor_shape_product_from(source_shape, source_index + 1)
+    coordinate = (linear / logical_stride) % source_shape[source_index]
+    leading = len(source_shape) - len(target_shape)
+    if source_index < leading
+      tensor_dest_index_from(source_shape, target_shape, linear, source_index + 1, dest)
+    else
+      target_axis = source_index - leading
+      if target_shape[target_axis] == 1
+        tensor_dest_index_from(source_shape, target_shape, linear, source_index + 1, dest)
+      else
+        dest_stride = tensor_shape_product_from(target_shape, target_axis + 1)
+        tensor_dest_index_from(source_shape, target_shape, linear, source_index + 1, dest + coordinate * dest_stride)
+
+tensor_sum_into(value: Tensor, target_shape: List[Int], index: Int, dest: Array[Float]) -> Array[Float]
+  if index == value.size()
+    dest
+  else
+    dest_index = tensor_dest_index_from(value.shape, target_shape, index, 0, 0)
+    total = dest[dest_index] + tensor_value_at_linear(value, index)
+    array_write(dest, dest_index, total)
+    tensor_sum_into(value, target_shape, index + 1, dest)
+
+public
+tensor_sum_to_shape(value: Tensor, target_shape: List[Int]) -> Tensor
+  output_shape = tensor_broadcast_shape(target_shape, value.shape)
+  if output_shape != value.shape
+    abort("Tensor cannot reduce to a non-broadcast source shape")
+  else
+    dest = array_filled(tensor_shape_product(target_shape), 0.0)
+    tensor_from_array(tensor_sum_into(value, target_shape, 0, dest), target_shape)
+
+tensor_broadcast_to(value: Tensor, shape: List[Int]) -> Tensor
+  if tensor_broadcast_shape(value.shape, shape) != shape
+    abort("Tensor cannot broadcast to the requested shape")
+  else
+    tensor_add(value, tensor_zeros(shape))
+
+private
+tensor_max_from(value: Tensor, index: Int, greatest: Float) -> Float
+  if index == value.size()
+    greatest
+  else
+    candidate = tensor_value_at_linear(value, index)
+    if candidate > greatest
+      tensor_max_from(value, index + 1, candidate)
+    else
+      tensor_max_from(value, index + 1, greatest)
+
+public
+tensor_max(value: Tensor) -> Float
+  if value.size() == 0
+    abort("Tensor max requires at least one value")
+  else
+    tensor_max_from(value, 1, tensor_value_at_linear(value, 0))
+
+private
+tensor_remove_axis(shape: List[Int], axis: Int, index: Int) -> List[Int]
+  if index == len(shape)
+    []
+  else
+    if index == axis
+      tensor_remove_axis(shape, axis, index + 1)
+    else
+      [shape[index]] + tensor_remove_axis(shape, axis, index + 1)
+
+tensor_append_dimension(shape: List[Int], dimension: Int) -> List[Int]
+  if len(shape) == 0
+    [dimension]
+  else
+    [head(shape)] + tensor_append_dimension(tail(shape), dimension)
+
+tensor_reduction_base_offset(value: Tensor, output_shape: List[Int], axis: Int, linear: Int, source_index: Int, output_index: Int, offset: Int) -> Int
+  if source_index == value.rank()
+    offset
+  else
+    if source_index == axis
+      tensor_reduction_base_offset(value, output_shape, axis, linear, source_index + 1, output_index, offset)
+    else
+      logical_stride = tensor_shape_product_from(output_shape, output_index + 1)
+      coordinate = (linear / logical_stride) % output_shape[output_index]
+      next_offset = offset + coordinate * value.strides[source_index]
+      tensor_reduction_base_offset(value, output_shape, axis, linear, source_index + 1, output_index + 1, next_offset)
+
+tensor_axis_sum_at(value: Tensor, axis: Int, base: Int, index: Int, total: Float) -> Float
+  if index == value.shape[axis]
+    total
+  else
+    next = total + value.values[base + index * value.strides[axis]]
+    tensor_axis_sum_at(value, axis, base, index + 1, next)
+
+tensor_axis_sum_write(value: Tensor, output_shape: List[Int], axis: Int, linear: Int, dest: Array[Float]) -> Array[Float]
+  if linear == tensor_shape_product(output_shape)
+    dest
+  else
+    base = tensor_reduction_base_offset(value, output_shape, axis, linear, 0, 0, value.offset)
+    total = tensor_axis_sum_at(value, axis, base, 0, 0.0)
+    array_write(dest, linear, total)
+    tensor_axis_sum_write(value, output_shape, axis, linear + 1, dest)
+
+public
+tensor_sum_axis(value: Tensor, axis: Int) -> Tensor
+  if axis < 0 or axis >= value.rank()
+    abort("Tensor reduction axis is out of bounds")
+  else
+    output_shape = tensor_remove_axis(value.shape, axis, 0)
+    dest = array_filled(tensor_shape_product(output_shape), 0.0)
+    tensor_from_array(tensor_axis_sum_write(value, output_shape, axis, 0, dest), output_shape)
+
+tensor_mean_axis(value: Tensor, axis: Int) -> Tensor
+  if axis < 0 or axis >= value.rank()
+    abort("Tensor reduction axis is out of bounds")
+  else
+    if value.shape[axis] == 0
+      abort("Tensor mean requires a non-empty reduction axis")
+    else
+      tensor_scale(tensor_sum_axis(value, axis), 1.0 / Float(value.shape[axis]))
+
+private
+tensor_axis_max_at(value: Tensor, axis: Int, base: Int, index: Int, greatest: Float) -> Float
+  if index == value.shape[axis]
+    greatest
+  else
+    candidate = value.values[base + index * value.strides[axis]]
+    if candidate > greatest
+      tensor_axis_max_at(value, axis, base, index + 1, candidate)
+    else
+      tensor_axis_max_at(value, axis, base, index + 1, greatest)
+
+tensor_axis_max_write(value: Tensor, output_shape: List[Int], axis: Int, linear: Int, dest: Array[Float]) -> Array[Float]
+  if linear == tensor_shape_product(output_shape)
+    dest
+  else
+    base = tensor_reduction_base_offset(value, output_shape, axis, linear, 0, 0, value.offset)
+    greatest = tensor_axis_max_at(value, axis, base, 1, value.values[base])
+    array_write(dest, linear, greatest)
+    tensor_axis_max_write(value, output_shape, axis, linear + 1, dest)
+
+public
+tensor_max_axis(value: Tensor, axis: Int) -> Tensor
+  if axis < 0 or axis >= value.rank()
+    abort("Tensor reduction axis is out of bounds")
+  else
+    if value.shape[axis] == 0
+      abort("Tensor max requires a non-empty reduction axis")
+    else
+      output_shape = tensor_remove_axis(value.shape, axis, 0)
+      dest = array_filled(tensor_shape_product(output_shape), 0.0)
+      tensor_from_array(tensor_axis_max_write(value, output_shape, axis, 0, dest), output_shape)
+
+private
+tensor_exp_sum_shifted(value: Tensor, greatest: Float, index: Int, total: Float) -> Float
+  if index == value.size()
+    total
+  else
+    shifted = exp(tensor_value_at_linear(value, index) - greatest)
+    tensor_exp_sum_shifted(value, greatest, index + 1, total + shifted)
+
+tensor_softmax_all_write(value: Tensor, greatest: Float, total: Float, index: Int, dest: Array[Float]) -> Array[Float]
+  if index == value.size()
+    dest
+  else
+    result = exp(tensor_value_at_linear(value, index) - greatest) / total
+    array_write(dest, index, result)
+    tensor_softmax_all_write(value, greatest, total, index + 1, dest)
+
+tensor_softmax_all(value: Tensor) -> Tensor
+  greatest = tensor_max(value)
+  total = tensor_exp_sum_shifted(value, greatest, 0, 0.0)
+  dest = array_filled(value.size(), 0.0)
+  tensor_from_array(tensor_softmax_all_write(value, greatest, total, 0, dest), value.shape)
+
+tensor_axis_base_from_full(value: Tensor, axis: Int, linear: Int, index: Int, offset: Int) -> Int
+  if index == value.rank()
+    offset
+  else
+    logical_stride = tensor_shape_product_from(value.shape, index + 1)
+    coordinate = (linear / logical_stride) % value.shape[index]
+    if index == axis
+      tensor_axis_base_from_full(value, axis, linear, index + 1, offset)
+    else
+      tensor_axis_base_from_full(value, axis, linear, index + 1, offset + coordinate * value.strides[index])
+
+tensor_axis_exp_sum(value: Tensor, axis: Int, base: Int, greatest: Float, index: Int, total: Float) -> Float
+  if index == value.shape[axis]
+    total
+  else
+    candidate = value.values[base + index * value.strides[axis]]
+    tensor_axis_exp_sum(value, axis, base, greatest, index + 1, total + exp(candidate - greatest))
+
+tensor_softmax_axis_write(value: Tensor, axis: Int, linear: Int, dest: Array[Float]) -> Array[Float]
+  if linear == value.size()
+    dest
+  else
+    base = tensor_axis_base_from_full(value, axis, linear, 0, value.offset)
+    greatest = tensor_axis_max_at(value, axis, base, 1, value.values[base])
+    total = tensor_axis_exp_sum(value, axis, base, greatest, 0, 0.0)
+    logical_stride = tensor_shape_product_from(value.shape, axis + 1)
+    coordinate = (linear / logical_stride) % value.shape[axis]
+    source = value.values[base + coordinate * value.strides[axis]]
+    result = exp(source - greatest) / total
+    array_write(dest, linear, result)
+    tensor_softmax_axis_write(value, axis, linear + 1, dest)
+
+public
+tensor_softmax_axis(value: Tensor, axis: Int) -> Tensor
+  if axis < 0 or axis >= value.rank()
+    abort("Tensor softmax axis is out of bounds")
+  else
+    if value.shape[axis] == 0
+      abort("Tensor softmax requires a non-empty axis")
+    else
+      dest = array_filled(value.size(), 0.0)
+      tensor_from_array(tensor_softmax_axis_write(value, axis, 0, dest), value.shape)
+
+tensor_softmax(value: Tensor) -> Tensor
+  if value.rank() == 0
+    abort("Tensor softmax requires rank at least one")
+  else
+    tensor_softmax_axis(value, value.rank() - 1)
+
+tensor_layer_norm_last(value: Tensor, epsilon: Float) -> Tensor
+  if value.rank() == 0
+    abort("Tensor layer normalization requires rank at least one")
+  else
+    if epsilon <= 0.0
+      abort("Tensor layer normalization epsilon must be positive")
+    else
+      axis = value.rank() - 1
+      means = tensor_mean_axis(value, axis)
+      expanded_shape = tensor_append_dimension(means.shape, 1)
+      centered = tensor_subtract(value, means.reshape(expanded_shape))
+      variances = tensor_mean_axis(tensor_multiply(centered, centered), axis)
+      scales = tensor_sqrt(tensor_add_scalar(variances, epsilon)).reshape(expanded_shape)
+      tensor_divide(centered, scales)
+
+private
+tensor_rank2_dot(left: Tensor, right: Tensor, row: Int, column: Int, inner: Int, index: Int, total: Float) -> Float
+  if index == inner
+    total
+  else
+    product = left.at([row, index]) * right.at([index, column])
+    tensor_rank2_dot(left, right, row, column, inner, index + 1, total + product)
+
+tensor_rank2_write(left: Tensor, right: Tensor, rows: Int, inner: Int, columns: Int, index: Int, dest: Array[Float]) -> Array[Float]
+  if index == rows * columns
+    dest
+  else
+    row = index / columns
+    column = index % columns
+    value = tensor_rank2_dot(left, right, row, column, inner, 0, 0.0)
+    array_write(dest, index, value)
+    tensor_rank2_write(left, right, rows, inner, columns, index + 1, dest)
+
+tensor_rank2_matmul(left: Tensor, right: Tensor) -> Tensor
+  rows = left.shape[0]
+  inner = left.shape[1]
+  columns = right.shape[1]
+  if inner != right.shape[0]
+    abort("Tensor matmul inner dimensions differ")
+  else
+    if left.contiguous() and right.contiguous()
+      values = array_matmul(left.values, rows, inner, right.values, columns)
+      tensor_from_array(values, [rows, columns])
+    else
+      dest = array_filled(rows * columns, 0.0)
+      tensor_from_array(tensor_rank2_write(left, right, rows, inner, columns, 0, dest), [rows, columns])
+
+tensor_batch_dot(left: Tensor, right: Tensor, left_batch: Int, right_batch: Int, row: Int, column: Int, inner: Int, index: Int, total: Float) -> Float
+  if index == inner
+    total
+  else
+    product = left.at([left_batch, row, index]) * right.at([right_batch, index, column])
+    tensor_batch_dot(left, right, left_batch, right_batch, row, column, inner, index + 1, total + product)
+
+tensor_broadcast_batch(dimension: Int, batch: Int) -> Int
+  if dimension == 1
+    0
+  else
+    batch
+
+tensor_batch_write(left: Tensor, right: Tensor, batches: Int, rows: Int, inner: Int, columns: Int, index: Int, dest: Array[Float]) -> Array[Float]
+  if index == batches * rows * columns
+    dest
+  else
+    matrix_size = rows * columns
+    batch = index / matrix_size
+    within = index % matrix_size
+    row = within / columns
+    column = within % columns
+    left_batch = tensor_broadcast_batch(left.shape[0], batch)
+    right_batch = tensor_broadcast_batch(right.shape[0], batch)
+    value = tensor_batch_dot(left, right, left_batch, right_batch, row, column, inner, 0, 0.0)
+    array_write(dest, index, value)
+    tensor_batch_write(left, right, batches, rows, inner, columns, index + 1, dest)
+
+tensor_batch_matmul(left: Tensor, right: Tensor) -> Tensor
+  batches = tensor_broadcast_dimension(left.shape[0], right.shape[0])
+  rows = left.shape[1]
+  inner = left.shape[2]
+  columns = right.shape[2]
+  if inner != right.shape[1]
+    abort("batched Tensor matmul inner dimensions differ")
+  else
+    shape = [batches, rows, columns]
+    dest = array_filled(batches * rows * columns, 0.0)
+    tensor_from_array(tensor_batch_write(left, right, batches, rows, inner, columns, 0, dest), shape)
+
+public
+tensor_matmul(left: Tensor, right: Tensor) -> Tensor
+  if left.rank() == 2 and right.rank() == 2
+    tensor_rank2_matmul(left, right)
+  else
+    if left.rank() == 3 and right.rank() == 3
+      tensor_batch_matmul(left, right)
+    else
+      abort("Tensor matmul supports rank 2 or rank 3")
+
+tensor_transpose_last_two(value: Tensor) -> Tensor
+  if value.rank() < 2
+    abort("Tensor matrix transpose requires rank at least 2")
+  else
+    value.transpose(value.rank() - 2, value.rank() - 1)
+
+// Genuine forward-mode automatic differentiation. A DiffTensor carries one
+// primal Tensor and one directional derivative. It composes through the Tensor
+// operations below without a handwritten derivative at the call site.
+opaque class DiffTensor
+  value: Tensor
+  tangent: Tensor
+
+  primal(self) -> Tensor
+    self.value
+
+  derivative(self) -> Tensor
+    self.tangent
+
+class DiffFloat
+  value: Float
+  tangent: Float
+
+  primal(self) -> Float
+    self.value
+
+  derivative(self) -> Float
+    self.tangent
+
+private
+diff_tensor(value: Tensor, tangent: Tensor) -> DiffTensor
+  if value.shape != tangent.shape
+    abort("DiffTensor tangent shape differs from its value")
+  else
+    DiffTensor(value, tangent)
+
+public
+diff_variable(value: Tensor, tangent: Tensor) -> DiffTensor
+  diff_tensor(value, tangent)
+
+diff_constant(value: Tensor) -> DiffTensor
+  DiffTensor(value, tensor_zeros(value.shape))
+
+diff_add(left: DiffTensor, right: DiffTensor) -> DiffTensor
+  value = tensor_add(left.value, right.value)
+  tangent = tensor_add(left.tangent, right.tangent)
+  DiffTensor(value, tangent)
+
+diff_subtract(left: DiffTensor, right: DiffTensor) -> DiffTensor
+  value = tensor_subtract(left.value, right.value)
+  tangent = tensor_subtract(left.tangent, right.tangent)
+  DiffTensor(value, tangent)
+
+diff_multiply(left: DiffTensor, right: DiffTensor) -> DiffTensor
+  value = tensor_multiply(left.value, right.value)
+  left_term = tensor_multiply(left.tangent, right.value)
+  right_term = tensor_multiply(left.value, right.tangent)
+  DiffTensor(value, tensor_add(left_term, right_term))
+
+diff_divide(left: DiffTensor, right: DiffTensor) -> DiffTensor
+  value = tensor_divide(left.value, right.value)
+  numerator = tensor_subtract(tensor_multiply(left.tangent, right.value), tensor_multiply(left.value, right.tangent))
+  denominator = tensor_multiply(right.value, right.value)
+  DiffTensor(value, tensor_divide(numerator, denominator))
+
+diff_matmul(left: DiffTensor, right: DiffTensor) -> DiffTensor
+  value = tensor_matmul(left.value, right.value)
+  left_term = tensor_matmul(left.tangent, right.value)
+  right_term = tensor_matmul(left.value, right.tangent)
+  DiffTensor(value, tensor_add(left_term, right_term))
+
+diff_sum(value: DiffTensor) -> DiffFloat
+  DiffFloat(tensor_sum(value.value), tensor_sum(value.tangent))
+
+diff_mean(value: DiffTensor) -> DiffFloat
+  DiffFloat(tensor_mean(value.value), tensor_mean(value.tangent))
+
+diff_softmax(value: DiffTensor) -> DiffTensor
+  result = tensor_softmax(value.value)
+  weighted = tensor_multiply(result, value.tangent)
+  axis = value.value.rank() - 1
+  reduced = tensor_sum_axis(weighted, axis)
+  correction = reduced.reshape(tensor_append_dimension(reduced.shape, 1))
+  centered = tensor_subtract(value.tangent, correction)
+  DiffTensor(result, tensor_multiply(result, centered))
+
+impl Add for Tensor
+  add(self, other: Tensor) -> Tensor = tensor_add(self, other)
+
+impl Sub for Tensor
+  sub(self, other: Tensor) -> Tensor = tensor_subtract(self, other)
+
+impl Mul for Tensor
+  mul(self, other: Tensor) -> Tensor = tensor_multiply(self, other)
+
+impl Div for Tensor
+  div(self, other: Tensor) -> Tensor = tensor_divide(self, other)
+
+impl Neg for Tensor
+  neg(self) -> Tensor = tensor_negate(self)

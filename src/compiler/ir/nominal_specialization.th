@@ -1,0 +1,799 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.ir.dead_strip import strip_unused_imported_ir_functions
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.analysis.checker_context import nominal_layout_for_fields, symbol_map_lookup, symbol_map_put
+from thea.language.source_location import Span
+
+// Applied types remain structural during inference. This pass gives each used
+// application complete ordinary nominal metadata, then erases the application
+// node before any backend sees it. Constructor display names stay unchanged;
+// runtime identity already includes both the owner and constructor names.
+class NominalIrTemplate
+  name: String
+  parameters: List[TypeNode]
+  variants: List[IrVariant]
+  layout: Bool
+  span: Span
+
+type NominalIrTemplateLookup
+  NominalIrTemplateMissing()
+  NominalIrTemplateFound(value: NominalIrTemplate)
+
+class NominalIrApplications
+  templates: List[NominalIrTemplate]
+  applications: List[TypeNode]
+  seen: SymbolMap
+  state: TypeState
+
+nominal_reverse_templates(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_templates(tail(values), [head(values)] + reversed)
+
+nominal_reverse_fields(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_fields(tail(values), [head(values)] + reversed)
+
+nominal_reverse_variants(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_variants(tail(values), [head(values)] + reversed)
+
+nominal_reverse_statements(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_statements(tail(values), [head(values)] + reversed)
+
+nominal_reverse_exprs(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_exprs(tail(values), [head(values)] + reversed)
+
+nominal_reverse_named_values(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_named_values(tail(values), [head(values)] + reversed)
+
+nominal_reverse_arms(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_arms(tail(values), [head(values)] + reversed)
+
+nominal_reverse_names(values, reversed)
+  if len(values) == 0
+    reversed
+  else
+    nominal_reverse_names(tail(values), [head(values)] + reversed)
+
+nominal_type_key_list(values, state, output)
+  if len(values) == 0
+    output
+  else
+    nominal_type_key_list(tail(values), state, output + nominal_type_key(head(values), state))
+
+nominal_type_key(value, state)
+  match prune_type_head(value, state)
+    VariableType(id)
+      "v" + number_text(id) + ";"
+    NumberType()
+      "i;"
+    FixedIntType(kind)
+      "x" + number_text(kind) + ";"
+    FloatType()
+      "f;"
+    F32Type()
+      "r;"
+    SimdType(sk)
+      "m" + number_text(sk) + ";"
+    BoolType()
+      "b;"
+    StringType()
+      "s;"
+    ListType(element)
+      "l" + nominal_type_key(element, state)
+    ArrayType(element)
+      "a" + nominal_type_key(element, state)
+    FixedArrayType(element, length)
+      "z" + number_text(length) + ":" + nominal_type_key(element, state)
+    FunctionType(params, result)
+      "c" + number_text(len(params)) + ":" + nominal_type_key_list(params, state, "") + nominal_type_key(result, state)
+    NominalType(name)
+      "n" + number_text(len(name)) + ":" + name
+    AppliedNominalType(name, args)
+      "p" + number_text(len(name)) + ":" + name + number_text(len(args)) + ":" + nominal_type_key_list(args, state, "")
+
+nominal_ir_owner(value, state)
+  match prune_type(value, state)
+    NominalType(name)
+      name
+    AppliedNominalType(name, args)
+      name + "[" + number_text(len(args)) + ":" + nominal_type_key_list(args, state, "") + "]"
+    VariableType(id)
+      ""
+    NumberType()
+      ""
+    FixedIntType(kind)
+      ""
+    FloatType()
+      ""
+    F32Type()
+      ""
+    SimdType(sk)
+      ""
+    BoolType()
+      ""
+    StringType()
+      ""
+    ListType(element)
+      ""
+    ArrayType(element)
+      ""
+    FixedArrayType(element, length)
+      ""
+    FunctionType(params, result)
+      ""
+
+nominal_erase_types(values, state, output)
+  mut rev: List[TypeNode] = []
+  for v in values
+    rev = [nominal_erase_type(v, state)] + rev
+  if len(output) == 0 then list_reverse(rev) else output + list_reverse(rev)
+
+nominal_erase_type(value, state)
+  resolved = prune_type_head(value, state)
+  match resolved
+    VariableType(id)
+      resolved
+    NumberType()
+      resolved
+    FixedIntType(kind)
+      resolved
+    FloatType()
+      resolved
+    F32Type()
+      resolved
+    SimdType(sk)
+      resolved
+    BoolType()
+      resolved
+    StringType()
+      resolved
+    ListType(element)
+      ListType(nominal_erase_type(element, state))
+    ArrayType(element)
+      ArrayType(nominal_erase_type(element, state))
+    FixedArrayType(element, length)
+      FixedArrayType(nominal_erase_type(element, state), length)
+    FunctionType(params, result)
+      FunctionType(nominal_erase_types(params, state, []), nominal_erase_type(result, state))
+    NominalType(name)
+      resolved
+    AppliedNominalType(name, args)
+      NominalType(nominal_ir_owner(resolved, state))
+
+nominal_types_have_variable(values, state)
+  if len(values) == 0
+    false
+  else
+    nominal_type_has_variable(head(values), state) or nominal_types_have_variable(tail(values), state)
+
+nominal_type_has_variable(value, state)
+  match prune_type(value, state)
+    VariableType(id)
+      true
+    ListType(element)
+      nominal_type_has_variable(element, state)
+    ArrayType(element)
+      nominal_type_has_variable(element, state)
+    FixedArrayType(element, length)
+      nominal_type_has_variable(element, state)
+    FunctionType(params, result)
+      nominal_types_have_variable(params, state) or nominal_type_has_variable(result, state)
+    AppliedNominalType(name, args)
+      nominal_types_have_variable(args, state)
+    NominalType(name)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+
+nominal_ir_template(name, templates)
+  if len(templates) == 0
+    NominalIrTemplateMissing()
+  else
+    if head(templates).name == name
+      NominalIrTemplateFound(head(templates))
+    else
+      nominal_ir_template(name, tail(templates))
+
+nominal_template_from_type(name, variants, layout, value_type, value_span, templates)
+  match value_type
+    AppliedNominalType(owner, params)
+      if name == owner
+        [NominalIrTemplate(name, params, variants, layout, value_span)] + templates
+      else
+        templates
+    NominalType(owner)
+      templates
+    VariableType(id)
+      templates
+    NumberType()
+      templates
+    FixedIntType(kind)
+      templates
+    FloatType()
+      templates
+    F32Type()
+      templates
+    SimdType(sk)
+      templates
+    BoolType()
+      templates
+    StringType()
+      templates
+    ListType(element)
+      templates
+    ArrayType(element)
+      templates
+    FixedArrayType(element, length)
+      templates
+    FunctionType(params, result)
+      templates
+
+nominal_collect_templates(statements, templates)
+  if len(statements) == 0
+    nominal_reverse_templates(templates, [])
+  else
+    match head(statements)
+      IrType(name, variants, layout, value_type, value_span)
+        next = nominal_template_from_type(name, variants, layout, value_type, value_span, templates)
+        nominal_collect_templates(tail(statements), next)
+      IrBind(name, value, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrExprStmt(value, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrIf(condition, body, alternative, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrMatch(target, arms, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrAssign(name, value, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrWhile(condition, body, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrReturn(expression, value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrBreak(value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+      IrContinue(value_type, value_span)
+        nominal_collect_templates(tail(statements), templates)
+
+nominal_collect_types(values, value_span, applications, depth)
+  if len(values) == 0
+    applications
+  else
+    next = nominal_collect_type(head(values), value_span, applications, depth)
+    nominal_collect_types(tail(values), value_span, next, depth)
+
+nominal_collect_instantiated_fields(fields, params, args, value_span, applications, depth)
+  if len(fields) == 0
+    applications
+  else
+    field = head(fields)
+    value_type = substitute_nominal_type(field.value_type, params, args, applications.state)
+    next = nominal_collect_type(value_type, value_span, applications, depth)
+    nominal_collect_instantiated_fields(tail(fields), params, args, value_span, next, depth)
+
+nominal_collect_instantiated_variants(variants, params, args, value_span, applications, depth)
+  if len(variants) == 0
+    applications
+  else
+    next = nominal_collect_instantiated_fields(head(variants).fields, params, args, value_span, applications, depth)
+    nominal_collect_instantiated_variants(tail(variants), params, args, value_span, next, depth)
+
+nominal_collect_application(value, name, args, value_span, applications, depth)
+  owner = nominal_ir_owner(value, applications.state)
+  match symbol_map_lookup(0, owner, applications.seen)
+    SymbolFound(entry)
+      applications
+    SymbolMissing()
+      if len(applications.applications) >= 4096
+        abort(value_span.location() + ": generic nominal expansion exceeds 4096 applications")
+      else
+        if depth >= 256
+          abort(value_span.location() + ": generic nominal expansion exceeds 256 nested applications")
+        else
+          seen = symbol_map_put(0, owner, IndexSymbol(0), applications.seen)
+          next = NominalIrApplications(applications.templates, [value] + applications.applications, seen, applications.state)
+          with_args = nominal_collect_types(args, value_span, next, depth + 1)
+          match nominal_ir_template(name, applications.templates)
+            NominalIrTemplateMissing()
+              abort("internal: missing generic nominal template " + name)
+            NominalIrTemplateFound(template)
+              nominal_collect_instantiated_variants(template.variants, template.parameters, args, value_span, with_args, depth + 1)
+
+nominal_collect_type(value, value_span, applications, depth)
+  if type_structure_is_bounded(value, applications.state) == false
+    abort(value_span.location() + ": generic nominal type exceeds 4096 structure nodes")
+  else
+    nominal_collect_bounded_type(value, value_span, applications, depth)
+
+nominal_collect_bounded_type(value, value_span, applications, depth)
+  resolved = prune_type(value, applications.state)
+  match resolved
+    AppliedNominalType(name, args)
+      nominal_collect_application(resolved, name, args, value_span, applications, depth)
+    ListType(element)
+      nominal_collect_type(element, value_span, applications, depth)
+    ArrayType(element)
+      nominal_collect_type(element, value_span, applications, depth)
+    FixedArrayType(element, length)
+      nominal_collect_type(element, value_span, applications, depth)
+    FunctionType(params, result)
+      next = nominal_collect_types(params, value_span, applications, depth)
+      nominal_collect_type(result, value_span, next, depth)
+    NominalType(name)
+      applications
+    VariableType(id)
+      applications
+    NumberType()
+      applications
+    FixedIntType(kind)
+      applications
+    FloatType()
+      applications
+    F32Type()
+      applications
+    SimdType(sk)
+      applications
+    BoolType()
+      applications
+    StringType()
+      applications
+
+nominal_collect_exprs(values, applications)
+  if len(values) == 0
+    applications
+  else
+    nominal_collect_exprs(tail(values), nominal_collect_expr(head(values), applications))
+
+nominal_collect_optional(value, applications)
+  match value
+    NoIrExpr()
+      applications
+    SomeIrExpr(expression)
+      nominal_collect_expr(expression, applications)
+
+nominal_collect_named(values, applications)
+  if len(values) == 0
+    applications
+  else
+    nominal_collect_named(tail(values), nominal_collect_expr(head(values).value, applications))
+
+nominal_collect_expr(value, applications)
+  next = nominal_collect_type(ir_expr_type(value), ir_expr_span(value), applications, 0)
+  match value
+    IrNumber(number, value_type, value_span)
+      next
+    IrFloat(text, value_type, value_span)
+      next
+    IrBool(flag, value_type, value_span)
+      next
+    IrString(text, value_type, value_span)
+      next
+    IrList(elements, value_type, value_span)
+      nominal_collect_exprs(elements, next)
+    IrName(name, value_type, value_span)
+      next
+    IrConstructor(type_name, name, fields, layout, value_type, value_span)
+      next
+    IrUnary(op, right, value_type, value_span)
+      nominal_collect_expr(right, next)
+    IrBinary(op, left, right, value_type, value_span)
+      nominal_collect_expr(right, nominal_collect_expr(left, next))
+    IrCall(callee, args, value_type, value_span)
+      nominal_collect_exprs(args, nominal_collect_expr(callee, next))
+    IrRecordBuild(base, type_name, name, fields, values, layout, value_type, value_span)
+      nominal_collect_named(values, nominal_collect_optional(base, next))
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      nominal_collect_expr(target, next)
+    IrIndex(target_kind, target, index, value_type, value_span)
+      nominal_collect_expr(index, nominal_collect_expr(target, next))
+    IrSlice(target_kind, target, start, end, value_type, value_span)
+      nominal_collect_optional(end, nominal_collect_optional(start, nominal_collect_expr(target, next)))
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      nominal_collect_expr(alternative, nominal_collect_expr(consequent, nominal_collect_expr(condition, next)))
+    IrBlockExpr(body, value_type, value_span)
+      nominal_collect_statements(body, next)
+
+ir_expr_span(value)
+  match value
+    IrNumber(number, value_type, value_span)
+      value_span
+    IrFloat(text, value_type, value_span)
+      value_span
+    IrBool(flag, value_type, value_span)
+      value_span
+    IrString(text, value_type, value_span)
+      value_span
+    IrList(elements, value_type, value_span)
+      value_span
+    IrName(name, value_type, value_span)
+      value_span
+    IrConstructor(type_name, name, fields, layout, value_type, value_span)
+      value_span
+    IrUnary(op, right, value_type, value_span)
+      value_span
+    IrBinary(op, left, right, value_type, value_span)
+      value_span
+    IrCall(callee, args, value_type, value_span)
+      value_span
+    IrRecordBuild(base, type_name, name, fields, values, layout, value_type, value_span)
+      value_span
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      value_span
+    IrIndex(kind, target, index, value_type, value_span)
+      value_span
+    IrSlice(kind, target, start, end, value_type, value_span)
+      value_span
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      value_span
+    IrBlockExpr(body, value_type, value_span)
+      value_span
+
+nominal_collect_ir_fields(fields, applications)
+  if len(fields) == 0
+    applications
+  else
+    field = head(fields)
+    next = nominal_collect_type(field.value_type, field.span, applications, 0)
+    nominal_collect_ir_fields(tail(fields), next)
+
+nominal_collect_ir_variants(variants, applications)
+  if len(variants) == 0
+    applications
+  else
+    next = nominal_collect_ir_fields(head(variants).fields, applications)
+    nominal_collect_ir_variants(tail(variants), next)
+
+nominal_collect_arms(arms, applications)
+  if len(arms) == 0
+    applications
+  else
+    arm = head(arms)
+    next = nominal_collect_ir_fields(arm.variant.fields, applications)
+    nominal_collect_arms(tail(arms), nominal_collect_statements(arm.body, next))
+
+nominal_collect_statement(value, applications)
+  match value
+    IrBind(name, expression, value_type, value_span)
+      next = nominal_collect_type(value_type, value_span, applications, 0)
+      nominal_collect_expr(expression, next)
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      next = nominal_collect_type(value_type, value_span, applications, 0)
+      nominal_collect_statements(body, next)
+    IrExprStmt(expression, value_type, value_span)
+      nominal_collect_expr(expression, applications)
+    IrIf(condition, body, alternative, value_type, value_span)
+      next = nominal_collect_type(value_type, value_span, applications, 0)
+      nominal_collect_statements(alternative, nominal_collect_statements(body, nominal_collect_expr(condition, next)))
+    IrType(name, variants, layout, value_type, value_span)
+      match nominal_ir_template(name, applications.templates)
+        NominalIrTemplateFound(template)
+          applications
+        NominalIrTemplateMissing()
+          if len(variants) == 0 and nominal_type_has_variable(value_type, applications.state)
+            // A parameterized alias is a type schema, not a runtime use.
+            applications
+          else
+            next = nominal_collect_type(value_type, value_span, applications, 0)
+            nominal_collect_ir_variants(variants, next)
+    IrMatch(target, arms, value_type, value_span)
+      next = nominal_collect_type(value_type, value_span, applications, 0)
+      nominal_collect_arms(arms, nominal_collect_expr(target, next))
+    IrAssign(name, expression, value_type, value_span)
+      next = nominal_collect_type(value_type, value_span, applications, 0)
+      nominal_collect_expr(expression, next)
+    IrWhile(condition, body, value_type, value_span)
+      nominal_collect_statements(body, nominal_collect_expr(condition, applications))
+    IrReturn(expression, value_type, value_span)
+      next = nominal_collect_type(value_type, value_span, applications, 0)
+      nominal_collect_expr(expression, next)
+    IrBreak(value_type, value_span)
+      applications
+    IrContinue(value_type, value_span)
+      applications
+
+nominal_collect_statements(values, applications)
+  if len(values) == 0
+    applications
+  else
+    nominal_collect_statements(tail(values), nominal_collect_statement(head(values), applications))
+
+nominal_instantiated_fields(fields, params, args, state, output)
+  if len(fields) == 0
+    nominal_reverse_fields(output, [])
+  else
+    field = head(fields)
+    actual = substitute_nominal_type(field.value_type, params, args, state)
+    next = IrField(field.name, nominal_erase_type(actual, state), field.span)
+    nominal_instantiated_fields(tail(fields), params, args, state, [next] + output)
+
+nominal_instantiated_variants(variants, owner, params, args, state, output)
+  if len(variants) == 0
+    nominal_reverse_variants(output, [])
+  else
+    variant = head(variants)
+    fields = nominal_instantiated_fields(variant.fields, params, args, state, [])
+    next = IrVariant(owner, variant.name, fields, variant.span)
+    nominal_instantiated_variants(tail(variants), owner, params, args, state, [next] + output)
+
+nominal_application_declarations(template: NominalIrTemplate, applications, state, output)
+  if len(applications) == 0
+    nominal_reverse_statements(output, [])
+  else
+    value = head(applications)
+    if nominal_type_name(value) == template.name
+      args = nominal_type_arguments(value)
+      owner = nominal_ir_owner(value, state)
+      variants = nominal_instantiated_variants(template.variants, owner, template.parameters, args, state, [])
+      declaration = IrType(owner, variants, template.layout, NominalType(owner), template.span)
+      nominal_application_declarations(template, tail(applications), state, [declaration] + output)
+    else
+      nominal_application_declarations(template, tail(applications), state, output)
+
+nominal_variant_fields(name, variants)
+  if len(variants) == 0
+    abort("internal: missing specialized nominal variant " + name)
+  else
+    if head(variants).name == name
+      head(variants).fields
+    else
+      nominal_variant_fields(name, tail(variants))
+
+nominal_layout_inputs(fields, params, args, state, names, types)
+  if len(fields) == 0
+    ResolvedFieldsOk(nominal_reverse_names(names, []), reverse_types(types, []))
+  else
+    field = head(fields)
+    actual = substitute_nominal_type(field.value_type, params, args, state)
+    nominal_layout_inputs(tail(fields), params, args, state, [field.name] + names, [actual] + types)
+
+nominal_applied_layout(value_type, constructor, original, value_span, applications)
+  resolved = prune_type(value_type, applications.state)
+  owner = nominal_type_name(resolved)
+  match nominal_ir_template(owner, applications.templates)
+    NominalIrTemplateMissing()
+      original
+    NominalIrTemplateFound(template)
+      fields = nominal_variant_fields(constructor, template.variants)
+      match nominal_layout_inputs(fields, template.parameters, nominal_type_arguments(resolved), applications.state, [], [])
+        ResolvedFieldsOk(names, types)
+          match nominal_layout_for_fields(template.layout, names, types, value_span)
+            LayoutOk(layout)
+              layout
+            LayoutError(error)
+              abort(error.span.location() + ": " + error.message)
+        ResolvedFieldsError(error)
+          abort(error.span.location() + ": " + error.message)
+
+nominal_result_type(value_type, state)
+  match prune_type(value_type, state)
+    FunctionType(params, result)
+      result
+    VariableType(id)
+      value_type
+    NumberType()
+      value_type
+    FixedIntType(kind)
+      value_type
+    FloatType()
+      value_type
+    F32Type()
+      value_type
+    SimdType(sk)
+      value_type
+    BoolType()
+      value_type
+    StringType()
+      value_type
+    ListType(element)
+      value_type
+    ArrayType(element)
+      value_type
+    FixedArrayType(element, length)
+      value_type
+    NominalType(name)
+      value_type
+    AppliedNominalType(name, args)
+      value_type
+
+nominal_specialize_exprs(values, applications, output)
+  if len(values) == 0
+    nominal_reverse_exprs(output, [])
+  else
+    nominal_specialize_exprs(tail(values), applications, [nominal_specialize_expr(head(values), applications)] + output)
+
+nominal_specialize_optional(value, applications)
+  match value
+    NoIrExpr()
+      value
+    SomeIrExpr(expression)
+      SomeIrExpr(nominal_specialize_expr(expression, applications))
+
+nominal_specialize_named(values, applications, output)
+  if len(values) == 0
+    nominal_reverse_named_values(output, [])
+  else
+    named = head(values)
+    next = IrNamedValue(named.name, named.index, nominal_specialize_expr(named.value, applications), named.span)
+    nominal_specialize_named(tail(values), applications, [next] + output)
+
+nominal_specialize_expr(value, applications)
+  state = applications.state
+  value_type = nominal_erase_type(ir_expr_type(value), state)
+  match value
+    IrNumber(number, source_type, value_span)
+      IrNumber(number, value_type, value_span)
+    IrFloat(text, source_type, value_span)
+      IrFloat(text, value_type, value_span)
+    IrBool(flag, source_type, value_span)
+      IrBool(flag, value_type, value_span)
+    IrString(text, source_type, value_span)
+      IrString(text, value_type, value_span)
+    IrList(elements, source_type, value_span)
+      IrList(nominal_specialize_exprs(elements, applications, []), value_type, value_span)
+    IrName(name, source_type, value_span)
+      IrName(name, value_type, value_span)
+    IrConstructor(type_name, name, fields, original, source_type, value_span)
+      result = nominal_result_type(source_type, state)
+      owner = nominal_ir_owner(result, state)
+      layout = nominal_applied_layout(result, name, original, value_span, applications)
+      IrConstructor(owner, name, fields, layout, value_type, value_span)
+    IrUnary(op, right, source_type, value_span)
+      IrUnary(op, nominal_specialize_expr(right, applications), value_type, value_span)
+    IrBinary(op, left, right, source_type, value_span)
+      IrBinary(op, nominal_specialize_expr(left, applications), nominal_specialize_expr(right, applications), value_type, value_span)
+    IrCall(callee, args, source_type, value_span)
+      IrCall(nominal_specialize_expr(callee, applications), nominal_specialize_exprs(args, applications, []), value_type, value_span)
+    IrRecordBuild(base, type_name, name, fields, values, original, source_type, value_span)
+      owner = if type_name == "<bound method>" then type_name else nominal_ir_owner(source_type, state)
+      layout = if type_name == "<bound method>" then original else nominal_applied_layout(source_type, name, original, value_span, applications)
+      IrRecordBuild(nominal_specialize_optional(base, applications), owner, name, fields, nominal_specialize_named(values, applications, []), layout, value_type, value_span)
+    IrFieldAccess(target, index, name, original, source_type, value_span)
+      target_type = ir_expr_type(target)
+      owner = nominal_type_name(prune_type(target_type, state))
+      layout = nominal_applied_layout(target_type, owner, original, value_span, applications)
+      IrFieldAccess(nominal_specialize_expr(target, applications), index, name, layout, value_type, value_span)
+    IrIndex(kind, target, index, source_type, value_span)
+      IrIndex(kind, nominal_specialize_expr(target, applications), nominal_specialize_expr(index, applications), value_type, value_span)
+    IrSlice(kind, target, start, end, source_type, value_span)
+      IrSlice(kind, nominal_specialize_expr(target, applications), nominal_specialize_optional(start, applications), nominal_specialize_optional(end, applications), value_type, value_span)
+    IrConditional(condition, consequent, alternative, source_type, value_span)
+      IrConditional(nominal_specialize_expr(condition, applications), nominal_specialize_expr(consequent, applications), nominal_specialize_expr(alternative, applications), value_type, value_span)
+    IrBlockExpr(body, source_type, value_span)
+      IrBlockExpr(nominal_specialize_statements(body, applications, []), value_type, value_span)
+
+nominal_specialize_fields(values, state, output)
+  if len(values) == 0
+    nominal_reverse_fields(output, [])
+  else
+    field = head(values)
+    next = IrField(field.name, nominal_erase_type(field.value_type, state), field.span)
+    nominal_specialize_fields(tail(values), state, [next] + output)
+
+nominal_specialize_variants(values, owner, state, output)
+  if len(values) == 0
+    nominal_reverse_variants(output, [])
+  else
+    variant = head(values)
+    next = IrVariant(owner, variant.name, nominal_specialize_fields(variant.fields, state, []), variant.span)
+    nominal_specialize_variants(tail(values), owner, state, [next] + output)
+
+nominal_specialize_arms(values, target_type, applications, output)
+  if len(values) == 0
+    nominal_reverse_arms(output, [])
+  else
+    arm = head(values)
+    source_variant = arm.variant
+    owner = nominal_ir_owner(target_type, applications.state)
+    variant = IrVariant(owner, source_variant.name, nominal_specialize_fields(source_variant.fields, applications.state, []), source_variant.span)
+    next = IrMatchArm(variant, arm.bindings, nominal_specialize_statements(arm.body, applications, []), arm.span)
+    nominal_specialize_arms(tail(values), target_type, applications, [next] + output)
+
+nominal_specialize_statement(value, applications)
+  state = applications.state
+  match value
+    IrBind(name, expression, value_type, value_span)
+      IrBind(name, nominal_specialize_expr(expression, applications), nominal_erase_type(value_type, state), value_span)
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      IrFunction(name, params, nominal_specialize_statements(body, applications, []), nominal_erase_type(value_type, state), fn_no_alloc, value_span)
+    IrExprStmt(expression, value_type, value_span)
+      IrExprStmt(nominal_specialize_expr(expression, applications), nominal_erase_type(value_type, state), value_span)
+    IrIf(condition, body, alternative, value_type, value_span)
+      IrIf(nominal_specialize_expr(condition, applications), nominal_specialize_statements(body, applications, []), nominal_specialize_statements(alternative, applications, []), nominal_erase_type(value_type, state), value_span)
+    IrType(name, variants, layout, value_type, value_span)
+      IrType(name, nominal_specialize_variants(variants, name, state, []), layout, nominal_erase_type(value_type, state), value_span)
+    IrMatch(target, arms, value_type, value_span)
+      IrMatch(nominal_specialize_expr(target, applications), nominal_specialize_arms(arms, ir_expr_type(target), applications, []), nominal_erase_type(value_type, state), value_span)
+    IrAssign(name, expression, value_type, value_span)
+      IrAssign(name, nominal_specialize_expr(expression, applications), nominal_erase_type(value_type, state), value_span)
+    IrWhile(condition, body, value_type, value_span)
+      IrWhile(nominal_specialize_expr(condition, applications), nominal_specialize_statements(body, applications, []), nominal_erase_type(value_type, state), value_span)
+    IrReturn(expression, value_type, value_span)
+      IrReturn(nominal_specialize_expr(expression, applications), nominal_erase_type(value_type, state), value_span)
+    IrBreak(value_type, value_span)
+      IrBreak(nominal_erase_type(value_type, state), value_span)
+    IrContinue(value_type, value_span)
+      IrContinue(nominal_erase_type(value_type, state), value_span)
+
+nominal_specialize_statements(values, applications, output)
+  if len(values) == 0
+    nominal_reverse_statements(output, [])
+  else
+    statement = head(values)
+    match statement
+      IrType(name, variants, layout, value_type, value_span)
+        match nominal_ir_template(name, applications.templates)
+          NominalIrTemplateMissing()
+            next = nominal_specialize_statement(statement, applications)
+            nominal_specialize_statements(tail(values), applications, [next] + output)
+          NominalIrTemplateFound(template)
+            declarations = nominal_application_declarations(template, reverse_types(applications.applications, []), applications.state, [])
+            nominal_specialize_statements(tail(values), applications, nominal_reverse_statements(declarations, output))
+      IrBind(name, expression, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrExprStmt(expression, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrIf(condition, body, alternative, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrMatch(target, arms, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrAssign(name, expression, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrWhile(condition, body, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrReturn(expression, value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrBreak(value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+      IrContinue(value_type, value_span)
+        nominal_specialize_statements(tail(values), applications, [nominal_specialize_statement(statement, applications)] + output)
+
+specialize_nominal_ir(program)
+  match program
+    IrProgram(statements, state)
+      templates = nominal_collect_templates(statements, [])
+      if len(templates) == 0
+        program
+      else
+        // Semantic and privacy checking has finished. Avoid instantiating
+        // unreachable generated helpers whose type parameters stayed open.
+        match strip_unused_imported_ir_functions(program)
+          IrProgram(live_statements, live_state)
+            initial = NominalIrApplications(templates, [], EmptySymbolMap(), live_state)
+            collected = nominal_collect_statements(live_statements, initial)
+            IrProgram(nominal_specialize_statements(live_statements, collected, []), live_state)

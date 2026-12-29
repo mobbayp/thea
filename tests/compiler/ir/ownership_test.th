@@ -1,0 +1,85 @@
+from thea.compiler.parsing.parser import *
+from thea.compiler.parsing.parse_results import *
+from thea.compiler.analysis.checker_statement import *
+from thea.compiler.analysis.checked_syntax import *
+from thea.compiler.ir.lower import lower_checked_program
+from thea.compiler.ir.dead_strip import strip_unused_imported_ir_functions
+from thea.compiler.ir.optimizer import *
+from thea.compiler.ir.flow_analysis import *
+from thea.language.source_location import Diagnostic
+
+count_ownership(lifetimes: List[FlowLifetime], wanted: Int, count: Int) -> Int
+  if len(lifetimes) == 0
+    count
+  else
+    match head(lifetimes)
+      FlowLifetime(id, ownership, uses, last_use)
+        if ownership == wanted
+          count_ownership(tail(lifetimes), wanted, count + 1)
+        else
+          count_ownership(tail(lifetimes), wanted, count)
+
+count_array_ownership(values: List[FlowValue], wanted: Int, count: Int) -> Int
+  if len(values) == 0
+    count
+  else
+    match head(values)
+      FlowValue(id, op, inputs, value_type, ownership, effect, shape, parallel, value_span)
+        if ownership == wanted and shape == FLOW_SHAPE_ARRAY
+          count_array_ownership(tail(values), wanted, count + 1)
+        else
+          count_array_ownership(tail(values), wanted, count)
+
+find_unique_array(values: List[FlowValue]) -> Int
+  if len(values) == 0
+    -1
+  else
+    match head(values)
+      FlowValue(id, op, inputs, value_type, ownership, shape_effect, shape, parallel, value_span)
+        if ownership == FLOW_OWN_UNIQUE and shape == FLOW_SHAPE_ARRAY
+          id
+        else
+          find_unique_array(tail(values))
+
+check_array_lifetime(lifetimes: List[FlowLifetime], wanted: Int) -> Bool
+  if len(lifetimes) == 0
+    false
+  else
+    match head(lifetimes)
+      FlowLifetime(id, ownership, uses, last_use)
+        if id == wanted
+          ownership == FLOW_OWN_UNIQUE and uses == 3 and last_use > id
+        else
+          check_array_lifetime(tail(lifetimes), wanted)
+
+run_ownership_test()
+  source = "identity(values: Array[Float]) -> Array[Float] = values\nvalues = Array([1.0, 2.0])\nfirst = values[0]\nsecond = values[1]\nalias = identity(values)\nliteral = \"ab\"\ntext = float_text(first)\npart = text[0:1]\nprint(first)\nprint(second)\nprint(alias[0])\nprint(literal)\nprint(len(part))\n"
+  match parse_source(source, "ownership-test.thea")
+    ParseOk(program)
+      match typecheck_program(program)
+        CheckOk(checked)
+          ir = lower_checked_program(checked)
+          stripped = strip_unused_imported_ir_functions(ir)
+          match optimize_ir_program(stripped)
+            OptimizationResult(optimized, rewrites)
+              match analyze_flow(optimized)
+                FlowProgram(flow_source, values, lifetimes, escapes, pure_values, effectful_values, parallel_values, unique_values)
+                  print(count_ownership(lifetimes, FLOW_OWN_INLINE, 0) > 0)
+                  print(count_ownership(lifetimes, FLOW_OWN_OWNED, 0) > 0)
+                  print(count_ownership(lifetimes, FLOW_OWN_UNIQUE, 0) > 0)
+                  print(count_ownership(lifetimes, FLOW_OWN_SHARED, 0) > 0)
+                  print(count_ownership(lifetimes, FLOW_OWN_BORROWED, 0) > 0)
+                  print(count_ownership(lifetimes, FLOW_OWN_IMMORTAL, 0) > 0)
+                  array_id = find_unique_array(values)
+                  print(array_id >= 0)
+                  print(check_array_lifetime(lifetimes, array_id))
+                  print(count_array_ownership(values, FLOW_OWN_UNIQUE, 0) == 1)
+                  print(count_array_ownership(values, FLOW_OWN_OWNED, 0) > 0)
+        CheckError(error)
+          match error
+            Diagnostic(message, error_span)
+              abort(message)
+    ParseError(error)
+      abort("unexpected ownership parse failure")
+
+run_ownership_test()

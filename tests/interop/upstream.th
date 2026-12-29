@@ -1,0 +1,70 @@
+// Exercise actual upstream C implementations through the Thea ABI.
+import compress
+import sqlite
+from option import Ok, Err
+from bytes import byte_buffer
+
+cross_decode(data: String) -> String
+  cap = Int(c_call_i32("LZ4_compressBound", "I", I32(len(data))))
+  target = c_alloc_zero(cap)
+  size = Int(c_call_i32("LZ4_compress_default", "SpII", data, target, I32(len(data)), I32(cap)))
+  if size <= 0
+    abort("LZ4 compression failed")
+  upstream = c_copy_string(target, size)
+  match compress.lz4_decompress_block(upstream, len(data))
+    Err(message)
+      abort(message)
+    Ok(decoded)
+      if decoded != data
+        abort("Thea decoded different bytes")
+  packed = compress.lz4_compress_block(data)
+  written = Int(c_call_i32("LZ4_decompress_safe", "SpII", packed, target, I32(len(packed)), I32(len(data))))
+  if written != len(data) or c_copy_string(target, written) != data
+    abort("upstream LZ4 decoded different bytes")
+  c_free(target)
+  packed
+
+payload(n: Int) -> String
+  mut buf = byte_buffer()
+  mut i = 0
+  while i < n
+    buf = buf.append_byte((i * 73 + i / 251) % 256)
+    i += 1
+  buf.finish()
+
+print(Int(c_call_i32("LZ4_versionNumber", "")))
+print(Int(c_call_i32("sqlite3_libversion_number", "")))
+for n in [1, 7, 12, 13, 21, 255, 1024, 4096, 65536]
+  _ = cross_decode(payload(n))
+original = payload(70003)
+block = cross_decode(original)
+print("lz4-ok")
+
+path = "example.sqlite"
+insert = sqlite.Statement("INSERT INTO blocks VALUES (?, ?)", [sqlite.SqlInt(1), sqlite.SqlBlob(block)])
+create = sqlite.Statement("CREATE TABLE blocks (id INTEGER PRIMARY KEY, body BLOB)", [])
+match sqlite.transaction(path, [create, insert])
+  sqlite.BatchError(e)
+    abort(e.message)
+  sqlite.BatchOk(_)
+    unit
+// The second insert violates the primary key and must roll back the first.
+other = sqlite.Statement("INSERT INTO blocks VALUES (?, ?)", [sqlite.SqlInt(2), sqlite.SqlBlob("unused")])
+match sqlite.transaction(path, [other, insert])
+  sqlite.BatchOk(_)
+    abort("duplicate key accepted")
+  sqlite.BatchError(_)
+    unit
+match sqlite.query(path, "SELECT body FROM blocks WHERE id >= ?", [sqlite.SqlInt(1)])
+  sqlite.QueryError(e)
+    abort(e.message)
+  sqlite.QueryOk(rows)
+    if len(rows.values) != 1
+      abort("incomplete rollback")
+    match rows.values[0][0]
+      sqlite.SqlBlob(value)
+        if value != block
+          abort("blob changed in storage")
+      _
+        abort("expected blob")
+print("sqlite-ok")

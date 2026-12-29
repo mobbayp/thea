@@ -1,0 +1,72 @@
+// Renderer-independent 2D affine transforms shared by the UI scene and Metal renderer.
+
+public
+// 2D affine matrix [a b tx; c d ty; 0 0 1] paired with its analytical inverse [ia ib itx; ic id ity].
+class Xform2D
+  a: Float
+  b: Float
+  tx: Float
+  c: Float
+  d: Float
+  ty: Float
+  ia: Float
+  ib: Float
+  itx: Float
+  ic: Float
+  id: Float
+  ity: Float
+
+private
+xform_from_mat(a: Float, b: Float, tx: Float, c: Float, d: Float, ty: Float) -> Xform2D
+  det = a * d - b * c
+  safe_det = if abs_float(det) < 0.000001 then (if det < 0.0 then -0.000001 else 0.000001) else det
+  inv = 1.0 / safe_det
+  ia = d * inv
+  ib = -b * inv
+  ic = -c * inv
+  id = a * inv
+  itx = -(ia * tx + ib * ty)
+  ity = -(ic * tx + id * ty)
+  Xform2D(a, b, tx, c, d, ty, ia, ib, itx, ic, id, ity)
+
+public
+xform_identity() -> Xform2D
+  Xform2D(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+xform_translate(dx: Float, dy: Float) -> Xform2D
+  Xform2D(1.0, 0.0, dx, 0.0, 1.0, dy, 1.0, 0.0, -dx, 0.0, 1.0, -dy)
+
+xform_scale(sx: Float, sy: Float) -> Xform2D
+  xform_from_mat(sx, 0.0, 0.0, 0.0, sy, 0.0)
+
+xform_rotate(rad: Float) -> Xform2D
+  ca = cos(rad)
+  sa = sin(rad)
+  xform_from_mat(ca, -sa, 0.0, sa, ca, 0.0)
+
+xform_mul(p: Xform2D, ch: Xform2D) -> Xform2D
+  na = p.a * ch.a + p.b * ch.c
+  nb = p.a * ch.b + p.b * ch.d
+  ntx = p.a * ch.tx + p.b * ch.ty + p.tx
+  nc = p.c * ch.a + p.d * ch.c
+  nd = p.c * ch.b + p.d * ch.d
+  nty = p.c * ch.tx + p.d * ch.ty + p.ty
+  xform_from_mat(na, nb, ntx, nc, nd, nty)
+
+xform_rotate_around(cx: Float, cy: Float, rad: Float) -> Xform2D
+  xform_mul(xform_translate(cx, cy), xform_mul(xform_rotate(rad), xform_translate(-cx, -cy)))
+
+xform_scale_around(cx: Float, cy: Float, sx: Float, sy: Float) -> Xform2D
+  xform_mul(xform_translate(cx, cy), xform_mul(xform_scale(sx, sy), xform_translate(-cx, -cy)))
+
+xform_apply_x(xf: Xform2D, x: Float, y: Float) -> Float
+  xf.a * x + xf.b * y + xf.tx
+
+xform_apply_y(xf: Xform2D, x: Float, y: Float) -> Float
+  xf.c * x + xf.d * y + xf.ty
+
+xform_inv_apply_x(xf: Xform2D, x: Float, y: Float) -> Float
+  xf.ia * x + xf.ib * y + xf.itx
+
+xform_inv_apply_y(xf: Xform2D, x: Float, y: Float) -> Float
+  xf.ic * x + xf.id * y + xf.ity

@@ -1,0 +1,144 @@
+name: Linux CI (x86-64 & ARM64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  LLVM_VERSION: "23.1.8"
+
+jobs:
+  build-and-verify:
+    name: ${{ matrix.job_name }} (${{ matrix.label }} — LLVM 23 + 3-Stage Self-Host + Tests)
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job_name: linux-x86_64
+            arch: x86_64
+            label: Ubuntu x86-64
+            runs_on: ubuntu-latest
+            target_triple: x86_64-unknown-linux-gnu
+            cache_arch: x64
+            llvm_asset: LLVM-23.1.8-Linux-X64.tar.xz
+            llvm_sha256: 086f7f95f2273575072ad9adaabb5336eaa81ea3a9636543c08ef956de4e3d9e
+          - job_name: linux-arm64
+            arch: aarch64
+            label: Ubuntu ARM64
+            runs_on: ubuntu-24.04-arm
+            target_triple: aarch64-unknown-linux-gnu
+            cache_arch: arm64
+            llvm_asset: LLVM-23.1.8-Linux-ARM64.tar.xz
+            llvm_sha256: 958455419baa6365f0cf410432cc909787a39a23ad36a94b1feef65fef7f5b2b
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Free runner disk space for LLVM 23 toolchain
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install Linux system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          xml_pkg="libxml2"
+          if apt-cache show libxml2-16 >/dev/null 2>&1; then
+            xml_pkg="libxml2-16"
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils libsqlite3-dev libcurl4-openssl-dev libssl-dev libncurses6 "${xml_pkg}" libedit2
+
+      - name: Cache LLVM 23.1.8 Linux ${{ matrix.arch }} toolchain
+        id: cache-llvm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-23.1.8-linux-${{ matrix.cache_arch }}-v1
+
+      - name: Install LLVM 23.1.8 Linux ${{ matrix.arch }} (user-space, SHA-256 verified)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        env:
+          MATRIX_LLVM_ASSET: ${{ matrix.llvm_asset }}
+          MATRIX_LLVM_SHA256: ${{ matrix.llvm_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/${MATRIX_LLVM_ASSET}"
+          stage="${HOME}/.local/llvm-23.stage"
+          curl -fSL --retry 3 \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/${MATRIX_LLVM_ASSET}" \
+            -o "${archive}"
+          printf '%s  %s\n' "${MATRIX_LLVM_SHA256}" "${archive}" | sha256sum -c -
+          rm -rf "${stage}" "${HOME}/.local/llvm-23"
+          mkdir -p "${stage}" "${HOME}/.local"
+          tar -xJf "${archive}" --strip-components=1 -C "${stage}"
+          mv "${stage}" "${HOME}/.local/llvm-23"
+          rm -f "${archive}"
+
+      - name: Verify LLVM 23.1.8 Clang, LLD, and LLDB
+        run: |
+          uname -a
+          ~/.local/llvm-23/bin/clang --version
+          ~/.local/llvm-23/bin/ld.lld --version
+          ~/.local/llvm-23/bin/lldb --version || echo "note: bundled lldb unavailable on this runner"
+
+      - name: Build script, debugger pretty-printers & launcher syntax check
+        run: |
+          sh -n bin/thea tools/install.sh
+          python3 -m py_compile \
+            tools/build_common.py \
+            tools/build_linux.py \
+            tools/debug/thea_lldb.py \
+            tools/debug/thea_gdb.py \
+            tests/cli/launcher.py \
+            tests/runtime/linux_x64.py \
+            tests/compiler/arm64_debuggers.py
+
+      - name: Bootstrap & 3-stage self-host fixed-point verification (${{ matrix.target_triple }})
+        run: python3 tools/build_linux.py --self-host
+
+      - name: Verify native Linux tooling (doctor --json)
+        run: bin/thea doctor --json
+
+      - name: Verify library layout and import aliases
+        run: python3 tests/stdlib/layout.py
+
+      - name: Check execution modes, invalid programs and cache invalidation
+        run: python3 tests/compiler/release_matrix.py
+
+      - name: Verify the tokenizer and telemetry against independent answers
+        run: python3 benchmarks/check_workloads.py
+
+      - name: Test upstream SQLite and LZ4 integration
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 tests/interop/upstream.py --download
+
+      - name: Run native Linux smoke suite
+        run: bin/thea test
+
+      - name: Run launcher bootstrap suite
+        run: python3 tests/cli/launcher.py
+
+      - name: Run comprehensive Linux verification suite
+        run: python3 tests/runtime/linux_x64.py
+
+      - name: Run Linux x86-64 Direct-IR JIT & fallback suite
+        if: matrix.arch == 'x86_64'
+        run: python3 tests/compiler/direct_ir_x64_linux.py
+
+      - name: Run Linux ARM64 & debugger pretty-printer suite
+        run: python3 tests/compiler/arm64_debuggers.py

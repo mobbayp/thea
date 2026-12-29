@@ -1,0 +1,131 @@
+from thea.compiler.codegen.native.linux.compile_program import *
+from thea.compiler.codegen.native.arch.x86_64.encode import *
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.checked_syntax import ordinary_layout_info
+from thea.language.source_location import Span
+import stdlib
+from stdlib import bytes
+
+// Linux/x86-64 counterpart to callable_test.thea. Exercise typed IR
+// independently of parsing and require the synthetic object to use ELF.
+test_print(value: IrExpr, at: Span)
+  value_type = ir_expr_type(value)
+  callee = IrName("print", FunctionType([value_type], value_type), at)
+  IrExprStmt(IrCall(callee, [value], value_type, at), value_type, at)
+
+test_function(name, operation, operand, at: Span)
+  integer = NumberType()
+  signature = FunctionType([integer], integer)
+  result = IrBinary(operation, IrName("value", integer, at), IrNumber(operand, integer, at), integer, at)
+  IrFunction(name, ["value"], [IrExprStmt(result, integer, at)], signature, false, at)
+
+test_render_denial(statements, value, at)
+  match compile_linux_object(IrProgram(statements + [test_print(value, at)], empty_type_state()))
+    LinuxObjectOk(object)
+      false
+    LinuxObjectError(error)
+      error.message == "direct native callable printing is not implemented"
+
+test_displacement(target, pc, at)
+  signature = FunctionType([NumberType()], NumberType())
+  identity = native_callable_identity_data("function:far")
+  metadata_at = 5 + len(identity)
+  match native_compile_callable_value("far", signature, 0, native_functions([NativeFunctionLayout("far", target)]), pc, at)
+    NativeExprOk(code, next)
+      code[metadata_at + 8:metadata_at + 16] == native_u64_bytes(target - (pc + metadata_at))
+    NativeExprError(error)
+      false
+
+// The compiler itself has thousands of functions. A right-fold sum once
+// exhausted the default 8 MiB stack at about 2,000 measured functions.
+test_function_sizes(index, count, reversed)
+  if index == count
+    reversed
+  else
+    test_function_sizes(index + 1, count, [NativeFunctionSize("measured", index + 1)] + reversed)
+
+test_function_size_total()
+  if native_function_sizes_total([]) != 0
+    abort("empty native function size total changed")
+  else
+    if native_function_sizes_total([NativeFunctionSize("first", 17), NativeFunctionSize("second", 29), NativeFunctionSize("last", 31)]) != 77
+      abort("native function size total changed")
+    else
+      if native_function_sizes_total(test_function_sizes(0, 10000, [])) != 50005000
+        abort("large native function size total changed")
+      else
+        0
+
+test_repeated_text(part, count, result)
+  if count == 0
+    result
+  else
+    test_repeated_text(part, count - 1, result + part)
+
+test_function_offsets()
+  entries = [NativeFunctionLayout("first", 17), NativeFunctionLayout("first", 99), NativeFunctionLayout("negative", -7), NativeFunctionLayout("zero", 0)]
+  base = native_functions(entries)
+  overlay = native_extend_functions([NativeFunctionLayout("first", 23), NativeFunctionLayout("first", 42), NativeFunctionLayout("<frame checkpoint>", -1)], base)
+  if native_function_offset("first", base) != 17 or native_function_offset("first", overlay) != 23
+    abort("native function offset precedence changed")
+  if native_function_offset("negative", overlay) != -7 or native_function_offset("zero", overlay) != 0
+    abort("native function metadata offset changed")
+  if native_function_offset("missing", overlay) != -1 or native_function_offset("<frame checkpoint>", overlay) != -1
+    abort("native missing/negative offset changed")
+  if len(base.layouts) != 4 or len(overlay.layouts) != 7 or overlay.layouts[1].offset != 42
+    abort("native ordered function layouts changed")
+  if native_function_offset("missing", native_functions([])) != -1
+    abort("native empty function lookup changed")
+  prefix = test_repeated_text("a", 128, "")
+  suffix = test_repeated_text("z", 128, "")
+  left = prefix + "x" + suffix
+  right = prefix + "y" + suffix
+  missing = prefix + "z" + suffix
+  collisions = native_functions([NativeFunctionLayout(left, 101), NativeFunctionLayout(right, 202)])
+  replaced = native_extend_functions([NativeFunctionLayout(right, 303)], collisions)
+  if native_layout_hash(left) != native_layout_hash(right) or native_layout_hash(left) != native_layout_hash(missing)
+    abort("native function offset collision control is invalid")
+  if native_function_offset(left, replaced) != 101 or native_function_offset(right, replaced) != 303 or native_function_offset(missing, replaced) != -1
+    abort("native function hash collision aliased a complete key")
+  if native_function_offset(right, collisions) != 202
+    abort("native function overlay changed its base")
+  0
+
+run(output_path: String)
+  test_function_size_total()
+  test_function_offsets()
+  at = Span("native-callable-ir", 1, 1, 1, 1)
+  integer = NumberType()
+  signature = FunctionType([integer], integer)
+  holder = NominalType("Holder")
+  outer = NominalType("Outer")
+  layout = ordinary_layout_info()
+  holder_type = IrType("Holder", [IrVariant("Holder", "Holder", [IrField("callable", signature, at)], at)], false, holder, at)
+  outer_type = IrType("Outer", [IrVariant("Outer", "Outer", [IrField("holder", holder, at)], at)], false, outer, at)
+  constructor = IrConstructor("Holder", "Holder", ["callable"], layout, FunctionType([signature], holder), at)
+  constructed = IrCall(constructor, [IrName("increment", signature, at)], holder, at)
+  value = IrName("holder", holder, at)
+  second = IrName("second", holder, at)
+  access = IrFieldAccess(value, 0, "callable", layout, signature, at)
+  invoked = IrCall(access, [IrNumber(41, integer, at)], integer, at)
+  changed = IrRecordBuild(SomeIrExpr(value), "Holder", "Holder", ["callable"], [IrNamedValue("callable", 0, IrName("double", signature, at), at)], layout, holder, at)
+  changed_value = IrName("changed", holder, at)
+  changed_access = IrFieldAccess(changed_value, 0, "callable", layout, signature, at)
+  changed_invocation = IrCall(changed_access, [IrNumber(41, integer, at)], integer, at)
+  statements = [outer_type, holder_type, test_function("increment", IR_ADD_NUMBER, 1, at), test_function("double", IR_MUL_NUMBER, 2, at), IrBind("holder", constructed, holder, at), IrBind("second", constructed, holder, at), IrBind("changed", changed, holder, at)]
+  program = IrProgram(statements + [test_print(invoked, at), test_print(IrBinary(IR_EQUAL, value, second, BoolType(), at), at), test_print(changed_invocation, at), test_print(IrBinary(IR_EQUAL, value, changed_value, BoolType(), at), at)], empty_type_state())
+  match compile_linux_object(program)
+    LinuxObjectOk(object)
+      write_file(output_path, object)
+    LinuxObjectError(error)
+      abort(error.message)
+  outer_constructor = IrConstructor("Outer", "Outer", ["holder"], layout, FunctionType([holder], outer), at)
+  print(test_render_denial(statements, value, at))
+  print(test_render_denial(statements, IrCall(outer_constructor, [value], outer, at), at))
+  print(native_u64_bytes(-1) == bytes.bytes_from_ints([255, 255, 255, 255, 255, 255, 255, 255]))
+  print(native_u64_bytes(-9223372036854775807 - 1) == bytes.bytes_from_ints([0, 0, 0, 0, 0, 0, 0, 128]))
+  print(test_displacement(4194304, 0, at))
+  print(test_displacement(0, 4194304, at))
+
+run(arguments()[0])

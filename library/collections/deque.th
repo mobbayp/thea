@@ -1,0 +1,58 @@
+// Persistent double-ended queue. Both ends are populated for lengths >= 2.
+// Split the remaining side in half when one runs out. Amortized O(1) along
+// one history, as branching from an older deque can repeat a split.
+public
+opaque class Deque[T]
+  front: List[T]
+  back: List[T]
+
+  length(self) -> Int = len(self.front) + len(self.back)
+  is_empty(self) -> Bool = self.length() == 0
+
+  reverse(self) -> Deque[T] = Deque(self.back, self.front)
+  values(self) -> List[T] = list_compact(self.front + list_reverse(self.back))
+
+  push_front(self, value: T) -> Deque[T] = balance([value] + self.front, self.back)
+  push_back(self, value: T) -> Deque[T] = balance(self.front, [value] + self.back)
+
+  peek_front(self) -> Optional[T]
+    if len(self.front) > 0
+      Some(head(self.front))
+    elif len(self.back) > 0
+      Some(head(self.back))
+    else
+      None()
+
+  peek_back(self) -> Optional[T] = self.reverse().peek_front()
+
+  pop_front(self) -> Optional[DequeItem[T]]
+    if len(self.front) > 0
+      Some(DequeItem(head(self.front), balance(tail(self.front), self.back)))
+    elif len(self.back) > 0
+      Some(DequeItem(head(self.back), Deque([], [])))
+    else
+      None()
+
+  pop_back(self) -> Optional[DequeItem[T]]
+    match self.reverse().pop_front()
+      Some(item)
+        Some(DequeItem(item.value, item.rest.reverse()))
+      None()
+        None()
+
+class DequeItem[T]
+  value: T
+  rest: Deque[T]
+
+deque[T](values: List[T]) -> Deque[T] = balance(list_compact(values), [])
+
+private
+balance[T](front: List[T], back: List[T]) -> Deque[T]
+  if len(back) == 0 and len(front) >= 2
+    mid = len(front) / 2
+    Deque(front[:mid], list_reverse(front[mid:]))
+  elif len(front) == 0 and len(back) >= 2
+    mid = len(back) / 2
+    Deque(list_reverse(back[mid:]), back[:mid])
+  else
+    Deque(front, back)

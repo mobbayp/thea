@@ -1,0 +1,2126 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.type_system import *
+from thea.compiler.analysis.checked_syntax import SymbolMap, EmptySymbolMap, IndexSymbol, SymbolEntry, SymbolMissing, SymbolFound
+from thea.compiler.analysis.checker_context import symbol_hash, symbol_map_put_at, symbol_map_lookup_at
+from thea.language.program.builtins import thea_bare_metal_name, thea_bit_cast_name, thea_static_bytes_builtin_name, thea_c_foreign_name, thea_typed_storage_name, thea_numeric_conversion_name, thea_math_name
+from thea.language.program.exact_width import exact_width_kind, exact_width_bits
+from thea.language.program.simd import SIMD_F32X4, SIMD_F32X8, SIMD_F64X4
+from thea.language.program.tokens import TOKEN_MINUS, TOKEN_NOT, TOKEN_TILDE
+from thea.language.source_location import Span
+
+// A bounded expression substitution, never a call/argument scheduling pass.
+// Bodies have at most 24 pure scalar nodes; actuals are initialized local
+// reads or literals. No new effects, references, source spans or IR forms.
+class ScalarInlineFunction
+  name: String
+  params: List[String]
+  signature: TypeNode
+  expression: IrExpr
+
+type ScalarInlineLookup
+  NoScalarInlineFunction()
+  FoundScalarInlineFunction(value: ScalarInlineFunction)
+
+class ScalarInlineExpr
+  value: IrExpr
+  rewrites: Int
+
+class ScalarInlineExprs
+  values: List[IrExpr]
+  rewrites: Int
+
+class ScalarInlineStatements
+  values: List[IrStmt]
+  rewrites: Int
+
+class ScalarInlineArms
+  values: List[IrMatchArm]
+  rewrites: Int
+
+class ScalarInliningResult
+  program: IrProgram
+  rewrites: Int
+
+scalar_inline_type(value: TypeNode) -> Bool
+  value == NumberType() or value == BoolType() or scalar_inline_fixed(value)
+
+scalar_inline_fixed(value: TypeNode) -> Bool
+  match value
+    FixedIntType(kind)
+      true
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    FunctionType(params, result)
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(owner, args)
+      false
+
+scalar_inline_types(values: List[TypeNode]) -> Bool
+  if len(values) == 0 then true else scalar_inline_type(head(values)) and scalar_inline_types(tail(values))
+
+scalar_inline_signature(value: TypeNode) -> Bool
+  match value
+    FunctionType(params, result)
+      len(params) <= 8 and scalar_inline_types(params) and scalar_inline_type(result)
+    VariableType(id)
+      false
+    NumberType()
+      false
+    FixedIntType(kind)
+      false
+    FloatType()
+      false
+    F32Type()
+      false
+    SimdType(sk)
+      false
+    BoolType()
+      false
+    StringType()
+      false
+    ListType(element)
+      false
+    ArrayType(element)
+      false
+    FixedArrayType(element, length)
+      false
+    NominalType(name)
+      false
+    AppliedNominalType(owner, args)
+      false
+
+scalar_inline_has(names: List[String], name: String) -> Bool
+  if len(names) == 0 then false else head(names) == name or scalar_inline_has(tail(names), name)
+
+scalar_inline_return(values: List[IrStmt]) -> IrOptionalExpr
+  if len(values) != 1
+    NoIrExpr()
+  else
+    match head(values)
+      IrExprStmt(value, value_type, span)
+        SomeIrExpr(value)
+      IrIf(condition, body, alternative, value_type, span)
+        match scalar_inline_return(body)
+          NoIrExpr()
+            NoIrExpr()
+          SomeIrExpr(yes)
+            match scalar_inline_return(alternative)
+              NoIrExpr()
+                NoIrExpr()
+              SomeIrExpr(no)
+                SomeIrExpr(IrConditional(condition, yes, no, value_type, span))
+      IrBind(name, value, value_type, span)
+        NoIrExpr()
+      IrFunction(name, params, body, value_type, fn_no_alloc, span)
+        NoIrExpr()
+      IrType(name, variants, layout, value_type, span)
+        NoIrExpr()
+      IrMatch(target, arms, value_type, span)
+        NoIrExpr()
+      IrAssign(name, value, value_type, span)
+        NoIrExpr()
+      IrWhile(condition, body, value_type, span)
+        NoIrExpr()
+      IrReturn(expression, value_type, span)
+        NoIrExpr()
+      IrBreak(value_type, span)
+        NoIrExpr()
+      IrContinue(value_type, span)
+        NoIrExpr()
+
+scalar_inline_cost(value: IrExpr, params: List[String], budget: Int) -> Int
+  if budget <= 0 or not scalar_inline_type(ir_expr_type(value))
+    -1
+  else
+    match value
+      IrNumber(number, value_type, span)
+        1
+      IrBool(flag, value_type, span)
+        1
+      IrName(name, value_type, span)
+        if scalar_inline_has(params, name) then 1 else -1
+      IrUnary(op, right, value_type, span)
+        cost = scalar_inline_cost(right, params, budget - 1)
+        if cost < 0 then -1 else cost + 1
+      IrBinary(op, left, right, value_type, span)
+        first = scalar_inline_cost(left, params, budget - 1)
+        second = if first < 0 then -1 else scalar_inline_cost(right, params, budget - first - 1)
+        if first < 0 or second < 0 then -1 else first + second + 1
+      IrConditional(condition, yes, no, value_type, span)
+        first = scalar_inline_cost(condition, params, budget - 1)
+        second = if first < 0 then -1 else scalar_inline_cost(yes, params, budget - first - 1)
+        third = if second < 0 then -1 else scalar_inline_cost(no, params, budget - first - second - 1)
+        if first < 0 or second < 0 or third < 0 then -1 else first + second + third + 1
+      IrFloat(text, value_type, span)
+        -1
+      IrString(text, value_type, span)
+        -1
+      IrList(elements, value_type, span)
+        -1
+      IrConstructor(owner, name, fields, layout, value_type, span)
+        -1
+      IrCall(callee, args, value_type, span)
+        -1
+      IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+        -1
+      IrFieldAccess(target, index, name, layout, value_type, span)
+        -1
+      IrIndex(sequence, target, index, value_type, span)
+        -1
+      IrSlice(sequence, target, start, end, value_type, span)
+        -1
+      IrBlockExpr(body, value_type, span)
+        -1
+
+general_has_prefix(text: String, prefix: String) -> Bool
+  len(text) >= len(prefix) and text[:len(prefix)] == prefix
+
+general_is_compiler_intrinsic_symbol(name: String) -> Bool
+  general_has_prefix(name, "@module:metal:") or general_has_prefix(name, "@module:cuda:") or general_has_prefix(name, "@module:hip:") or general_has_prefix(name, "@module:memory.owned_buffer:") or general_has_prefix(name, "@module:memory.typed_buffer:") or name == "@module:os:now_unix_ms" or name == "@module:os:sleep_ms" or name == "@module:os:monotonic_ns" or name == "@module:os:now_unix_ns"
+
+scalar_inline_candidates(statements: List[IrStmt], output: List[ScalarInlineFunction]) -> List[ScalarInlineFunction]
+  if len(statements) == 0 or len(output) == 128
+    output
+  else
+    match head(statements)
+      IrFunction(name, params, body, signature, fn_no_alloc, span)
+        if general_is_compiler_intrinsic_symbol(name) or not scalar_inline_signature(signature)
+          scalar_inline_candidates(tail(statements), output)
+        else
+          match scalar_inline_return(body)
+            NoIrExpr()
+              scalar_inline_candidates(tail(statements), output)
+            SomeIrExpr(expression)
+              cost = scalar_inline_cost(expression, params, 24)
+              candidate = ScalarInlineFunction(name, params, signature, expression)
+              scalar_inline_candidates(tail(statements), if cost < 0 then output else output + [candidate])
+      IrBind(name, value, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrExprStmt(value, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrIf(condition, body, alternative, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrType(name, variants, layout, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrMatch(target, arms, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrAssign(name, value, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrWhile(condition, body, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrReturn(expression, value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrBreak(value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+      IrContinue(value_type, span)
+        scalar_inline_candidates(tail(statements), output)
+
+scalar_inline_find(name: String, values: List[ScalarInlineFunction]) -> ScalarInlineLookup
+  if len(values) == 0 then NoScalarInlineFunction() else (if head(values).name == name then FoundScalarInlineFunction(head(values)) else scalar_inline_find(name, tail(values)))
+
+scalar_inline_actual(value: IrExpr, locals: List[String]) -> Bool
+  match value
+    IrNumber(number, value_type, span)
+      scalar_inline_type(value_type)
+    IrBool(flag, value_type, span)
+      true
+    IrName(name, value_type, span)
+      scalar_inline_type(value_type) and scalar_inline_has(locals, name)
+    IrFloat(text, value_type, span)
+      false
+    IrString(text, value_type, span)
+      false
+    IrList(elements, value_type, span)
+      false
+    IrConstructor(owner, name, fields, layout, value_type, span)
+      false
+    IrUnary(op, right, value_type, span)
+      false
+    IrBinary(op, left, right, value_type, span)
+      false
+    IrCall(callee, args, value_type, span)
+      false
+    IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+      false
+    IrFieldAccess(target, index, name, layout, value_type, span)
+      false
+    IrIndex(sequence, target, index, value_type, span)
+      false
+    IrSlice(sequence, target, start, end, value_type, span)
+      false
+    IrConditional(condition, yes, no, value_type, span)
+      false
+    IrBlockExpr(body, value_type, span)
+      false
+
+scalar_inline_actuals(values: List[IrExpr], locals: List[String]) -> Bool
+  if len(values) == 0 then true else scalar_inline_actual(head(values), locals) and scalar_inline_actuals(tail(values), locals)
+
+scalar_inline_parameter(name: String, params: List[String], args: List[IrExpr], fallback: IrExpr) -> IrExpr
+  if len(params) == 0 then fallback else (if head(params) == name then head(args) else scalar_inline_parameter(name, tail(params), tail(args), fallback))
+
+scalar_inline_substitute(value: IrExpr, params: List[String], args: List[IrExpr]) -> IrExpr
+  match value
+    IrName(name, value_type, span)
+      scalar_inline_parameter(name, params, args, value)
+    IrUnary(op, right, value_type, span)
+      IrUnary(op, scalar_inline_substitute(right, params, args), value_type, span)
+    IrBinary(op, left, right, value_type, span)
+      IrBinary(op, scalar_inline_substitute(left, params, args), scalar_inline_substitute(right, params, args), value_type, span)
+    IrConditional(condition, yes, no, value_type, span)
+      IrConditional(scalar_inline_substitute(condition, params, args), scalar_inline_substitute(yes, params, args), scalar_inline_substitute(no, params, args), value_type, span)
+    IrNumber(number, value_type, span)
+      value
+    IrBool(flag, value_type, span)
+      value
+    IrFloat(text, value_type, span)
+      value
+    IrString(text, value_type, span)
+      value
+    IrList(elements, value_type, span)
+      value
+    IrConstructor(owner, name, fields, layout, value_type, span)
+      value
+    IrCall(callee, actuals, value_type, span)
+      value
+    IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+      value
+    IrFieldAccess(target, index, name, layout, value_type, span)
+      value
+    IrIndex(sequence, target, index, value_type, span)
+      value
+    IrSlice(sequence, target, start, end, value_type, span)
+      value
+    IrBlockExpr(body, value_type, span)
+      value
+
+scalar_inline_call(callee: IrExpr, args: List[IrExpr], value_type: TypeNode, span, locals: List[String], pool: List[ScalarInlineFunction]) -> ScalarInlineExpr
+  original = IrCall(callee, args, value_type, span)
+  match callee
+    IrName(name, signature, callee_span)
+      if scalar_inline_has(locals, name) or not scalar_inline_actuals(args, locals)
+        ScalarInlineExpr(original, 0)
+      else
+        match scalar_inline_find(name, pool)
+          NoScalarInlineFunction()
+            ScalarInlineExpr(original, 0)
+          FoundScalarInlineFunction(candidate)
+            if signature != candidate.signature or len(args) != len(candidate.params)
+              ScalarInlineExpr(original, 0)
+            else
+              ScalarInlineExpr(scalar_inline_substitute(candidate.expression, candidate.params, args), 1)
+    IrNumber(number, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrBool(flag, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrFloat(text, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrString(text, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrList(elements, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrConstructor(owner, name, fields, layout, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrUnary(op, right, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrBinary(op, left, right, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrCall(target, actuals, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrRecordBuild(base, owner, name, fields, values, layout, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrFieldAccess(target, index, name, layout, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrIndex(sequence, target, index, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrSlice(sequence, target, start, end, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrConditional(condition, yes, no, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+    IrBlockExpr(body, callee_type, callee_span)
+      ScalarInlineExpr(original, 0)
+
+scalar_inline_exprs_acc(values: List[IrExpr], locals: List[String], pool: List[ScalarInlineFunction], reversed: List[IrExpr], rewrites: Int) -> ScalarInlineExprs
+  if len(values) == 0
+    ScalarInlineExprs(list_reverse(reversed), rewrites)
+  else
+    first = scalar_inline_expr(head(values), locals, pool)
+    scalar_inline_exprs_acc(tail(values), locals, pool, [first.value] + reversed, rewrites + first.rewrites)
+
+scalar_inline_exprs(values: List[IrExpr], locals: List[String], pool: List[ScalarInlineFunction]) -> ScalarInlineExprs
+  scalar_inline_exprs_acc(values, locals, pool, [], 0)
+
+scalar_inline_expr(value: IrExpr, locals: List[String], pool: List[ScalarInlineFunction]) -> ScalarInlineExpr
+  match value
+    IrUnary(op, right, value_type, span)
+      child = scalar_inline_expr(right, locals, pool)
+      ScalarInlineExpr(IrUnary(op, child.value, value_type, span), child.rewrites)
+    IrBinary(op, left, right, value_type, span)
+      first = scalar_inline_expr(left, locals, pool)
+      second = scalar_inline_expr(right, locals, pool)
+      ScalarInlineExpr(IrBinary(op, first.value, second.value, value_type, span), first.rewrites + second.rewrites)
+    IrConditional(condition, yes, no, value_type, span)
+      first = scalar_inline_expr(condition, locals, pool)
+      second = scalar_inline_expr(yes, locals, pool)
+      third = scalar_inline_expr(no, locals, pool)
+      ScalarInlineExpr(IrConditional(first.value, second.value, third.value, value_type, span), first.rewrites + second.rewrites + third.rewrites)
+    IrCall(callee, args, value_type, span)
+      target = scalar_inline_expr(callee, locals, pool)
+      actuals = scalar_inline_exprs(args, locals, pool)
+      result = scalar_inline_call(target.value, actuals.values, value_type, span, locals, pool)
+      ScalarInlineExpr(result.value, target.rewrites + actuals.rewrites + result.rewrites)
+    IrNumber(number, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrBool(flag, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrName(name, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrFloat(text, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrString(text, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrList(elements, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrConstructor(owner, name, fields, layout, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrRecordBuild(base, owner, name, fields, values, layout, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrFieldAccess(target, index, name, layout, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrIndex(sequence, target, index, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrSlice(sequence, target, start, end, value_type, span)
+      ScalarInlineExpr(value, 0)
+    IrBlockExpr(body, value_type, span)
+      child = scalar_inline_statements(body, locals, pool)
+      ScalarInlineExpr(IrBlockExpr(child.values, value_type, span), child.rewrites)
+
+scalar_inline_arms_acc(values: List[IrMatchArm], locals: List[String], pool: List[ScalarInlineFunction], reversed: List[IrMatchArm], rewrites: Int) -> ScalarInlineArms
+  if len(values) == 0
+    ScalarInlineArms(list_reverse(reversed), rewrites)
+  else
+    arm = head(values)
+    body = scalar_inline_statements(arm.body, arm.bindings + locals, pool)
+    scalar_inline_arms_acc(tail(values), locals, pool, [IrMatchArm(arm.variant, arm.bindings, body.values, arm.span)] + reversed, rewrites + body.rewrites)
+
+scalar_inline_arms(values: List[IrMatchArm], locals: List[String], pool: List[ScalarInlineFunction]) -> ScalarInlineArms
+  scalar_inline_arms_acc(values, locals, pool, [], 0)
+
+scalar_inline_statements_acc(values: List[IrStmt], locals: List[String], pool: List[ScalarInlineFunction], reversed: List[IrStmt], rewrites: Int) -> ScalarInlineStatements
+  if len(values) == 0
+    ScalarInlineStatements(list_reverse(reversed), rewrites)
+  else
+    value = head(values)
+    match value
+      IrBind(name, expression, value_type, span)
+        child = scalar_inline_expr(expression, locals, pool)
+        scalar_inline_statements_acc(tail(values), [name] + locals, pool, [IrBind(name, child.value, value_type, span)] + reversed, rewrites + child.rewrites)
+      IrAssign(name, expression, value_type, span)
+        child = scalar_inline_expr(expression, locals, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrAssign(name, child.value, value_type, span)] + reversed, rewrites + child.rewrites)
+      IrExprStmt(expression, value_type, span)
+        child = scalar_inline_expr(expression, locals, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrExprStmt(child.value, value_type, span)] + reversed, rewrites + child.rewrites)
+      IrFunction(name, params, body, value_type, fn_no_alloc, span)
+        child = scalar_inline_statements(body, params, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrFunction(name, params, child.values, value_type, fn_no_alloc, span)] + reversed, rewrites + child.rewrites)
+      IrIf(condition, body, alternative, value_type, span)
+        test = scalar_inline_expr(condition, locals, pool)
+        yes = scalar_inline_statements(body, locals, pool)
+        no = scalar_inline_statements(alternative, locals, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrIf(test.value, yes.values, no.values, value_type, span)] + reversed, rewrites + test.rewrites + yes.rewrites + no.rewrites)
+      IrWhile(condition, body, value_type, span)
+        test = scalar_inline_expr(condition, locals, pool)
+        child = scalar_inline_statements(body, locals, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrWhile(test.value, child.values, value_type, span)] + reversed, rewrites + test.rewrites + child.rewrites)
+      IrMatch(target, arms, value_type, span)
+        test = scalar_inline_expr(target, locals, pool)
+        child = scalar_inline_arms(arms, locals, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrMatch(test.value, child.values, value_type, span)] + reversed, rewrites + test.rewrites + child.rewrites)
+      IrType(name, variants, layout, value_type, span)
+        scalar_inline_statements_acc(tail(values), locals, pool, [value] + reversed, rewrites)
+      IrReturn(expression, value_type, span)
+        child = scalar_inline_expr(expression, locals, pool)
+        scalar_inline_statements_acc(tail(values), locals, pool, [IrReturn(child.value, value_type, span)] + reversed, rewrites + child.rewrites)
+      IrBreak(value_type, span)
+        scalar_inline_statements_acc(tail(values), locals, pool, [value] + reversed, rewrites)
+      IrContinue(value_type, span)
+        scalar_inline_statements_acc(tail(values), locals, pool, [value] + reversed, rewrites)
+
+scalar_inline_statements(values: List[IrStmt], locals: List[String], pool: List[ScalarInlineFunction]) -> ScalarInlineStatements
+  scalar_inline_statements_acc(values, locals, pool, [], 0)
+
+inline_scalar_ir_program(program: IrProgram) -> ScalarInliningResult
+  pool = scalar_inline_candidates(program.statements, [])
+  if len(pool) == 0
+    ScalarInliningResult(program, 0)
+  else
+    result = scalar_inline_statements(program.statements, [], pool)
+    ScalarInliningResult(IrProgram(result.values, program.state), result.rewrites)
+
+// ============================================================================
+// General Hygienic Inlining (Floats, Nominals, Arrays, Field/Index, Exact-Width,
+// Builtin Conversions, Multi-Stmt Helpers, Nested Small Calls)
+// ============================================================================
+// Preserves exact left-to-right single evaluation of complex actuals via
+// either provably order-preserving single-use direct substitution or hygienic
+// IrBlockExpr parameter bindings. Strictly respects `no_alloc`, lexical
+// shadowing, recursion cycles, bare-metal/FFI boundaries, and code-size budgets.
+
+class GeneralInlineFunction
+  name: String
+  params: List[String]
+  param_types: List[TypeNode]
+  signature: TypeNode
+  body: List[IrStmt]
+  single_expr: IrOptionalExpr
+  no_alloc: Bool
+  cost: Int
+  free_names: List[String]
+
+class GeneralInlineState
+  next_id: Int
+  rewrites: Int
+  caller_added: Int
+  reserved_ids: SymbolMap
+
+general_int_list_has(xs: List[Int], target: Int) -> Bool
+  for x in xs
+    if x == target
+      return true
+  false
+
+general_add_unique_name(xs: List[String], name: String) -> List[String]
+  if scalar_inline_has(xs, name) then xs else [name] + xs
+
+general_any_shadowed(free_names: List[String], locals: List[String]) -> Bool
+  for n in free_names
+    if scalar_inline_has(locals, n)
+      return true
+  false
+
+class GeneralPrefixInfo
+  max_id: Int
+  reserved: SymbolMap
+
+general_prefix_digit_run(name: String, prefix: String) -> String
+  plen = len(prefix)
+  nlen = len(name)
+  if nlen <= plen
+    return ""
+  mut i = 0
+  while i < plen
+    if byte_at(name, i) != byte_at(prefix, i)
+      return ""
+    i = i + 1
+  start = i
+  while i < nlen
+    b = byte_at(name, i)
+    if b >= 48 and b <= 57
+      i = i + 1
+    else
+      break
+  if i > start then name[start:i] else ""
+
+general_prefix_id_from_name(name: String, prefix: String) -> Int
+  dstr = general_prefix_digit_run(name, prefix)
+  dlen = len(dstr)
+  if dlen == 0 or dlen > 14
+    return -1
+  mut val = 0
+  mut i = 0
+  while i < dlen
+    val = val * 10 + (byte_at(dstr, i) - 48)
+    i = i + 1
+  val
+
+general_prefix_record_name(name: String, prefix: String, info: GeneralPrefixInfo) -> GeneralPrefixInfo
+  dstr = general_prefix_digit_run(name, prefix)
+  dlen = len(dstr)
+  if dlen == 0
+    return info
+  next_res = symbol_map_put_at(symbol_hash(0, dstr), SymbolEntry(0, dstr, IndexSymbol(1)), info.reserved)
+  if dlen > 14
+    GeneralPrefixInfo(info.max_id, next_res)
+  else
+    mut val = 0
+    mut i = 0
+    while i < dlen
+      val = val * 10 + (byte_at(dstr, i) - 48)
+      i = i + 1
+    GeneralPrefixInfo(if val > info.max_id then val else info.max_id, next_res)
+
+general_prefix_record_names(names: List[String], prefix: String, info: GeneralPrefixInfo) -> GeneralPrefixInfo
+  mut cur = info
+  for n in names
+    cur = general_prefix_record_name(n, prefix, cur)
+  cur
+
+general_alloc_id(cur_id: Int, reserved: SymbolMap) -> Int
+  mut id = cur_id
+  while general_top_fn_has(reserved, number_text(id))
+    id = id + 1
+  id
+
+general_collect_prefix_expr(expr: IrExpr, prefix: String, info: GeneralPrefixInfo) -> GeneralPrefixInfo
+  match expr
+    IrName(name, vt, sp)
+      general_prefix_record_name(name, prefix, info)
+    IrUnary(op, right, vt, sp)
+      general_collect_prefix_expr(right, prefix, info)
+    IrBinary(op, left, right, vt, sp)
+      i1 = general_collect_prefix_expr(left, prefix, info)
+      general_collect_prefix_expr(right, prefix, i1)
+    IrCall(callee, args, vt, sp)
+      mut cur = general_collect_prefix_expr(callee, prefix, info)
+      for a in args
+        cur = general_collect_prefix_expr(a, prefix, cur)
+      cur
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      general_collect_prefix_expr(target, prefix, info)
+    IrIndex(seq, target, idx, vt, sp)
+      i1 = general_collect_prefix_expr(target, prefix, info)
+      general_collect_prefix_expr(idx, prefix, i1)
+    IrSlice(seq, target, s, e, vt, sp)
+      mut cur = general_collect_prefix_expr(target, prefix, info)
+      match s
+        SomeIrExpr(se)
+          cur = general_collect_prefix_expr(se, prefix, cur)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          cur = general_collect_prefix_expr(ee, prefix, cur)
+          unit
+        NoIrExpr()
+          unit
+      cur
+    IrConditional(c, y, n, vt, sp)
+      i1 = general_collect_prefix_expr(c, prefix, info)
+      i2 = general_collect_prefix_expr(y, prefix, i1)
+      general_collect_prefix_expr(n, prefix, i2)
+    IrList(elems, vt, sp)
+      mut cur = info
+      for el in elems
+        cur = general_collect_prefix_expr(el, prefix, cur)
+      cur
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur = info
+      match base
+        SomeIrExpr(be)
+          cur = general_collect_prefix_expr(be, prefix, cur)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        cur = general_collect_prefix_expr(nv.value, prefix, cur)
+      cur
+    IrBlockExpr(body, vt, sp)
+      general_collect_prefix_stmts(body, prefix, info)
+    _
+      info
+
+general_collect_prefix_stmts(stmts: List[IrStmt], prefix: String, info: GeneralPrefixInfo) -> GeneralPrefixInfo
+  mut cur = info
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        cur = general_prefix_record_name(name, prefix, cur)
+        cur = general_collect_prefix_expr(expr, prefix, cur)
+        unit
+      IrAssign(name, expr, vt, sp)
+        cur = general_prefix_record_name(name, prefix, cur)
+        cur = general_collect_prefix_expr(expr, prefix, cur)
+        unit
+      IrExprStmt(expr, vt, sp)
+        cur = general_collect_prefix_expr(expr, prefix, cur)
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        cur = general_prefix_record_name(name, prefix, cur)
+        cur = general_prefix_record_names(params, prefix, cur)
+        cur = general_collect_prefix_stmts(body, prefix, cur)
+        unit
+      IrType(name, variants, layout, vt, sp)
+        cur = general_prefix_record_name(name, prefix, cur)
+        for v in variants
+          cur = general_prefix_record_name(v.name, prefix, cur)
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        cur = general_collect_prefix_expr(cond, prefix, cur)
+        cur = general_collect_prefix_stmts(yes, prefix, cur)
+        cur = general_collect_prefix_stmts(no, prefix, cur)
+        unit
+      IrWhile(cond, body, vt, sp)
+        cur = general_collect_prefix_expr(cond, prefix, cur)
+        cur = general_collect_prefix_stmts(body, prefix, cur)
+        unit
+      IrMatch(target, arms, vt, sp)
+        cur = general_collect_prefix_expr(target, prefix, cur)
+        for arm in arms
+          cur = general_prefix_record_names(arm.bindings, prefix, cur)
+          cur = general_collect_prefix_stmts(arm.body, prefix, cur)
+        unit
+      IrReturn(expr, vt, sp)
+        cur = general_collect_prefix_expr(expr, prefix, cur)
+        unit
+      _
+        unit
+  cur
+
+general_collect_prefix_info(stmts: List[IrStmt], prefix: String) -> GeneralPrefixInfo
+  general_collect_prefix_stmts(stmts, prefix, GeneralPrefixInfo(-1, EmptySymbolMap()))
+
+general_max_prefix_id_stmts(stmts: List[IrStmt], prefix: String, cur: Int) -> Int
+  info = general_collect_prefix_stmts(stmts, prefix, GeneralPrefixInfo(cur, EmptySymbolMap()))
+  info.max_id
+
+general_inline_simple_actual(value: IrExpr, locals: List[String]) -> Bool
+  match value
+    IrNumber(n, vt, sp)
+      true
+    IrFloat(t, vt, sp)
+      true
+    IrBool(f, vt, sp)
+      true
+    IrString(t, vt, sp)
+      true
+    IrName(name, vt, sp)
+      scalar_inline_has(locals, name)
+    _
+      false
+
+general_inline_all_simple(args: List[IrExpr], locals: List[String]) -> Bool
+  for a in args
+    if not general_inline_simple_actual(a, locals)
+      return false
+  true
+
+general_expr_has_assign(expr: IrExpr) -> Bool
+  match expr
+    IrUnary(op, right, vt, sp)
+      general_expr_has_assign(right)
+    IrBinary(op, left, right, vt, sp)
+      general_expr_has_assign(left) or general_expr_has_assign(right)
+    IrCall(callee, args, vt, sp)
+      if general_expr_has_assign(callee)
+        return true
+      for a in args
+        if general_expr_has_assign(a)
+          return true
+      false
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      general_expr_has_assign(target)
+    IrIndex(seq, target, idx, vt, sp)
+      general_expr_has_assign(target) or general_expr_has_assign(idx)
+    IrSlice(seq, target, s, e, vt, sp)
+      if general_expr_has_assign(target)
+        return true
+      match s
+        SomeIrExpr(se)
+          if general_expr_has_assign(se)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          if general_expr_has_assign(ee)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      false
+    IrConditional(c, y, n, vt, sp)
+      general_expr_has_assign(c) or general_expr_has_assign(y) or general_expr_has_assign(n)
+    IrList(elems, vt, sp)
+      for el in elems
+        if general_expr_has_assign(el)
+          return true
+      false
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      match base
+        SomeIrExpr(be)
+          if general_expr_has_assign(be)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if general_expr_has_assign(nv.value)
+          return true
+      false
+    IrBlockExpr(body, vt, sp)
+      general_stmts_have_assign(body)
+    _
+      false
+
+general_stmts_have_assign(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    match st
+      IrAssign(name, expr, vt, sp)
+        return true
+      IrBind(name, expr, vt, sp)
+        if general_expr_has_assign(expr)
+          return true
+        unit
+      IrExprStmt(expr, vt, sp)
+        if general_expr_has_assign(expr)
+          return true
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        if general_expr_has_assign(cond) or general_stmts_have_assign(yes) or general_stmts_have_assign(no)
+          return true
+        unit
+      IrWhile(cond, body, vt, sp)
+        if general_expr_has_assign(cond) or general_stmts_have_assign(body)
+          return true
+        unit
+      IrMatch(target, arms, vt, sp)
+        if general_expr_has_assign(target)
+          return true
+        for arm in arms
+          if general_stmts_have_assign(arm.body)
+            return true
+        unit
+      IrReturn(expr, vt, sp)
+        if general_expr_has_assign(expr)
+          return true
+        unit
+      _
+        unit
+  false
+
+general_any_arg_has_assign(args: List[IrExpr]) -> Bool
+  for a in args
+    if general_expr_has_assign(a)
+      return true
+  false
+
+general_safe_builtin_callee(name: String) -> Bool
+  if thea_bare_metal_name(name) or thea_c_foreign_name(name) or thea_typed_storage_name(name)
+    false
+  elif thea_numeric_conversion_name(name) or thea_math_name(name) or thea_bit_cast_name(name) or thea_static_bytes_builtin_name(name)
+    true
+  else
+    name == "len" or name == "byte_at" or name == "byte_code" or name == "head" or name == "tail" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul"
+
+general_top_fn_has(top_fns: SymbolMap, name: String) -> Bool
+  match symbol_map_lookup_at(symbol_hash(0, name), 0, name, top_fns)
+    SymbolFound(sym)
+      true
+    SymbolMissing()
+      false
+
+general_inline_expr_cost(value: IrExpr, allowed: List[String], top_fns: SymbolMap, self_name: String, budget: Int) -> Int
+  if budget <= 0
+    return -1
+  match value
+    IrNumber(n, vt, sp)
+      1
+    IrFloat(t, vt, sp)
+      1
+    IrBool(f, vt, sp)
+      1
+    IrString(t, vt, sp)
+      1
+    IrName(name, vt, sp)
+      if scalar_inline_has(allowed, name) then 1 else -1
+    IrUnary(op, right, vt, sp)
+      c = general_inline_expr_cost(right, allowed, top_fns, self_name, budget - 1)
+      if c < 0 then -1 else c + 1
+    IrBinary(op, left, right, vt, sp)
+      c1 = general_inline_expr_cost(left, allowed, top_fns, self_name, budget - 1)
+      c2 = if c1 < 0 then -1 else general_inline_expr_cost(right, allowed, top_fns, self_name, budget - 1 - c1)
+      if c1 < 0 or c2 < 0 then -1 else c1 + c2 + 1
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      c = general_inline_expr_cost(target, allowed, top_fns, self_name, budget - 1)
+      if c < 0 then -1 else c + 1
+    IrIndex(seq, target, idx, vt, sp)
+      c1 = general_inline_expr_cost(target, allowed, top_fns, self_name, budget - 1)
+      c2 = if c1 < 0 then -1 else general_inline_expr_cost(idx, allowed, top_fns, self_name, budget - 1 - c1)
+      if c1 < 0 or c2 < 0 then -1 else c1 + c2 + 1
+    IrSlice(seq, target, s, e, vt, sp)
+      mut total = 1
+      ct = general_inline_expr_cost(target, allowed, top_fns, self_name, budget - total)
+      if ct < 0
+        return -1
+      total = total + ct
+      match s
+        SomeIrExpr(se)
+          cs = general_inline_expr_cost(se, allowed, top_fns, self_name, budget - total)
+          if cs < 0
+            return -1
+          total = total + cs
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          ce = general_inline_expr_cost(ee, allowed, top_fns, self_name, budget - total)
+          if ce < 0
+            return -1
+          total = total + ce
+          unit
+        NoIrExpr()
+          unit
+      total
+    IrConditional(cond, yes, no, vt, sp)
+      c1 = general_inline_expr_cost(cond, allowed, top_fns, self_name, budget - 1)
+      c2 = if c1 < 0 then -1 else general_inline_expr_cost(yes, allowed, top_fns, self_name, budget - 1 - c1)
+      c3 = if c2 < 0 then -1 else general_inline_expr_cost(no, allowed, top_fns, self_name, budget - 1 - c1 - c2)
+      if c1 < 0 or c2 < 0 or c3 < 0 then -1 else c1 + c2 + c3 + 1
+    IrList(elems, vt, sp)
+      mut total = 1
+      for el in elems
+        ce = general_inline_expr_cost(el, allowed, top_fns, self_name, budget - total)
+        if ce < 0
+          return -1
+        total = total + ce
+      total
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut total = 1
+      match base
+        SomeIrExpr(bexpr)
+          cb = general_inline_expr_cost(bexpr, allowed, top_fns, self_name, budget - total)
+          if cb < 0
+            return -1
+          total = total + cb
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        cv = general_inline_expr_cost(nv.value, allowed, top_fns, self_name, budget - total)
+        if cv < 0
+          return -1
+        total = total + cv
+      total
+    IrCall(callee, args, vt, sp)
+      match callee
+        IrName(cname, ctype, cspan)
+          if scalar_inline_has(allowed, cname) or cname == self_name
+            return -1
+          if thea_bare_metal_name(cname) or thea_c_foreign_name(cname) or thea_typed_storage_name(cname)
+            return -1
+          if not general_safe_builtin_callee(cname) and not general_top_fn_has(top_fns, cname)
+            return -1
+          mut total = 2
+          if total > budget
+            return -1
+          for a in args
+            ca = general_inline_expr_cost(a, allowed, top_fns, self_name, budget - total)
+            if ca < 0
+              return -1
+            total = total + ca
+          total
+        _
+          -1
+    IrBlockExpr(body, vt, sp)
+      c = general_inline_stmts_cost(body, allowed, [], top_fns, self_name, budget - 1)
+      if c < 0 then -1 else c + 1
+    _
+      -1
+
+general_inline_stmts_cost(stmts: List[IrStmt], allowed: List[String], mut_locals: List[String], top_fns: SymbolMap, self_name: String, budget: Int) -> Int
+  if budget <= 0 or len(stmts) == 0
+    return -1
+  mut cur_allowed = allowed
+  mut cur_mut = mut_locals
+  mut total = 0
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        c = general_inline_expr_cost(expr, cur_allowed, top_fns, self_name, budget - total)
+        if c < 0
+          return -1
+        total = total + c + 1
+        cur_allowed = [name] + cur_allowed
+        cur_mut = [name] + cur_mut
+        unit
+      IrAssign(name, expr, vt, sp)
+        if not scalar_inline_has(cur_mut, name)
+          return -1
+        c = general_inline_expr_cost(expr, cur_allowed, top_fns, self_name, budget - total)
+        if c < 0
+          return -1
+        total = total + c + 1
+        unit
+      IrExprStmt(expr, vt, sp)
+        c = general_inline_expr_cost(expr, cur_allowed, top_fns, self_name, budget - total)
+        if c < 0
+          return -1
+        total = total + c
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        c1 = general_inline_expr_cost(cond, cur_allowed, top_fns, self_name, budget - total)
+        if c1 < 0
+          return -1
+        c2 = general_inline_stmts_cost(yes, cur_allowed, cur_mut, top_fns, self_name, budget - total - c1)
+        if c2 < 0
+          return -1
+        c3 = if len(no) == 0 then 0 else general_inline_stmts_cost(no, cur_allowed, cur_mut, top_fns, self_name, budget - total - c1 - c2)
+        if c3 < 0
+          return -1
+        total = total + c1 + c2 + c3 + 1
+        unit
+      _
+        return -1
+  total
+
+general_collect_free_expr(expr: IrExpr, bound: List[String], acc: List[String]) -> List[String]
+  match expr
+    IrName(name, vt, sp)
+      if scalar_inline_has(bound, name) then acc else general_add_unique_name(acc, name)
+    IrUnary(op, right, vt, sp)
+      general_collect_free_expr(right, bound, acc)
+    IrBinary(op, left, right, vt, sp)
+      a1 = general_collect_free_expr(left, bound, acc)
+      general_collect_free_expr(right, bound, a1)
+    IrCall(callee, args, vt, sp)
+      mut a = general_collect_free_expr(callee, bound, acc)
+      for arg in args
+        a = general_collect_free_expr(arg, bound, a)
+      a
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      general_collect_free_expr(target, bound, acc)
+    IrIndex(seq, target, idx, vt, sp)
+      a1 = general_collect_free_expr(target, bound, acc)
+      general_collect_free_expr(idx, bound, a1)
+    IrSlice(seq, target, s, e, vt, sp)
+      mut a = general_collect_free_expr(target, bound, acc)
+      match s
+        SomeIrExpr(se)
+          a = general_collect_free_expr(se, bound, a)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          a = general_collect_free_expr(ee, bound, a)
+          unit
+        NoIrExpr()
+          unit
+      a
+    IrConditional(c, y, n, vt, sp)
+      a1 = general_collect_free_expr(c, bound, acc)
+      a2 = general_collect_free_expr(y, bound, a1)
+      general_collect_free_expr(n, bound, a2)
+    IrList(elems, vt, sp)
+      mut a = acc
+      for el in elems
+        a = general_collect_free_expr(el, bound, a)
+      a
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut a = acc
+      match base
+        SomeIrExpr(be)
+          a = general_collect_free_expr(be, bound, a)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        a = general_collect_free_expr(nv.value, bound, a)
+      a
+    IrBlockExpr(body, vt, sp)
+      general_collect_free_stmts(body, bound, acc)
+    _
+      acc
+
+general_collect_free_stmts(stmts: List[IrStmt], bound: List[String], acc: List[String]) -> List[String]
+  mut cur_bound = bound
+  mut a = acc
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        a = general_collect_free_expr(expr, cur_bound, a)
+        cur_bound = [name] + cur_bound
+        unit
+      IrAssign(name, expr, vt, sp)
+        a = general_collect_free_expr(expr, cur_bound, a)
+        unit
+      IrExprStmt(expr, vt, sp)
+        a = general_collect_free_expr(expr, cur_bound, a)
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        a = general_collect_free_expr(cond, cur_bound, a)
+        a = general_collect_free_stmts(yes, cur_bound, a)
+        a = general_collect_free_stmts(no, cur_bound, a)
+        unit
+      _
+        unit
+  a
+
+general_collect_top_fn_names(statements: List[IrStmt]) -> SymbolMap
+  mut out: SymbolMap = EmptySymbolMap()
+  mut idx = 0
+  for st in statements
+    match st
+      IrFunction(name, params, body, sig, fn_no_alloc, sp)
+        out = symbol_map_put_at(symbol_hash(0, name), SymbolEntry(0, name, IndexSymbol(idx)), out)
+        idx = idx + 1
+        unit
+      _
+        unit
+  out
+
+general_normalize_body(body: List[IrStmt]) -> List[IrStmt]
+  if len(body) == 1
+    match head(body)
+      IrReturn(expr, vt, sp)
+        [IrExprStmt(expr, vt, sp)]
+      _
+        body
+  else
+    body
+
+general_cand_reaches(start: String, target: String, items: List[GeneralInlineFunction], visited: List[String], depth: Int) -> Bool
+  if depth <= 0 or scalar_inline_has(visited, start)
+    return false
+  mut found_idx = -1
+  mut i = 0
+  n = len(items)
+  while i < n
+    if items[i].name == start
+      found_idx = i
+      break
+    i = i + 1
+  if found_idx < 0
+    return false
+  next_vis = [start] + visited
+  for callee in items[found_idx].free_names
+    if callee == target
+      return true
+    if general_cand_reaches(callee, target, items, next_vis, depth - 1)
+      return true
+  false
+
+general_filter_non_recursive(items: List[GeneralInlineFunction]) -> List[GeneralInlineFunction]
+  mut out: List[GeneralInlineFunction] = []
+  for item in items
+    if not general_cand_reaches(item.name, item.name, items, [], 8)
+      out = [item] + out
+  list_reverse(out)
+
+general_inline_candidates(statements: List[IrStmt]) -> List[GeneralInlineFunction]
+  top_fns = general_collect_top_fn_names(statements)
+  mut out: List[GeneralInlineFunction] = []
+  for st in statements
+    if len(out) < 256
+      match st
+        IrFunction(name, params, raw_body, sig, fn_no_alloc, sp)
+          if not general_is_compiler_intrinsic_symbol(name)
+            match sig
+              FunctionType(ptypes, ret_type)
+                body = general_normalize_body(raw_body)
+                if len(params) <= 8 and len(body) >= 1 and len(body) <= 6
+                  cost = general_inline_stmts_cost(body, params, [], top_fns, name, 32)
+                  if cost >= 0
+                    single = scalar_inline_return(body)
+                    free_names = general_collect_free_stmts(body, params, [])
+                    out = [GeneralInlineFunction(name, params, ptypes, sig, body, single, fn_no_alloc, cost, free_names)] + out
+                unit
+              _
+                unit
+          unit
+        _
+          unit
+  general_filter_non_recursive(list_reverse(out))
+
+type GeneralInlineLookup
+  NoGeneralInlineFunction()
+  FoundGeneralInlineFunction(index: Int, value: GeneralInlineFunction)
+
+class GeneralInlinePool
+  items: List[GeneralInlineFunction]
+  index: SymbolMap
+  call_counts: SymbolMap
+
+general_bump_call_count(cname: String, counts: SymbolMap) -> SymbolMap
+  h = symbol_hash(0, cname)
+  prev = match symbol_map_lookup_at(h, 0, cname, counts)
+    SymbolFound(sym)
+      match sym
+        IndexSymbol(c)
+          c
+        _
+          0
+    SymbolMissing()
+      0
+  symbol_map_put_at(h, SymbolEntry(0, cname, IndexSymbol(prev + 1)), counts)
+
+general_lookup_call_count(cname: String, counts: SymbolMap) -> Int
+  match symbol_map_lookup_at(symbol_hash(0, cname), 0, cname, counts)
+    SymbolFound(sym)
+      match sym
+        IndexSymbol(c)
+          c
+        _
+          0
+    SymbolMissing()
+      0
+
+general_count_calls_expr(expr: IrExpr, index: SymbolMap, counts: SymbolMap) -> SymbolMap
+  match expr
+    IrUnary(op, right, vt, sp)
+      general_count_calls_expr(right, index, counts)
+    IrBinary(op, left, right, vt, sp)
+      c1 = general_count_calls_expr(left, index, counts)
+      general_count_calls_expr(right, index, c1)
+    IrCall(callee, args, vt, sp)
+      mut cur = counts
+      match callee
+        IrName(cname, ctype, cspan)
+          match symbol_map_lookup_at(symbol_hash(0, cname), 0, cname, index)
+            SymbolFound(sym)
+              cur = general_bump_call_count(cname, cur)
+              unit
+            SymbolMissing()
+              unit
+          unit
+        _
+          cur = general_count_calls_expr(callee, index, cur)
+          unit
+      for a in args
+        cur = general_count_calls_expr(a, index, cur)
+      cur
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      general_count_calls_expr(target, index, counts)
+    IrIndex(seq, target, idx, vt, sp)
+      c1 = general_count_calls_expr(target, index, counts)
+      general_count_calls_expr(idx, index, c1)
+    IrSlice(seq, target, s, e, vt, sp)
+      mut cur = general_count_calls_expr(target, index, counts)
+      match s
+        SomeIrExpr(se)
+          cur = general_count_calls_expr(se, index, cur)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          cur = general_count_calls_expr(ee, index, cur)
+          unit
+        NoIrExpr()
+          unit
+      cur
+    IrConditional(c, y, n, vt, sp)
+      c1 = general_count_calls_expr(c, index, counts)
+      c2 = general_count_calls_expr(y, index, c1)
+      general_count_calls_expr(n, index, c2)
+    IrList(elems, vt, sp)
+      mut cur = counts
+      for el in elems
+        cur = general_count_calls_expr(el, index, cur)
+      cur
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur = counts
+      match base
+        SomeIrExpr(be)
+          cur = general_count_calls_expr(be, index, cur)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        cur = general_count_calls_expr(nv.value, index, cur)
+      cur
+    IrBlockExpr(body, vt, sp)
+      general_count_calls_stmts(body, index, counts)
+    _
+      counts
+
+general_count_calls_stmts(stmts: List[IrStmt], index: SymbolMap, counts: SymbolMap) -> SymbolMap
+  mut cur = counts
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        cur = general_count_calls_expr(expr, index, cur)
+        unit
+      IrAssign(name, expr, vt, sp)
+        cur = general_count_calls_expr(expr, index, cur)
+        unit
+      IrExprStmt(expr, vt, sp)
+        cur = general_count_calls_expr(expr, index, cur)
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        cur = general_count_calls_stmts(body, index, cur)
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        cur = general_count_calls_expr(cond, index, cur)
+        cur = general_count_calls_stmts(yes, index, cur)
+        cur = general_count_calls_stmts(no, index, cur)
+        unit
+      IrWhile(cond, body, vt, sp)
+        cur = general_count_calls_expr(cond, index, cur)
+        cur = general_count_calls_stmts(body, index, cur)
+        unit
+      IrMatch(target, arms, vt, sp)
+        cur = general_count_calls_expr(target, index, cur)
+        for arm in arms
+          cur = general_count_calls_stmts(arm.body, index, cur)
+        unit
+      IrReturn(expr, vt, sp)
+        cur = general_count_calls_expr(expr, index, cur)
+        unit
+      _
+        unit
+  cur
+
+general_build_pool(items: List[GeneralInlineFunction], statements: List[IrStmt]) -> GeneralInlinePool
+  mut idx: SymbolMap = EmptySymbolMap()
+  mut i = 0
+  n = len(items)
+  while i < n
+    name = items[i].name
+    idx = symbol_map_put_at(symbol_hash(0, name), SymbolEntry(0, name, IndexSymbol(i)), idx)
+    i = i + 1
+  counts = general_count_calls_stmts(statements, idx, EmptySymbolMap())
+  GeneralInlinePool(items, idx, counts)
+
+general_lookup_candidate(name: String, pool: GeneralInlinePool) -> GeneralInlineLookup
+  match symbol_map_lookup_at(symbol_hash(0, name), 0, name, pool.index)
+    SymbolFound(sym)
+      match sym
+        IndexSymbol(i)
+          FoundGeneralInlineFunction(i, pool.items[i])
+        _
+          NoGeneralInlineFunction()
+    SymbolMissing()
+      NoGeneralInlineFunction()
+
+general_subst_pair_lookup(name: String, pairs: List[(String, IrExpr)]) -> IrOptionalExpr
+  for p in pairs
+    if p.0 == name
+      return SomeIrExpr(p.1)
+  NoIrExpr()
+
+general_subst_expr_lookup(name: String, params: List[String], args: List[IrExpr]) -> IrOptionalExpr
+  mut i = 0
+  n = len(params)
+  while i < n
+    if params[i] == name
+      return SomeIrExpr(args[i])
+    i = i + 1
+  NoIrExpr()
+
+general_subst_expr(value: IrExpr, params: List[String], args: List[IrExpr]) -> IrExpr
+  match value
+    IrName(name, vt, sp)
+      match general_subst_expr_lookup(name, params, args)
+        SomeIrExpr(rep)
+          rep
+        NoIrExpr()
+          value
+    IrUnary(op, right, vt, sp)
+      IrUnary(op, general_subst_expr(right, params, args), vt, sp)
+    IrBinary(op, left, right, vt, sp)
+      IrBinary(op, general_subst_expr(left, params, args), general_subst_expr(right, params, args), vt, sp)
+    IrCall(callee, cargs, vt, sp)
+      mut nargs: List[IrExpr] = []
+      for a in cargs
+        nargs = [general_subst_expr(a, params, args)] + nargs
+      IrCall(general_subst_expr(callee, params, args), list_reverse(nargs), vt, sp)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      IrFieldAccess(general_subst_expr(target, params, args), idx, fname, layout, vt, sp)
+    IrIndex(seq, target, idx, vt, sp)
+      IrIndex(seq, general_subst_expr(target, params, args), general_subst_expr(idx, params, args), vt, sp)
+    IrSlice(seq, target, s, e, vt, sp)
+      ns = match s
+        SomeIrExpr(se)
+          SomeIrExpr(general_subst_expr(se, params, args))
+        NoIrExpr()
+          NoIrExpr()
+      ne = match e
+        SomeIrExpr(ee)
+          SomeIrExpr(general_subst_expr(ee, params, args))
+        NoIrExpr()
+          NoIrExpr()
+      IrSlice(seq, general_subst_expr(target, params, args), ns, ne, vt, sp)
+    IrConditional(cond, yes, no, vt, sp)
+      IrConditional(general_subst_expr(cond, params, args), general_subst_expr(yes, params, args), general_subst_expr(no, params, args), vt, sp)
+    IrList(elems, vt, sp)
+      mut nel: List[IrExpr] = []
+      for el in elems
+        nel = [general_subst_expr(el, params, args)] + nel
+      IrList(list_reverse(nel), vt, sp)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          nb = SomeIrExpr(general_subst_expr(be, params, args))
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        nvals = [IrNamedValue(nv.name, nv.index, general_subst_expr(nv.value, params, args), nv.span)] + nvals
+      IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp)
+    _
+      value
+
+general_rename_expr(value: IrExpr, subst: List[(String, IrExpr)], prefix: String, local_id: Int) -> (IrExpr, Int)
+  match value
+    IrName(name, vt, sp)
+      match general_subst_pair_lookup(name, subst)
+        SomeIrExpr(rep)
+          (rep, local_id)
+        NoIrExpr()
+          (value, local_id)
+    IrUnary(op, right, vt, sp)
+      r = general_rename_expr(right, subst, prefix, local_id)
+      (IrUnary(op, r.0, vt, sp), r.1)
+    IrBinary(op, left, right, vt, sp)
+      r1 = general_rename_expr(left, subst, prefix, local_id)
+      r2 = general_rename_expr(right, subst, prefix, r1.1)
+      (IrBinary(op, r1.0, r2.0, vt, sp), r2.1)
+    IrCall(callee, cargs, vt, sp)
+      rc = general_rename_expr(callee, subst, prefix, local_id)
+      mut cur_id = rc.1
+      mut nargs: List[IrExpr] = []
+      for a in cargs
+        ra = general_rename_expr(a, subst, prefix, cur_id)
+        nargs = [ra.0] + nargs
+        cur_id = ra.1
+      (IrCall(rc.0, list_reverse(nargs), vt, sp), cur_id)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = general_rename_expr(target, subst, prefix, local_id)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = general_rename_expr(target, subst, prefix, local_id)
+      r2 = general_rename_expr(idx, subst, prefix, r1.1)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r2.1)
+    IrSlice(seq, target, s, e, vt, sp)
+      rt = general_rename_expr(target, subst, prefix, local_id)
+      mut cur_id = rt.1
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          rs = general_rename_expr(se, subst, prefix, cur_id)
+          ns = SomeIrExpr(rs.0)
+          cur_id = rs.1
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          re = general_rename_expr(ee, subst, prefix, cur_id)
+          ne = SomeIrExpr(re.0)
+          cur_id = re.1
+          unit
+        NoIrExpr()
+          unit
+      (IrSlice(seq, rt.0, ns, ne, vt, sp), cur_id)
+    IrConditional(cond, yes, no, vt, sp)
+      r1 = general_rename_expr(cond, subst, prefix, local_id)
+      r2 = general_rename_expr(yes, subst, prefix, r1.1)
+      r3 = general_rename_expr(no, subst, prefix, r2.1)
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), r3.1)
+    IrList(elems, vt, sp)
+      mut cur_id = local_id
+      mut nel: List[IrExpr] = []
+      for el in elems
+        re = general_rename_expr(el, subst, prefix, cur_id)
+        nel = [re.0] + nel
+        cur_id = re.1
+      (IrList(list_reverse(nel), vt, sp), cur_id)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur_id = local_id
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          rb = general_rename_expr(be, subst, prefix, cur_id)
+          nb = SomeIrExpr(rb.0)
+          cur_id = rb.1
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        rv = general_rename_expr(nv.value, subst, prefix, cur_id)
+        nvals = [IrNamedValue(nv.name, nv.index, rv.0, nv.span)] + nvals
+        cur_id = rv.1
+      (IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp), cur_id)
+    IrBlockExpr(body, vt, sp)
+      rb = general_rename_stmts(body, subst, prefix, local_id)
+      (IrBlockExpr(rb.0, vt, sp), rb.1)
+    _
+      (value, local_id)
+
+general_rename_stmts(stmts: List[IrStmt], subst: List[(String, IrExpr)], prefix: String, local_id: Int) -> (List[IrStmt], Int)
+  mut cur_subst = subst
+  mut cur_id = local_id
+  mut out: List[IrStmt] = []
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        re = general_rename_expr(expr, cur_subst, prefix, cur_id)
+        cur_id = re.1
+        fresh = prefix + "b" + number_text(cur_id) + "_" + name
+        cur_id = cur_id + 1
+        out = [IrBind(fresh, re.0, vt, sp)] + out
+        cur_subst = [(name, IrName(fresh, vt, sp))] + cur_subst
+        unit
+      IrAssign(name, expr, vt, sp)
+        re = general_rename_expr(expr, cur_subst, prefix, cur_id)
+        cur_id = re.1
+        target_name = match general_subst_pair_lookup(name, cur_subst)
+          SomeIrExpr(rep)
+            match rep
+              IrName(rn, rvt, rsp)
+                rn
+              _
+                name
+          NoIrExpr()
+            name
+        out = [IrAssign(target_name, re.0, vt, sp)] + out
+        unit
+      IrExprStmt(expr, vt, sp)
+        re = general_rename_expr(expr, cur_subst, prefix, cur_id)
+        cur_id = re.1
+        out = [IrExprStmt(re.0, vt, sp)] + out
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        rc = general_rename_expr(cond, cur_subst, prefix, cur_id)
+        ry = general_rename_stmts(yes, cur_subst, prefix, rc.1)
+        rn = general_rename_stmts(no, cur_subst, prefix, ry.1)
+        cur_id = rn.1
+        out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+        unit
+      _
+        out = [st] + out
+        unit
+  (list_reverse(out), cur_id)
+
+general_inline_count_param_uses(expr: IrExpr, param: String) -> Int
+  match expr
+    IrName(name, vt, sp)
+      if name == param then 1 else 0
+    IrUnary(op, right, vt, sp)
+      general_inline_count_param_uses(right, param)
+    IrBinary(op, left, right, vt, sp)
+      general_inline_count_param_uses(left, param) + general_inline_count_param_uses(right, param)
+    IrCall(callee, cargs, vt, sp)
+      mut c = general_inline_count_param_uses(callee, param)
+      for a in cargs
+        c = c + general_inline_count_param_uses(a, param)
+      c
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      general_inline_count_param_uses(target, param)
+    IrIndex(seq, target, idx, vt, sp)
+      general_inline_count_param_uses(target, param) + general_inline_count_param_uses(idx, param)
+    IrSlice(seq, target, s, e, vt, sp)
+      mut c = general_inline_count_param_uses(target, param)
+      match s
+        SomeIrExpr(se)
+          c = c + general_inline_count_param_uses(se, param)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          c = c + general_inline_count_param_uses(ee, param)
+          unit
+        NoIrExpr()
+          unit
+      c
+    IrConditional(cond, yes, no, vt, sp)
+      general_inline_count_param_uses(cond, param) + general_inline_count_param_uses(yes, param) + general_inline_count_param_uses(no, param)
+    IrList(elems, vt, sp)
+      mut c = 0
+      for el in elems
+        c = c + general_inline_count_param_uses(el, param)
+      c
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut c = 0
+      match base
+        SomeIrExpr(be)
+          c = general_inline_count_param_uses(be, param)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        c = c + general_inline_count_param_uses(nv.value, param)
+      c
+    _
+      0
+
+general_param_index(name: String, params: List[String]) -> Int
+  mut i = 0
+  n = len(params)
+  while i < n
+    if params[i] == name
+      return i
+    i = i + 1
+  -1
+
+general_is_pure_trapfree_binary(op: Int, left: IrExpr, right: IrExpr) -> Bool
+  if op == IR_ADD_FLOAT or op == IR_SUB_FLOAT or op == IR_MUL_FLOAT or op == IR_DIV_FLOAT or op == IR_ADD_F32 or op == IR_SUB_F32 or op == IR_MUL_F32 or op == IR_DIV_F32 or op == IR_ADD_SIMD or op == IR_SUB_SIMD or op == IR_MUL_SIMD
+    true
+  elif op == IR_DIV_SIMD
+    match ir_expr_type(left)
+      SimdType(sk)
+        sk == SIMD_F32X4 or sk == SIMD_F32X8 or sk == SIMD_F64X4
+      _
+        false
+  elif op == IR_ADD_FIXED or op == IR_SUB_FIXED or op == IR_MUL_FIXED
+    true
+  elif op == IR_BIT_AND or op == IR_BIT_OR or op == IR_BIT_XOR
+    true
+  elif op == IR_SHIFT_LEFT or op == IR_SHIFT_RIGHT
+    true
+  elif (op >= IR_LESS_NUMBER and op <= IR_GREATER_EQUAL_NUMBER) or (op >= IR_LESS_FLOAT and op <= IR_GREATER_EQUAL_FLOAT) or (op >= IR_LESS_F32 and op <= IR_GREATER_EQUAL_F32)
+    true
+  elif op == IR_EQUAL or op == IR_NOT_EQUAL
+    lt = ir_expr_type(left)
+    scalar_inline_type(lt) or lt == FloatType() or lt == F32Type()
+  elif op == IR_SHIFT_LEFT_FIXED or op == IR_SHIFT_RIGHT_FIXED
+    match ir_expr_type(left)
+      FixedIntType(kind)
+        match right
+          IrNumber(c, _, _)
+            c >= 0 and c < exact_width_bits(kind)
+          _
+            false
+      _
+        false
+  else
+    false
+
+// Exact left-to-right evaluation-order proof for direct substitution of
+// single-use complex actuals into a single-expression body without temps.
+general_eval_prefix(expr: IrExpr, params: List[String], pending: List[Int]) -> (Bool, List[Int], Bool)
+  if len(pending) == 0
+    return (true, [], false)
+  match expr
+    IrNumber(n, vt, sp)
+      (true, pending, true)
+    IrFloat(t, vt, sp)
+      (true, pending, true)
+    IrBool(f, vt, sp)
+      (true, pending, true)
+    IrString(t, vt, sp)
+      (true, pending, true)
+    IrName(name, vt, sp)
+      pidx = general_param_index(name, params)
+      if pidx < 0
+        (false, pending, false)
+      elif pidx == head(pending)
+        (true, tail(pending), true)
+      elif general_int_list_has(pending, pidx)
+        (false, pending, false)
+      else
+        (true, pending, true)
+    IrUnary(op, right, vt, sp)
+      r = general_eval_prefix(right, params, pending)
+      if not r.0
+        (false, r.1, false)
+      elif len(r.1) == 0
+        (true, [], false)
+      else
+        safe_op = op == TOKEN_NOT or op == TOKEN_TILDE or (op == TOKEN_MINUS and (ir_expr_type(right) == FloatType() or ir_expr_type(right) == F32Type()))
+        (true, r.1, r.2 and safe_op)
+    IrBinary(op, left, right, vt, sp)
+      r1 = general_eval_prefix(left, params, pending)
+      if not r1.0
+        return (false, r1.1, false)
+      if len(r1.1) == 0
+        return (true, [], false)
+      if op == IR_AND or op == IR_OR or not r1.2
+        return (false, r1.1, false)
+      r2 = general_eval_prefix(right, params, r1.1)
+      if not r2.0
+        return (false, r2.1, false)
+      if len(r2.1) == 0
+        return (true, [], false)
+      (true, r2.1, r2.2 and general_is_pure_trapfree_binary(op, left, right))
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = general_eval_prefix(target, params, pending)
+      if not r.0
+        (false, r.1, false)
+      elif len(r.1) == 0
+        (true, [], false)
+      else
+        (true, r.1, r.2)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = general_eval_prefix(target, params, pending)
+      if not r1.0
+        return (false, r1.1, false)
+      if len(r1.1) == 0
+        return (true, [], false)
+      if not r1.2
+        return (false, r1.1, false)
+      r2 = general_eval_prefix(idx, params, r1.1)
+      if not r2.0
+        return (false, r2.1, false)
+      if len(r2.1) == 0
+        return (true, [], false)
+      (true, r2.1, false)
+    IrCall(callee, cargs, vt, sp)
+      match callee
+        IrName(cname, ctype, cspan)
+          mut cur_p = pending
+          mut cur_safe = true
+          for a in cargs
+            if len(cur_p) == 0
+              return (true, [], false)
+            if not cur_safe
+              return (false, cur_p, false)
+            ra = general_eval_prefix(a, params, cur_p)
+            if not ra.0
+              return (false, ra.1, false)
+            cur_p = ra.1
+            cur_safe = ra.2
+          if len(cur_p) == 0
+            (true, [], false)
+          else
+            (false, cur_p, false)
+        _
+          (false, pending, false)
+    IrConditional(cond, yes, no, vt, sp)
+      r1 = general_eval_prefix(cond, params, pending)
+      if r1.0 and len(r1.1) == 0
+        (true, [], false)
+      else
+        (false, r1.1, false)
+    _
+      (false, pending, false)
+
+general_expr_has_block(expr: IrExpr) -> Bool
+  match expr
+    IrBlockExpr(body, vt, sp)
+      true
+    IrUnary(op, right, vt, sp)
+      general_expr_has_block(right)
+    IrBinary(op, left, right, vt, sp)
+      general_expr_has_block(left) or general_expr_has_block(right)
+    IrCall(callee, args, vt, sp)
+      if general_expr_has_block(callee)
+        return true
+      for a in args
+        if general_expr_has_block(a)
+          return true
+      false
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      general_expr_has_block(target)
+    IrIndex(seq, target, idx, vt, sp)
+      general_expr_has_block(target) or general_expr_has_block(idx)
+    IrSlice(seq, target, s, e, vt, sp)
+      if general_expr_has_block(target)
+        return true
+      match s
+        SomeIrExpr(se)
+          if general_expr_has_block(se)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          if general_expr_has_block(ee)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      false
+    IrConditional(c, y, n, vt, sp)
+      general_expr_has_block(c) or general_expr_has_block(y) or general_expr_has_block(n)
+    IrList(elems, vt, sp)
+      for el in elems
+        if general_expr_has_block(el)
+          return true
+      false
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      match base
+        SomeIrExpr(be)
+          if general_expr_has_block(be)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if general_expr_has_block(nv.value)
+          return true
+      false
+    _
+      false
+
+general_can_direct_subst_ordered(body_expr: IrExpr, params: List[String], args: List[IrExpr], locals: List[String]) -> Bool
+  if general_expr_has_block(body_expr) or general_any_arg_has_assign(args)
+    return false
+  mut pending: List[Int] = []
+  mut i = len(params) - 1
+  while i >= 0
+    if not general_inline_simple_actual(args[i], locals)
+      if general_inline_count_param_uses(body_expr, params[i]) != 1
+        return false
+      pending = [i] + pending
+    i = i - 1
+  if len(pending) == 0
+    return true
+  res = general_eval_prefix(body_expr, params, pending)
+  res.0 and len(res.1) == 0
+
+general_within_budget(cand: GeneralInlineFunction, call_count: Int, in_loop: Bool, st: GeneralInlineState) -> Bool
+  if st.rewrites >= 500
+    return false
+  caller_cap = if in_loop then 160 else 96
+  if st.caller_added + cand.cost > caller_cap
+    return false
+  if in_loop
+    cand.cost <= 28
+  elif cand.cost <= 10
+    call_count <= 16
+  elif cand.cost <= 14
+    call_count <= 8
+  else
+    call_count <= 3
+
+general_inline_call_expr(callee: IrExpr, args: List[IrExpr], value_type: TypeNode, span: Span, locals: List[String], pool: GeneralInlinePool, current_fn: String, caller_no_alloc: Bool, in_loop: Bool, st: GeneralInlineState) -> (IrExpr, GeneralInlineState)
+  match callee
+    IrName(name, ctype, cspan)
+      if name == current_fn or scalar_inline_has(locals, name)
+        return (IrCall(callee, args, value_type, span), st)
+      match general_lookup_candidate(name, pool)
+        NoGeneralInlineFunction()
+          (IrCall(callee, args, value_type, span), st)
+        FoundGeneralInlineFunction(cidx, cand)
+          if cand.signature != ctype or len(args) != len(cand.params)
+            return (IrCall(callee, args, value_type, span), st)
+          if caller_no_alloc and not cand.no_alloc
+            return (IrCall(callee, args, value_type, span), st)
+          if general_any_shadowed(cand.free_names, locals)
+            return (IrCall(callee, args, value_type, span), st)
+          if not general_within_budget(cand, general_lookup_call_count(cand.name, pool.call_counts), in_loop, st)
+            return (IrCall(callee, args, value_type, span), st)
+          // Fast direct substitution when single-expr and evaluation order is 100% preserved
+          match cand.single_expr
+            SomeIrExpr(body_expr)
+              if general_can_direct_subst_ordered(body_expr, cand.params, args, locals)
+                sub = general_subst_expr(body_expr, cand.params, args)
+                return (sub, GeneralInlineState(st.next_id, st.rewrites + 1, st.caller_added + cand.cost, st.reserved_ids))
+              unit
+            NoIrExpr()
+              unit
+          // Hygienic IrBlockExpr wrapping evaluates every non-simple actual ONCE in exact order
+          alloc_id = general_alloc_id(st.next_id, st.reserved_ids)
+          prefix = "__inl_" + number_text(alloc_id) + "_"
+          any_assign = general_any_arg_has_assign(args)
+          mut binds: List[IrStmt] = []
+          mut subst: List[(String, IrExpr)] = []
+          mut i = 0
+          n = len(cand.params)
+          while i < n
+            pname = cand.params[i]
+            arg = args[i]
+            if not any_assign and general_inline_simple_actual(arg, locals)
+              subst = [(pname, arg)] + subst
+              unit
+            else
+              fresh = prefix + "p" + number_text(i) + "_" + pname
+              binds = [IrBind(fresh, arg, cand.param_types[i], span)] + binds
+              subst = [(pname, IrName(fresh, cand.param_types[i], span))] + subst
+              unit
+            i = i + 1
+          renamed = general_rename_stmts(cand.body, subst, prefix, 0)
+          all_stmts = list_reverse(binds) + renamed.0
+          if len(all_stmts) == 1
+            match head(all_stmts)
+              IrExprStmt(sole_expr, sole_vt, sole_sp)
+                if ir_expr_type(sole_expr) == value_type
+                  return (sole_expr, GeneralInlineState(alloc_id + 1, st.rewrites + 1, st.caller_added + cand.cost, st.reserved_ids))
+                unit
+              _
+                unit
+          block = IrBlockExpr(all_stmts, value_type, span)
+          (block, GeneralInlineState(alloc_id + 1, st.rewrites + 1, st.caller_added + cand.cost, st.reserved_ids))
+    _
+      (IrCall(callee, args, value_type, span), st)
+
+general_inline_expr(value: IrExpr, locals: List[String], pool: GeneralInlinePool, current_fn: String, caller_no_alloc: Bool, in_loop: Bool, st: GeneralInlineState) -> (IrExpr, GeneralInlineState)
+  match value
+    IrUnary(op, right, vt, sp)
+      r = general_inline_expr(right, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      (IrUnary(op, r.0, vt, sp), r.1)
+    IrBinary(op, left, right, vt, sp)
+      r1 = general_inline_expr(left, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      r2 = general_inline_expr(right, locals, pool, current_fn, caller_no_alloc, in_loop, r1.1)
+      (IrBinary(op, r1.0, r2.0, vt, sp), r2.1)
+    IrConditional(cond, yes, no, vt, sp)
+      r1 = general_inline_expr(cond, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      r2 = general_inline_expr(yes, locals, pool, current_fn, caller_no_alloc, in_loop, r1.1)
+      r3 = general_inline_expr(no, locals, pool, current_fn, caller_no_alloc, in_loop, r2.1)
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), r3.1)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = general_inline_expr(target, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = general_inline_expr(target, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      r2 = general_inline_expr(idx, locals, pool, current_fn, caller_no_alloc, in_loop, r1.1)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r2.1)
+    IrSlice(seq, target, s, e, vt, sp)
+      rt = general_inline_expr(target, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      mut cur_st = rt.1
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          rs = general_inline_expr(se, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+          ns = SomeIrExpr(rs.0)
+          cur_st = rs.1
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          re = general_inline_expr(ee, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+          ne = SomeIrExpr(re.0)
+          cur_st = re.1
+          unit
+        NoIrExpr()
+          unit
+      (IrSlice(seq, rt.0, ns, ne, vt, sp), cur_st)
+    IrList(elems, vt, sp)
+      mut cur_st = st
+      mut nel: List[IrExpr] = []
+      for el in elems
+        re = general_inline_expr(el, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        nel = [re.0] + nel
+        cur_st = re.1
+      (IrList(list_reverse(nel), vt, sp), cur_st)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur_st = st
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          rb = general_inline_expr(be, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+          nb = SomeIrExpr(rb.0)
+          cur_st = rb.1
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        rv = general_inline_expr(nv.value, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        nvals = [IrNamedValue(nv.name, nv.index, rv.0, nv.span)] + nvals
+        cur_st = rv.1
+      (IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp), cur_st)
+    IrCall(callee, args, vt, sp)
+      rc = general_inline_expr(callee, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      mut cur_st = rc.1
+      mut new_args: List[IrExpr] = []
+      for a in args
+        ra = general_inline_expr(a, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        new_args = [ra.0] + new_args
+        cur_st = ra.1
+      general_inline_call_expr(rc.0, list_reverse(new_args), vt, sp, locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+    IrBlockExpr(body, vt, sp)
+      rb = general_inline_stmts(body, locals, pool, current_fn, caller_no_alloc, in_loop, st)
+      (IrBlockExpr(rb.0, vt, sp), rb.1)
+    _
+      (value, st)
+
+general_is_scalar_hygienic_bind(stmt: IrStmt, reserved: SymbolMap) -> Bool
+  match stmt
+    IrBind(name, expr, vt, sp)
+      dstr = general_prefix_digit_run(name, "__inl_")
+      len(dstr) > 0 and not general_top_fn_has(reserved, dstr) and (scalar_inline_type(vt) or vt == FloatType() or vt == F32Type())
+    _
+      false
+
+// Flatten hygienic scalar IrBlockExpr prefixes out of IrAssign/IrBind so
+// downstream LICM, CSE, and loop register allocation see flat statements.
+general_can_flatten_block(body: List[IrStmt], reserved: SymbolMap) -> Bool
+  n = len(body)
+  if n < 2
+    return false
+  mut i = 0
+  while i < n - 1
+    if not general_is_scalar_hygienic_bind(body[i], reserved)
+      return false
+    i = i + 1
+  match body[n - 1]
+    IrExprStmt(last_expr, lvt, lsp)
+      true
+    _
+      false
+
+general_inline_stmts(stmts: List[IrStmt], locals: List[String], pool: GeneralInlinePool, current_fn: String, caller_no_alloc: Bool, in_loop: Bool, st: GeneralInlineState) -> (List[IrStmt], GeneralInlineState)
+  mut cur_locals = locals
+  mut cur_st = st
+  mut out: List[IrStmt] = []
+  for stmt in stmts
+    match stmt
+      IrBind(name, expr, vt, sp)
+        r = general_inline_expr(expr, cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        cur_st = r.1
+        match r.0
+          IrBlockExpr(bbody, bvt, bsp)
+            if general_can_flatten_block(bbody, cur_st.reserved_ids)
+              n = len(bbody)
+              mut bi = 0
+              while bi < n - 1
+                bst = bbody[bi]
+                out = [bst] + out
+                match bst
+                  IrBind(bn, be, bv, bs)
+                    cur_locals = [bn] + cur_locals
+                    unit
+                  _
+                    unit
+                bi = bi + 1
+              match bbody[n - 1]
+                IrExprStmt(last_expr, lvt, lsp)
+                  out = [IrBind(name, last_expr, vt, sp)] + out
+                  unit
+                _
+                  out = [IrBind(name, r.0, vt, sp)] + out
+                  unit
+            else
+              out = [IrBind(name, r.0, vt, sp)] + out
+            unit
+          _
+            out = [IrBind(name, r.0, vt, sp)] + out
+            unit
+        cur_locals = [name] + cur_locals
+        unit
+      IrAssign(name, expr, vt, sp)
+        r = general_inline_expr(expr, cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        cur_st = r.1
+        match r.0
+          IrBlockExpr(bbody, bvt, bsp)
+            if general_can_flatten_block(bbody, cur_st.reserved_ids)
+              n = len(bbody)
+              mut bi = 0
+              while bi < n - 1
+                bst = bbody[bi]
+                out = [bst] + out
+                match bst
+                  IrBind(bn, be, bv, bs)
+                    cur_locals = [bn] + cur_locals
+                    unit
+                  _
+                    unit
+                bi = bi + 1
+              match bbody[n - 1]
+                IrExprStmt(last_expr, lvt, lsp)
+                  out = [IrAssign(name, last_expr, vt, sp)] + out
+                  unit
+                _
+                  out = [IrAssign(name, r.0, vt, sp)] + out
+                  unit
+            else
+              out = [IrAssign(name, r.0, vt, sp)] + out
+            unit
+          _
+            out = [IrAssign(name, r.0, vt, sp)] + out
+            unit
+        unit
+      IrExprStmt(expr, vt, sp)
+        r = general_inline_expr(expr, cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        out = [IrExprStmt(r.0, vt, sp)] + out
+        cur_st = r.1
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        fn_st = GeneralInlineState(cur_st.next_id, cur_st.rewrites, 0, cur_st.reserved_ids)
+        rb = general_inline_stmts(body, params, pool, name, fn_no_alloc, false, fn_st)
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        cur_st = GeneralInlineState(rb.1.next_id, rb.1.rewrites, cur_st.caller_added, cur_st.reserved_ids)
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        rc = general_inline_expr(cond, cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        ry = general_inline_stmts(yes, cur_locals, pool, current_fn, caller_no_alloc, in_loop, rc.1)
+        rn = general_inline_stmts(no, cur_locals, pool, current_fn, caller_no_alloc, in_loop, ry.1)
+        out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+        cur_st = rn.1
+        unit
+      IrWhile(cond, body, vt, sp)
+        rc = general_inline_expr(cond, cur_locals, pool, current_fn, caller_no_alloc, true, cur_st)
+        rb = general_inline_stmts(body, cur_locals, pool, current_fn, caller_no_alloc, true, rc.1)
+        out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+        cur_st = rb.1
+        unit
+      IrMatch(target, arms, vt, sp)
+        rt = general_inline_expr(target, cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        mut cur_s = rt.1
+        mut new_arms: List[IrMatchArm] = []
+        for arm in arms
+          ra = general_inline_stmts(arm.body, arm.bindings + cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_s)
+          new_arms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + new_arms
+          cur_s = ra.1
+        out = [IrMatch(rt.0, list_reverse(new_arms), vt, sp)] + out
+        cur_st = cur_s
+        unit
+      IrReturn(expr, vt, sp)
+        r = general_inline_expr(expr, cur_locals, pool, current_fn, caller_no_alloc, in_loop, cur_st)
+        out = [IrReturn(r.0, vt, sp)] + out
+        cur_st = r.1
+        unit
+      _
+        out = [stmt] + out
+        unit
+  (list_reverse(out), cur_st)
+
+general_pool_has_chained_cands(pool: GeneralInlinePool) -> Bool
+  for item in pool.items
+    for callee in item.free_names
+      match symbol_map_lookup_at(symbol_hash(0, callee), 0, callee, pool.index)
+        SymbolFound(sym)
+          return true
+        SymbolMissing()
+          unit
+  false
+
+inline_general_ir_pass(program: IrProgram, start_id: Int, start_rewrites: Int, reserved_ids: SymbolMap) -> (IrProgram, Int, Int, Bool)
+  pool_items = general_inline_candidates(program.statements)
+  if len(pool_items) == 0
+    return (program, start_id, start_rewrites, false)
+  pool = general_build_pool(pool_items, program.statements)
+  chained = general_pool_has_chained_cands(pool)
+  // Inline inside top-level function bodies only (preserves top-level script structure)
+  mut cur_id = start_id
+  mut cur_rewrites = start_rewrites
+  mut out: List[IrStmt] = []
+  for stmt in program.statements
+    match stmt
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        fn_st = GeneralInlineState(cur_id, cur_rewrites, 0, reserved_ids)
+        rb = general_inline_stmts(body, params, pool, name, fn_no_alloc, false, fn_st)
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        cur_id = rb.1.next_id
+        cur_rewrites = rb.1.rewrites
+        unit
+      _
+        out = [stmt] + out
+        unit
+  (IrProgram(list_reverse(out), program.state), cur_id, cur_rewrites, chained)
+
+inline_general_ir_program(program: IrProgram) -> ScalarInliningResult
+  pinfo = general_collect_prefix_info(program.statements, "__inl_")
+  start_id = pinfo.max_id + 1
+  p1 = inline_general_ir_pass(program, start_id, 0, pinfo.reserved)
+  if p1.2 == 0 or not p1.3 or p1.2 >= 500
+    ScalarInliningResult(p1.0, p1.2)
+  else
+    // One bounded follow-up pass resolves 2-level small helper chains (f -> g -> h).
+    p2 = inline_general_ir_pass(p1.0, p1.1, p1.2, pinfo.reserved)
+    ScalarInliningResult(p2.0, p2.2)

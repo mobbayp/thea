@@ -1,0 +1,256 @@
+// Hardware-only correctness check. --ptx only emits modules for an assembler.
+import thorch.cuda_attention as ca
+import thorch.backend_cuda as tc
+from thorch.tensor import Tensor, tensor, tensor_from_array, zeros, shapes_equal
+from option import Result, Ok, Err
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(value)
+      value
+    Err(e)
+      abort(e)
+
+reject[T](r: Result[T, String]) -> Unit
+  match r
+    Ok(_)
+      abort("invalid CUDA attention call succeeded")
+    Err(_)
+      unit
+
+// Independent reference: use the relative rotation R(query - key) on Q
+// only. This tests the sign, split-half pairing and partial rotation without
+// using the device phase table or its pair of absolute-position rotations.
+relative_dot(q: Tensor, k: Tensor, qi: Int, ki: Int, delta: Int, dim: Int, rotary: Int, theta: Float) -> Float
+  mut total = 0.0
+  half = rotary / 2
+  for d in 0..half
+    angle = Float(delta) / pow(theta, 2.0 * Float(d) / Float(rotary))
+    a = q.data[qi + d]
+    b = q.data[qi + d + half]
+    c = k.data[ki + d]
+    e = k.data[ki + d + half]
+    total = total + (a * c + b * e) * cos(angle) + (a * e - b * c) * sin(angle)
+  for d in rotary..dim
+    total = total + q.data[qi + d] * k.data[ki + d]
+  total / sqrt(Float(dim))
+
+reference(q: Tensor, k: Tensor, v: Tensor, hq: Int, hkv: Int, dim: Int, rotary: Int, theta: Float) -> Tensor
+  mut result: List[Float] = buffer()
+  seq = q.shape[0]
+  for pos in 0..seq
+    for head in 0..hq
+      qi = (pos * hq + head) * dim
+      kh = head * hkv / hq
+      mut logits: List[Float] = buffer()
+      mut high = 0.0
+      for key in 0..(pos + 1)
+        ki = (key * hkv + kh) * dim
+        score = relative_dot(q, k, qi, ki, pos - key, dim, rotary, theta)
+        if key == 0 or score > high
+          high = score
+        logits = buffer_push(logits, score)
+      row = Array(freeze(logits))
+      mut weights: List[Float] = buffer()
+      mut mass = 0.0
+      for key in 0..(pos + 1)
+        w = exp(row[key] - high)
+        weights = buffer_push(weights, w)
+        mass = mass + w
+      probs = Array(freeze(weights))
+      for d in 0..dim
+        mut sum = 0.0
+        for key in 0..(pos + 1)
+          sum = sum + probs[key] * v.data[(key * hkv + kh) * dim + d]
+        result = buffer_push(result, sum / mass)
+  tensor_from_array(q.shape, Array(freeze(result)))
+
+projection(seq: Int, width: Int, seed: Int, scale: Float) -> Tensor
+  mut data: List[Float] = buffer()
+  for i in 0..(seq * width)
+    x = (i * i * 13 + i * seed + 7 * seed) % 103
+    data = buffer_push(data, Float(x - 51) * scale)
+  tensor_from_array([seq, width], Array(freeze(data)))
+
+run_gpu(ctx: tc.CudaContext, plan: ca.CudaAttention, q: Tensor, k: Tensor, v: Tensor, offset: Int) -> Tensor
+  qg = must(tc.cuda_upload(ctx, q))
+  kg = must(tc.cuda_upload(ctx, k))
+  vg = must(tc.cuda_upload(ctx, v))
+  out = must(ca.cuda_attention_forward(plan, qg, kg, vg, offset))
+  got = must(tc.cuda_download(ctx, out))
+  tc.cuda_free(ctx, out)
+  tc.cuda_free(ctx, vg)
+  tc.cuda_free(ctx, kg)
+  tc.cuda_free(ctx, qg)
+  got
+
+compare(got: Tensor, expected: Tensor, tolerance: Float) -> Float
+  if not shapes_equal(got.shape, expected.shape)
+    abort("CUDA attention shape mismatch")
+  mut worst = 0.0
+  for i in 0..got.numel
+    error = abs_float(got.data[i] - expected.data[i])
+    if not (error <= tolerance)
+      abort("CUDA attention mismatch at " + number_text(i) + " expected " + float_text(expected.data[i]) + " got " + float_text(got.data[i]))
+    if error > worst
+      worst = error
+  worst
+
+check_case(ctx: tc.CudaContext, seq: Int, hq: Int, hkv: Int, dim: Int, rotary: Int, offset: Int, theta: Float) -> Unit
+  plan = must(ca.cuda_attention_open(ctx, seq + offset, hq, hkv, dim, theta, rotary))
+  q = projection(seq, hq * dim, 37, 0.03125)
+  k = projection(seq, hkv * dim, 67, 0.03125)
+  v = projection(seq, hkv * dim, 73, 0.015625)
+  got = run_gpu(ctx, plan, q, k, v, offset)
+  expected = reference(q, k, v, hq, hkv, dim, if rotary == 0 then dim else rotary, theta)
+  error = compare(got, expected, 0.00001)
+  if seq > 1
+    // Reuse the same plan and require exact prefix invariance after truncation.
+    n = seq / 2
+    prefix = run_gpu(ctx, plan, projection(n, hq * dim, 37, 0.03125), projection(n, hkv * dim, 67, 0.03125), projection(n, hkv * dim, 73, 0.015625), offset)
+    for i in 0..prefix.numel
+      if prefix.data[i] != got.data[i]
+        abort("CUDA attention read a future token")
+  ca.cuda_attention_close(plan)
+  print("PASS attention tokens=" + number_text(seq) + " q/kv=" + number_text(hq) + "/" + number_text(hkv) + " d=" + number_text(dim) + " max error=" + float_text(error))
+
+// Relative logits are invariant to a common position offset. Include long
+// windows where reducing the angle in FP32 noticeably changes the result.
+check_long_offsets(ctx: tc.CudaContext) -> Unit
+  seq = 7
+  theta = 100000.0
+  plan = must(ca.cuda_attention_open(ctx, 4096 + seq, 4, 2, 64, theta))
+  q = projection(seq, 4 * 64, 37, 0.03125)
+  k = projection(seq, 2 * 64, 67, 0.03125)
+  v = projection(seq, 2 * 64, 73, 0.015625)
+  expected = reference(q, k, v, 4, 2, 64, 64, theta)
+  origin = run_gpu(ctx, plan, q, k, v, 0)
+  compare(origin, expected, 0.000001)
+  mut worst = 0.0
+  for offset in [2047, 4096]
+    shifted = run_gpu(ctx, plan, q, k, v, offset)
+    compare(shifted, expected, 0.000001)
+    error = compare(shifted, origin, 0.000001)
+    if error > worst
+      worst = error
+  ca.cuda_attention_close(plan)
+  print("PASS long RoPE offsets through 4102 max difference=" + float_text(worst))
+
+// Differentiate the CPU relative-position reference as a scalar loss.
+// Perturb every coordinate, including the key/value heads shared by queries.
+shifted_loss(inputs: List[Tensor], dout: Tensor, dim: Int, rotary: Int, part: Int, index: Int, step: Float) -> Float
+  x = inputs[part]
+  mut data: List[Float] = buffer()
+  for i in 0..x.numel
+    data = buffer_push(data, if i == index then x.data[i] + step else x.data[i])
+  shifted = tensor_from_array(x.shape, Array(freeze(data)))
+  q = if part == 0 then shifted else inputs[0]
+  k = if part == 1 then shifted else inputs[1]
+  v = if part == 2 then shifted else inputs[2]
+  out = reference(q, k, v, q.shape[1] / dim, k.shape[1] / dim, dim, rotary, 100000.0)
+  mut loss = 0.0
+  for j in 0..out.numel
+    loss = loss + out.data[j] * dout.data[j]
+  loss
+
+finite_difference(inputs: List[Tensor], dout: Tensor, dim: Int, rotary: Int, part: Int) -> Tensor
+  step = 0.0001
+  x = inputs[part]
+  mut data: List[Float] = buffer()
+  for i in 0..x.numel
+    plus = shifted_loss(inputs, dout, dim, rotary, part, i, step)
+    minus = shifted_loss(inputs, dout, dim, rotary, part, i, 0.0 - step)
+    data = buffer_push(data, (plus - minus) / (2.0 * step))
+  tensor_from_array(x.shape, Array(freeze(data)))
+
+check_grad(ctx: tc.CudaContext, seq: Int, hq: Int, hkv: Int, dim: Int, rotary: Int, offset: Int) -> Unit
+  plan = must(ca.cuda_attention_open(ctx, seq + offset, hq, hkv, dim, 100000.0, rotary))
+  q = projection(seq, hq * dim, 37, 0.015625)
+  k = projection(seq, hkv * dim, 67, 0.015625)
+  v = projection(seq, hkv * dim, 73, 0.015625)
+  dout = projection(seq, hq * dim, 89, 0.015625)
+  qg = must(tc.cuda_upload(ctx, q))
+  kg = must(tc.cuda_upload(ctx, k))
+  vg = must(tc.cuda_upload(ctx, v))
+  dg = must(tc.cuda_upload(ctx, dout))
+  g = must(ca.cuda_attention_backward(plan, qg, kg, vg, dg, offset))
+  // Overwrite the plan's scratch, then require exactly repeatable results.
+  other = must(ca.cuda_attention_forward(plan, dg, vg, kg))
+  tc.cuda_free(ctx, other)
+  again = must(ca.cuda_attention_backward(plan, qg, kg, vg, dg, offset))
+  grads = [g.dq, g.dk, g.dv]
+  repeat = [again.dq, again.dk, again.dv]
+  mut worst = 0.0
+  for part in 0..3
+    got = must(tc.cuda_download(ctx, grads[part]))
+    compare(got, must(tc.cuda_download(ctx, repeat[part])), 0.0)
+    expected = finite_difference([q, k, v], dout, dim, rotary, part)
+    error = compare(got, expected, 0.00002)
+    if error > worst
+      worst = error
+  ca.cuda_attention_free_grad(ctx, again)
+  ca.cuda_attention_free_grad(ctx, g)
+  tc.cuda_free(ctx, dg)
+  tc.cuda_free(ctx, vg)
+  tc.cuda_free(ctx, kg)
+  tc.cuda_free(ctx, qg)
+  ca.cuda_attention_close(plan)
+  print("PASS attention gradients tokens=" + number_text(seq) + " q/kv=" + number_text(hq) + "/" + number_text(hkv) + " d=" + number_text(dim) + " max error=" + float_text(worst))
+
+check_analytic(ctx: tc.CudaContext) -> Unit
+  plan = must(ca.cuda_attention_open(ctx, 3, 4, 2, 2))
+  q = zeros([3, 8])
+  k = zeros([3, 4])
+  v = tensor([3, 4], [0.0, 2.0, 10.0, 12.0, 4.0, 6.0, 14.0, 16.0, 8.0, 10.0, 18.0, 20.0])
+  got = run_gpu(ctx, plan, q, k, v, 0)
+  // Uniform probabilities within each prefix. Heads 0/1 and 2/3 share V.
+  expected = tensor([3, 8], [0.0, 2.0, 0.0, 2.0, 10.0, 12.0, 10.0, 12.0, 2.0, 4.0, 2.0, 4.0, 12.0, 14.0, 12.0, 14.0, 4.0, 6.0, 4.0, 6.0, 14.0, 16.0, 14.0, 16.0])
+  compare(got, expected, 0.0)
+  qg = must(tc.cuda_upload(ctx, q))
+  kg = must(tc.cuda_upload(ctx, k))
+  reject(ca.cuda_attention_forward(plan, qg, kg, kg, 1))
+  reject(ca.cuda_attention_forward(plan, qg, qg, kg))
+  reject(ca.cuda_attention_forward(plan, qg, kg, qg))
+  reject(ca.cuda_attention_backward(plan, qg, kg, kg, kg))
+  reject(ca.cuda_attention_backward(plan, qg, kg, kg, qg, -1))
+  reject(ca.cuda_attention_backward(plan, qg, qg, kg, qg))
+  tc.cuda_free(ctx, qg)
+  tc.cuda_free(ctx, kg)
+  ca.cuda_attention_close(plan)
+  reject(ca.cuda_attention_open(ctx, 2, 3, 2, 4))
+  reject(ca.cuda_attention_open(ctx, 2, 4, 2, 4, 10000.0, 3))
+  reject(ca.cuda_attention_open(ctx, 2, 4, 2, 4, 0.0))
+  // The final score in each row dominates by thousands, including after
+  // the tile boundary. A softmax without max subtraction overflows here.
+  sharp = must(ca.cuda_attention_open(ctx, 3, 1, 1, 2))
+  x = tensor([3, 2], [100.0, 0.0, 100.0, 0.0, 100.0, 0.0])
+  y = tensor([3, 2], [1.0, 2.0, -3.0, 5.0, 9.0, 11.0])
+  compare(run_gpu(ctx, sharp, x, x, y, 0), y, 0.0)
+  ca.cuda_attention_close(sharp)
+  print("PASS grouped means, extreme logits and invalid inputs")
+
+main() -> Unit
+  args = arguments()
+  if len(args) > 0 and args[0] == "--ptx"
+    for ptx in ca.cuda_attention_ptx()
+      print(ptx)
+    unit
+  else
+    ctx = must(tc.cuda_open(0))
+    check_analytic(ctx)
+    check_case(ctx, 1, 1, 1, 2, 0, 0, 10000.0)
+    check_case(ctx, 7, 3, 3, 6, 0, 0, 10000.0)
+    check_case(ctx, 19, 6, 2, 8, 4, 11, 100000.0)
+    check_case(ctx, 33, 4, 1, 16, 0, 31, 10000.0)
+    check_case(ctx, 9, 8, 2, 64, 32, 128, 100000.0)
+    check_long_offsets(ctx)
+    check_grad(ctx, 1, 1, 1, 2, 2, 0)
+    check_grad(ctx, 3, 2, 1, 2, 2, 0)
+    check_grad(ctx, 3, 2, 2, 6, 6, 2)
+    // Both gathers cross a tile boundary, including a split query group.
+    check_grad(ctx, 5, 6, 2, 4, 2, 7)
+    check_grad(ctx, 3, 2, 1, 4, 4, 2048)
+    tc.cuda_close(ctx)
+    print("PASS CUDA causal GQA and RoPE")
+
+main()

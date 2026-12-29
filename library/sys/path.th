@@ -1,0 +1,198 @@
+// Lexical POSIX paths: pure byte-preserving operations, with no filesystem or
+// symlink resolution. Exactly two leading slashes remain distinct from one.
+import strings
+from option import Optional, Some, None
+
+public
+is_absolute(value: String) -> Bool = len(value) > 0 and byte_at(value, 0) == 47
+
+private
+root_length(value: String) -> Int
+  if not is_absolute(value)
+    0
+  elif len(value) >= 2 and byte_at(value, 1) == 47 and (len(value) == 2 or byte_at(value, 2) != 47)
+    2
+  else
+    1
+
+public
+normalize(value: String) -> String
+  root = root_length(value)
+  mut reversed = []
+  for component in strings.split(value, "/")
+    if component == "" or component == "."
+      ()
+    elif component == ".."
+      if len(reversed) > 0 and head(reversed) != ".."
+        reversed = tail(reversed)
+      elif root == 0
+        reversed = [component] + reversed
+      ()
+    else
+      reversed = [component] + reversed
+      ()
+  body = strings.join(list_reverse(reversed), "/")
+  if root == 2
+    "//" + body
+  elif root == 1
+    "/" + body
+  elif body == ""
+    "."
+  else
+    body
+
+// Both components are normalized together; an absolute right side overrides
+// the left. Empty inputs therefore produce the normalized current directory.
+join(left: String, right: String) -> String
+  normalize(if is_absolute(right) or left == "" then right else if strings.ends_with(left, "/") then left + right else left + "/" + right)
+
+parent(value: String) -> String
+  normalized = normalize(value)
+  root = root_length(normalized)
+  slash = strings.rfind(normalized, "/")
+  if slash < 0
+    "."
+  elif slash < root
+    normalized[:root]
+  else
+    normalized[:slash]
+
+name(value: String) -> String
+  normalized = normalize(value)
+  if len(normalized) == root_length(normalized)
+    ""
+  else
+    normalized[strings.rfind(normalized, "/") + 1:]
+
+extension(value: String) -> String
+  leaf = name(value)
+  dot = strings.rfind(leaf, ".")
+  mut before = 0
+  while before < dot and byte_at(leaf, before) == 46
+    before = before + 1
+  if dot <= 0 or before == dot then "" else leaf[dot:]
+
+stem(value: String) -> String
+  leaf = name(value)
+  leaf[:len(leaf) - len(extension(value))]
+
+private
+descendant(suffix: String) -> Optional[String]
+  if suffix == ".." or strings.starts_with(suffix, "../") then None() else Some(suffix)
+
+public
+// Return the descendant suffix, not an arbitrary sequence of ../ components.
+// Failure is recoverable. This is lexical containment, not a filesystem check.
+relative_to(value: String, base: String) -> Optional[String]
+  normalized = normalize(value)
+  root = normalize(base)
+  if root_length(normalized) != root_length(root)
+    None()
+  elif normalized == root
+    Some(".")
+  elif root == "."
+    descendant(normalized)
+  else
+    prefix = if root == "/" or root == "//" then root else root + "/"
+    if strings.starts_with(normalized, prefix) then descendant(normalized[len(prefix):]) else None()
+
+// Replace just the final extension. Accept "txt" or ".txt", and remove it
+// with "". Roots and the directory markers . and .. have no replaceable name.
+with_extension(value: String, suffix: String) -> String
+  normalized = normalize(value)
+  leaf = name(normalized)
+  if leaf == "" or leaf == "." or leaf == ".."
+    return normalized
+  if strings.contains(suffix, "/") or strings.contains(suffix, byte_text(0))
+    abort("path extension cannot contain '/' or NUL")
+  ext = if suffix == "" or strings.starts_with(suffix, ".") then suffix else "." + suffix
+  normalized[:len(normalized) - len(extension(normalized))] + ext
+
+private
+// fnmatch-style byte class. A leading ] is a member, ! negates, and an
+// unmatched [ is literal. Return the next pattern index or -1 on mismatch.
+glob_atom(pattern: String, at: Int, b: Int) -> Int
+  c = byte_at(pattern, at)
+  if c != 91
+    return if c == 63 or c == b then at + 1 else -1
+  mut i = at + 1
+  neg = i < len(pattern) and byte_at(pattern, i) == 33
+  if neg
+    i += 1
+  mut first = true
+  mut hit = false
+  while i < len(pattern)
+    lo = byte_at(pattern, i)
+    if lo == 93 and not first
+      return if hit != neg then i + 1 else -1
+    first = false
+    i += 1
+    if i + 1 < len(pattern) and byte_at(pattern, i) == 45 and byte_at(pattern, i + 1) != 93
+      hi = byte_at(pattern, i + 1)
+      hit = hit or (b >= lo and b <= hi)
+      i += 2
+    else
+      hit = hit or b == lo
+  if b == 91 then at + 1 else -1
+
+// Once a later star is reached it can absorb every byte an earlier one
+// could consume. Only retry the latest star, never a stack of alternatives.
+glob_component(value: String, pattern: String) -> Bool
+  mut p = 0
+  mut i = 0
+  mut star = -1
+  mut retry = 0
+  while i < len(value)
+    if p < len(pattern) and byte_at(pattern, p) == 42
+      p += 1
+      star = p
+      retry = i
+    else
+      next = if p < len(pattern) then glob_atom(pattern, p, byte_at(value, i)) else -1
+      if next >= 0
+        i += 1
+        p = next
+      elif star >= 0
+        retry += 1
+        i = retry
+        p = star
+      else
+        return false
+  while p < len(pattern) and byte_at(pattern, p) == 42
+    p += 1
+  p == len(pattern)
+
+public
+// Match the entire path without normalizing it. *, ? and classes stay inside
+// one component, including dotfiles. A complete ** matches zero or more
+// components. A trailing "/**" still requires its slash. Keep a single
+// row of reachable path prefixes for all ** splits.
+match_glob(value: String, pattern: String) -> Bool
+  if is_absolute(value) != is_absolute(pattern)
+    return false
+  parts = list_compact(strings.split(value, "/"))
+  n = len(parts)
+  mut reachable = array_filled(n + 1, false)
+  reachable[0] = true
+  tokens = list_compact(strings.split(pattern, "/"))
+  for k in 0..len(tokens)
+    token = tokens[k]
+    if token == "**"
+      if k + 1 < len(tokens) and tokens[k + 1] == "**"
+        continue
+      if k + 1 == len(tokens)
+        if reachable[0]
+          return true
+        for i in 0..n
+          if reachable[i]
+            return true
+        return false
+      for i in 0..n
+        reachable[i + 1] = reachable[i + 1] or reachable[i]
+    else
+      mut end = n
+      while end > 0
+        reachable[end] = reachable[end - 1] and glob_component(parts[end - 1], token)
+        end -= 1
+      reachable[0] = false
+  reachable[n]

@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+
+script_path=$0
+case "$script_path" in
+  */*) ;;
+  *)
+    resolved_cmd=$(command -v -- "$script_path" 2>/dev/null || :)
+    if [ -n "$resolved_cmd" ]; then
+      script_path=$resolved_cmd
+    else
+      script_path=./$script_path
+    fi
+    ;;
+esac
+case "$script_path" in
+  -*) script_path=./$script_path ;;
+esac
+
+link_depth=0
+while [ -L "$script_path" ]; do
+  link_depth=$((link_depth + 1))
+  if [ "$link_depth" -gt 40 ]; then
+    printf 'thea: too many levels of symbolic links: %s\n' "$0" >&2
+    exit 1
+  fi
+  link_dir=$(CDPATH= cd -P -- "$(dirname -- "$script_path")" && pwd -P)
+  link_target=$(readlink "$script_path")
+  case "$link_target" in
+    /*) script_path=$link_target ;;
+    *)
+      if [ "$link_dir" = / ]; then
+        script_path=/$link_target
+      else
+        script_path=$link_dir/$link_target
+      fi
+      ;;
+  esac
+  case "$script_path" in
+    -*) script_path=./$script_path ;;
+  esac
+done
+
+app_dir=$(CDPATH= cd -P -- "$(dirname -- "$script_path")" && pwd -P)
+repo_root=$(CDPATH= cd -P -- "$app_dir/.." && pwd -P)
+
+host_os=$(uname -s)
+host_arch=$(uname -m)
+case "$host_os/$host_arch" in
+  Darwin/arm64)
+    os_sub=mac
+    build_script=tools/build_macos.py
+    ;;
+  Linux/x86_64|Linux/aarch64|Linux/arm64)
+    os_sub=linux
+    build_script=tools/build_linux.py
+    ;;
+  *)
+    printf 'thea: unsupported host %s/%s; native backends exist for Darwin/arm64, Linux/x86_64, and Linux/aarch64\n' "$host_os" "$host_arch" >&2
+    exit 1
+    ;;
+esac
+
+# Explicit cold-start bootstrap (the only subcommand that invokes Python)
+if [ "${1-}" = bootstrap ]; then
+  shift
+  if [ ! -f "$repo_root/$build_script" ]; then
+    printf 'thea: bootstrap script not found: %s\n' "$repo_root/$build_script" >&2
+    exit 1
+  fi
+  exec python3 "$repo_root/$build_script" --self-host "$@"
+fi
+
+# Zero-Python native CLI binary dispatch
+native_cli="$repo_root/build/$os_sub/thea"
+if [ -x "$native_cli" ]; then
+  exec "$native_cli" "$@"
+fi
+
+printf 'thea: native CLI binary is missing (%s); run make or bin/thea bootstrap\n' "$native_cli" >&2
+exit 1

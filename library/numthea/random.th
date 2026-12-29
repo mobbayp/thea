@@ -1,0 +1,244 @@
+// Deterministic pure-functional PRNG (SplitMix64 seeding + Xoshiro256** engine)
+// over NumThea NDArrays. Every sampling function returns both the generated value
+// and the advanced Rng state, guaranteeing 100% reproducibility.
+
+import os
+from memory.scalar_buffer import Buffer, with_ints, with_floats
+from numthea.ndarray import NDArray, ndarray
+
+private
+RNG_TAU = 6.283185307179586
+RNG_INV_2P53 = 1.0 / 9007199254740992.0
+
+rng_rotl64(x: U64, k: Int) -> U64
+  (x << k) | (x >> (64 - k))
+
+rng_shape_size(shape: List[Int]) -> Int
+  compact = list_compact(shape)
+  n = len(compact)
+  mut total = 1
+  mut i = 0
+  while i < n
+    d = compact[i]
+    if d < 0
+      abort("random: shape dimensions cannot be negative")
+    total = total * d
+    i += 1
+  total
+
+public
+class Rng
+  s0: U64
+  s1: U64
+  s2: U64
+  s3: U64
+
+  next_u64(self) -> RngU64
+    res = rng_rotl64(self.s1 * U64(5), 7) * U64(9)
+    t = self.s1 << 17
+    n2 = self.s2 ^ self.s0
+    n3 = self.s3 ^ self.s1
+    n1 = self.s1 ^ n2
+    n0 = self.s0 ^ n3
+    n2b = n2 ^ t
+    n3b = rng_rotl64(n3, 45)
+    RngU64(res, Rng(n0, n1, n2b, n3b))
+
+  next_float(self) -> RngFloat
+    step = self.next_u64()
+    top53 = Int(step.value >> 11)
+    RngFloat(Float(top53) * RNG_INV_2P53, step.rng)
+
+  next_int(self, low: Int, high: Int) -> RngInt
+    step = os.Rng(self.s0, self.s1, self.s2, self.s3).next_int(low, high)
+    RngInt(step.value, from_scalar(step.rng))
+
+class RngU64
+  value: U64
+  rng: Rng
+
+class RngInt
+  value: Int
+  rng: Rng
+
+class RngFloat
+  value: Float
+  rng: Rng
+
+class RngArray
+  value: NDArray
+  rng: Rng
+
+class RngInts
+  value: List[Int]
+  rng: Rng
+
+private
+// Keep the public NumThea type and parameter names. Scalar and array
+// sampling use the same seeding and unbiased integer reduction.
+from_scalar(r: os.Rng) -> Rng = Rng(r.s0, r.s1, r.s2, r.s3)
+
+public
+seed(s: Int) -> Rng = from_scalar(os.rng_from_seed(u64_bits(s)))
+
+uniform(rng: Rng, low: Float, high: Float, shape: List[Int]) -> RngArray
+  if high < low
+    abort("uniform requires low <= high")
+  sh = list_compact(shape)
+  n = rng_shape_size(sh)
+  span = high - low
+  run(buf: Buffer[Float]) -> RngArray
+    mut s0 = rng.s0
+    mut s1 = rng.s1
+    mut s2 = rng.s2
+    mut s3 = rng.s3
+    mut i = 0
+    while i < n
+      res = rng_rotl64(s1 * U64(5), 7) * U64(9)
+      t = s1 << 17
+      n2 = s2 ^ s0
+      n3 = s3 ^ s1
+      s1 = s1 ^ n2
+      s0 = s0 ^ n3
+      s2 = n2 ^ t
+      s3 = rng_rotl64(n3, 45)
+      u = Float(Int(res >> 11)) * RNG_INV_2P53
+      buf.set(i, low + u * span)
+      i += 1
+    RngArray(ndarray(sh, Array(buf.snapshot())), Rng(s0, s1, s2, s3))
+  with_floats(n, 0.0, run)
+
+rand(rng: Rng, shape: List[Int]) -> RngArray = uniform(rng, 0.0, 1.0, shape)
+
+normal(rng: Rng, mean_val: Float, std_val: Float, shape: List[Int]) -> RngArray
+  if std_val < 0.0
+    abort("normal requires std >= 0")
+  sh = list_compact(shape)
+  n = rng_shape_size(sh)
+  run(buf: Buffer[Float]) -> RngArray
+    mut s0 = rng.s0
+    mut s1 = rng.s1
+    mut s2 = rng.s2
+    mut s3 = rng.s3
+    mut i = 0
+    while i < n
+      // Draw u1 in (0, 1]
+      r1 = rng_rotl64(s1 * U64(5), 7) * U64(9)
+      t1 = s1 << 17
+      a2 = s2 ^ s0
+      a3 = s3 ^ s1
+      s1 = s1 ^ a2
+      s0 = s0 ^ a3
+      s2 = a2 ^ t1
+      s3 = rng_rotl64(a3, 45)
+      raw_u1 = Float(Int(r1 >> 11)) * RNG_INV_2P53
+      u1 = if raw_u1 < 1e-300 then 1e-300 else raw_u1
+      // Draw u2 in [0, 1)
+      r2 = rng_rotl64(s1 * U64(5), 7) * U64(9)
+      t2 = s1 << 17
+      b2 = s2 ^ s0
+      b3 = s3 ^ s1
+      s1 = s1 ^ b2
+      s0 = s0 ^ b3
+      s2 = b2 ^ t2
+      s3 = rng_rotl64(b3, 45)
+      u2 = Float(Int(r2 >> 11)) * RNG_INV_2P53
+      mag = sqrt(-2.0 * ln(u1))
+      angle = RNG_TAU * u2
+      z0 = mag * cos(angle)
+      buf.set(i, mean_val + std_val * z0)
+      i += 1
+      if i < n
+        z1 = mag * sin(angle)
+        buf.set(i, mean_val + std_val * z1)
+        i += 1
+    RngArray(ndarray(sh, Array(buf.snapshot())), Rng(s0, s1, s2, s3))
+  with_floats(n, 0.0, run)
+
+randn(rng: Rng, shape: List[Int]) -> RngArray = normal(rng, 0.0, 1.0, shape)
+
+randint(rng: Rng, low: Int, high: Int, count: Int) -> RngInts
+  if high <= low
+    abort("randint requires low < high")
+  if count < 0
+    abort("randint requires count >= 0")
+  run(buf: Buffer[Int]) -> RngInts
+    mut state = os.Rng(rng.s0, rng.s1, rng.s2, rng.s3)
+    for i in 0..count
+      draw = state.next_int(low, high)
+      buf.set(i, draw.value)
+      state = draw.rng
+    RngInts(buf.snapshot(), from_scalar(state))
+  with_ints(count, 0, run)
+
+bernoulli(rng: Rng, p: Float, shape: List[Int]) -> RngArray
+  if p < 0.0 or p > 1.0
+    abort("bernoulli requires 0.0 <= p <= 1.0")
+  sh = list_compact(shape)
+  n = rng_shape_size(sh)
+  run(buf: Buffer[Float]) -> RngArray
+    mut s0 = rng.s0
+    mut s1 = rng.s1
+    mut s2 = rng.s2
+    mut s3 = rng.s3
+    mut i = 0
+    while i < n
+      res = rng_rotl64(s1 * U64(5), 7) * U64(9)
+      t = s1 << 17
+      n2 = s2 ^ s0
+      n3 = s3 ^ s1
+      s1 = s1 ^ n2
+      s0 = s0 ^ n3
+      s2 = n2 ^ t
+      s3 = rng_rotl64(n3, 45)
+      u = Float(Int(res >> 11)) * RNG_INV_2P53
+      buf.set(i, if u < p then 1.0 else 0.0)
+      i += 1
+    RngArray(ndarray(sh, Array(buf.snapshot())), Rng(s0, s1, s2, s3))
+  with_floats(n, 0.0, run)
+
+permutation(rng: Rng, n: Int) -> RngInts
+  if n < 0
+    abort("permutation requires n >= 0")
+  if n == 0
+    return RngInts([], rng)
+  run(buf: Buffer[Int]) -> RngInts
+    mut i = 0
+    while i < n
+      buf.set(i, i)
+      i += 1
+    mut state = os.Rng(rng.s0, rng.s1, rng.s2, rng.s3)
+    mut k = n - 1
+    while k > 0
+      draw = state.next_int(0, k + 1)
+      state = draw.rng
+      j = draw.value
+      tmp = buf.at(k)
+      buf.set(k, buf.at(j))
+      buf.set(j, tmp)
+      k -= 1
+    RngInts(buf.snapshot(), from_scalar(state))
+  with_ints(n, 0, run)
+
+choice(rng: Rng, n: Int, k: Int, replace: Bool = false) -> RngInts
+  if n <= 0 or k < 0
+    abort("choice requires n > 0 and k >= 0")
+  if replace
+    randint(rng, 0, n, k)
+  else
+    if k > n
+      abort("choice without replacement requires k <= n")
+    perm = permutation(rng, n)
+    RngInts(list_compact(perm.value[:k]), perm.rng)
+
+kaiming_uniform(rng: Rng, fan_in: Int, shape: List[Int]) -> RngArray
+  if fan_in <= 0
+    abort("kaiming_uniform requires fan_in > 0")
+  bound = sqrt(6.0 / Float(fan_in))
+  uniform(rng, 0.0 - bound, bound, shape)
+
+xavier_uniform(rng: Rng, fan_in: Int, fan_out: Int, shape: List[Int]) -> RngArray
+  if fan_in <= 0 or fan_out <= 0
+    abort("xavier_uniform requires fan_in > 0 and fan_out > 0")
+  bound = sqrt(6.0 / Float(fan_in + fan_out))
+  uniform(rng, 0.0 - bound, bound, shape)

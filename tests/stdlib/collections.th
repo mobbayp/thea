@@ -1,0 +1,111 @@
+import stdlib
+from ordered_maps import OrderedMap, MapEntry, ordered_map
+from ordered_sets import OrderedSet, ordered_set
+from option import Optional, Some, None, optional_or
+from strings import split, trim
+
+less(left: Int, right: Int) -> Bool = left < right
+text_less(left: String, right: String) -> Bool = left < right
+empty_map() -> OrderedMap[Int, Int] = ordered_map(less)
+empty_set() -> OrderedSet[Int] = ordered_set(less)
+
+lookup(table: OrderedMap[Int, Int], key: Int) -> String
+  match table.get(key)
+    Some(value)
+      number_text(value)
+    None()
+      "_"
+
+selection(table: OrderedMap[Int, Int], index: Int) -> String
+  match table.at(index)
+    Some(entry)
+      number_text(entry.key) + " " + number_text(entry.value)
+    None()
+      "_"
+
+replay(path: String) -> Int
+  mut current = empty_map()
+  mut saved = [current]
+  for source in split(read_file(path), "\n")
+    line = trim(source)
+    if line != ""
+      words = split(line, " ")
+      command = words[0]
+      if command == "put"
+        current = current.add(parse_number(words[1]), parse_number(words[2]))
+        ()
+      elif command == "del"
+        current = current.remove(parse_number(words[1]))
+        ()
+      elif command == "save"
+        saved = [current] + saved
+        ()
+      elif command == "load"
+        current = saved[parse_number(words[1])]
+        ()
+      elif command == "get"
+        print("G " + lookup(current, parse_number(words[1])))
+        ()
+      elif command == "at"
+        print("A " + selection(current, parse_number(words[1])))
+        ()
+      elif command == "rank"
+        print("R " + number_text(current.rank(parse_number(words[1]))))
+        ()
+      elif command == "dump"
+        print(current.keys())
+        print(current.values())
+        ()
+      elif command == "check"
+        print("C " + number_text(current.length()) + " " + number_text(current.height()))
+        ()
+      else
+        abort("unknown collection replay command")
+      if not current.valid()
+        abort("AVL metadata or balance invariant failed")
+  0
+
+helpers() -> Int
+  text_map = ordered_map(text_less).add("beta", true).add("alpha", false)
+  print(text_map.contains("alpha"))
+  print(text_map.rank("beta"))
+  a = empty_set().add(3).add(1).add(2)
+  b = empty_set().add(2).add(4)
+  print(a.union(b).values())
+  print(a.intersection(b).values())
+  print(a.difference(b).values())
+  print(a.is_subset(a.union(b)))
+  print(a.values())
+  print(a.rank(2))
+  print(optional_or(a.at(1), -1))
+  0
+
+benchmark(count: Int) -> Int
+  mut current = empty_map()
+  mut index = 0
+  while index < count
+    current = current.add(index, index * 3)
+    index = index + 1
+  saved = current
+  index = 0
+  mut checksum = 0
+  while index < count
+    checksum = checksum + optional_or(current.get(index), -1)
+    current = current.remove(index)
+    index = index + 1
+  print(saved.length())
+  print(saved.height())
+  print(current.length())
+  print(checksum)
+  0
+
+main(args: List[String]) -> Int
+  if len(args) == 1 and args[0] == "helpers"
+    helpers()
+  elif len(args) == 2 and args[0] == "replay"
+    replay(args[1])
+  elif len(args) == 2 and args[0] == "bench"
+    benchmark(parse_number(args[1]))
+  else
+    abort("collections fixture: helpers | replay PATH | bench COUNT")
+main(arguments())

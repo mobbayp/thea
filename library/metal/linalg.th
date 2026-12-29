@@ -1,0 +1,113 @@
+// Reusable f32 matrix tiles, written and compiled as ordinary Thea.
+// Each 8x8 threadgroup computes a 32x32 tile using 4096 shared bytes.
+// Call uniformly with threadgroup-uniform dimensions, views and options.
+import metal
+
+class MatrixView
+  slot: Int
+  offset: Int
+  row_stride: Int
+  column_stride: Int
+
+matrix_tile_store(args: metal.Bindings, output: MatrixView, rows: Int, columns: Int, row: Int, column: Int, value: Float, scale: Float, accumulate: Bool, causal: Bool, masked: Float) -> Int
+  _ = args
+  if row < rows and column < columns
+    at = output.offset + row * output.row_stride + column * output.column_stride
+    mut result = if causal and column > row then masked else value * scale
+    if accumulate and (not causal or column <= row)
+      result = result + metal.load_f32(output.slot, at)
+    metal.store_f32(output.slot, at, result)
+  0
+
+// C = scale * A B + (accumulate ? C : 0). Strides express transposes and
+// interleaved batches without copying. C's addresses must be unique and must
+// not overlap any input address used by the dispatch. Input views may alias.
+// A causal output replaces column > row with masked, without reading old C.
+// Partial edge tiles and a zero inner dimension are supported. Floating point
+// accumulation visits increasing inner indices; fast math is not enabled.
+matrix_tile(thread: metal.Thread, args: metal.Bindings, rows: Int, columns: Int, inner: Int, left: MatrixView, right: MatrixView, output: MatrixView, scale: Float, accumulate: Bool, causal: Bool, masked: Float) -> Int
+  row = thread.group_y * 32 + thread.local_y
+  column = thread.group_x * 32 + thread.local_x
+  lane = thread.local_y * 8 + thread.local_x
+  shared_a = U32(thread.local_y) * U32(16)
+  shared_b = U32(512) + U32(thread.local_x)
+  mut acc00 = 0.0
+  mut acc01 = 0.0
+  mut acc02 = 0.0
+  mut acc03 = 0.0
+  mut acc10 = 0.0
+  mut acc11 = 0.0
+  mut acc12 = 0.0
+  mut acc13 = 0.0
+  mut acc20 = 0.0
+  mut acc21 = 0.0
+  mut acc22 = 0.0
+  mut acc23 = 0.0
+  mut acc30 = 0.0
+  mut acc31 = 0.0
+  mut acc32 = 0.0
+  mut acc33 = 0.0
+  mut block = 0
+  while block < inner and (not causal or thread.group_x <= thread.group_y)
+    mut at = lane
+    while at < 1024
+      mut value = 0.0
+      if at < 512
+        r = thread.group_y * 32 + at / 16
+        k = block + at % 16
+        if r < rows and k < inner
+          value = metal.load_f32(left.slot, left.offset + r * left.row_stride + k * left.column_stride)
+      else
+        k = block + (at - 512) / 32
+        col = thread.group_x * 32 + (at - 512) % 32
+        if col < columns and k < inner
+          value = metal.load_f32(right.slot, right.offset + k * right.row_stride + col * right.column_stride)
+      metal.shared_store_f32(at, value)
+      at = at + 64
+    metal.barrier()
+    mut k = U32(0)
+    while k < U32(16)
+      a0 = metal.shared_load_f32(Int(shared_a + U32(0) + k))
+      a1 = metal.shared_load_f32(Int(shared_a + U32(128) + k))
+      a2 = metal.shared_load_f32(Int(shared_a + U32(256) + k))
+      a3 = metal.shared_load_f32(Int(shared_a + U32(384) + k))
+      b0 = metal.shared_load_f32(Int(shared_b + k * U32(32) + U32(0)))
+      b1 = metal.shared_load_f32(Int(shared_b + k * U32(32) + U32(8)))
+      b2 = metal.shared_load_f32(Int(shared_b + k * U32(32) + U32(16)))
+      b3 = metal.shared_load_f32(Int(shared_b + k * U32(32) + U32(24)))
+      acc00 = acc00 + a0 * b0
+      acc01 = acc01 + a0 * b1
+      acc02 = acc02 + a0 * b2
+      acc03 = acc03 + a0 * b3
+      acc10 = acc10 + a1 * b0
+      acc11 = acc11 + a1 * b1
+      acc12 = acc12 + a1 * b2
+      acc13 = acc13 + a1 * b3
+      acc20 = acc20 + a2 * b0
+      acc21 = acc21 + a2 * b1
+      acc22 = acc22 + a2 * b2
+      acc23 = acc23 + a2 * b3
+      acc30 = acc30 + a3 * b0
+      acc31 = acc31 + a3 * b1
+      acc32 = acc32 + a3 * b2
+      acc33 = acc33 + a3 * b3
+      k = k + U32(1)
+    metal.barrier()
+    block = block + 16
+  matrix_tile_store(args, output, rows, columns, row + 0, column + 0, acc00, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 0, column + 8, acc01, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 0, column + 16, acc02, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 0, column + 24, acc03, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 8, column + 0, acc10, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 8, column + 8, acc11, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 8, column + 16, acc12, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 8, column + 24, acc13, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 16, column + 0, acc20, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 16, column + 8, acc21, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 16, column + 16, acc22, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 16, column + 24, acc23, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 24, column + 0, acc30, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 24, column + 8, acc31, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 24, column + 16, acc32, scale, accumulate, causal, masked)
+  matrix_tile_store(args, output, rows, columns, row + 24, column + 24, acc33, scale, accumulate, causal, masked)
+  0

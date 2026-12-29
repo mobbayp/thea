@@ -1,0 +1,150 @@
+from math import is_finite
+
+// Independent rays, the same scalar RK4 equations as light_path.th.
+// A ray-major loop keeps evolving state in scalar locals. NumPy's reference
+// advances all rays together, using vectorized binary64 array operations.
+class BatchConfig
+  rays: Int
+  steps: Int
+  distance: Float
+  gradient: Float
+  axis_index: Float
+
+class RayFinal
+  y: Float
+  slope: Float
+  geometric: Float
+  optical: Float
+  max_drift: Float
+
+batch_denominator(y: Float, gradient_squared: Float) -> Float
+  value = 1.0 - gradient_squared * y * y
+  if not is_finite(value) or value <= 0.0
+    abort("light-path batch left the positive-index profile")
+  else
+    value
+
+batch_acceleration(y: Float, slope: Float, gradient_squared: Float) -> Float
+  denominator = batch_denominator(y, gradient_squared)
+  -gradient_squared * y * (1.0 + slope * slope) / denominator
+
+trace_batch_ray(config: BatchConfig, index: Int) -> RayFinal
+  fraction = if config.rays == 1 then 0.5 else Float(index) / Float(config.rays - 1)
+  initial_y = 0.001 + 0.002 * fraction
+  initial_slope = 0.05 + 0.15 * fraction
+  gradient_squared = config.gradient * config.gradient
+  step_size = config.distance / Float(config.steps)
+  half_step = step_size * 0.5
+  initial_denominator = batch_denominator(initial_y, gradient_squared)
+  initial_q = config.axis_index * sqrt(initial_denominator / (1.0 + initial_slope * initial_slope))
+  if not is_finite(initial_q) or initial_q <= 0.0
+    abort("light-path batch conserved momentum must be finite and positive")
+  mut step = 0
+  mut y = initial_y
+  mut slope = initial_slope
+  mut geometric = 0.0
+  mut optical = 0.0
+  mut max_drift = 0.0
+  while step < config.steps
+    k1_y = slope
+    k1_slope = batch_acceleration(y, slope, gradient_squared)
+    k1_length = sqrt(1.0 + slope * slope)
+    k1_optical = config.axis_index * sqrt(batch_denominator(y, gradient_squared)) * k1_length
+
+    y2 = y + half_step * k1_y
+    slope2 = slope + half_step * k1_slope
+    k2_y = slope2
+    k2_slope = batch_acceleration(y2, slope2, gradient_squared)
+    k2_length = sqrt(1.0 + slope2 * slope2)
+    k2_optical = config.axis_index * sqrt(batch_denominator(y2, gradient_squared)) * k2_length
+
+    y3 = y + half_step * k2_y
+    slope3 = slope + half_step * k2_slope
+    k3_y = slope3
+    k3_slope = batch_acceleration(y3, slope3, gradient_squared)
+    k3_length = sqrt(1.0 + slope3 * slope3)
+    k3_optical = config.axis_index * sqrt(batch_denominator(y3, gradient_squared)) * k3_length
+
+    y4 = y + step_size * k3_y
+    slope4 = slope + step_size * k3_slope
+    k4_y = slope4
+    k4_slope = batch_acceleration(y4, slope4, gradient_squared)
+    k4_length = sqrt(1.0 + slope4 * slope4)
+    k4_optical = config.axis_index * sqrt(batch_denominator(y4, gradient_squared)) * k4_length
+
+    next_y = y + step_size * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y) / 6.0
+    next_slope = slope + step_size * (k1_slope + 2.0 * k2_slope + 2.0 * k3_slope + k4_slope) / 6.0
+    next_geometric = geometric + step_size * (k1_length + 2.0 * k2_length + 2.0 * k3_length + k4_length) / 6.0
+    next_optical = optical + step_size * (k1_optical + 2.0 * k2_optical + 2.0 * k3_optical + k4_optical) / 6.0
+    if not is_finite(next_y) or not is_finite(next_slope) or not is_finite(next_geometric) or not is_finite(next_optical)
+      abort("light-path batch integration produced a non-finite state")
+    next_denominator = batch_denominator(next_y, gradient_squared)
+    next_q = config.axis_index * sqrt(next_denominator / (1.0 + next_slope * next_slope))
+    drift = abs_float(next_q / initial_q - 1.0)
+    max_drift = if drift > max_drift then drift else max_drift
+    y = next_y
+    slope = next_slope
+    geometric = next_geometric
+    optical = next_optical
+    step = step + 1
+  RayFinal(y, slope, geometric, optical, max_drift)
+
+emit_batch_row(index: Int, y: Float, slope: Float, geometric: Float, optical: Float, max_drift: Float) -> Int
+  print(number_text(index) + "," + float_text(y) + "," + float_text(slope) + "," + float_text(geometric) + "," + float_text(optical) + "," + float_text(optical / 299792458.0) + "," + float_text(max_drift))
+  0
+
+trace_batch(config: BatchConfig) -> Int
+  stride = if config.rays < 10 then 1 else config.rays / 10
+  mut index = 0
+  mut sum_y = 0.0
+  mut sum_slope = 0.0
+  mut sum_geometric = 0.0
+  mut sum_optical = 0.0
+  mut max_drift = 0.0
+  while index < config.rays
+    result = trace_batch_ray(config, index)
+    if index % stride == 0 or index == config.rays - 1
+      emit_batch_row(index, result.y, result.slope, result.geometric, result.optical, result.max_drift)
+    sum_y = sum_y + result.y
+    sum_slope = sum_slope + result.slope
+    sum_geometric = sum_geometric + result.geometric
+    sum_optical = sum_optical + result.optical
+    max_drift = if result.max_drift > max_drift then result.max_drift else max_drift
+    index = index + 1
+  emit_batch_row(-1, sum_y, sum_slope, sum_geometric, sum_optical, max_drift)
+
+validate_batch(config: BatchConfig) -> BatchConfig
+  if config.rays < 1 or config.rays > 131072
+    abort("light-path batch rays must be between 1 and 131072")
+  else
+    if config.steps < 1 or config.steps > 200000
+      abort("light-path batch steps must be between 1 and 200000")
+    else
+      if not is_finite(config.distance) or config.distance < 0.0
+        abort("light-path batch distance must be finite and nonnegative")
+      else
+        if not is_finite(config.gradient) or config.gradient < 0.0 or not is_finite(config.gradient * config.gradient)
+          abort("light-path batch gradient must be finite and nonnegative with a representable square")
+        else
+          if not is_finite(config.axis_index) or config.axis_index <= 0.0
+            abort("light-path batch axis index must be finite and positive")
+          else
+            extreme_y = if config.rays == 1 then 0.002 else 0.003
+            extreme_slope = if config.rays == 1 then 0.125 else 0.2
+            denominator = batch_denominator(extreme_y, config.gradient * config.gradient)
+            initial_q = config.axis_index * sqrt(denominator / (1.0 + extreme_slope * extreme_slope))
+            if not is_finite(initial_q) or initial_q <= 0.0
+              abort("light-path batch conserved momentum must be finite and positive")
+            else
+              config
+
+batch_arguments(args: List[String]) -> BatchConfig
+  if len(args) == 0
+    BatchConfig(8192, 1000, 0.2, 100.0, 1.5)
+  else
+    if len(args) != 5
+      abort("usage: light-path-batch [rays steps distance_m gradient_per_m axis_index]")
+    else
+      BatchConfig(parse_number(args[0]), parse_number(args[1]), parse_float(args[2]), parse_float(args[3]), parse_float(args[4]))
+
+trace_batch(validate_batch(batch_arguments(arguments())))

@@ -1,0 +1,647 @@
+// Pure-Thea 3D mathematics for right-handed graphics and Metal clip space Z in [0, 1].
+// Mat4 uses a 16-Float column-major layout (col * 4 + row) ready for direct GPU upload.
+
+public
+class Vec3
+  x: Float
+  y: Float
+  z: Float
+
+class Vec4
+  x: Float
+  y: Float
+  z: Float
+  w: Float
+
+// Column-major 4x4 matrix:
+//   col 0 = (m0, m1, m2, m3)
+//   col 1 = (m4, m5, m6, m7)
+//   col 2 = (m8, m9, m10, m11)
+//   col 3 = (m12, m13, m14, m15)
+class Mat4
+  m0: Float
+  m1: Float
+  m2: Float
+  m3: Float
+  m4: Float
+  m5: Float
+  m6: Float
+  m7: Float
+  m8: Float
+  m9: Float
+  m10: Float
+  m11: Float
+  m12: Float
+  m13: Float
+  m14: Float
+  m15: Float
+
+class Quat
+  x: Float
+  y: Float
+  z: Float
+  w: Float
+
+class Ray
+  origin: Vec3
+  dir: Vec3
+
+class Aabb
+  min_pt: Vec3
+  max_pt: Vec3
+
+class RayHit
+  hit: Bool
+  t: Float
+  point: Vec3
+  normal: Vec3
+
+// Six normalized inward-facing frustum planes (ax + by + cz + d >= 0 is inside).
+class Frustum
+  left: Vec4
+  right: Vec4
+  bottom: Vec4
+  top: Vec4
+  near: Vec4
+  far: Vec4
+
+private
+fmin2(a: Float, b: Float) -> Float
+  if a < b then a else b
+
+fmax2(a: Float, b: Float) -> Float
+  if a > b then a else b
+
+fclamp(v: Float, lo: Float, hi: Float) -> Float
+  if v < lo then lo else if v > hi then hi else v
+
+public
+// --- Vec3 ---
+
+vec3(x: Float, y: Float, z: Float) -> Vec3
+  Vec3(x, y, z)
+
+vec4(x: Float, y: Float, z: Float, w: Float) -> Vec4
+  Vec4(x, y, z, w)
+
+vec3_zero() -> Vec3
+  Vec3(0.0, 0.0, 0.0)
+
+vec3_one() -> Vec3
+  Vec3(1.0, 1.0, 1.0)
+
+vec3_neg(v: Vec3) -> Vec3
+  Vec3(0.0 - v.x, 0.0 - v.y, 0.0 - v.z)
+
+vec3_add(a: Vec3, b: Vec3) -> Vec3
+  Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+
+vec3_sub(a: Vec3, b: Vec3) -> Vec3
+  Vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+
+vec3_scale(v: Vec3, s: Float) -> Vec3
+  Vec3(v.x * s, v.y * s, v.z * s)
+
+vec3_mul(a: Vec3, b: Vec3) -> Vec3
+  Vec3(a.x * b.x, a.y * b.y, a.z * b.z)
+
+vec3_dot(a: Vec3, b: Vec3) -> Float
+  a.x * b.x + a.y * b.y + a.z * b.z
+
+vec3_cross(a: Vec3, b: Vec3) -> Vec3
+  Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+
+vec3_length_sq(v: Vec3) -> Float
+  v.x * v.x + v.y * v.y + v.z * v.z
+
+vec3_length(v: Vec3) -> Float
+  sqrt(vec3_length_sq(v))
+
+vec3_normalize(v: Vec3) -> Vec3
+  l = vec3_length(v)
+  if l < 1.0e-12
+    Vec3(0.0, 0.0, 0.0)
+  else
+    inv = 1.0 / l
+    Vec3(v.x * inv, v.y * inv, v.z * inv)
+
+vec3_lerp(a: Vec3, b: Vec3, t: Float) -> Vec3
+  Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+
+vec3_reflect(incident: Vec3, normal: Vec3) -> Vec3
+  k = 2.0 * vec3_dot(incident, normal)
+  Vec3(incident.x - k * normal.x, incident.y - k * normal.y, incident.z - k * normal.z)
+
+vec3_min(a: Vec3, b: Vec3) -> Vec3
+  Vec3(fmin2(a.x, b.x), fmin2(a.y, b.y), fmin2(a.z, b.z))
+
+vec3_max(a: Vec3, b: Vec3) -> Vec3
+  Vec3(fmax2(a.x, b.x), fmax2(a.y, b.y), fmax2(a.z, b.z))
+
+// --- Mat4 (column-major, right-handed, Metal Z in [0, 1]) ---
+
+mat4_identity() -> Mat4
+  Mat4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_from_cols(c0: Vec4, c1: Vec4, c2: Vec4, c3: Vec4) -> Mat4
+  Mat4(c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w, c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w)
+
+mat4_from_array(a: Array[Float]) -> Mat4
+  if len(a) < 16
+    abort("mat4_from_array requires at least 16 floats")
+  Mat4(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15])
+
+mat4_to_array(m: Mat4) -> Array[Float]
+  Array([m.m0, m.m1, m.m2, m.m3, m.m4, m.m5, m.m6, m.m7, m.m8, m.m9, m.m10, m.m11, m.m12, m.m13, m.m14, m.m15])
+
+mat4_get(m: Mat4, col: Int, row: Int) -> Float
+  idx = col * 4 + row
+  if idx == 0
+    m.m0
+  elif idx == 1
+    m.m1
+  elif idx == 2
+    m.m2
+  elif idx == 3
+    m.m3
+  elif idx == 4
+    m.m4
+  elif idx == 5
+    m.m5
+  elif idx == 6
+    m.m6
+  elif idx == 7
+    m.m7
+  elif idx == 8
+    m.m8
+  elif idx == 9
+    m.m9
+  elif idx == 10
+    m.m10
+  elif idx == 11
+    m.m11
+  elif idx == 12
+    m.m12
+  elif idx == 13
+    m.m13
+  elif idx == 14
+    m.m14
+  elif idx == 15
+    m.m15
+  else
+    abort("mat4_get index out of bounds")
+
+mat4_mul_vec4(m: Mat4, v: Vec4) -> Vec4
+  Vec4(m.m0 * v.x + m.m4 * v.y + m.m8 * v.z + m.m12 * v.w, m.m1 * v.x + m.m5 * v.y + m.m9 * v.z + m.m13 * v.w, m.m2 * v.x + m.m6 * v.y + m.m10 * v.z + m.m14 * v.w, m.m3 * v.x + m.m7 * v.y + m.m11 * v.z + m.m15 * v.w)
+
+mat4_mul(a: Mat4, b: Mat4) -> Mat4
+  c0 = mat4_mul_vec4(a, Vec4(b.m0, b.m1, b.m2, b.m3))
+  c1 = mat4_mul_vec4(a, Vec4(b.m4, b.m5, b.m6, b.m7))
+  c2 = mat4_mul_vec4(a, Vec4(b.m8, b.m9, b.m10, b.m11))
+  c3 = mat4_mul_vec4(a, Vec4(b.m12, b.m13, b.m14, b.m15))
+  mat4_from_cols(c0, c1, c2, c3)
+
+mat4_transform_point(m: Mat4, p: Vec3) -> Vec3
+  r = mat4_mul_vec4(m, Vec4(p.x, p.y, p.z, 1.0))
+  if abs_float(r.w) < 1.0e-12
+    Vec3(r.x, r.y, r.z)
+  else
+    inv_w = 1.0 / r.w
+    Vec3(r.x * inv_w, r.y * inv_w, r.z * inv_w)
+
+mat4_transform_dir(m: Mat4, d: Vec3) -> Vec3
+  Vec3(m.m0 * d.x + m.m4 * d.y + m.m8 * d.z, m.m1 * d.x + m.m5 * d.y + m.m9 * d.z, m.m2 * d.x + m.m6 * d.y + m.m10 * d.z)
+
+mat4_translate(t: Vec3) -> Mat4
+  Mat4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, t.x, t.y, t.z, 1.0)
+
+mat4_scale(s: Vec3) -> Mat4
+  Mat4(s.x, 0.0, 0.0, 0.0, 0.0, s.y, 0.0, 0.0, 0.0, 0.0, s.z, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_rotate_x(rad: Float) -> Mat4
+  c = cos(rad)
+  s = sin(rad)
+  Mat4(1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, 0.0 - s, c, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_rotate_y(rad: Float) -> Mat4
+  c = cos(rad)
+  s = sin(rad)
+  Mat4(c, 0.0, 0.0 - s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_rotate_z(rad: Float) -> Mat4
+  c = cos(rad)
+  s = sin(rad)
+  Mat4(c, s, 0.0, 0.0, 0.0 - s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_rotate_axis(axis: Vec3, rad: Float) -> Mat4
+  a = vec3_normalize(axis)
+  if vec3_length_sq(a) < 1.0e-12
+    mat4_identity()
+  else
+    c = cos(rad)
+    s = sin(rad)
+    t = 1.0 - c
+    x = a.x
+    y = a.y
+    z = a.z
+    Mat4(t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0.0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0.0, t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_transpose(m: Mat4) -> Mat4
+  Mat4(m.m0, m.m4, m.m8, m.m12, m.m1, m.m5, m.m9, m.m13, m.m2, m.m6, m.m10, m.m14, m.m3, m.m7, m.m11, m.m15)
+
+mat4_inverse_rigid(m: Mat4) -> Mat4
+  // Assumes orthonormal 3x3 rotation R and translation t in col 3.
+  // Inverse is [ R^T  -R^T * t ; 0  1 ].
+  tx = m.m12
+  ty = m.m13
+  tz = m.m14
+  itx = 0.0 - (m.m0 * tx + m.m1 * ty + m.m2 * tz)
+  ity = 0.0 - (m.m4 * tx + m.m5 * ty + m.m6 * tz)
+  itz = 0.0 - (m.m8 * tx + m.m9 * ty + m.m10 * tz)
+  Mat4(m.m0, m.m4, m.m8, 0.0, m.m1, m.m5, m.m9, 0.0, m.m2, m.m6, m.m10, 0.0, itx, ity, itz, 1.0)
+
+mat4_inverse(m: Mat4) -> Mat4
+  // Column-norm preconditioned 4x4 cofactor inverse avoids determinant underflow on tiny uniform/non-uniform scales.
+  c0_len = sqrt(m.m0 * m.m0 + m.m1 * m.m1 + m.m2 * m.m2 + m.m3 * m.m3)
+  c1_len = sqrt(m.m4 * m.m4 + m.m5 * m.m5 + m.m6 * m.m6 + m.m7 * m.m7)
+  c2_len = sqrt(m.m8 * m.m8 + m.m9 * m.m9 + m.m10 * m.m10 + m.m11 * m.m11)
+  c3_len = sqrt(m.m12 * m.m12 + m.m13 * m.m13 + m.m14 * m.m14 + m.m15 * m.m15)
+  if c0_len < 1.0e-100 or c1_len < 1.0e-100 or c2_len < 1.0e-100 or c3_len < 1.0e-100
+    return mat4_identity()
+  s0 = 1.0 / c0_len
+  s1 = 1.0 / c1_len
+  s2 = 1.0 / c2_len
+  s3 = 1.0 / c3_len
+  a00 = m.m0 * s0
+  a01 = m.m1 * s0
+  a02 = m.m2 * s0
+  a03 = m.m3 * s0
+  a10 = m.m4 * s1
+  a11 = m.m5 * s1
+  a12 = m.m6 * s1
+  a13 = m.m7 * s1
+  a20 = m.m8 * s2
+  a21 = m.m9 * s2
+  a22 = m.m10 * s2
+  a23 = m.m11 * s2
+  a30 = m.m12 * s3
+  a31 = m.m13 * s3
+  a32 = m.m14 * s3
+  a33 = m.m15 * s3
+
+  b00 = a00 * a11 - a01 * a10
+  b01 = a00 * a12 - a02 * a10
+  b02 = a00 * a13 - a03 * a10
+  b03 = a01 * a12 - a02 * a11
+  b04 = a01 * a13 - a03 * a11
+  b05 = a02 * a13 - a03 * a12
+  b06 = a20 * a31 - a21 * a30
+  b07 = a20 * a32 - a22 * a30
+  b08 = a20 * a33 - a23 * a30
+  b09 = a21 * a32 - a22 * a31
+  b10 = a21 * a33 - a23 * a31
+  b11 = a22 * a33 - a23 * a32
+
+  det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+  if abs_float(det) < 1.0e-12
+    mat4_identity()
+  else
+    inv = 1.0 / det
+    r0 = (a11 * b11 - a12 * b10 + a13 * b09) * inv * s0
+    r1 = (a02 * b10 - a01 * b11 - a03 * b09) * inv * s1
+    r2 = (a31 * b05 - a32 * b04 + a33 * b03) * inv * s2
+    r3 = (a22 * b04 - a21 * b05 - a23 * b03) * inv * s3
+    r4 = (a12 * b08 - a10 * b11 - a13 * b07) * inv * s0
+    r5 = (a00 * b11 - a02 * b08 + a03 * b07) * inv * s1
+    r6 = (a32 * b02 - a30 * b05 - a33 * b01) * inv * s2
+    r7 = (a20 * b05 - a22 * b02 + a23 * b01) * inv * s3
+    r8 = (a10 * b10 - a11 * b08 + a13 * b06) * inv * s0
+    r9 = (a01 * b08 - a00 * b10 - a03 * b06) * inv * s1
+    r10 = (a30 * b04 - a31 * b02 + a33 * b00) * inv * s2
+    r11 = (a21 * b02 - a20 * b04 - a23 * b00) * inv * s3
+    r12 = (a11 * b07 - a10 * b09 - a12 * b06) * inv * s0
+    r13 = (a00 * b09 - a01 * b07 + a02 * b06) * inv * s1
+    r14 = (a31 * b01 - a30 * b03 - a32 * b00) * inv * s2
+    r15 = (a20 * b03 - a21 * b01 + a22 * b00) * inv * s3
+    Mat4(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15)
+
+mat4_normal_matrix(m: Mat4) -> Mat4
+  // Exact inverse-transpose of the upper-left 3x3 block for transforming normals
+  // under arbitrary non-uniform scaling and rotation, preconditioned by column norms.
+  c0 = Vec3(m.m0, m.m1, m.m2)
+  c1 = Vec3(m.m4, m.m5, m.m6)
+  c2 = Vec3(m.m8, m.m9, m.m10)
+  l0 = sqrt(vec3_dot(c0, c0))
+  l1 = sqrt(vec3_dot(c1, c1))
+  l2 = sqrt(vec3_dot(c2, c2))
+  if l0 < 1.0e-100 or l1 < 1.0e-100 or l2 < 1.0e-100
+    return mat4_identity()
+  s0 = 1.0 / l0
+  s1 = 1.0 / l1
+  s2 = 1.0 / l2
+  u0 = vec3_scale(c0, s0)
+  u1 = vec3_scale(c1, s1)
+  u2 = vec3_scale(c2, s2)
+  n0 = vec3_cross(u1, u2)
+  n1 = vec3_cross(u2, u0)
+  n2 = vec3_cross(u0, u1)
+  det = vec3_dot(u0, n0)
+  if abs_float(det) < 1.0e-12
+    mat4_identity()
+  else
+    inv = 1.0 / det
+    inv0 = inv * s0
+    inv1 = inv * s1
+    inv2 = inv * s2
+    Mat4(n0.x * inv0, n0.y * inv0, n0.z * inv0, 0.0, n1.x * inv1, n1.y * inv1, n1.z * inv1, 0.0, n2.x * inv2, n2.y * inv2, n2.z * inv2, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4
+  f_raw = vec3_sub(target, eye)
+  f = if vec3_length_sq(f_raw) < 1.0e-18 then Vec3(0.0, 0.0, -1.0) else vec3_normalize(f_raw)
+  s_raw = vec3_cross(f, up)
+  s_eff = if vec3_length_sq(s_raw) < 1.0e-12 then (if abs_float(f.z) < 0.9 then vec3_cross(f, Vec3(0.0, 0.0, 1.0)) else vec3_cross(f, Vec3(1.0, 0.0, 0.0))) else s_raw
+  s = vec3_normalize(s_eff)
+  u = vec3_cross(s, f)
+  Mat4(s.x, u.x, 0.0 - f.x, 0.0, s.y, u.y, 0.0 - f.y, 0.0, s.z, u.z, 0.0 - f.z, 0.0, 0.0 - vec3_dot(s, eye), 0.0 - vec3_dot(u, eye), vec3_dot(f, eye), 1.0)
+
+mat4_perspective(fov_y_rad: Float, aspect: Float, near: Float, far: Float) -> Mat4
+  // Right-handed perspective matrix mapping view Z in [-near, -far] to Metal clip Z in [0, 1].
+  f = 1.0 / tan(fov_y_rad * 0.5)
+  nf = near - far
+  Mat4(f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, far / nf, -1.0, 0.0, 0.0, (near * far) / nf, 0.0)
+
+mat4_ortho(left: Float, right: Float, bottom: Float, top: Float, near: Float, far: Float) -> Mat4
+  // Right-handed orthographic matrix mapping view Z in [-near, -far] to Metal clip Z in [0, 1].
+  rl = right - left
+  tb = top - bottom
+  nf = near - far
+  Mat4(2.0 / rl, 0.0, 0.0, 0.0, 0.0, 2.0 / tb, 0.0, 0.0, 0.0, 0.0, 1.0 / nf, 0.0, (0.0 - (right + left)) / rl, (0.0 - (top + bottom)) / tb, near / nf, 1.0)
+
+// --- Quat ---
+
+quat_identity() -> Quat
+  Quat(0.0, 0.0, 0.0, 1.0)
+
+quat_normalize(q: Quat) -> Quat
+  l = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+  if l < 1.0e-12
+    quat_identity()
+  else
+    inv = 1.0 / l
+    Quat(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+
+quat_conjugate(q: Quat) -> Quat
+  Quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w)
+
+quat_from_axis_angle(axis: Vec3, rad: Float) -> Quat
+  a = vec3_normalize(axis)
+  if vec3_length_sq(a) < 1.0e-12
+    quat_identity()
+  else
+    half = rad * 0.5
+    s = sin(half)
+    Quat(a.x * s, a.y * s, a.z * s, cos(half))
+
+quat_mul(a: Quat, b: Quat) -> Quat
+  Quat(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+
+quat_rotate_vec3(q: Quat, v: Vec3) -> Vec3
+  u = quat_normalize(q)
+  qv = Vec3(u.x, u.y, u.z)
+  t = vec3_scale(vec3_cross(qv, v), 2.0)
+  vec3_add(vec3_add(v, vec3_scale(t, u.w)), vec3_cross(qv, t))
+
+quat_to_mat4(q: Quat) -> Mat4
+  u = quat_normalize(q)
+  x = u.x
+  y = u.y
+  z = u.z
+  w = u.w
+  xx = x * x
+  yy = y * y
+  zz = z * z
+  xy = x * y
+  xz = x * z
+  yz = y * z
+  wx = w * x
+  wy = w * y
+  wz = w * z
+  Mat4(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 0.0, 2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 0.0, 2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), 0.0, 0.0, 0.0, 0.0, 1.0)
+
+quat_slerp(a: Quat, b: Quat, t: Float) -> Quat
+  qa = quat_normalize(a)
+  qb_raw = quat_normalize(b)
+  dot_raw = qa.x * qb_raw.x + qa.y * qb_raw.y + qa.z * qb_raw.z + qa.w * qb_raw.w
+  d = if dot_raw < 0.0 then 0.0 - dot_raw else dot_raw
+  qb = if dot_raw < 0.0 then Quat(0.0 - qb_raw.x, 0.0 - qb_raw.y, 0.0 - qb_raw.z, 0.0 - qb_raw.w) else qb_raw
+  if d > 0.9995
+    quat_normalize(Quat(qa.x + (qb.x - qa.x) * t, qa.y + (qb.y - qa.y) * t, qa.z + (qb.z - qa.z) * t, qa.w + (qb.w - qa.w) * t))
+  else
+    theta = acos(fclamp(d, -1.0, 1.0))
+    sin_t = sin(theta)
+    w0 = sin((1.0 - t) * theta) / sin_t
+    w1 = sin(t * theta) / sin_t
+    quat_normalize(Quat(qa.x * w0 + qb.x * w1, qa.y * w0 + qb.y * w1, qa.z * w0 + qb.z * w1, qa.w * w0 + qb.w * w1))
+
+mat4_trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Mat4
+  r = quat_to_mat4(rotation)
+  Mat4(r.m0 * scale.x, r.m1 * scale.x, r.m2 * scale.x, 0.0, r.m4 * scale.y, r.m5 * scale.y, r.m6 * scale.y, 0.0, r.m8 * scale.z, r.m9 * scale.z, r.m10 * scale.z, 0.0, translation.x, translation.y, translation.z, 1.0)
+
+// --- AABB & Ray intersections ---
+
+aabb_empty() -> Aabb
+  big = 1.0e30
+  Aabb(Vec3(big, big, big), Vec3(0.0 - big, 0.0 - big, 0.0 - big))
+
+aabb_expand(box: Aabb, p: Vec3) -> Aabb
+  Aabb(vec3_min(box.min_pt, p), vec3_max(box.max_pt, p))
+
+aabb_center(box: Aabb) -> Vec3
+  vec3_scale(vec3_add(box.min_pt, box.max_pt), 0.5)
+
+aabb_extents(box: Aabb) -> Vec3
+  vec3_scale(vec3_sub(box.max_pt, box.min_pt), 0.5)
+
+aabb_transform(box: Aabb, m: Mat4) -> Aabb
+  mut out = aabb_empty()
+  mn = box.min_pt
+  mx = box.max_pt
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mn.x, mn.y, mn.z)))
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mx.x, mn.y, mn.z)))
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mn.x, mx.y, mn.z)))
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mx.x, mx.y, mn.z)))
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mn.x, mn.y, mx.z)))
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mx.x, mn.y, mx.z)))
+  out = aabb_expand(out, mat4_transform_point(m, Vec3(mn.x, mx.y, mx.z)))
+  aabb_expand(out, mat4_transform_point(m, Vec3(mx.x, mx.y, mx.z)))
+
+private
+plane_normalize(p: Vec4) -> Vec4
+  l = sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+  if l < 1.0e-12
+    Vec4(0.0, 1.0, 0.0, 0.0)
+  else
+    inv = 1.0 / l
+    Vec4(p.x * inv, p.y * inv, p.z * inv, p.w * inv)
+
+public
+// Gribb-Hartmann frustum extraction for right-handed Metal clip space (z in [0, 1]).
+frustum_from_view_proj(vp: Mat4) -> Frustum
+  // Rows of column-major vp:
+  // row0 = (m0, m4, m8, m12), row1 = (m1, m5, m9, m13), row2 = (m2, m6, m10, m14), row3 = (m3, m7, m11, m15)
+  left = plane_normalize(Vec4(vp.m3 + vp.m0, vp.m7 + vp.m4, vp.m11 + vp.m8, vp.m15 + vp.m12))
+  right = plane_normalize(Vec4(vp.m3 - vp.m0, vp.m7 - vp.m4, vp.m11 - vp.m8, vp.m15 - vp.m12))
+  bottom = plane_normalize(Vec4(vp.m3 + vp.m1, vp.m7 + vp.m5, vp.m11 + vp.m9, vp.m15 + vp.m13))
+  top = plane_normalize(Vec4(vp.m3 - vp.m1, vp.m7 - vp.m5, vp.m11 - vp.m9, vp.m15 - vp.m13))
+  near = plane_normalize(Vec4(vp.m2, vp.m6, vp.m10, vp.m14))
+  far = plane_normalize(Vec4(vp.m3 - vp.m2, vp.m7 - vp.m6, vp.m11 - vp.m10, vp.m15 - vp.m14))
+  Frustum(left, right, bottom, top, near, far)
+
+private
+plane_signed_dist(p: Vec4, pt: Vec3) -> Float
+  p.x * pt.x + p.y * pt.y + p.z * pt.z + p.w
+
+public
+frustum_intersects_sphere(f: Frustum, center: Vec3, radius: Float) -> Bool
+  nr = 0.0 - radius
+  plane_signed_dist(f.left, center) >= nr and plane_signed_dist(f.right, center) >= nr and plane_signed_dist(f.bottom, center) >= nr and plane_signed_dist(f.top, center) >= nr and plane_signed_dist(f.near, center) >= nr and plane_signed_dist(f.far, center) >= nr
+
+private
+plane_aabb_outside(p: Vec4, box: Aabb) -> Bool
+  px = if p.x >= 0.0 then box.max_pt.x else box.min_pt.x
+  py = if p.y >= 0.0 then box.max_pt.y else box.min_pt.y
+  pz = if p.z >= 0.0 then box.max_pt.z else box.min_pt.z
+  p.x * px + p.y * py + p.z * pz + p.w < 0.0
+
+public
+frustum_intersects_aabb(f: Frustum, box: Aabb) -> Bool
+  not (plane_aabb_outside(f.left, box) or plane_aabb_outside(f.right, box) or plane_aabb_outside(f.bottom, box) or plane_aabb_outside(f.top, box) or plane_aabb_outside(f.near, box) or plane_aabb_outside(f.far, box))
+
+ray_at(ray: Ray, t: Float) -> Vec3
+  vec3_add(ray.origin, vec3_scale(ray.dir, t))
+
+private
+ray_miss() -> RayHit
+  RayHit(false, -1.0, vec3_zero(), vec3_zero())
+
+public
+ray_sphere_hit(ray: Ray, center: Vec3, radius: Float) -> RayHit
+  oc = vec3_sub(ray.origin, center)
+  a = vec3_dot(ray.dir, ray.dir)
+  if a < 1.0e-18 or radius < 0.0
+    ray_miss()
+  else
+    half_b = vec3_dot(oc, ray.dir)
+    c = vec3_dot(oc, oc) - radius * radius
+    disc = half_b * half_b - a * c
+    if disc < 0.0
+      ray_miss()
+    else
+      root = sqrt(disc)
+      t0 = (0.0 - half_b - root) / a
+      t1 = (0.0 - half_b + root) / a
+      t = if t0 >= 0.0 then t0 else t1
+      if t < 0.0
+        ray_miss()
+      else
+        pt = ray_at(ray, t)
+        n = vec3_normalize(vec3_sub(pt, center))
+        RayHit(true, t, pt, n)
+
+ray_triangle_hit(ray: Ray, v0: Vec3, v1: Vec3, v2: Vec3) -> RayHit
+  // Moller-Trumbore ray-triangle intersection.
+  e1 = vec3_sub(v1, v0)
+  e2 = vec3_sub(v2, v0)
+  pvec = vec3_cross(ray.dir, e2)
+  det = vec3_dot(e1, pvec)
+  if abs_float(det) < 1.0e-10
+    ray_miss()
+  else
+    inv_det = 1.0 / det
+    tvec = vec3_sub(ray.origin, v0)
+    u = vec3_dot(tvec, pvec) * inv_det
+    if u < 0.0 or u > 1.0
+      ray_miss()
+    else
+      qvec = vec3_cross(tvec, e1)
+      v = vec3_dot(ray.dir, qvec) * inv_det
+      if v < 0.0 or u + v > 1.0
+        ray_miss()
+      else
+        t = vec3_dot(e2, qvec) * inv_det
+        if t < 0.0
+          ray_miss()
+        else
+          pt = ray_at(ray, t)
+          n = vec3_normalize(vec3_cross(e1, e2))
+          RayHit(true, t, pt, n)
+
+ray_aabb_hit(ray: Ray, box: Aabb) -> RayHit
+  if box.min_pt.x > box.max_pt.x or box.min_pt.y > box.max_pt.y or box.min_pt.z > box.max_pt.z
+    return ray_miss()
+  mut tmin = -1.0e30
+  mut tmax = 1.0e30
+  mut hit_nx = 0.0
+  mut hit_ny = 0.0
+  mut hit_nz = 0.0
+  mut missed = false
+
+  // X slab
+  if abs_float(ray.dir.x) < 1.0e-12
+    if ray.origin.x < box.min_pt.x or ray.origin.x > box.max_pt.x
+      missed = true
+  else
+    inv_x = 1.0 / ray.dir.x
+    tx0 = (box.min_pt.x - ray.origin.x) * inv_x
+    tx1 = (box.max_pt.x - ray.origin.x) * inv_x
+    tx_lo = fmin2(tx0, tx1)
+    tx_hi = fmax2(tx0, tx1)
+    if tx_lo > tmin
+      tmin = tx_lo
+      hit_nx = if ray.dir.x > 0.0 then -1.0 else 1.0
+      hit_ny = 0.0
+      hit_nz = 0.0
+    tmax = fmin2(tmax, tx_hi)
+
+  // Y slab
+  if not missed
+    if abs_float(ray.dir.y) < 1.0e-12
+      if ray.origin.y < box.min_pt.y or ray.origin.y > box.max_pt.y
+        missed = true
+    else
+      inv_y = 1.0 / ray.dir.y
+      ty0 = (box.min_pt.y - ray.origin.y) * inv_y
+      ty1 = (box.max_pt.y - ray.origin.y) * inv_y
+      ty_lo = fmin2(ty0, ty1)
+      ty_hi = fmax2(ty0, ty1)
+      if ty_lo > tmin
+        tmin = ty_lo
+        hit_nx = 0.0
+        hit_ny = if ray.dir.y > 0.0 then -1.0 else 1.0
+        hit_nz = 0.0
+      tmax = fmin2(tmax, ty_hi)
+
+  // Z slab
+  if not missed
+    if abs_float(ray.dir.z) < 1.0e-12
+      if ray.origin.z < box.min_pt.z or ray.origin.z > box.max_pt.z
+        missed = true
+    else
+      inv_z = 1.0 / ray.dir.z
+      tz0 = (box.min_pt.z - ray.origin.z) * inv_z
+      tz1 = (box.max_pt.z - ray.origin.z) * inv_z
+      tz_lo = fmin2(tz0, tz1)
+      tz_hi = fmax2(tz0, tz1)
+      if tz_lo > tmin
+        tmin = tz_lo
+        hit_nx = 0.0
+        hit_ny = 0.0
+        hit_nz = if ray.dir.z > 0.0 then -1.0 else 1.0
+      tmax = fmin2(tmax, tz_hi)
+
+  if missed or tmax < tmin or tmax < 0.0
+    ray_miss()
+  else
+    t = if tmin >= 0.0 then tmin else tmax
+    pt = ray_at(ray, t)
+    RayHit(true, t, pt, Vec3(hit_nx, hit_ny, hit_nz))

@@ -1,0 +1,493 @@
+// Thea's portable scalar mathematics layer. Platform transcendental and
+// special functions are language builtins; the reusable algorithms live here.
+// Specialized domains are explicit lazy children of this package.
+public import math.complex
+public import math.linear_algebra
+public import math.signal_processing
+public import math.fft
+
+public
+PI = 3.141592653589793
+TAU = 6.283185307179586
+E = 2.718281828459045
+PHI = 1.618033988749895
+SQRT_TWO = 1.4142135623730951
+LN_TWO = 0.6931471805599453
+FLOAT_EPSILON = 2.220446049250313e-16
+FLOAT_MAX = 1.7976931348623157e308
+FLOAT_MIN_NORMAL = 2.2250738585072014e-308
+FLOAT_MIN_SUBNORMAL = 4.9406564584124654e-324
+
+// Exact signed absolute value. The magnitude of Int.min is not an Int.
+abs_int(value: Int) -> Int
+  if value == -9223372036854775807 - 1
+    abort("abs_int() result exceeds Int range")
+  if value < 0
+    0 - value
+  else
+    value
+
+sign_int(value: Int) -> Int
+  if value < 0
+    -1
+  else
+    if value > 0
+      1
+    else
+      0
+
+sign_float(value: Float) -> Float
+  if value < 0.0
+    -1.0
+  else
+    if value > 0.0
+      1.0
+    else
+      value
+
+min_int(a: Int, b: Int) -> Int
+  if a < b
+    a
+  else
+    b
+
+max_int(a: Int, b: Int) -> Int
+  if a > b
+    a
+  else
+    b
+
+min_float(a: Float, b: Float) -> Float
+  if a < b or is_nan(a)
+    a
+  else
+    b
+
+max_float(a: Float, b: Float) -> Float
+  if a > b or is_nan(a)
+    a
+  else
+    b
+
+clamp_int(value: Int, low: Int, high: Int) -> Int
+  if low > high
+    abort("clamp_int() low exceeds high")
+  else
+    min_int(max_int(value, low), high)
+
+clamp_float(value: Float, low: Float, high: Float) -> Float
+  if low > high
+    abort("clamp_float() low exceeds high")
+  else
+    min_float(max_float(value, low), high)
+
+radians(degrees: Float) -> Float = degrees * (PI / 180.0)
+degrees(radians_value: Float) -> Float = radians_value * (180.0 / PI)
+
+// Anchor interpolation at the nearer endpoint. Subtracting opposite signs
+// can overflow even when the interpolated value lies between finite bounds.
+lerp(a: Float, b: Float, t: Float) -> Float
+  if t == 0.0
+    return a
+  if t == 1.0
+    return b
+  if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0)
+    return (1.0 - t) * a + t * b
+  if t > 0.5
+    b + (1.0 - t) * (a - b)
+  else
+    a + t * (b - a)
+
+almost_equal(a: Float, b: Float, relative_tolerance: Float, absolute_tolerance: Float) -> Bool
+  if relative_tolerance < 0.0 or absolute_tolerance < 0.0 or not is_finite(relative_tolerance) or not is_finite(absolute_tolerance)
+    abort("almost_equal() tolerances must be finite and nonnegative")
+  else
+    if a == b
+      true
+    else
+      if not is_finite(a) or not is_finite(b)
+        false
+      else
+        difference = abs_float(a - b)
+        scale = max_float(abs_float(a), abs_float(b))
+        // Compare ratios to avoid an overflowing tolerance product.
+        difference <= absolute_tolerance or finite_relative_difference(a, b, difference, scale) <= relative_tolerance
+
+private
+finite_relative_difference(a: Float, b: Float, difference: Float, scale: Float) -> Float
+  if is_finite(difference)
+    difference / scale
+  else
+    abs_float(a / scale - b / scale)
+
+public
+gcd(a: Int, b: Int) -> Int
+  // Reduce signed arguments before taking the magnitude. Int.min % -1
+  // is zero, and only the final result needs to fit in a positive Int.
+  mut x = a
+  mut y = b
+  while y != 0
+    r = if y == -1 then 0 else x % y
+    x = y
+    y = r
+  abs_int(x)
+
+private
+gcd_positive(a: Int, b: Int) -> Int
+  if b == 0
+    a
+  else
+    gcd_positive(b, a % b)
+
+public
+lcm(a: Int, b: Int) -> Int
+  if a == 0 or b == 0
+    0
+  else
+    left = abs_int(a) / gcd(a, b)
+    right = abs_int(b)
+    if left > 9223372036854775807 / right
+      abort("lcm() result exceeds Int range")
+    left * right
+
+factorial(n: Int) -> Int
+  if n < 0
+    abort("factorial() needs a nonnegative Int")
+  elif n > 20
+    abort("factorial() result exceeds Int range")
+  else
+    if n < 2 then 1 else n * factorial(n - 1)
+
+permutations(n: Int, k: Int) -> Int
+  if n < 0 or k < 0 or k > n
+    abort("permutations() needs 0 <= k <= n")
+  else
+    permutation_product(n, k, 1)
+
+private
+permutation_product(n: Int, remaining: Int, product: Int) -> Int
+  if remaining == 0
+    product
+  elif product > 9223372036854775807 / n
+    abort("permutations() result exceeds Int range")
+  else
+    permutation_product(n - 1, remaining - 1, product * n)
+
+public
+combinations(n: Int, k: Int) -> Int
+  if n < 0 or k < 0 or k > n
+    abort("combinations() needs 0 <= k <= n")
+  else
+    reduced = min_int(k, n - k)
+    combination_product(n, reduced, 1, 1)
+
+private
+combination_product(n: Int, remaining: Int, denominator: Int, result: Int) -> Int
+  if denominator > remaining
+    result
+  else
+    numerator = n - remaining + denominator
+    common = gcd_positive(numerator, denominator)
+    factor = numerator / common
+    divisor = denominator / common
+    reduced = result / divisor
+    if reduced > 9223372036854775807 / factor
+      abort("combinations() result exceeds Int range")
+    else
+      combination_product(n, remaining, denominator + 1, reduced * factor)
+
+public
+fibonacci(n: Int) -> Int
+  if n < 0
+    abort("fibonacci() needs a nonnegative Int")
+  elif n > 92
+    abort("fibonacci() result exceeds Int range")
+  else
+    fibonacci_pair(n, 0, 1)
+
+private
+fibonacci_pair(remaining: Int, current: Int, next: Int) -> Int
+  if remaining == 0
+    current
+  elif remaining == 1
+    next
+  else
+    fibonacci_pair(remaining - 1, next, current + next)
+
+public
+is_prime(value: Int) -> Bool
+  if value < 2
+    false
+  else
+    if value == 2
+      true
+    else
+      if value % 2 == 0
+        false
+      else
+        prime_trial(value, 3)
+
+private
+prime_trial(value: Int, divisor: Int) -> Bool
+  if divisor > value / divisor
+    true
+  else
+    if value % divisor == 0
+      false
+    else
+      prime_trial(value, divisor + 2)
+
+public
+// Pairwise reductions use logarithmic call depth and a balanced rounding
+// tree. Traversal order is explicit rather than inherited from list recursion.
+sum_float(values: List[Float]) -> Float
+  sum_float_range(values, 0, len(values))
+
+private
+sum_float_range(values: List[Float], start: Int, count: Int) -> Float
+  if count == 0
+    0.0
+  else
+    if count == 1
+      values[start]
+    else
+      left_count = count / 2
+      sum_float_range(values, start, left_count) + sum_float_range(values, start + left_count, count - left_count)
+
+public
+mean(values: List[Float]) -> Float
+  if len(values) == 0
+    abort("mean() needs a non-empty List[Float]")
+  else
+    total = sum_float(values)
+    if is_finite(total)
+      return total / Float(len(values))
+    // Overflow in an intermediate sum need not imply a nonfinite mean.
+    mut scale = 0.0
+    mut nonfinite = 0.0
+    for value in values
+      if not is_finite(value)
+        nonfinite += value
+      else
+        scale = max_float(scale, abs_float(value))
+    if nonfinite != 0.0
+      return nonfinite
+    mut scaled: List[Float] = []
+    for value in values
+      scaled = [value / scale] + scaled
+    (sum_float(list_compact(scaled)) / Float(len(values))) * scale
+
+private
+// Pairwise sums of residuals and their squares. Scaling by a power of two
+// keeps the squares in range without rounding away small differences.
+deviations_range(values: List[Float], center: Float, scale: Float, start: Int, count: Int) -> (Float, Float)
+  if count == 1
+    delta = values[start] / scale - center
+    (delta, delta * delta)
+  else
+    left_count = count / 2
+    left = deviations_range(values, center, scale, start, left_count)
+    right = deviations_range(values, center, scale, start + left_count, count - left_count)
+    (left.0 + right.0, left.1 + right.1)
+
+dispersion(values: List[Float], sample: Bool, root: Bool) -> Float
+  n = len(values)
+  if sample and n < 2
+    abort("sample_variance() needs at least two values")
+  if n == 0
+    abort("population_variance() needs a non-empty List[Float]")
+  center = mean(values)
+  if not is_finite(center)
+    return 0.0 / 0.0
+  mut largest = FLOAT_MIN_NORMAL
+  for x in values
+    largest = max_float(largest, abs_float(x))
+  scale = from_f64_bits(f64_bits(largest) & U64(0x7ff0000000000000))
+  residual, squares = deviations_range(values, center / scale, scale, 0, n)
+  // Correct for rounding of the mean, even if it falls between adjacent Floats.
+  corrected = max_float(0.0, squares - residual * (residual / Float(n)))
+  variance = corrected / Float(if sample then n - 1 else n)
+  if root then sqrt(variance) * scale else (variance * scale) * scale
+
+public
+population_variance(values: List[Float]) -> Float = dispersion(values, false, false)
+sample_variance(values: List[Float]) -> Float = dispersion(values, true, false)
+population_standard_deviation(values: List[Float]) -> Float = dispersion(values, false, true)
+sample_standard_deviation(values: List[Float]) -> Float = dispersion(values, true, true)
+
+dot(left: List[Float], right: List[Float]) -> Float
+  if len(left) != len(right)
+    abort("dot() needs vectors of equal length")
+  else
+    dot_equal(left, right)
+
+private
+dot_equal(left: List[Float], right: List[Float]) -> Float
+  dot_range(left, right, 0, len(left))
+
+dot_range(left: List[Float], right: List[Float], start: Int, count: Int) -> Float
+  if count == 0
+    0.0
+  else
+    if count == 1
+      left[start] * right[start]
+    else
+      left_count = count / 2
+      dot_range(left, right, start, left_count) + dot_range(left, right, start + left_count, count - left_count)
+
+public
+// Scale before squaring to protect both ends of the Float range. Compensate
+// the sum so many individually tiny components can still change the norm.
+euclidean_norm(values: List[Float]) -> Float
+  if len(values) == 2
+    return hypot(values[0], values[1])
+  mut scale = 0.0
+  // As with hypot, infinity wins over NaN in either input order.
+  for i in 0..len(values)
+    size = abs_float(values[i])
+    if size > FLOAT_MAX
+      return size
+    if size > scale or size != size
+      scale = size
+  if scale == 0.0 or is_nan(scale)
+    return scale
+  mut sum = 0.0
+  mut correction = 0.0
+  for i in 0..len(values)
+    ratio = values[i] / scale
+    term = ratio * ratio - correction
+    updated = sum + term
+    correction = (updated - sum) - term
+    sum = updated
+  scale * sqrt(sum)
+
+polynomial(coefficients: List[Float], x: Float) -> Float
+  polynomial_horner(coefficients, x, 0.0)
+
+private
+polynomial_horner(coefficients: List[Float], x: Float, accumulator: Float) -> Float
+  if len(coefficients) == 0
+    accumulator
+  else
+    polynomial_horner(tail(coefficients), x, accumulator * x + head(coefficients))
+
+public
+central_difference(left: Float, right: Float, step: Float) -> Float
+  if step == 0.0
+    abort("central_difference() step cannot be zero")
+  else
+    (right - left) / (2.0 * step)
+
+second_central_difference(left: Float, center: Float, right: Float, step: Float) -> Float
+  if step == 0.0
+    abort("second_central_difference() step cannot be zero")
+  else
+    (left - 2.0 * center + right) / (step * step)
+
+trapezoid_uniform(samples: List[Float], step: Float) -> Float
+  if len(samples) < 2
+    abort("trapezoid_uniform() needs at least two samples")
+  else
+    trapezoid_pairs(samples, 0.0) * step / 2.0
+
+private
+trapezoid_pairs(samples: List[Float], total: Float) -> Float
+  if len(samples) == 1
+    total
+  else
+    trapezoid_pairs(tail(samples), total + head(samples) + head(tail(samples)))
+
+public
+simpson_uniform(samples: List[Float], step: Float) -> Float
+  if len(samples) < 3 or len(samples) % 2 == 0
+    abort("simpson_uniform() needs an odd number of at least three samples")
+  else
+    simpson_pairs(samples, 0.0) * step / 3.0
+
+private
+simpson_pairs(samples: List[Float], total: Float) -> Float
+  if len(samples) == 1
+    total
+  else
+    first = head(samples)
+    second = head(tail(samples))
+    third = head(tail(tail(samples)))
+    simpson_pairs(tail(tail(samples)), total + first + 4.0 * second + third)
+
+public
+normal_pdf(x: Float, mean_value: Float, standard_deviation: Float) -> Float
+  if standard_deviation <= 0.0
+    abort("normal_pdf() standard deviation must be positive")
+  else
+    z = (x - mean_value) / standard_deviation
+    exp(-0.5 * z * z) / (standard_deviation * sqrt(TAU))
+
+normal_cdf(x: Float, mean_value: Float, standard_deviation: Float) -> Float
+  if standard_deviation <= 0.0
+    abort("normal_cdf() standard deviation must be positive")
+  else
+    0.5 * (1.0 + erf((x - mean_value) / (standard_deviation * SQRT_TWO)))
+
+logistic(x: Float) -> Float
+  if x >= 0.0
+    1.0 / (1.0 + exp(0.0 - x))
+  else
+    shifted = exp(x)
+    shifted / (1.0 + shifted)
+
+softplus(x: Float) -> Float
+  if x > 40.0
+    x
+  else
+    if x < -40.0
+      exp(x)
+    else
+      log1p(exp(x))
+
+log_sum_exp_pair(a: Float, b: Float) -> Float
+  if is_nan(a) or is_nan(b)
+    a + b
+  else
+    if a == b and is_infinite(a)
+      a
+    else
+      maximum = max_float(a, b)
+      if is_infinite(maximum)
+        maximum
+      else
+        maximum + log1p(exp(min_float(a, b) - maximum))
+
+sinc(x: Float) -> Float
+  if x == 0.0
+    1.0
+  else
+    sin(x) / x
+
+// (exp(x) - 1) / x, using the conventional numerical-library definition.
+exprel(x: Float) -> Float
+  if x == 0.0
+    1.0
+  else
+    if x > FLOAT_MAX
+      x
+    else
+      expm1(x) / x
+
+// Reciprocal relative exponential, x / (exp(x) - 1). This form appears in
+// kinetic rate laws and statistical physics.
+inv_exprel(x: Float) -> Float
+  if x == 0.0
+    1.0
+  else
+    if x > FLOAT_MAX
+      0.0
+    else
+      x / expm1(x)
+
+is_nan(value: Float) -> Bool = value != value
+
+is_infinite(value: Float) -> Bool
+  value == value and abs_float(value) > FLOAT_MAX
+
+is_finite(value: Float) -> Bool
+  value == value and abs_float(value) <= FLOAT_MAX

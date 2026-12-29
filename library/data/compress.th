@@ -1,0 +1,1133 @@
+// Pure Thea CRC-32, xxHash32, and spec-compliant LZ4 Block & Frame codecs,
+// plus backward-compatible zlib / gzip / raw deflate via the system libz adapter.
+import io
+import os
+from bytes import byte_buffer
+from option import Result, Ok, Err
+
+private
+compress_with_mode(data: String, mode: Int, level: Int) -> Result[String, String]
+  if level < -1 or level > 9 or len(data) > 4294967295
+    return Err("invalid compression level or input too large for libz")
+  buf = c_call_ptr("thea_sys_zlib_compress", "SiII", data, len(data), I32(mode), I32(level))
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  out = c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf))
+  c_call_void("thea_sys_buf_free", "p", buf)
+  if st < 0 then Err(out) else Ok(out)
+
+// A one-shot inflate cannot enforce a caller's budget before allocating the
+// output. Feed the host libz fixed-size buffers and allow one probe byte at
+// the exact limit, since a checksum can follow the last output byte.
+Z_CHUNK = 65536
+
+inflate_chunks(data: String, gzip: Bool, limit: Int, stream: U64, inflate: U64, reset: U64) -> Result[String, String]
+  // z_stream uses unsigned long counters (32 bits on Win64, 64 on LP64).
+  next_out = if host_windows_paths() then 16 else 24
+  input = stream + U64(112)
+  output = input + U64(Z_CHUNK)
+  mut end = 0
+  mut left = limit
+  mut out = byte_buffer()
+  while true
+    if c_load_u32(stream, 8) == U32(0) and end < len(data)
+      size = if len(data) - end > Z_CHUNK then Z_CHUNK else len(data) - end
+      _ = c_call_ptr("memmove", "pSu", input, data[end:end + size], U64(size))
+      c_store_ptr(stream, 0, input)
+      c_store_u32(stream, 8, U32(size))
+      end += size
+    capacity = if left >= Z_CHUNK then Z_CHUNK else left + 1
+    c_store_ptr(stream, next_out, output)
+    c_store_u32(stream, next_out + 8, U32(capacity))
+    rc = c_call_indirect_i32(inflate, "pI", stream, I32(0))
+    used = capacity - Int(c_load_u32(stream, next_out + 8))
+    if used > left
+      return Err("decompressed size exceeds max_output_bytes")
+    if rc != 0 and rc != 1
+      return Err("invalid or truncated compressed stream")
+    out = out.append(c_copy_string(output, used))
+    left -= used
+    if rc == 1
+      if not gzip
+        return Ok(out.finish())
+      // RFC 1952 members share a total budget. Permit zero padding between
+      // members and at EOF. Keep unconsumed bytes in the same input buffer.
+      start = end - Int(c_load_u32(stream, 8))
+      mut at = start
+      while at < len(data) and byte_at(data, at) == 0
+        at += 1
+      if at == len(data)
+        return Ok(out.finish())
+      if c_call_indirect_i32(reset, "p", stream) != 0
+        return Err("inflateReset failed")
+      if at >= end
+        end = at
+        c_store_u32(stream, 8, U32(0))
+      else
+        c_store_ptr(stream, 0, c_load_ptr(stream) + U64(at - start))
+        c_store_u32(stream, 8, U32(end - at))
+  Err("incomplete compressed stream")
+
+inflate_library(lib: os.DynamicLibrary, data: String, mode: Int, limit: Int) -> Result[String, String]
+  init = os.dlsym(lib, "inflateInit2_")?
+  inflate = os.dlsym(lib, "inflate")?
+  reset = os.dlsym(lib, "inflateReset")?
+  finish = os.dlsym(lib, "inflateEnd")?
+  bits = if mode == 0 then -15 elif mode == 2 then 31 else 15
+  // Assumes a 64-bit host ABI where sizeof(z_stream) is 112 bytes on LP64
+  // (Unix/macOS: 8-byte pointers and 8-byte unsigned long counters) and 88
+  // bytes on LLP64 (Win64: 8-byte pointers and 4-byte unsigned long counters).
+  // 32-bit targets are unsupported; libz also checks stream_size against its
+  // compiled sizeof(z_stream) and returns Z_VERSION_ERROR on any mismatch.
+  size = if host_windows_paths() then 88 else 112
+  stream = c_alloc_zero(112 + 2 * Z_CHUNK)
+  rc = c_call_indirect_i32(init, "pIsI", stream, I32(bits), "1.2.11", I32(size))
+  if rc != 0
+    c_free(stream)
+    return Err("inflateInit2 failed")
+  result = inflate_chunks(data, mode == 2, limit, stream, inflate, reset)
+  _ = c_call_indirect_i32(finish, "p", stream)
+  c_free(stream)
+  result
+
+decompress_with_mode(data: String, mode: Int, limit: Int) -> Result[String, String]
+  if limit < 0
+    return Err("negative max_output_bytes")
+  libs = if host_windows_paths() then ["zlib1.dll", "zlib.dll", "zlibwapi.dll"] else ["/usr/lib/libz.dylib", "libz.so.1", "libz.so", "libz.dylib"]
+  for name in libs
+    match os.dlopen(name)
+      Ok(lib)
+        result = inflate_library(lib, data, mode, limit)
+        _ = os.dlclose(lib)
+        return result
+      Err(_) => unit
+  Err("libz unavailable")
+
+public
+// mode: 0 = raw deflate, 1 = zlib, 2 = gzip
+deflate_compress(data: String, level: Int = 6) -> Result[String, String] = compress_with_mode(data, 0, level)
+deflate_decompress(data: String, max_output_bytes: Int = 268435456) -> Result[String, String] = decompress_with_mode(data, 0, max_output_bytes)
+
+zlib_compress(data: String, level: Int = 6) -> Result[String, String] = compress_with_mode(data, 1, level)
+zlib_decompress(data: String, max_output_bytes: Int = 268435456) -> Result[String, String] = decompress_with_mode(data, 1, max_output_bytes)
+
+gzip_compress(data: String, level: Int = 6) -> Result[String, String] = compress_with_mode(data, 2, level)
+gzip_decompress(data: String, max_output_bytes: Int = 268435456) -> Result[String, String] = decompress_with_mode(data, 2, max_output_bytes)
+
+private
+// Reflected IEEE CRC-32 (ZIP / gzip). Worker heaps do not inherit managed
+// globals, so build a private table per scan, never a process-wide Array.
+crc32_byte(value: Int) -> Int
+  mut c = value
+  mut k = 0
+  while k < 8
+    c = if (c & 1) != 0 then (c >> 1) ^ 3988292384 else c >> 1
+    k += 1
+  c
+
+crc32_build_table() -> Array[Int]
+  mut tbl = array_filled(256, 0)
+  mut i = 0
+  while i < 256
+    array_write(tbl, i, crc32_byte(i))
+    i += 1
+  tbl
+
+crc32_update(table: Array[Int], data: String, seed: Int) -> Int
+  n = len(data)
+  mut c = (seed & 4294967295) ^ 4294967295
+  mut i = 0
+  while i < n
+    c = table[(c ^ byte_at(data, i)) & 255] ^ (c >> 8)
+    i += 1
+  c ^ 4294967295
+
+public
+// Continue with the previous finalized checksum. Skip building a lookup
+// table if there are fewer bytes to process than table entries.
+crc32(data: String, seed: Int = 0) -> Int
+  if len(data) >= 256
+    return crc32_update(crc32_build_table(), data, seed)
+  mut c = (seed & 4294967295) ^ 4294967295
+  for b in data
+    c = crc32_byte(c ^ b)
+  c ^ 4294967295
+
+private
+// Multiply modulo the reflected IEEE polynomial. The top bit represents 1.
+crc32_product(left: Int, right: Int) -> Int
+  mut mask = 2147483648
+  mut product = 0
+  mut term = right
+  while mask != 0
+    if (left & mask) != 0
+      product = product ^ term
+    term = if (term & 1) != 0 then (term >> 1) ^ 3988292384 else term >> 1
+    mask = mask >> 1
+  product
+
+public
+// CRC(left || right) from independently finished checksums. Advance by
+// x^(8 * right_bytes) without overflowing the length or rereading either part.
+crc32_combine(left: Int, right: Int, right_bytes: Int) -> Result[Int, String]
+  if left < 0 or left > 4294967295 or right < 0 or right > 4294967295
+    return Err("checksums must be unsigned 32-bit values")
+  if right_bytes < 0 or (right_bytes == 0 and right != 0)
+    return Err("invalid right-hand CRC length")
+  mut power = 8388608
+  mut remaining = right_bytes
+  mut value = left
+  while remaining > 0
+    if (remaining & 1) != 0
+      value = crc32_product(power, value)
+    remaining = remaining >> 1
+    if remaining > 0
+      power = crc32_product(power, power)
+  Ok(value ^ right)
+
+crc32_file(path: String, chunk_bytes: Int = 262144, max_bytes: Int = 9223372036854775807) -> Result[Int, String]
+  table = crc32_build_table()
+  update(seed: Int, offset: Int, data: String) -> Result[Int, String]
+    Ok(crc32_update(table, data, seed))
+  io.fold_file(path, 0, update, chunk_bytes, max_bytes)
+
+// ============================================================================
+// Pure-Thea xxHash32 & Spec-Compliant LZ4 Block + LZ4 Frame v1.6.4 Codecs
+// (100% pure Thea — zero C FFI, flat packed `Array[U8]`, strict anti-zip-bomb
+//  and hostile-input bounds/checksum hardening)
+// ============================================================================
+
+private
+
+XXH_P1 = U32(2654435761)
+XXH_P2 = U32(2246822519)
+XXH_P3 = U32(3266489917)
+XXH_P4 = U32(668265263)
+XXH_P5 = U32(374761393)
+
+LZ4_HASH_LOG = 14
+LZ4_HASH_SIZE = 16384
+LZ4_MINMATCH = 4
+LZ4_MFLIMIT = 12
+LZ4_LASTLITERALS = 5
+LZ4_MAX_DIST = 65535
+LZ4_FRAME_BLOCK_MAX = 4194304
+LZ4_CTX_SCRATCH_BYTES = 65536
+LZ4_CTX_SCRATCH_MAX_IN = 65000
+
+@inline
+rotl32(x: U32, r: Int) -> U32 = (x << r) | (x >> (32 - r))
+
+@inline
+u8_read_u32_le(buf: Array[U8], off: Int) -> U32
+  U32(Int(buf[off])) | (U32(Int(buf[off + 1])) << 8) | (U32(Int(buf[off + 2])) << 16) | (U32(Int(buf[off + 3])) << 24)
+
+@inline
+u8_read_u64_le(buf: Array[U8], off: Int) -> U64
+  lo = U64(Int(buf[off])) | (U64(Int(buf[off + 1])) << 8) | (U64(Int(buf[off + 2])) << 16) | (U64(Int(buf[off + 3])) << 24)
+  hi = (U64(Int(buf[off + 4])) << 32) | (U64(Int(buf[off + 5])) << 40) | (U64(Int(buf[off + 6])) << 48) | (U64(Int(buf[off + 7])) << 56)
+  lo | hi
+
+@inline
+u8_write_u32_le(buf: Array[U8], off: Int, v: U32) -> Unit
+  array_write(buf, off, U8(Int(v & U32(255))))
+  array_write(buf, off + 1, U8(Int((v >> 8) & U32(255))))
+  array_write(buf, off + 2, U8(Int((v >> 16) & U32(255))))
+  array_write(buf, off + 3, U8(Int((v >> 24) & U32(255))))
+  unit
+
+@inline
+u8_write_u64_le(buf: Array[U8], off: Int, v: U64) -> Unit
+  u8_write_u32_le(buf, off, U32(Int(v & U64(4294967295))))
+  u8_write_u32_le(buf, off + 4, U32(Int((v >> 32) & U64(4294967295))))
+  unit
+
+str_to_u8(s: String) -> Array[U8]
+  n = len(s)
+  mut out = array_filled(n, U8(0))
+  mut i = 0
+  while i < n
+    array_write(out, i, U8(byte_at(s, i)))
+    i = i + 1
+  out
+
+u8_copy(buf: Array[U8], count: Int) -> Array[U8]
+  mut out = array_filled(count, U8(0))
+  mut i = 0
+  while i < count
+    array_write(out, i, buf[i])
+    i = i + 1
+  out
+
+u8_trim(buf: Array[U8], count: Int) -> Array[U8]
+  if count == len(buf)
+    return buf
+  u8_copy(buf, count)
+
+u8_grow_capped(buf: Array[U8], used: Int, cap: Int, needed: Int, max_cap: Int) -> (Array[U8], Int)
+  if needed <= cap
+    return (buf, cap)
+  mut next_c = if cap > 0 then cap else 256
+  while next_c < needed
+    if next_c >= max_cap / 2
+      next_c = max_cap
+    else
+      next_c = next_c * 2
+  if next_c > max_cap
+    next_c = max_cap
+  mut nb = array_filled(next_c, U8(0))
+  mut i = 0
+  while i < used
+    array_write(nb, i, buf[i])
+    i = i + 1
+  (nb, next_c)
+
+xxh32_u8_range(buf: Array[U8], start: Int, count: Int, seed: U32) -> U32
+  end = start + count
+  mut p = start
+  mut h32 = U32(0)
+  if count >= 16
+    mut v1 = seed + XXH_P1 + XXH_P2
+    mut v2 = seed + XXH_P2
+    mut v3 = seed
+    mut v4 = seed - XXH_P1
+    lim = end - 16
+    while p <= lim
+      v1 = rotl32(v1 + u8_read_u32_le(buf, p) * XXH_P2, 13) * XXH_P1
+      v2 = rotl32(v2 + u8_read_u32_le(buf, p + 4) * XXH_P2, 13) * XXH_P1
+      v3 = rotl32(v3 + u8_read_u32_le(buf, p + 8) * XXH_P2, 13) * XXH_P1
+      v4 = rotl32(v4 + u8_read_u32_le(buf, p + 12) * XXH_P2, 13) * XXH_P1
+      p = p + 16
+    h32 = rotl32(v1, 1) + rotl32(v2, 7) + rotl32(v3, 12) + rotl32(v4, 18)
+  else
+    h32 = seed + XXH_P5
+  h32 = h32 + U32(count & 4294967295)
+  while p + 4 <= end
+    h32 = rotl32(h32 + u8_read_u32_le(buf, p) * XXH_P3, 17) * XXH_P4
+    p = p + 4
+  while p < end
+    h32 = rotl32(h32 + U32(Int(buf[p])) * XXH_P5, 11) * XXH_P1
+    p = p + 1
+  h32 = (h32 ^ (h32 >> 15)) * XXH_P2
+  h32 = (h32 ^ (h32 >> 13)) * XXH_P3
+  h32 ^ (h32 >> 16)
+
+public
+
+xxh32_u8(data: Array[U8], seed: U32 = U32(0)) -> U32
+  xxh32_u8_range(data, 0, len(data), seed)
+
+xxh32(data: String, seed: U32 = U32(0)) -> U32
+  n = len(data)
+  mut p = 0
+  mut h32 = U32(0)
+  if n >= 16
+    mut v1 = seed + XXH_P1 + XXH_P2
+    mut v2 = seed + XXH_P2
+    mut v3 = seed
+    mut v4 = seed - XXH_P1
+    lim = n - 16
+    while p <= lim
+      l1 = U32(byte_at(data, p)) | (U32(byte_at(data, p + 1)) << 8) | (U32(byte_at(data, p + 2)) << 16) | (U32(byte_at(data, p + 3)) << 24)
+      l2 = U32(byte_at(data, p + 4)) | (U32(byte_at(data, p + 5)) << 8) | (U32(byte_at(data, p + 6)) << 16) | (U32(byte_at(data, p + 7)) << 24)
+      l3 = U32(byte_at(data, p + 8)) | (U32(byte_at(data, p + 9)) << 8) | (U32(byte_at(data, p + 10)) << 16) | (U32(byte_at(data, p + 11)) << 24)
+      l4 = U32(byte_at(data, p + 12)) | (U32(byte_at(data, p + 13)) << 8) | (U32(byte_at(data, p + 14)) << 16) | (U32(byte_at(data, p + 15)) << 24)
+      v1 = rotl32(v1 + l1 * XXH_P2, 13) * XXH_P1
+      v2 = rotl32(v2 + l2 * XXH_P2, 13) * XXH_P1
+      v3 = rotl32(v3 + l3 * XXH_P2, 13) * XXH_P1
+      v4 = rotl32(v4 + l4 * XXH_P2, 13) * XXH_P1
+      p = p + 16
+    h32 = rotl32(v1, 1) + rotl32(v2, 7) + rotl32(v3, 12) + rotl32(v4, 18)
+  else
+    h32 = seed + XXH_P5
+  h32 = h32 + U32(n & 4294967295)
+  while p + 4 <= n
+    lane = U32(byte_at(data, p)) | (U32(byte_at(data, p + 1)) << 8) | (U32(byte_at(data, p + 2)) << 16) | (U32(byte_at(data, p + 3)) << 24)
+    h32 = rotl32(h32 + lane * XXH_P3, 17) * XXH_P4
+    p = p + 4
+  while p < n
+    h32 = rotl32(h32 + U32(byte_at(data, p)) * XXH_P5, 11) * XXH_P1
+    p = p + 1
+  h32 = (h32 ^ (h32 >> 15)) * XXH_P2
+  h32 = (h32 ^ (h32 >> 13)) * XXH_P3
+  h32 ^ (h32 >> 16)
+
+private
+
+// --- Spec-Compliant LZ4 Block Core on Packed `Array[U8]` ---
+
+// Compresses `src[start..start+count]` directly into `dst[dst_off..]`.
+// Caller MUST guarantee `len(dst) >= dst_off + count + (count / 255) + 16`.
+// Returns exact compressed byte count written.
+lz4_compress_block_into(src: Array[U8], start: Int, count: Int, dst: Array[U8], dst_off: Int) -> Int
+  end = start + count
+  mut op = dst_off
+  mut anchor = start
+
+  if count >= LZ4_MFLIMIT
+    // 64 KiB hash table (`16384 * 4` bytes) fits comfortably inside L1D cache.
+    mut htab = array_filled(LZ4_HASH_SIZE, I32(-1))
+    mflimit = end - LZ4_MFLIMIT
+    match_limit = end - LZ4_LASTLITERALS
+    mut ip = start + 1
+    // Seed initial position in hash table (relative to `start`)
+    h0 = Int((u8_read_u32_le(src, start) * XXH_P1) >> 18) & 16383
+    array_write(htab, h0, I32(0))
+
+    while ip <= mflimit
+      // Acceleration search loop (stride grows smoothly on incompressible spans)
+      mut found = false
+      mut ref_pos = -1
+      mut step = 1
+      mut search_cnt = 64
+      while ip <= mflimit and not found
+        cur_u32 = u8_read_u32_le(src, ip)
+        h = Int((cur_u32 * XXH_P1) >> 18) & 16383
+        cand_rel = Int(htab[h])
+        array_write(htab, h, I32(ip - start))
+        if cand_rel >= 0
+          cand = start + cand_rel
+          dist = ip - cand
+          if dist <= LZ4_MAX_DIST and dist >= 1 and u8_read_u32_le(src, cand) == cur_u32
+            ref_pos = cand
+            found = true
+          else
+            ip = ip + step
+            search_cnt = search_cnt + 1
+            step = search_cnt >> 6
+        else
+          ip = ip + step
+          search_cnt = search_cnt + 1
+          step = search_cnt >> 6
+
+      if found
+        // Extend match backwards while safe & matching
+        while ip > anchor and ref_pos > start and src[ip - 1] == src[ref_pos - 1]
+          ip = ip - 1
+          ref_pos = ref_pos - 1
+
+        // Extend match forwards 4 bytes at a time, then tail bytes (preserving final 5 literal bytes per spec!)
+        mut mlen = LZ4_MINMATCH
+        while ip + mlen + 4 <= match_limit and u8_read_u32_le(src, ref_pos + mlen) == u8_read_u32_le(src, ip + mlen)
+          mlen = mlen + 4
+        while ip + mlen < match_limit and src[ref_pos + mlen] == src[ip + mlen]
+          mlen = mlen + 1
+
+        lit_len = ip - anchor
+        offset = ip - ref_pos
+        ml_code = mlen - LZ4_MINMATCH
+
+        tok_lit = if lit_len >= 15 then 15 else lit_len
+        tok_ml = if ml_code >= 15 then 15 else ml_code
+        array_write(dst, op, U8((tok_lit << 4) | tok_ml))
+        op = op + 1
+
+        if lit_len >= 15
+          mut rem_l = lit_len - 15
+          while rem_l >= 255
+            array_write(dst, op, U8(255))
+            op = op + 1
+            rem_l = rem_l - 255
+          array_write(dst, op, U8(rem_l))
+          op = op + 1
+
+        // Copy literals
+        mut li = 0
+        while li < lit_len
+          array_write(dst, op + li, src[anchor + li])
+          li = li + 1
+        op = op + lit_len
+
+        // Emit 2-byte LE offset
+        array_write(dst, op, U8(offset & 255))
+        array_write(dst, op + 1, U8((offset >> 8) & 255))
+        op = op + 2
+
+        if ml_code >= 15
+          mut rem_m = ml_code - 15
+          while rem_m >= 255
+            array_write(dst, op, U8(255))
+            op = op + 1
+            rem_m = rem_m - 255
+          array_write(dst, op, U8(rem_m))
+          op = op + 1
+
+        ip = ip + mlen
+        anchor = ip
+        if ip <= mflimit and ip - 2 >= start
+          hp = Int((u8_read_u32_le(src, ip - 2) * XXH_P1) >> 18) & 16383
+          array_write(htab, hp, I32(ip - 2 - start))
+
+  // Emit final literal-only sequence (required by LZ4 block spec)
+  last_lit = end - anchor
+  tok_last = if last_lit >= 15 then 15 else last_lit
+  array_write(dst, op, U8(tok_last << 4))
+  op = op + 1
+  if last_lit >= 15
+    mut rem_last = last_lit - 15
+    while rem_last >= 255
+      array_write(dst, op, U8(255))
+      op = op + 1
+      rem_last = rem_last - 255
+    array_write(dst, op, U8(rem_last))
+    op = op + 1
+  mut fl = 0
+  while fl < last_lit
+    array_write(dst, op + fl, src[anchor + fl])
+    fl = fl + 1
+  op = op + last_lit
+  op - dst_off
+
+lz4_compress_block_range(src: Array[U8], start: Int, count: Int) -> Array[U8]
+  max_dst = count + (count / 255) + 16
+  mut dst = array_filled(max_dst, U8(0))
+  clen = lz4_compress_block_into(src, start, count, dst, 0)
+  u8_trim(dst, clen)
+
+// --- Generation-Stamped Reusable LZ4 Compression Context Core ---
+// Allocates hash/epoch tables & 64 KiB scratch buffers ONCE; per-call reset is O(1)
+// (clearing the epoch table only on rare 2^32 generation wraparound).
+// Produces 100% byte-for-byte identical output to stateless `lz4_compress_block_into`.
+
+lz4_ctx_next_gen(ctx: Lz4Context) -> U32
+  cur = ctx.gen_state[0]
+  if cur == U32(4294967295)
+    mut i = 0
+    while i < LZ4_HASH_SIZE
+      array_write(ctx.epoch, i, U32(0))
+      i = i + 1
+    array_write(ctx.gen_state, 0, U32(1))
+    U32(1)
+  else
+    nxt = cur + U32(1)
+    array_write(ctx.gen_state, 0, nxt)
+    nxt
+
+lz4_compress_block_into_ctx(src: Array[U8], start: Int, count: Int, dst: Array[U8], dst_off: Int, ctx: Lz4Context) -> Int
+  end = start + count
+  mut op = dst_off
+  mut anchor = start
+
+  if count >= LZ4_MFLIMIT
+    g = lz4_ctx_next_gen(ctx)
+    htab = ctx.htab
+    epoch = ctx.epoch
+    mflimit = end - LZ4_MFLIMIT
+    match_limit = end - LZ4_LASTLITERALS
+    mut ip = start + 1
+    h0 = Int((u8_read_u32_le(src, start) * XXH_P1) >> 18) & 16383
+    array_write(htab, h0, I32(0))
+    array_write(epoch, h0, g)
+
+    while ip <= mflimit
+      mut found = false
+      mut ref_pos = -1
+      mut step = 1
+      mut search_cnt = 64
+      while ip <= mflimit and not found
+        cur_u32 = u8_read_u32_le(src, ip)
+        h = Int((cur_u32 * XXH_P1) >> 18) & 16383
+        has_cand = epoch[h] == g
+        cand_rel = Int(htab[h])
+        array_write(htab, h, I32(ip - start))
+        array_write(epoch, h, g)
+        if has_cand
+          cand = start + cand_rel
+          dist = ip - cand
+          if dist <= LZ4_MAX_DIST and dist >= 1 and u8_read_u32_le(src, cand) == cur_u32
+            ref_pos = cand
+            found = true
+          else
+            ip = ip + step
+            search_cnt = search_cnt + 1
+            step = search_cnt >> 6
+        else
+          ip = ip + step
+          search_cnt = search_cnt + 1
+          step = search_cnt >> 6
+
+      if found
+        while ip > anchor and ref_pos > start and src[ip - 1] == src[ref_pos - 1]
+          ip = ip - 1
+          ref_pos = ref_pos - 1
+
+        mut mlen = LZ4_MINMATCH
+        while ip + mlen + 4 <= match_limit and u8_read_u32_le(src, ref_pos + mlen) == u8_read_u32_le(src, ip + mlen)
+          mlen = mlen + 4
+        while ip + mlen < match_limit and src[ref_pos + mlen] == src[ip + mlen]
+          mlen = mlen + 1
+
+        lit_len = ip - anchor
+        offset = ip - ref_pos
+        ml_code = mlen - LZ4_MINMATCH
+
+        tok_lit = if lit_len >= 15 then 15 else lit_len
+        tok_ml = if ml_code >= 15 then 15 else ml_code
+        array_write(dst, op, U8((tok_lit << 4) | tok_ml))
+        op = op + 1
+
+        if lit_len >= 15
+          mut rem_l = lit_len - 15
+          while rem_l >= 255
+            array_write(dst, op, U8(255))
+            op = op + 1
+            rem_l = rem_l - 255
+          array_write(dst, op, U8(rem_l))
+          op = op + 1
+
+        mut li = 0
+        while li < lit_len
+          array_write(dst, op + li, src[anchor + li])
+          li = li + 1
+        op = op + lit_len
+
+        array_write(dst, op, U8(offset & 255))
+        array_write(dst, op + 1, U8((offset >> 8) & 255))
+        op = op + 2
+
+        if ml_code >= 15
+          mut rem_m = ml_code - 15
+          while rem_m >= 255
+            array_write(dst, op, U8(255))
+            op = op + 1
+            rem_m = rem_m - 255
+          array_write(dst, op, U8(rem_m))
+          op = op + 1
+
+        ip = ip + mlen
+        anchor = ip
+        if ip <= mflimit and ip - 2 >= start
+          hp = Int((u8_read_u32_le(src, ip - 2) * XXH_P1) >> 18) & 16383
+          array_write(htab, hp, I32(ip - 2 - start))
+          array_write(epoch, hp, g)
+
+  last_lit = end - anchor
+  tok_last = if last_lit >= 15 then 15 else last_lit
+  array_write(dst, op, U8(tok_last << 4))
+  op = op + 1
+  if last_lit >= 15
+    mut rem_last = last_lit - 15
+    while rem_last >= 255
+      array_write(dst, op, U8(255))
+      op = op + 1
+      rem_last = rem_last - 255
+    array_write(dst, op, U8(rem_last))
+    op = op + 1
+  mut fl = 0
+  while fl < last_lit
+    array_write(dst, op + fl, src[anchor + fl])
+    fl = fl + 1
+  op = op + last_lit
+  op - dst_off
+
+lz4_ctx_load_str(ctx: Lz4Context, src: String) -> Array[U8]
+  n = len(src)
+  if n <= LZ4_CTX_SCRATCH_BYTES
+    buf = ctx.scratch_in
+    mut i = 0
+    while i < n
+      array_write(buf, i, U8(byte_at(src, i)))
+      i = i + 1
+    buf
+  else
+    str_to_u8(src)
+
+lz4_compress_block_u8_into_ctx(ctx: Lz4Context, src: Array[U8], n: Int) -> (Array[U8], Int)
+  dst = if n <= LZ4_CTX_SCRATCH_MAX_IN then ctx.scratch_out else array_filled(n + (n / 255) + 16, U8(0))
+  clen = lz4_compress_block_into_ctx(src, 0, n, dst, 0, ctx)
+  (dst, clen)
+
+lz4_compress_frame_u8_into_ctx(ctx: Lz4Context, src: Array[U8], n: Int) -> (Array[U8], Int)
+  mut cap = if n <= LZ4_CTX_SCRATCH_MAX_IN then LZ4_CTX_SCRATCH_BYTES else (n + (n / 255) + 96)
+  mut out = if n <= LZ4_CTX_SCRATCH_MAX_IN then ctx.scratch_out else array_filled(cap, U8(0))
+  mut op = 0
+
+  // Magic 0x184D2204 LE
+  array_write(out, 0, U8(4))
+  array_write(out, 1, U8(34))
+  array_write(out, 2, U8(77))
+  array_write(out, 3, U8(24))
+  // FLG = 0x6C (ver=01, B.Indep=1, B.Checksum=0, C.Size=1, C.Checksum=1, Res=0, DictID=0)
+  array_write(out, 4, U8(108))
+  // BD = 0x70 (4 MiB max block size)
+  array_write(out, 5, U8(112))
+  // 8-byte LE Content Size
+  u8_write_u64_le(out, 6, U64(n))
+  // 1-byte Header Checksum = (xxh32(out[4..14], 0) >> 8) & 0xFF
+  hc = (xxh32_u8_range(out, 4, 10, U32(0)) >> 8) & U32(255)
+  array_write(out, 14, U8(Int(hc)))
+  op = 15
+
+  mut pos = 0
+  while pos < n
+    chunk = if n - pos > LZ4_FRAME_BLOCK_MAX then LZ4_FRAME_BLOCK_MAX else (n - pos)
+    need = op + 4 + chunk + (chunk / 255) + 24
+    if need > cap
+      g = u8_grow_capped(out, op, cap, need, need)
+      out = g.0
+      cap = g.1
+    clen = lz4_compress_block_into_ctx(src, pos, chunk, out, op + 4, ctx)
+    if clen < chunk
+      u8_write_u32_le(out, op, U32(clen))
+      op = op + 4 + clen
+    else
+      u8_write_u32_le(out, op, U32(chunk) | (U32(1) << 31))
+      op = op + 4
+      mut ri = 0
+      while ri < chunk
+        array_write(out, op + ri, src[pos + ri])
+        ri = ri + 1
+      op = op + chunk
+    pos = pos + chunk
+
+  if op + 8 > cap
+    g = u8_grow_capped(out, op, cap, op + 8, op + 8)
+    out = g.0
+    cap = g.1
+  u8_write_u32_le(out, op, U32(0))
+  op = op + 4
+  cc = xxh32_u8_range(src, 0, n, U32(0))
+  u8_write_u32_le(out, op, cc)
+  op = op + 4
+  (out, op)
+
+// Decompresses one LZ4 block `src[start..start+count]` directly into `out[out_len..]`,
+// enforcing `out_len <= max_out_end` and `offset <= out_len - history_floor`,
+// while allowing geometric growth up to `alloc_cap_limit` (avoiding O(N^2) copies across multi-block frames).
+lz4_decompress_block_into(src: Array[U8], start: Int, count: Int, init_out: Array[U8], init_len: Int, init_cap: Int, max_out_end: Int, alloc_cap_limit: Int, history_floor: Int) -> Result[(Array[U8], Int, Int), String]
+  if count == 0
+    return Ok((init_out, init_len, init_cap))
+  end = start + count
+  mut out = init_out
+  mut out_len = init_len
+  mut out_cap = init_cap
+  mut ip = start
+  mut last_match = -1
+
+  while ip < end
+    token = Int(src[ip])
+    ip = ip + 1
+    mut lit_len = token >> 4
+    if lit_len == 15
+      mut ext_done = false
+      while not ext_done
+        if ip >= end
+          return Err("compress.lz4_decompress_block: truncated literal length")
+        eb = Int(src[ip])
+        ip = ip + 1
+        if lit_len > max_out_end - out_len or eb > max_out_end - out_len - lit_len
+          return Err("compress.lz4_decompress_block: output exceeds max_output_bytes")
+        lit_len = lit_len + eb
+        if eb != 255
+          ext_done = true
+
+    if lit_len > end - ip
+      return Err("compress.lz4_decompress_block: truncated literal payload")
+    if lit_len > max_out_end - out_len
+      return Err("compress.lz4_decompress_block: output exceeds max_output_bytes")
+    if out_len + lit_len > out_cap
+      g = u8_grow_capped(out, out_len, out_cap, out_len + lit_len, alloc_cap_limit)
+      out = g.0
+      out_cap = g.1
+    mut li = 0
+    while li < lit_len
+      array_write(out, out_len + li, src[ip + li])
+      li = li + 1
+    ip = ip + lit_len
+    out_len = out_len + lit_len
+
+    // End of block: last sequence ends strictly after literals (match nibble MUST be 0!)
+    if ip == end
+      if (token & 15) != 0
+        return Err("compress.lz4_decompress_block: truncated match offset at end of block")
+      if last_match >= 0 and (lit_len < LZ4_LASTLITERALS or out_len - last_match < LZ4_MFLIMIT)
+        return Err("compress.lz4_decompress_block: incomplete final literals")
+      return Ok((out, out_len, out_cap))
+
+    // Read 2-byte LE match offset
+    if 2 > end - ip
+      return Err("compress.lz4_decompress_block: truncated match offset")
+    offset = Int(src[ip]) | (Int(src[ip + 1]) << 8)
+    ip = ip + 2
+    if offset == 0
+      return Err("compress.lz4_decompress_block: invalid zero match offset")
+    if offset > out_len - history_floor
+      return Err("compress.lz4_decompress_block: match offset exceeds output start")
+
+    // Read match length
+    ml_low = token & 15
+    mut match_len = ml_low + LZ4_MINMATCH
+    if ml_low == 15
+      mut mext_done = false
+      while not mext_done
+        if ip >= end
+          return Err("compress.lz4_decompress_block: truncated match length")
+        eb = Int(src[ip])
+        ip = ip + 1
+        if match_len > max_out_end - out_len or eb > max_out_end - out_len - match_len
+          return Err("compress.lz4_decompress_block: output exceeds max_output_bytes")
+        match_len = match_len + eb
+        if eb != 255
+          mext_done = true
+
+    if match_len > max_out_end - out_len
+      return Err("compress.lz4_decompress_block: output exceeds max_output_bytes")
+    if out_len + match_len > out_cap
+      g = u8_grow_capped(out, out_len, out_cap, out_len + match_len, alloc_cap_limit)
+      out = g.0
+      out_cap = g.1
+
+    // Exact bounds-safe match copy (zero wild-copy OOB; fast paths for RLE & non-overlapping spans!)
+    last_match = out_len
+    src_pos = out_len - offset
+    if offset == 1
+      fill_b = out[src_pos]
+      mut mi = 0
+      while mi < match_len
+        array_write(out, out_len + mi, fill_b)
+        mi = mi + 1
+    elif offset >= 8
+      mut mi = 0
+      while mi + 8 <= match_len
+        array_write(out, out_len + mi, out[src_pos + mi])
+        array_write(out, out_len + mi + 1, out[src_pos + mi + 1])
+        array_write(out, out_len + mi + 2, out[src_pos + mi + 2])
+        array_write(out, out_len + mi + 3, out[src_pos + mi + 3])
+        array_write(out, out_len + mi + 4, out[src_pos + mi + 4])
+        array_write(out, out_len + mi + 5, out[src_pos + mi + 5])
+        array_write(out, out_len + mi + 6, out[src_pos + mi + 6])
+        array_write(out, out_len + mi + 7, out[src_pos + mi + 7])
+        mi = mi + 8
+      while mi < match_len
+        array_write(out, out_len + mi, out[src_pos + mi])
+        mi = mi + 1
+    elif offset >= 4
+      mut mi = 0
+      while mi + 4 <= match_len
+        array_write(out, out_len + mi, out[src_pos + mi])
+        array_write(out, out_len + mi + 1, out[src_pos + mi + 1])
+        array_write(out, out_len + mi + 2, out[src_pos + mi + 2])
+        array_write(out, out_len + mi + 3, out[src_pos + mi + 3])
+        mi = mi + 4
+      while mi < match_len
+        array_write(out, out_len + mi, out[src_pos + mi])
+        mi = mi + 1
+    else
+      mut mi = 0
+      while mi < match_len
+        array_write(out, out_len + mi, out[src_pos + mi])
+        mi = mi + 1
+    out_len = out_len + match_len
+
+  Err("compress.lz4_decompress_block: missing final literal sequence")
+
+lz4_decompress_block_range(src: Array[U8], start: Int, count: Int, max_output_bytes: Int) -> Result[Array[U8], String]
+  if max_output_bytes < 0
+    return Err("compress.lz4_decompress_block: negative max_output_bytes")
+  // Legacy Thea encoders used zero bytes for the empty block. New blocks
+  // always carry the standard zero literal token.
+  if count == 0
+    return Ok(array_filled(0, U8(0)))
+  mut init_cap = if count * 4 > 256 then count * 4 else 256
+  if init_cap > 65536
+    init_cap = 65536
+  if init_cap > max_output_bytes
+    init_cap = max_output_bytes
+  out0 = array_filled(init_cap, U8(0))
+  match lz4_decompress_block_into(src, start, count, out0, 0, init_cap, max_output_bytes, max_output_bytes, 0)
+    Err(e) => Err(e)
+    Ok(res) => Ok(u8_trim(res.0, res.1))
+
+block_max_bytes_from_bd(bd: Int) -> Int
+  id = (bd >> 4) & 7
+  if id == 4
+    65536
+  elif id == 5
+    262144
+  elif id == 6
+    1048576
+  elif id == 7
+    4194304
+  else
+    -1
+
+public
+
+// --- Reusable Generation-Stamped LZ4 Compression Context ---
+// Allocates hash/epoch tables and 64 KiB scratch buffers once; O(1) reset between calls!
+
+class Lz4Context
+  private htab: Array[I32]
+  private epoch: Array[U32]
+  private gen_state: Array[U32]
+  private scratch_in: Array[U8]
+  private scratch_out: Array[U8]
+
+  generation(self) -> U32 = self.gen_state[0]
+
+  reset(self) -> Unit
+    mut i = 0
+    while i < LZ4_HASH_SIZE
+      array_write(self.epoch, i, U32(0))
+      i = i + 1
+    array_write(self.gen_state, 0, U32(0))
+    unit
+
+  compress_block(self, src: String) -> String = lz4_compress_block_with_ctx(self, src)
+  compress_frame(self, src: String) -> String = lz4_compress_frame_with_ctx(self, src)
+  compress_block_u8(self, src: Array[U8]) -> Array[U8] = lz4_compress_block_u8_with_ctx(self, src)
+  compress_frame_u8(self, src: Array[U8]) -> Array[U8] = lz4_compress_frame_u8_with_ctx(self, src)
+
+lz4_context_new() -> Lz4Context
+  Lz4Context(
+    array_filled(LZ4_HASH_SIZE, I32(0)),
+    array_filled(LZ4_HASH_SIZE, U32(0)),
+    array_filled(1, U32(0)),
+    array_filled(LZ4_CTX_SCRATCH_BYTES, U8(0)),
+    array_filled(LZ4_CTX_SCRATCH_BYTES, U8(0))
+  )
+
+lz4_compress_block_u8_with_ctx(ctx: Lz4Context, src: Array[U8]) -> Array[U8]
+  n = len(src)
+  res = lz4_compress_block_u8_into_ctx(ctx, src, n)
+  if n <= LZ4_CTX_SCRATCH_MAX_IN then u8_copy(res.0, res.1) else u8_trim(res.0, res.1)
+
+lz4_compress_block_with_ctx(ctx: Lz4Context, src: String) -> String
+  u8_src = lz4_ctx_load_str(ctx, src)
+  res = lz4_compress_block_u8_into_ctx(ctx, u8_src, len(src))
+  byte_string(u8_trim(res.0, res.1))
+
+lz4_compress_frame_u8_with_ctx(ctx: Lz4Context, src: Array[U8]) -> Array[U8]
+  n = len(src)
+  res = lz4_compress_frame_u8_into_ctx(ctx, src, n)
+  if n <= LZ4_CTX_SCRATCH_MAX_IN then u8_copy(res.0, res.1) else u8_trim(res.0, res.1)
+
+lz4_compress_frame_with_ctx(ctx: Lz4Context, src: String) -> String
+  u8_src = lz4_ctx_load_str(ctx, src)
+  res = lz4_compress_frame_u8_into_ctx(ctx, u8_src, len(src))
+  byte_string(u8_trim(res.0, res.1))
+
+// --- Public LZ4 Block Codec (`Array[U8]` & `String`) ---
+
+lz4_compress_block_u8(src: Array[U8]) -> Array[U8]
+  lz4_compress_block_range(src, 0, len(src))
+
+lz4_decompress_block_u8(src: Array[U8], max_output_bytes: Int = 67108864) -> Result[Array[U8], String]
+  lz4_decompress_block_range(src, 0, len(src), max_output_bytes)
+
+lz4_compress_block(src: String) -> String
+  u8_src = str_to_u8(src)
+  comp = lz4_compress_block_range(u8_src, 0, len(u8_src))
+  byte_string(comp)
+
+lz4_decompress_block(src: String, max_output_bytes: Int = 67108864) -> Result[String, String]
+  u8_src = str_to_u8(src)
+  match lz4_decompress_block_range(u8_src, 0, len(u8_src), max_output_bytes)
+    Err(e) => Err(e)
+    Ok(dec) => Ok(byte_string(dec))
+
+// --- Public Spec-Compliant LZ4 Frame v1.6.4 Codec (`Array[U8]` & `String`) ---
+
+lz4_compress_frame_u8(src: Array[U8]) -> Array[U8]
+  n = len(src)
+  // Frame overhead: 4 magic + 1 FLG + 1 BD + 8 C.Size + 1 HC + blocks + 4 EndMark + 4 C.Checksum
+  mut cap = n + (n / 255) + 96
+  mut out = array_filled(cap, U8(0))
+  mut op = 0
+
+  // Magic 0x184D2204 LE
+  array_write(out, 0, U8(4))
+  array_write(out, 1, U8(34))
+  array_write(out, 2, U8(77))
+  array_write(out, 3, U8(24))
+  // FLG = 0x6C (ver=01, B.Indep=1, B.Checksum=0, C.Size=1, C.Checksum=1, Res=0, DictID=0)
+  array_write(out, 4, U8(108))
+  // BD = 0x70 (4 MiB max block size)
+  array_write(out, 5, U8(112))
+  // 8-byte LE Content Size
+  u8_write_u64_le(out, 6, U64(n))
+  // 1-byte Header Checksum = (xxh32(out[4..14], 0) >> 8) & 0xFF
+  hc = (xxh32_u8_range(out, 4, 10, U32(0)) >> 8) & U32(255)
+  array_write(out, 14, U8(Int(hc)))
+  op = 15
+
+  // Emit independent 4 MiB blocks directly into `out` (zero intermediate copies!)
+  // with automatic uncompressed fallback (bit 31) when incompressible.
+  mut pos = 0
+  while pos < n
+    chunk = if n - pos > LZ4_FRAME_BLOCK_MAX then LZ4_FRAME_BLOCK_MAX else (n - pos)
+    need = op + 4 + chunk + (chunk / 255) + 24
+    if need > cap
+      g = u8_grow_capped(out, op, cap, need, need)
+      out = g.0
+      cap = g.1
+    clen = lz4_compress_block_into(src, pos, chunk, out, op + 4)
+    if clen < chunk
+      u8_write_u32_le(out, op, U32(clen))
+      op = op + 4 + clen
+    else
+      // Uncompressed block fallback (bit 31 = 1 per LZ4 Frame Spec!)
+      u8_write_u32_le(out, op, U32(chunk) | (U32(1) << 31))
+      op = op + 4
+      mut ri = 0
+      while ri < chunk
+        array_write(out, op + ri, src[pos + ri])
+        ri = ri + 1
+      op = op + chunk
+    pos = pos + chunk
+
+  // 4-byte EndMark (0x00000000) + 4-byte LE Content Checksum (xxh32(src, 0))
+  if op + 8 > cap
+    g = u8_grow_capped(out, op, cap, op + 8, op + 8)
+    out = g.0
+    cap = g.1
+  u8_write_u32_le(out, op, U32(0))
+  op = op + 4
+  cc = xxh32_u8_range(src, 0, n, U32(0))
+  u8_write_u32_le(out, op, cc)
+  op = op + 4
+  u8_trim(out, op)
+
+lz4_decompress_frame_u8(src: Array[U8], max_output_bytes: Int = 67108864) -> Result[Array[U8], String]
+  if max_output_bytes < 0
+    return Err("compress.lz4_decompress_frame: negative max_output_bytes")
+  n = len(src)
+  if n < 11
+    return Err("compress.lz4_decompress_frame: truncated LZ4 frame")
+  if Int(src[0]) != 4 or Int(src[1]) != 34 or Int(src[2]) != 77 or Int(src[3]) != 24
+    return Err("compress.lz4_decompress_frame: invalid LZ4 frame magic")
+
+  flg = Int(src[4])
+  bd = Int(src[5])
+  if (flg & 192) != 64
+    return Err("compress.lz4_decompress_frame: unsupported LZ4 frame version")
+  if (flg & 2) != 0
+    return Err("compress.lz4_decompress_frame: non-zero reserved FLG bit")
+  if (bd & 143) != 0
+    return Err("compress.lz4_decompress_frame: non-zero reserved BD bits")
+  block_max = block_max_bytes_from_bd(bd)
+  if block_max < 0
+    return Err("compress.lz4_decompress_frame: invalid BD block max size")
+
+  b_indep = (flg & 32) != 0
+  b_checksum = (flg & 16) != 0
+  has_csize = (flg & 8) != 0
+  has_cchecksum = (flg & 4) != 0
+  has_dict_id = (flg & 1) != 0
+
+  if has_dict_id
+    return Err("compress.lz4_decompress_frame: dictionary frames are unsupported")
+
+  mut pos = 6
+  mut expected_csize = U64(0)
+  if has_csize
+    if 8 > n - pos
+      return Err("compress.lz4_decompress_frame: truncated content size")
+    expected_csize = u8_read_u64_le(src, pos)
+    if expected_csize > U64(max_output_bytes)
+      return Err("compress.lz4_decompress_frame: declared content size exceeds max_output_bytes")
+    pos = pos + 8
+
+  if 1 > n - pos
+    return Err("compress.lz4_decompress_frame: truncated header checksum")
+  stored_hc = Int(src[pos])
+  calc_hc = Int((xxh32_u8_range(src, 4, pos - 4, U32(0)) >> 8) & U32(255))
+  if stored_hc != calc_hc
+    return Err("compress.lz4_decompress_frame: header checksum mismatch")
+  pos = pos + 1
+
+  // Anti-amplification cap: never pre-allocate huge RAM from an unverified header Content Size!
+  // Trust header C.Size for exact single-shot allocation ONLY up to min(64x input size, 8 MiB).
+  mut init_cap = if n * 4 > 256 then n * 4 else 256
+  if has_csize and expected_csize <= U64(max_output_bytes)
+    safe_hint = if n > 131072 then 8388608 else (n * 64)
+    if expected_csize <= U64(safe_hint)
+      init_cap = Int(expected_csize)
+    elif init_cap > 65536
+      init_cap = 65536
+  elif init_cap > 65536
+    init_cap = 65536
+  if init_cap > max_output_bytes
+    init_cap = max_output_bytes
+  mut out = array_filled(init_cap, U8(0))
+  mut out_cap = init_cap
+  mut out_len = 0
+
+  mut done = false
+  while not done
+    if 4 > n - pos
+      return Err("compress.lz4_decompress_frame: truncated block size")
+    blk_hdr = u8_read_u32_le(src, pos)
+    pos = pos + 4
+    if blk_hdr == U32(0)
+      done = true
+    else
+      uncompressed = (blk_hdr & (U32(1) << 31)) != U32(0)
+      blk_size = Int(blk_hdr & U32(2147483647))
+      if blk_size > block_max
+        return Err("compress.lz4_decompress_frame: block size exceeds BD block max size")
+      if blk_size > n - pos
+        return Err("compress.lz4_decompress_frame: truncated block payload")
+      blk_start = pos
+      pos = pos + blk_size
+      if b_checksum
+        if 4 > n - pos
+          return Err("compress.lz4_decompress_frame: truncated block checksum")
+        stored_bc = u8_read_u32_le(src, pos)
+        pos = pos + 4
+        calc_bc = xxh32_u8_range(src, blk_start, blk_size, U32(0))
+        if stored_bc != calc_bc
+          return Err("compress.lz4_decompress_frame: block checksum mismatch")
+
+      rem_budget = max_output_bytes - out_len
+      if uncompressed
+        if blk_size > rem_budget
+          return Err("compress.lz4_decompress_frame: output exceeds max_output_bytes")
+        if out_len + blk_size > out_cap
+          g = u8_grow_capped(out, out_len, out_cap, out_len + blk_size, max_output_bytes)
+          out = g.0
+          out_cap = g.1
+        mut bi = 0
+        while bi < blk_size
+          array_write(out, out_len + bi, src[blk_start + bi])
+          bi = bi + 1
+        out_len = out_len + blk_size
+      else
+        // Enforce BOTH remaining frame budget AND BD block_max before allocating!
+        blk_budget = if rem_budget < block_max then rem_budget else block_max
+        history_floor = if b_indep then out_len else 0
+        dec_res = match lz4_decompress_block_into(src, blk_start, blk_size, out, out_len, out_cap, out_len + blk_budget, max_output_bytes, history_floor)
+          Err(e)
+            return Err(e)
+          Ok(r)
+            r
+        out = dec_res.0
+        out_len = dec_res.1
+        out_cap = dec_res.2
+
+  if has_cchecksum
+    if 4 > n - pos
+      return Err("compress.lz4_decompress_frame: truncated content checksum")
+    stored_cc = u8_read_u32_le(src, pos)
+    pos = pos + 4
+    calc_cc = xxh32_u8_range(out, 0, out_len, U32(0))
+    if stored_cc != calc_cc
+      return Err("compress.lz4_decompress_frame: content checksum mismatch")
+
+  if has_csize and U64(out_len) != expected_csize
+    return Err("compress.lz4_decompress_frame: decompressed length does not match header content size")
+
+  if pos != n
+    return Err("compress.lz4_decompress_frame: trailing bytes after frame end")
+
+  Ok(u8_trim(out, out_len))
+
+lz4_compress_frame(src: String) -> String
+  u8_src = str_to_u8(src)
+  frame = lz4_compress_frame_u8(u8_src)
+  byte_string(frame)
+
+lz4_decompress_frame(src: String, max_output_bytes: Int = 67108864) -> Result[String, String]
+  u8_src = str_to_u8(src)
+  match lz4_decompress_frame_u8(u8_src, max_output_bytes)
+    Err(e) => Err(e)
+    Ok(dec) => Ok(byte_string(dec))

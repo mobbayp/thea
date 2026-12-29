@@ -1,0 +1,40 @@
+from io import read, write, FileRead, ReadError, FileWritten, WriteError
+from text import read_integer, NumberOk, NumberBad
+from input import load_manifest
+from planner import schedule
+from report import render_schedule, render_errors
+
+run(input_path: String, output_path: String, capacity: Int) -> Int
+  match read(input_path)
+    ReadError(path, message)
+      abort("delivery input '" + path + "': " + message)
+    FileRead(contents)
+      process_manifest(contents, output_path, capacity)
+
+process_manifest(contents: String, output_path: String, capacity: Int) -> Int
+  manifest = load_manifest(contents, capacity)
+  if len(manifest.errors) > 0
+    print(render_errors(manifest.errors))
+    abort("delivery input rejected")
+  else
+    plan = schedule(manifest.stops, capacity)
+    report = render_schedule(plan, len(manifest.stops), capacity)
+    match write(output_path, report)
+      WriteError(path, message)
+        abort("delivery output '" + path + "': " + message)
+      FileWritten(written)
+        print(report)
+        print("Saved " + number_text(written) + " bytes to " + output_path)
+        0
+
+main(args: List[String]) -> Int
+  if len(args) != 3
+    abort("usage: delivery-planner INPUT OUTPUT CAPACITY (1..100)")
+  else
+    match read_integer(args[2], 1, 100)
+      NumberBad(message)
+        abort("capacity: " + message)
+      NumberOk(capacity)
+        run(args[0], args[1], capacity)
+
+main(arguments())

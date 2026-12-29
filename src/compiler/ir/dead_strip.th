@@ -1,0 +1,292 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.checked_syntax import SymbolMap, EmptySymbolMap, SymbolMissing, SymbolFound, IndexSymbol, InitializedSymbol, GlobalSymbol, NominalSymbol, VariantSymbol, TypeVariantsSymbol
+from thea.compiler.analysis.checker_context import symbol_map_lookup, symbol_map_put
+
+// Imported and compiler-generated language functions have no declaration-time
+// effects. Strip them after the complete program is checked and lowered. All
+// other declarations remain roots until their effects and ownership are known.
+class ImportedIrFunctionEdges
+  name: String
+  dependencies: List[String]
+
+class ImportedIrFunctionTable
+  edges: List[ImportedIrFunctionEdges]
+  index: SymbolMap
+
+IMPORTED_IR_SYMBOL_PREFIX = "@module:"
+LANGUAGE_IR_SYMBOL_PREFIX = "@lang:"
+
+is_strippable_ir_symbol(name: String) -> Bool
+  n = len(name)
+  if n <= 6 or byte_at(name, 0) != 64
+    return false
+  b1 = byte_at(name, 1)
+  if b1 == 109
+    n > 8 and name[:8] == IMPORTED_IR_SYMBOL_PREFIX
+  elif b1 == 108
+    n > 6 and name[:6] == LANGUAGE_IR_SYMBOL_PREFIX
+  elif b1 == 115
+    n > 13 and name[:13] == "@specialized:"
+  elif b1 == 99
+    n > 15 and name[:15] == "@class:@module:"
+  else
+    false
+
+add_imported_ir_dependency(name: String, dependencies: List[String]) -> List[String]
+  if is_strippable_ir_symbol(name)
+    [name] + dependencies
+  else
+    dependencies
+
+collect_ir_dependency_exprs(values: List[IrExpr], dependencies: List[String]) -> List[String]
+  flat = list_compact(values)
+  n = len(flat)
+  mut acc = dependencies
+  mut i = 0
+  while i < n
+    acc = collect_ir_dependency_expr(flat[i], acc)
+    i = i + 1
+  acc
+
+collect_ir_dependency_optional(value, dependencies)
+  match value
+    NoIrExpr()
+      dependencies
+    SomeIrExpr(expression)
+      collect_ir_dependency_expr(expression, dependencies)
+
+collect_ir_dependency_named_values(values: List[IrNamedValue], dependencies: List[String]) -> List[String]
+  flat = list_compact(values)
+  n = len(flat)
+  mut acc = dependencies
+  mut i = 0
+  while i < n
+    acc = collect_ir_dependency_expr(flat[i].value, acc)
+    i = i + 1
+  acc
+
+collect_ir_dependency_expr(value: IrExpr, dependencies: List[String]) -> List[String]
+  match value
+    IrNumber(number, value_type, value_span)
+      dependencies
+    IrFloat(text, value_type, value_span)
+      dependencies
+    IrBool(flag, value_type, value_span)
+      dependencies
+    IrString(text, value_type, value_span)
+      dependencies
+    IrList(elements, value_type, value_span)
+      collect_ir_dependency_exprs(elements, dependencies)
+    IrName(name, value_type, value_span)
+      add_imported_ir_dependency(name, dependencies)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      dependencies
+    IrUnary(op, right, value_type, value_span)
+      collect_ir_dependency_expr(right, dependencies)
+    IrBinary(op, left, right, value_type, value_span)
+      after_left = collect_ir_dependency_expr(left, dependencies)
+      collect_ir_dependency_expr(right, after_left)
+    IrCall(callee, args, value_type, value_span)
+      after_callee = collect_ir_dependency_expr(callee, dependencies)
+      collect_ir_dependency_exprs(args, after_callee)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      // Nominal specialization strips unused method bodies before closure
+      // conversion materializes the wrapper's call. Keep this embedded target
+      // live just as an ordinary function-value reference would.
+      with_method = if type_name == "<bound method>" then add_imported_ir_dependency(name, dependencies) else dependencies
+      after_base = collect_ir_dependency_optional(base, with_method)
+      collect_ir_dependency_named_values(values, after_base)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      collect_ir_dependency_expr(target, dependencies)
+    IrIndex(sequence, target, index, value_type, value_span)
+      after_target = collect_ir_dependency_expr(target, dependencies)
+      collect_ir_dependency_expr(index, after_target)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      after_target = collect_ir_dependency_expr(target, dependencies)
+      after_start = collect_ir_dependency_optional(start, after_target)
+      collect_ir_dependency_optional(end, after_start)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      after_condition = collect_ir_dependency_expr(condition, dependencies)
+      after_consequent = collect_ir_dependency_expr(consequent, after_condition)
+      collect_ir_dependency_expr(alternative, after_consequent)
+    IrBlockExpr(body, value_type, value_span)
+      collect_ir_dependency_statements(body, dependencies)
+
+collect_ir_dependency_arms(values: List[IrMatchArm], dependencies: List[String]) -> List[String]
+  flat = list_compact(values)
+  n = len(flat)
+  mut acc = dependencies
+  mut i = 0
+  while i < n
+    acc = collect_ir_dependency_statements(flat[i].body, acc)
+    i = i + 1
+  acc
+
+collect_ir_dependency_statement(statement: IrStmt, dependencies: List[String]) -> List[String]
+  match statement
+    IrBind(name, value, value_type, statement_span)
+      collect_ir_dependency_expr(value, dependencies)
+    IrFunction(name, params, body, value_type, fn_no_alloc, statement_span)
+      collect_ir_dependency_statements(body, dependencies)
+    IrExprStmt(value, value_type, statement_span)
+      collect_ir_dependency_expr(value, dependencies)
+    IrIf(condition, body, alternative, value_type, statement_span)
+      after_condition = collect_ir_dependency_expr(condition, dependencies)
+      after_body = collect_ir_dependency_statements(body, after_condition)
+      collect_ir_dependency_statements(alternative, after_body)
+    IrType(name, variants, layout, value_type, statement_span)
+      dependencies
+    IrMatch(target, arms, value_type, statement_span)
+      after_target = collect_ir_dependency_expr(target, dependencies)
+      collect_ir_dependency_arms(arms, after_target)
+    IrAssign(name, value, value_type, statement_span)
+      collect_ir_dependency_expr(value, dependencies)
+    IrWhile(condition, body, value_type, statement_span)
+      collect_ir_dependency_statements(body, collect_ir_dependency_expr(condition, dependencies))
+    IrReturn(value, value_type, statement_span)
+      collect_ir_dependency_expr(value, dependencies)
+    IrBreak(value_type, statement_span)
+      dependencies
+    IrContinue(value_type, statement_span)
+      dependencies
+
+collect_ir_dependency_statements(values: List[IrStmt], dependencies: List[String]) -> List[String]
+  flat = list_compact(values)
+  n = len(flat)
+  mut acc = dependencies
+  mut i = 0
+  while i < n
+    acc = collect_ir_dependency_statement(flat[i], acc)
+    i = i + 1
+  acc
+
+collect_ir_dead_strip_roots(statements: List[IrStmt], dependencies: List[String]) -> List[String]
+  n = len(statements)
+  mut acc = dependencies
+  mut i = 0
+  while i < n
+    statement = statements[i]
+    match statement
+      IrFunction(name, params, body, value_type, fn_no_alloc, statement_span)
+        if not is_strippable_ir_symbol(name)
+          acc = collect_ir_dependency_statements(body, acc)
+        unit
+      _
+        acc = collect_ir_dependency_statement(statement, acc)
+        unit
+    i = i + 1
+  acc
+
+collect_imported_ir_function_edges(statements: List[IrStmt], output: List[ImportedIrFunctionEdges]) -> List[ImportedIrFunctionEdges]
+  n = len(statements)
+  mut rev = list_reverse(output)
+  mut i = 0
+  while i < n
+    statement = statements[i]
+    match statement
+      IrFunction(name, params, body, value_type, fn_no_alloc, statement_span)
+        if is_strippable_ir_symbol(name)
+          dependencies = list_compact(collect_ir_dependency_statements(body, []))
+          rev = [ImportedIrFunctionEdges(name, dependencies)] + rev
+        unit
+      _
+        unit
+    i = i + 1
+  list_reverse(rev)
+
+// Reuse the compiler's collision-safe symbol index. Compact the persistent
+// edge list once so random access cannot repeatedly walk concatenation history.
+// Keeping the first index retains the old linear lookup's precedence.
+dead_strip_has_symbol(name: String, symbols: SymbolMap) -> Bool
+  match symbol_map_lookup(0, name, symbols)
+    SymbolMissing()
+      false
+    SymbolFound(value)
+      true
+
+index_imported_ir_edges(values: List[ImportedIrFunctionEdges], position: Int, symbols: SymbolMap) -> SymbolMap
+  n = len(values)
+  mut acc = symbols
+  mut i = 0
+  while i < n
+    edge = values[i]
+    if not dead_strip_has_symbol(edge.name, acc)
+      acc = symbol_map_put(0, edge.name, IndexSymbol(position + i), acc)
+    i = i + 1
+  acc
+
+imported_ir_function_table(edges: List[ImportedIrFunctionEdges]) -> ImportedIrFunctionTable
+  compact = list_compact(edges)
+  ImportedIrFunctionTable(compact, index_imported_ir_edges(compact, 0, EmptySymbolMap()))
+
+imported_ir_function_dependencies(name: String, table: ImportedIrFunctionTable) -> List[String]
+  match symbol_map_lookup(0, name, table.index)
+    SymbolMissing()
+      []
+    SymbolFound(value)
+      match value
+        IndexSymbol(index)
+          table.edges[index].dependencies
+        GlobalSymbol(value_type)
+          abort("internal: dead-strip edge namespace mismatch")
+        InitializedSymbol()
+          abort("internal: dead-strip edge namespace mismatch")
+        NominalSymbol(value_type)
+          abort("internal: dead-strip edge namespace mismatch")
+        VariantSymbol(entry)
+          abort("internal: dead-strip edge namespace mismatch")
+        TypeVariantsSymbol(variants)
+          abort("internal: dead-strip edge namespace mismatch")
+
+close_ir_dead_strip_worklist(roots: List[String], table: ImportedIrFunctionTable, initial_live: SymbolMap) -> SymbolMap
+  mut live = initial_live
+  mut frontier = list_compact(roots)
+  while len(frontier) > 0
+    mut next_rev: List[String] = []
+    fn_len = len(frontier)
+    mut i = 0
+    while i < fn_len
+      name = frontier[i]
+      if not dead_strip_has_symbol(name, live)
+        live = symbol_map_put(0, name, InitializedSymbol(), live)
+        deps = imported_ir_function_dependencies(name, table)
+        dn = len(deps)
+        mut j = 0
+        while j < dn
+          d = deps[j]
+          if not dead_strip_has_symbol(d, live)
+            next_rev = [d] + next_rev
+          j = j + 1
+      i = i + 1
+    frontier = list_compact(next_rev)
+  live
+
+retain_live_imported_ir_functions(statements: List[IrStmt], live: SymbolMap, output: List[IrStmt]) -> List[IrStmt]
+  n = len(statements)
+  mut rev = list_reverse(output)
+  mut i = 0
+  while i < n
+    statement = statements[i]
+    match statement
+      IrFunction(name, params, body, value_type, fn_no_alloc, statement_span)
+        if not (is_strippable_ir_symbol(name) and not dead_strip_has_symbol(name, live))
+          rev = [statement] + rev
+        unit
+      _
+        rev = [statement] + rev
+        unit
+    i = i + 1
+  list_reverse(rev)
+
+strip_unused_imported_ir_functions(program)
+  strip_imported_ir_except(program, [])
+
+strip_imported_ir_except(program, required: List[String])
+  match program
+    IrProgram(statements, state)
+      flat = list_compact(statements)
+      roots = collect_ir_dead_strip_roots(flat, required)
+      edges = collect_imported_ir_function_edges(flat, [])
+      table = imported_ir_function_table(edges)
+      live = close_ir_dead_strip_worklist(roots, table, EmptySymbolMap())
+      IrProgram(retain_live_imported_ir_functions(flat, live, []), state)

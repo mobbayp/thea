@@ -1,0 +1,233 @@
+// Complex FP64 radix-2 FFT for resident NumThea signals. The plan owns a
+// read-only twiddle table and two kernels. Each transform uses the output
+// itself as workspace after the initial permutation.
+import cuda
+from numthea.fft import ComplexArray
+from numthea.ndarray import from_array, to_array
+from memory.scalar_buffer import Buffer, with_floats
+from option import Result, Ok, Err
+
+public
+opaque class Plan
+  dev: cuda.Device
+  n: Int
+  levels: Int
+  roots: cuda.Buffer
+  local: cuda.Kernel
+  stage: cuda.Kernel
+
+class Signal
+  dev: cuda.Device
+  real: cuda.Buffer
+  imag: cuda.Buffer
+  n: Int
+
+private
+// Adjacent bit-reversed positions are N/2 apart in the input. Reverse
+// only the common bits, then do the first butterfly directly in registers.
+// All remaining butterflies within a tile stay in shared memory.
+nt_fft_tile(t: cuda.Thread) -> Unit
+  n = cuda.int_arg(0)
+  bits = cuda.int_arg(1)
+  sign = cuda.float_arg(0)
+  scale = cuda.float_arg(1)
+  lane = t.local_x
+  lanes = t.threads_x
+  mut pair = t.x
+  mut rev = 0
+  mut bit = 0
+  while bit < bits
+    rev = rev * 2 + pair % 2
+    pair = pair / 2
+    bit = bit + 1
+  other = rev + n / 2
+  ar = cuda.load_f64(0, rev) * scale
+  ai = cuda.load_f64(1, rev) * scale
+  br = cuda.load_f64(0, other) * scale
+  bi = cuda.load_f64(1, other) * scale
+  pos = 2 * lane
+  cuda.shared_store_f64(1024, pos, ar + br)
+  cuda.shared_store_f64(1024, pos + 1, ar - br)
+  cuda.shared_store_f64(1024, 512 + pos, ai + bi)
+  cuda.shared_store_f64(1024, 513 + pos, ai - bi)
+  cuda.barrier()
+  mut half = 2
+  while half <= lanes
+    j = lane % half
+    left = 2 * lane - j
+    right = left + half
+    root = j * (n / half)
+    wr = cuda.load_f64(2, root)
+    wi = cuda.load_f64(2, root + 1) * sign
+    ur = cuda.shared_load_f64(1024, left)
+    ui = cuda.shared_load_f64(1024, 512 + left)
+    vr = cuda.shared_load_f64(1024, right)
+    vi = cuda.shared_load_f64(1024, 512 + right)
+    tr = wr * vr - wi * vi
+    ti = wr * vi + wi * vr
+    cuda.shared_store_f64(1024, left, ur + tr)
+    cuda.shared_store_f64(1024, right, ur - tr)
+    cuda.shared_store_f64(1024, 512 + left, ui + ti)
+    cuda.shared_store_f64(1024, 512 + right, ui - ti)
+    cuda.barrier()
+    half = half * 2
+  dst = t.group_x * lanes * 2 + lane
+  cuda.store_f64(3, dst, cuda.shared_load_f64(1024, lane))
+  cuda.store_f64(3, dst + lanes, cuda.shared_load_f64(1024, lane + lanes))
+  cuda.store_f64(4, dst, cuda.shared_load_f64(1024, 512 + lane))
+  cuda.store_f64(4, dst + lanes, cuda.shared_load_f64(1024, 512 + lane + lanes))
+  unit
+
+// Above 512 points one launch per stage provides a grid-wide dependency.
+// Each thread owns both values of its butterfly, including all writes.
+nt_fft_stage(t: cuda.Thread) -> Unit
+  half = cuda.int_arg(0)
+  step = cuda.int_arg(1)
+  sign = cuda.float_arg(0)
+  j = t.x % half
+  left = 2 * t.x - j
+  right = left + half
+  root = j * step
+  wr = cuda.load_f64(2, root)
+  wi = cuda.load_f64(2, root + 1) * sign
+  ur = cuda.load_f64(0, left)
+  ui = cuda.load_f64(1, left)
+  vr = cuda.load_f64(0, right)
+  vi = cuda.load_f64(1, right)
+  tr = wr * vr - wi * vi
+  ti = wr * vi + wi * vr
+  cuda.store_f64(0, left, ur + tr)
+  cuda.store_f64(0, right, ur - tr)
+  cuda.store_f64(1, left, ui + ti)
+  cuda.store_f64(1, right, ui - ti)
+  unit
+
+public
+modules() -> List[String] = [cuda.ptx(nt_fft_tile), cuda.ptx(nt_fft_stage)]
+
+// The 20-bit grid.x bridge admits at most 2^19 power-of-two tiles of 512.
+valid_length(n: Int) -> Bool
+  n > 0 and n <= 268435456 and (n & (n - 1)) == 0
+
+private
+// Positive-angle pairs, shared by both directions. Each argument is in
+// [0, pi), evaluated in Float directly rather than by recurrence.
+twiddles(n: Int) -> Array[Float]
+  step = 6.283185307179586 / Float(n)
+  fill(values: Buffer[Float]) -> Array[Float]
+    for i in 0..(n / 2)
+      angle = Float(i) * step
+      values.set(2 * i, cos(angle))
+      values.set(2 * i + 1, sin(angle))
+    Array(values.snapshot())
+  with_floats(n, 0.0, fill)
+
+public
+open(dev: cuda.Device, n: Int) -> Result[Plan, String]
+  if not valid_length(n)
+    return Err("CUDA FFT requires a power-of-two length in 1..268435456")
+  mut levels = 0
+  mut width = 1
+  while width < n
+    levels = levels + 1
+    width = width * 2
+  roots = cuda.alloc(dev, n, "f64")?
+  match cuda.upload_f64(dev, roots, twiddles(n))
+    Err(e)
+      cuda.close_buffer(dev, roots)
+      return Err(e)
+    Ok(_)
+      unit
+  local = match cuda.load_kernel(dev, cuda.kernel(nt_fft_tile))
+    Ok(k)
+      k
+    Err(e)
+      cuda.close_buffer(dev, roots)
+      return Err(e)
+  match cuda.load_kernel(dev, cuda.kernel(nt_fft_stage))
+    Ok(k)
+      Ok(Plan(dev, n, levels, roots, local, k))
+    Err(e)
+      cuda.close_kernel(dev, local)
+      cuda.close_buffer(dev, roots)
+      Err(e)
+
+close(p: Plan) -> Unit
+  cuda.close_kernel(p.dev, p.stage)
+  cuda.close_kernel(p.dev, p.local)
+  cuda.close_buffer(p.dev, p.roots)
+
+empty(p: Plan) -> Result[Signal, String]
+  re = cuda.alloc(p.dev, p.n, "f64")?
+  match cuda.alloc(p.dev, p.n, "f64")
+    Ok(im)
+      Ok(Signal(p.dev, re, im, p.n))
+    Err(e)
+      cuda.close_buffer(p.dev, re)
+      Err(e)
+
+free(x: Signal) -> Unit
+  cuda.close_buffer(x.dev, x.imag)
+  cuda.close_buffer(x.dev, x.real)
+
+upload(p: Plan, x: ComplexArray) -> Result[Signal, String]
+  if x.real.shape != [p.n] or x.imag.shape != [p.n]
+    return Err("CUDA FFT requires matching one-dimensional real and imaginary parts")
+  dst = empty(p)?
+  for pair in [(x.real, dst.real), (x.imag, dst.imag)]
+    match cuda.upload_f64(p.dev, pair.1, to_array(pair.0))
+      Ok(_)
+        unit
+      Err(e)
+        free(dst)
+        return Err(e)
+  Ok(dst)
+
+// After using an explicit stream, wait for its last write before readback.
+download(x: Signal) -> Result[ComplexArray, String]
+  re = cuda.download_f64(x.dev, x.real)?
+  im = cuda.download_f64(x.dev, x.imag)?
+  Ok(ComplexArray(from_array([x.n], re), from_array([x.n], im)))
+
+// Borrow four distinct f64 buffers. Accepts NumThea device storage via
+// backend_cuda.borrow_buffer. No allocations or host waits during capture.
+transform_buffers(p: Plan, stream: cuda.Stream, re: cuda.Buffer, im: cuda.Buffer, dst_re: cuda.Buffer, dst_im: cuda.Buffer, inverse: Bool = false) -> Result[Unit, String]
+  for b in [re, im, dst_re, dst_im]
+    if cuda.buffer_dtype(b) != "f64" or cuda.buffer_length(b) != p.n * 8
+      return Err("CUDA FFT expects exactly N FP64 elements per buffer")
+  if cuda.same_buffer(re, im) or cuda.same_buffer(dst_re, dst_im) or cuda.same_buffer(re, dst_re) or cuda.same_buffer(re, dst_im) or cuda.same_buffer(im, dst_re) or cuda.same_buffer(im, dst_im)
+    return Err("CUDA FFT requires four distinct buffers")
+  if p.n == 1
+    cuda.copy_buffer_async(stream, re, 0, dst_re, 0, 8)?
+    return cuda.copy_buffer_async(stream, im, 0, dst_im, 0, 8)
+  sign = if inverse then 1.0 else -1.0
+  scale = if inverse then 1.0 / Float(p.n) else 1.0
+  lanes = if p.n < 512 then p.n / 2 else 256
+  block = cuda.dim3(lanes, 1, 1)
+  grid = cuda.dim3(p.n / (2 * lanes), 1, 1)
+  cuda.launch_on_stream(stream, p.local, grid, block, [re, im, p.roots, dst_re, dst_im], [p.n, p.levels - 1], [sign, scale])?
+  mut half = 512
+  while half < p.n
+    cuda.launch_on_stream(stream, p.stage, grid, block, [dst_re, dst_im, p.roots], [half, p.n / half], [sign])?
+    half = half * 2
+  Ok(unit)
+
+fft_into(p: Plan, stream: cuda.Stream, x: Signal, out: Signal) -> Result[Unit, String]
+  transform_buffers(p, stream, x.real, x.imag, out.real, out.imag)
+
+ifft_into(p: Plan, stream: cuda.Stream, x: Signal, out: Signal) -> Result[Unit, String]
+  transform_buffers(p, stream, x.real, x.imag, out.real, out.imag, true)
+
+private
+transform(p: Plan, x: Signal, inverse: Bool) -> Result[Signal, String]
+  out = empty(p)?
+  match transform_buffers(p, cuda.default_stream(p.dev), x.real, x.imag, out.real, out.imag, inverse)
+    Ok(_)
+      Ok(out)
+    Err(e)
+      free(out)
+      Err(e)
+
+public
+fft(p: Plan, x: Signal) -> Result[Signal, String] = transform(p, x, false)
+ifft(p: Plan, x: Signal) -> Result[Signal, String] = transform(p, x, true)

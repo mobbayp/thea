@@ -1,0 +1,312 @@
+// Thea LLVM 23 -O3 Native Multi-Threaded CPU Memory-Bandwidth & Logical Amplification Kernel
+// GB/s counts bytes requested by the algorithm. Cache and DRAM traffic may differ.
+import os
+
+class BwPair
+  src: Array[F32]
+  dst: Array[F32]
+
+class BwTriad
+  a: Array[F32]
+  b: Array[F32]
+  c: Array[F32]
+
+class QLutCtx
+  packed: Array[U32]
+  lut: Array[F32]
+
+class StageCtx
+  src: Array[F32]
+  dst: Array[F32]
+  a: F32
+  b: F32
+
+evict_worker(s: Int, e: Int, buf: Array[U32]) -> Unit
+  mut i = s
+  while i < e
+    array_write(buf, i, buf[i] + U32(1))
+    i = i + 16
+  ()
+
+init_u32_worker(s: Int, e: Int, buf: Array[U32]) -> Unit
+  mut i = s
+  mut st = U64(s + 1) * ((U64(0x9e3779b9) << 32) | U64(0x7f4a7c15))
+  mul1 = (U64(0xbf58476d) << 32) | U64(0x1ce4e5b9)
+  mul2 = (U64(0x94d049bb) << 32) | U64(0x133111eb)
+  inc = (U64(0x9e3779b9) << 32) | U64(0x7f4a7c15)
+  while i < e
+    st = st + inc
+    mut z = (st ^ (st >> 30)) * mul1
+    z = (z ^ (z >> 27)) * mul2
+    z = z ^ (z >> 31)
+    array_write(buf, i, U32(Int(z & U64(0xFFFFFFFF))))
+    i = i + 1
+  ()
+
+init_f32_worker(s: Int, e: Int, buf: Array[F32]) -> Unit
+  mut i = s
+  while i < e
+    array_write(buf, i, F32(Float(((i * 13 + 7) & 4095) - 2048) * 0.00048828125))
+    i = i + 1
+  ()
+
+init_copy_worker(s: Int, e: Int, buf: Array[F32]) -> Unit
+  mut i = s
+  while i < e
+    array_write(buf, i, F32(2.0))
+    i += 1
+  ()
+
+// 1. Cold Read Reduction (F32x8, 4x unrolled)
+read_f32_worker(s: Int, e: Int, buf: Array[F32]) -> Float
+  mut v0 = f32x8_splat(F32(0.0))
+  mut v1 = f32x8_splat(F32(0.0))
+  mut v2 = f32x8_splat(F32(0.0))
+  mut v3 = f32x8_splat(F32(0.0))
+  mut i = s
+  while i + 32 <= e
+    v0 = f32x8_add(v0, f32x8_load(buf, i))
+    v1 = f32x8_add(v1, f32x8_load(buf, i + 8))
+    v2 = f32x8_add(v2, f32x8_load(buf, i + 16))
+    v3 = f32x8_add(v3, f32x8_load(buf, i + 24))
+    i = i + 32
+  sum = f32x8_add(f32x8_add(v0, v1), f32x8_add(v2, v3))
+  Float(f32x8_hadd(sum))
+
+// 2. Cold Copy (F32x8)
+copy_f32_worker(s: Int, e: Int, ctx: BwPair) -> Unit
+  src = ctx.src
+  dst = ctx.dst
+  mut i = s
+  while i + 32 <= e
+    f32x8_store(dst, i, f32x8_load(src, i))
+    f32x8_store(dst, i + 8, f32x8_load(src, i + 8))
+    f32x8_store(dst, i + 16, f32x8_load(src, i + 16))
+    f32x8_store(dst, i + 24, f32x8_load(src, i + 24))
+    i = i + 32
+  ()
+
+// 3. Cold STREAM Triad (F32x8: C = A + 1.375 * B)
+triad_f32_worker(s: Int, e: Int, ctx: BwTriad) -> Unit
+  a = ctx.a
+  b = ctx.b
+  c = ctx.c
+  vs = f32x8_splat(F32(1.375))
+  mut i = s
+  while i + 16 <= e
+    a0 = f32x8_load(a, i)
+    b0 = f32x8_load(b, i)
+    a1 = f32x8_load(a, i + 8)
+    b1 = f32x8_load(b, i + 8)
+    f32x8_store(c, i, f32x8_add(a0, f32x8_mul(b0, vs)))
+    f32x8_store(c, i + 8, f32x8_add(a1, f32x8_mul(b1, vs)))
+    i = i + 16
+  ()
+
+// 4A. Q4 LUT -> FP32 (512 MiB cold packed U32 -> 4 GiB logical FP32, 8x amplification!)
+q4_lut_worker(s: Int, e: Int, ctx: QLutCtx) -> Float
+  pk = ctx.packed
+  lut = ctx.lut
+  mut acc0 = F32(0.0)
+  mut acc1 = F32(0.0)
+  mut i = s
+  while i < e
+    w = pk[i]
+    acc0 = acc0 + lut[Int(w & U32(15))] + lut[Int((w >> 4) & U32(15))] + lut[Int((w >> 8) & U32(15))] + lut[Int((w >> 12) & U32(15))]
+    acc1 = acc1 + lut[Int((w >> 16) & U32(15))] + lut[Int((w >> 20) & U32(15))] + lut[Int((w >> 24) & U32(15))] + lut[Int((w >> 28) & U32(15))]
+    i = i + 1
+  Float(acc0) + Float(acc1)
+
+// 4B. Q2 LUT -> FP32 (512 MiB cold packed U32 -> 8 GiB logical FP32, 16x amplification!)
+q2_lut_worker(s: Int, e: Int, ctx: QLutCtx) -> Float
+  pk = ctx.packed
+  l0 = ctx.lut[0]
+  l1 = ctx.lut[1]
+  l2 = ctx.lut[2]
+  l3 = ctx.lut[3]
+  lut = stack_array(4, F32(0.0))
+  array_write(lut, 0, l0)
+  array_write(lut, 1, l1)
+  array_write(lut, 2, l2)
+  array_write(lut, 3, l3)
+  mut acc0 = F32(0.0)
+  mut acc1 = F32(0.0)
+  mut i = s
+  while i < e
+    w = pk[i]
+    acc0 = acc0 + lut[Int(w & U32(3))] + lut[Int((w >> 2) & U32(3))] + lut[Int((w >> 4) & U32(3))] + lut[Int((w >> 6) & U32(3))]
+    acc0 = acc0 + lut[Int((w >> 8) & U32(3))] + lut[Int((w >> 10) & U32(3))] + lut[Int((w >> 12) & U32(3))] + lut[Int((w >> 14) & U32(3))]
+    acc1 = acc1 + lut[Int((w >> 16) & U32(3))] + lut[Int((w >> 18) & U32(3))] + lut[Int((w >> 20) & U32(3))] + lut[Int((w >> 22) & U32(3))]
+    acc1 = acc1 + lut[Int((w >> 24) & U32(3))] + lut[Int((w >> 26) & U32(3))] + lut[Int((w >> 28) & U32(3))] + lut[Int((w >> 30) & U32(3))]
+    i = i + 1
+  Float(acc0) + Float(acc1)
+
+// 4C. Unfused 8-Pass vs Fused 1-Pass (F32x8)
+clamp_vec(v: F32x8) -> F32x8
+  f32x8_max(f32x8_splat(F32(-2.0)), f32x8_min(f32x8_splat(F32(2.0)), v))
+
+stage_unfused_worker(s: Int, e: Int, ctx: StageCtx) -> Unit
+  src = ctx.src
+  dst = ctx.dst
+  va = f32x8_splat(ctx.a)
+  vb = f32x8_splat(ctx.b)
+  mut i = s
+  while i + 8 <= e
+    x = clamp_vec(f32x8_add(f32x8_mul(f32x8_load(src, i), va), vb))
+    f32x8_store(dst, i, x)
+    i = i + 8
+  ()
+
+stage_fused8_worker(s: Int, e: Int, ctx: BwPair) -> Unit
+  src = ctx.src
+  dst = ctx.dst
+  mut i = s
+  while i + 8 <= e
+    mut x = f32x8_load(src, i)
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(1.05))), f32x8_splat(F32(0.11))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(0.92))), f32x8_splat(F32(-0.07))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(1.11))), f32x8_splat(F32(0.05))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(0.87))), f32x8_splat(F32(-0.13))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(1.03))), f32x8_splat(F32(0.09))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(0.95))), f32x8_splat(F32(-0.04))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(1.07))), f32x8_splat(F32(0.06))))
+    x = clamp_vec(f32x8_add(f32x8_mul(x, f32x8_splat(F32(0.91))), f32x8_splat(F32(-0.08))))
+    f32x8_store(dst, i, x)
+    i = i + 8
+  ()
+
+n_elems = 134217728 // 512 MiB = 128M x 4 bytes
+evict_elems = 33554432 // 128 MiB eviction buffer
+hw = thread_pool_hardware_threads()
+nthreads = if hw > 16 then 16 else hw
+pool = thread_pool_create(nthreads)
+chunk = 262144 // 1 MiB chunks
+
+print("==========================================================================")
+print("  Thea LLVM 23 -O3 Native CPU Memory-Bandwidth Lab (Multi-Threaded F32x8)")
+print("  Threads: " + number_text(nthreads) + " | Buffer: 512 MiB | Eviction buffer: 128 MiB")
+print("==========================================================================")
+
+fA = array_filled(n_elems, F32(0.0))
+fB = array_filled(n_elems, F32(0.0))
+fC = array_filled(n_elems, F32(0.0))
+uPk = array_filled(n_elems, U32(0))
+evBuf = array_filled(evict_elems, U32(1))
+
+parallel_for_ctx(pool, 0, n_elems, chunk, fA, init_f32_worker)
+// The copy must change every destination element. The input is in [-1, 1).
+parallel_for_ctx(pool, 0, n_elems, chunk, fB, init_copy_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, uPk, init_u32_worker)
+
+// 1. Cold Read
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+mut t0 = os.monotonic_ns()
+r_sum = parallel_reduce_f64_ctx(pool, 0, n_elems, chunk, fA, read_f32_worker)
+dt_read = Float(os.monotonic_ns() - t0) * 1.0e-9
+bw_read = (Float(n_elems) * 4.0 * 1.0e-9) / dt_read
+print("512 MiB Read  (F32x8): " + float_text(bw_read) + " GB/s | sum=" + float_text(r_sum))
+
+// 2. Cold Copy
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+t0 = os.monotonic_ns()
+parallel_for_ctx(pool, 0, n_elems, chunk, BwPair(fA, fB), copy_f32_worker)
+dt_copy = Float(os.monotonic_ns() - t0) * 1.0e-9
+bw_copy = (Float(n_elems) * 8.0 * 1.0e-9) / dt_copy
+print("512 MiB Copy  (F32x8): " + float_text(bw_copy) + " GB/s | chk=" + float_text(Float(fB[0]) + Float(fB[n_elems - 1])))
+
+// 3. Cold Triad
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+t0 = os.monotonic_ns()
+parallel_for_ctx(pool, 0, n_elems, chunk, BwTriad(fA, fB, fC), triad_f32_worker)
+dt_triad = Float(os.monotonic_ns() - t0) * 1.0e-9
+bw_triad = (Float(n_elems) * 12.0 * 1.0e-9) / dt_triad
+print("512 MiB Triad (F32x8): " + float_text(bw_triad) + " GB/s | chk=" + float_text(Float(fC[0]) + Float(fC[n_elems - 1])))
+
+// Validate outside timed sections. Each 4096-element period sums to -1.
+// The triad factor 1 + 1.375 is exact for this dyadic input.
+if r_sum != -32768.0
+  abort("Read reduction mismatch!")
+mut check_i = 0
+while check_i < n_elems
+  if fB[check_i] != fA[check_i] or fC[check_i] != fA[check_i] * F32(2.375)
+    abort("Copy or triad mismatch!")
+  check_i += 1
+
+// 4A. Q4 LUT -> FP32 (512 MiB -> 4 GiB logical FP32, 8x)
+lut16 = array_filled(16, F32(0.0))
+array_write(lut16, 0, F32(-0.9375))
+array_write(lut16, 1, F32(-0.75))
+array_write(lut16, 2, F32(-0.5625))
+array_write(lut16, 3, F32(-0.40625))
+array_write(lut16, 4, F32(-0.28125))
+array_write(lut16, 5, F32(-0.1875))
+array_write(lut16, 6, F32(-0.09375))
+array_write(lut16, 7, F32(-0.03125))
+array_write(lut16, 8, F32(0.03125))
+array_write(lut16, 9, F32(0.09375))
+array_write(lut16, 10, F32(0.1875))
+array_write(lut16, 11, F32(0.28125))
+array_write(lut16, 12, F32(0.40625))
+array_write(lut16, 13, F32(0.5625))
+array_write(lut16, 14, F32(0.75))
+array_write(lut16, 15, F32(0.9375))
+
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+t0 = os.monotonic_ns()
+q4_sum = parallel_reduce_f64_ctx(pool, 0, n_elems, chunk, QLutCtx(uPk, lut16), q4_lut_worker)
+dt_q4 = Float(os.monotonic_ns() - t0) * 1.0e-9
+q4_phys = (Float(n_elems) * 4.0 * 1.0e-9) / dt_q4
+q4_log = q4_phys * 8.0
+print("512 MiB Q4 LUT->FP32:  Input=" + float_text(q4_phys) + " GB/s | Logical FP32=" + float_text(q4_log) + " GB/s (8x) | sum=" + float_text(q4_sum))
+
+// 4B. Q2 LUT -> FP32 (512 MiB -> 8 GiB logical FP32, 16x)
+lut4 = array_filled(4, F32(0.0))
+array_write(lut4, 0, F32(-0.0234375))
+array_write(lut4, 1, F32(-0.0078125))
+array_write(lut4, 2, F32(0.0078125))
+array_write(lut4, 3, F32(0.0234375))
+
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+t0 = os.monotonic_ns()
+q2_sum = parallel_reduce_f64_ctx(pool, 0, n_elems, chunk, QLutCtx(uPk, lut4), q2_lut_worker)
+dt_q2 = Float(os.monotonic_ns() - t0) * 1.0e-9
+q2_phys = (Float(n_elems) * 4.0 * 1.0e-9) / dt_q2
+q2_log = q2_phys * 16.0
+print("512 MiB Q2 LUT->FP32:  Input=" + float_text(q2_phys) + " GB/s | Logical FP32=" + float_text(q2_log) + " GB/s (16x) | sum=" + float_text(q2_sum))
+
+// 4C. Unfused 8-Pass vs Fused 1-Pass (512 MiB Cold, bit-exact check!)
+parallel_for_ctx(pool, 0, n_elems, chunk, fA, init_f32_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, fC, init_f32_worker)
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+t0 = os.monotonic_ns()
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fA, fB, F32(1.05), F32(0.11)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fB, fA, F32(0.92), F32(-0.07)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fA, fB, F32(1.11), F32(0.05)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fB, fA, F32(0.87), F32(-0.13)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fA, fB, F32(1.03), F32(0.09)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fB, fA, F32(0.95), F32(-0.04)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fA, fB, F32(1.07), F32(0.06)), stage_unfused_worker)
+parallel_for_ctx(pool, 0, n_elems, chunk, StageCtx(fB, fA, F32(0.91), F32(-0.08)), stage_unfused_worker)
+dt_unf = Float(os.monotonic_ns() - t0) * 1.0e-9
+
+parallel_for_ctx(pool, 0, evict_elems, chunk, evBuf, evict_worker)
+t0 = os.monotonic_ns()
+parallel_for_ctx(pool, 0, n_elems, chunk, BwPair(fC, fB), stage_fused8_worker)
+dt_fus = Float(os.monotonic_ns() - t0) * 1.0e-9
+
+// Verify bit-exact equality between unfused (fA) and fused (fB)!
+mut diffs = 0
+mut ci = 0
+while ci < n_elems
+  if f32_bits(fA[ci]) != f32_bits(fB[ci])
+    diffs = diffs + 1
+  ci = ci + 1
+if diffs != 0
+  abort("Fusion mismatch!")
+
+log_gb = Float(n_elems) * 4.0 * 16.0 * 1.0e-9
+phys_gb = Float(n_elems) * 4.0 * 2.0 * 1.0e-9
+print("Unfused 8-pass (512 MiB):   " + float_text(dt_unf * 1000.0) + " ms | Read+write=" + float_text(log_gb / dt_unf) + " GB/s")
+print("Fused   1-pass (512 MiB):   " + float_text(dt_fus * 1000.0) + " ms | Read+write=" + float_text(phys_gb / dt_fus) + " GB/s | Effective=" + float_text(log_gb / dt_fus) + " GB/s | Speedup=" + float_text(dt_unf / dt_fus) + "x | 0 bit diffs!")
+
+thread_pool_destroy(pool)

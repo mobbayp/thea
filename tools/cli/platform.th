@@ -1,0 +1,607 @@
+// Cross-platform toolchain discovery, path helpers, clang/linker/archiver
+// lookup, and target SIMD/FP flag selection.
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import os
+import path
+import process
+import strings
+from bytes import byte_buffer
+
+// ============================================================================
+// ASCII & Path Helpers (Cross-OS: POSIX + Windows Drive/UNC)
+// ============================================================================
+
+public
+ascii_lower(text: String) -> String
+  mut buf = byte_buffer()
+  for i in 0..len(text)
+    b = byte_at(text, i)
+    buf = buf.append_byte(if b >= 65 and b <= 90 then b + 32 else b)
+  buf.finish()
+
+is_ascii_alpha(b: Int) -> Bool = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+is_windows_os(host_os: String) -> Bool = host_os == "windows"
+
+exe_ext(host_os: String) -> String = if host_os == "windows" then ".exe" else ""
+
+obj_ext(host_os: String) -> String = if host_os == "windows" then ".obj" else ".o"
+
+shared_ext(host_os: String) -> String
+  if host_os == "darwin" then ".dylib" elif host_os == "windows" then ".dll" else ".so"
+
+to_slashes(p: String) -> String = strings.replace(p, "\\", "/")
+
+to_native_sep(p: String, is_win: Bool) -> String
+  if is_win then strings.replace(p, "/", "\\") else p
+
+has_nul(s: String) -> Bool = strings.contains(s, byte_text(0))
+
+path_is_abs(p: String, is_win: Bool) -> Bool
+  if len(p) == 0
+    return false
+  if byte_at(p, 0) == 47
+    return true
+  if is_win and (byte_at(p, 0) == 92 or (len(p) >= 2 and is_ascii_alpha(byte_at(p, 0)) and byte_at(p, 1) == 58))
+    return true
+  false
+
+path_norm(p: String, is_win: Bool) -> String
+  s = to_slashes(p)
+  if is_win and len(s) >= 2 and is_ascii_alpha(byte_at(s, 0)) and byte_at(s, 1) == 58
+    drive = s[0:2]
+    rest = s[2:]
+    if rest == ""
+      drive
+    elif strings.starts_with(rest, "/")
+      drive + path.normalize(rest)
+    else
+      drive + "/" + path.normalize(rest)
+  else
+    path.normalize(s)
+
+path_join(a: String, b: String, is_win: Bool) -> String
+  if b == ""
+    return path_norm(a, is_win)
+  if a == "" or path_is_abs(b, is_win)
+    return path_norm(b, is_win)
+  sa = to_slashes(a)
+  sb = to_slashes(b)
+  path_norm(if strings.ends_with(sa, "/") then sa + sb else sa + "/" + sb, is_win)
+
+path_parent(p: String, is_win: Bool) -> String
+  n = path_norm(p, is_win)
+  if is_win and len(n) >= 2 and is_ascii_alpha(byte_at(n, 0)) and byte_at(n, 1) == 58
+    rest = n[2:]
+    if rest == "" or rest == "/"
+      return n[0:2] + "/"
+    slash = strings.rfind(rest, "/")
+    return if slash <= 0 then n[0:2] + "/" else n[0:2] + rest[:slash]
+  path.parent(n)
+
+path_name(p: String) -> String
+  s = to_slashes(p)
+  slash = strings.rfind(s, "/")
+  if slash < 0 then s else s[slash + 1:]
+
+path_ext(p: String) -> String
+  leaf = path_name(p)
+  dot = strings.rfind(leaf, ".")
+  mut before = 0
+  while before < dot and byte_at(leaf, before) == 46
+    before += 1
+  if dot <= 0 or before == dot then "" else leaf[dot:]
+
+path_stem(p: String) -> String
+  leaf = path_name(p)
+  leaf[:len(leaf) - len(path_ext(p))]
+
+path_with_ext(p: String, new_ext: String) -> String
+  ext = path_ext(p)
+  base = if ext == "" then p else p[:len(p) - len(ext)]
+  if new_ext == "" or strings.starts_with(new_ext, ".") then base + new_ext else base + "." + new_ext
+
+path_abs(p: String, is_win: Bool) -> String
+  if path_is_abs(p, is_win)
+    return path_norm(p, is_win)
+  match io.cwd()
+    Ok(cur) => path_join(cur, p, is_win)
+    Err(_) => path_norm(p, is_win)
+
+path_realpath(p: String) -> String
+  if p == "" or has_nul(p)
+    return p
+  buf = c_call_ptr("thea_sys_realpath", "s", p)
+  st = Int(c_call_i32("thea_sys_buf_status", "p", buf))
+  out = if st == 0 then c_copy_string(c_call_ptr("thea_sys_buf_data", "p", buf), c_call_i64("thea_sys_buf_len", "p", buf)) else p
+  c_call_void("thea_sys_buf_free", "p", buf)
+  out
+
+is_executable(p: String, is_win: Bool) -> Bool
+  if p == "" or has_nul(p)
+    return false
+  match io.stat(p)
+    Ok(st)
+      st.is_file and (is_win or ((st.mode & 73) != 0 and Int(c_call_i32("thea_sys_path_access", "sI", p, I32(1))) == 0))
+    Err(_)
+      false
+
+// ============================================================================
+// Toolchain Discovery (Relocatable Across Repo Checkouts, Tarballs & Symlinks)
+// ============================================================================
+
+class Toolchain
+  host_os: String
+  host_arch: String
+  host_triple: String
+  self_exe: String
+  root_dir: String
+  bin_dir: String
+  build_dir: String
+  obj_dir: String
+  compiler_bin: String
+  tooling_bin: String
+  fast_run_bin: String
+  direct_x64_bin: String
+  direct_a64_bin: String
+  library_root: String
+
+private
+compute_host_triple(host_os: String, host_arch: String) -> String
+  if host_os == "darwin"
+    if host_arch == "arm64" then "aarch64-apple-darwin" else "x86_64-apple-darwin"
+  elif host_os == "windows"
+    if host_arch == "arm64" then "aarch64-pc-windows-msvc" else "x86_64-pc-windows-msvc"
+  else
+    if host_arch == "arm64" then "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu"
+
+os_build_subdir(host_os: String) -> String
+  if host_os == "darwin" then "mac" elif host_os == "windows" then "win" else "linux"
+
+has_stdlib_marker(cand: String, is_win: Bool) -> Bool
+  io.is_file(path_join(cand, "library/core/option.th", is_win))
+
+find_root_from_exe_dir(exe_dir: String, is_win: Bool) -> String
+  p1 = path_parent(exe_dir, is_win)
+  p2 = path_parent(p1, is_win)
+  if has_stdlib_marker(p1, is_win)
+    return p1
+  if has_stdlib_marker(p2, is_win)
+    return p2
+  if has_stdlib_marker(exe_dir, is_win)
+    return exe_dir
+  p2
+
+pick_existing_dir(candidates: List[String], fallback: String) -> String
+  for d in candidates
+    if io.is_dir(d)
+      return d
+  fallback
+
+pick_existing_file(candidates: List[String], fallback: String) -> String
+  for f in candidates
+    if io.is_file(f)
+      return f
+  fallback
+
+public
+detect_toolchain() -> Result[Toolchain, String]
+  host_os = os.host_os()
+  host_arch = os.host_arch()
+  is_win = is_windows_os(host_os)
+  host_triple = compute_host_triple(host_os, host_arch)
+  raw_exe = match os.self_exe()
+    Ok(p) => p
+    Err(e)
+      return Err("failed to resolve current executable path: " + e)
+  self_exe = path_norm(path_realpath(raw_exe), is_win)
+  exe_dir = path_parent(self_exe, is_win)
+  root_dir = find_root_from_exe_dir(exe_dir, is_win)
+  os_sub = os_build_subdir(host_os)
+  ext = exe_ext(host_os)
+  repo_build_dir = path_join(root_dir, "build/" + os_sub, is_win)
+  comp_name = "thea-compiler" + ext
+  bin_dir = if io.is_file(path_join(exe_dir, comp_name, is_win)) then exe_dir elif io.is_file(path_join(repo_build_dir, comp_name, is_win)) then repo_build_dir else exe_dir
+  build_dir = if io.is_dir(path_join(bin_dir, "obj", is_win)) then bin_dir elif io.is_dir(repo_build_dir) then repo_build_dir else bin_dir
+  obj_dir = pick_existing_dir([
+    path_join(build_dir, "obj", is_win),
+    path_join(repo_build_dir, "obj", is_win),
+    path_join(root_dir, "lib/obj", is_win)
+  ], path_join(build_dir, "obj", is_win))
+  compiler_bin = pick_existing_file([path_join(bin_dir, comp_name, is_win), path_join(build_dir, comp_name, is_win)], path_join(bin_dir, comp_name, is_win))
+  tooling_name = "thea-tooling" + ext
+  tooling_bin = pick_existing_file([path_join(bin_dir, tooling_name, is_win), path_join(build_dir, tooling_name, is_win)], path_join(bin_dir, tooling_name, is_win))
+  fast_name = if host_os == "darwin" then "thea-fast-m6" elif host_os == "windows" then "thea-fast-win.exe" else ""
+  fast_run_bin = if fast_name == "" then "" else pick_existing_file([path_join(bin_dir, fast_name, is_win), path_join(build_dir, fast_name, is_win)], path_join(bin_dir, fast_name, is_win))
+  direct_name = "thea-direct-x64" + ext
+  direct_x64_bin = pick_existing_file([path_join(bin_dir, direct_name, is_win), path_join(build_dir, direct_name, is_win)], path_join(bin_dir, direct_name, is_win))
+  direct_a64_name = "thea-direct-a64" + ext
+  direct_a64_bin = pick_existing_file([path_join(bin_dir, direct_a64_name, is_win), path_join(build_dir, direct_a64_name, is_win)], path_join(bin_dir, direct_a64_name, is_win))
+  library_root = match os.getenv("THEA_LIBRARY_ROOT")
+    Some(v)
+      if strings.trim(v) != "" then strings.trim(v) else path_join(root_dir, "library", is_win)
+    None()
+      path_join(root_dir, "library", is_win)
+  Ok(Toolchain(host_os, host_arch, host_triple, self_exe, root_dir, bin_dir, build_dir, obj_dir, compiler_bin, tooling_bin, fast_run_bin, direct_x64_bin, direct_a64_bin, library_root))
+
+// ============================================================================
+// Clang, LLD, LTO, and Archiver Discovery
+// ============================================================================
+
+private
+resolve_env_tool(env_name: String) -> Optional[String]
+  match os.getenv(env_name)
+    Some(raw)
+      v = strings.trim(raw)
+      if v == ""
+        return None()
+      if io.is_file(v)
+        return Some(v)
+      os.which(v)
+    None()
+      None()
+
+parse_llvm_major(tool: String) -> Int
+  cap = process.run_capture(tool, ["--version"])
+  if not cap.status.success()
+    return -1
+  text = cap.stdout + "\n" + cap.stderr
+  n = len(text)
+  mut i = 0
+  while i < n
+    b = byte_at(text, i)
+    if b >= 48 and b <= 57
+      mut j = i
+      mut val = 0
+      while j < n and byte_at(text, j) >= 48 and byte_at(text, j) <= 57
+        val = val * 10 + (byte_at(text, j) - 48)
+        j += 1
+      if j < n and byte_at(text, j) == 46 and val >= 10 and val <= 99
+        return val
+      i = j
+    else
+      i += 1
+  -1
+
+public
+find_clang(tc: Toolchain) -> Result[String, String]
+  match resolve_env_tool("THEA_CLANG")
+    Some(cc)
+      return Ok(cc)
+    None() => unit
+  os_env = if tc.host_os == "darwin" then "THEA_MAC_CC" elif tc.host_os == "windows" then "THEA_WIN_CC" else "THEA_LINUX_CC"
+  match resolve_env_tool(os_env)
+    Some(cc)
+      return Ok(cc)
+    None() => unit
+  is_win = is_windows_os(tc.host_os)
+  mut candidates: List[String] = []
+  if tc.host_os == "darwin"
+    candidates = ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "/usr/bin/clang"]
+  elif tc.host_os == "windows"
+    candidates = ["C:/Program Files/LLVM/bin/clang.exe"]
+  else
+    home = match os.home_dir()
+      Some(h) => h
+      None() => ""
+    if home != ""
+      candidates = [path_join(home, ".local/llvm-23/bin/clang", false)]
+    candidates = candidates + ["/usr/local/opt/llvm/bin/clang", "/usr/lib/llvm-23/bin/clang"]
+  for cand in candidates
+    if io.is_file(cand)
+      return Ok(cand)
+  names = if tc.host_os == "linux" then ["clang-23", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang"] else ["clang", "clang-23"]
+  for name in names
+    match os.which(name)
+      Some(found)
+        return Ok(found)
+      None() => unit
+  if is_win
+    Err("clang.exe not found; install LLVM at C:\\Program Files\\LLVM\\bin\\clang.exe or set THEA_CLANG")
+  elif tc.host_os == "darwin"
+    Err("clang not found; install Homebrew LLVM (`brew install llvm`), Xcode Command Line Tools, or set THEA_CLANG")
+  else
+    Err("clang not found; install LLVM 23 into ~/.local/llvm-23, install clang via distro packages, or set THEA_CLANG")
+
+find_lld(tc: Toolchain, clang: String) -> Optional[String]
+  if tc.host_os == "darwin"
+    return None()
+  is_win = is_windows_os(tc.host_os)
+  lld_name = if is_win then "lld-link.exe" else "ld.lld"
+  for d in [path_parent(clang, is_win), path_parent(path_realpath(clang), is_win)]
+    cand = path_join(d, lld_name, is_win)
+    if io.is_file(cand)
+      return Some(cand)
+  if not is_win
+    major = parse_llvm_major(clang)
+    if major > 0
+      match os.which("ld.lld-" + number_text(major))
+        Some(v)
+          return Some(v)
+        None() => unit
+  os.which(if is_win then "lld-link" else "ld.lld")
+
+has_lld(tc: Toolchain, clang: String) -> Bool
+  match find_lld(tc, clang)
+    Some(_) => true
+    None() => false
+
+find_archiver(tc: Toolchain, clang: String) -> Optional[String]
+  is_win = is_windows_os(tc.host_os)
+  dirs = [path_parent(clang, is_win), path_parent(path_realpath(clang), is_win)]
+  if is_win
+    for d in dirs
+      cand = path_join(d, "llvm-lib.exe", true)
+      if io.is_file(cand)
+        return Some(cand)
+    match os.which("llvm-lib")
+      Some(v)
+        return Some(v)
+      None()
+        return os.which("lib.exe")
+  for d in dirs
+    cand = path_join(d, "llvm-ar", false)
+    if io.is_file(cand)
+      return Some(cand)
+  match os.which("llvm-ar")
+    Some(v) => Some(v)
+    None() => os.which("ar")
+
+find_lto_linker_flags(tc: Toolchain, clang: String) -> Result[List[String], String]
+  if tc.host_os == "darwin"
+    prefix = path_parent(path_parent(path_realpath(clang), false), false)
+    lib_lto = path_join(prefix, "lib/libLTO.dylib", false)
+    return Ok(if io.is_file(lib_lto) then ["-Xlinker", "-lto_library", "-Xlinker", lib_lto] else [])
+  if tc.host_os == "windows"
+    return Ok(if has_lld(tc, clang) then ["-fuse-ld=lld"] else [])
+  match find_lld(tc, clang)
+    None()
+      Err("ld.lld not found; ThinLTO on Linux requires lld matching clang's LLVM major version")
+    Some(lld)
+      ld_dir = path_parent(lld, false)
+      if ld_dir == path_parent(clang, false) or ld_dir == path_parent(path_realpath(clang), false)
+        return Ok(["--ld-path=" + lld])
+      cc_maj = parse_llvm_major(clang)
+      ld_maj = parse_llvm_major(lld)
+      if cc_maj > 0 and cc_maj == ld_maj
+        Ok(["--ld-path=" + lld])
+      else
+        Err("ThinLTO requires ld.lld matching clang's LLVM major version")
+
+linux_linker_flags(tc: Toolchain, clang: String) -> List[String]
+  match find_lld(tc, clang)
+    Some(lld) => ["--ld-path=" + lld]
+    None() => []
+
+find_darwin_ld() -> Optional[String]
+  match os.getenv("DEVELOPER_DIR")
+    Some(raw)
+      dev = strings.trim(raw)
+      if dev != ""
+        c1 = path_join(dev, "Toolchains/XcodeDefault.xctoolchain/usr/bin/ld", false)
+        if io.is_file(c1)
+          return Some(c1)
+        c2 = path_join(dev, "usr/bin/ld", false)
+        if io.is_file(c2)
+          return Some(c2)
+        return None()
+    None() => unit
+  for cand in [
+    "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld",
+    "/Library/Developer/CommandLineTools/usr/bin/ld",
+    "/usr/bin/ld"
+  ]
+    if io.is_file(cand)
+      return Some(cand)
+  None()
+
+find_darwin_sdk() -> Optional[String]
+  match os.getenv("SDKROOT")
+    Some(raw)
+      sdk = strings.trim(raw)
+      if sdk != ""
+        return if io.is_dir(sdk) then Some(sdk) else None()
+    None() => unit
+  match os.getenv("DEVELOPER_DIR")
+    Some(raw)
+      dev = strings.trim(raw)
+      if dev != ""
+        c1 = path_join(dev, "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", false)
+        if io.is_dir(c1)
+          return Some(c1)
+        c2 = path_join(dev, "SDKs/MacOSX.sdk", false)
+        if io.is_dir(c2)
+          return Some(c2)
+        return None()
+    None() => unit
+  for cand in [
+    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+  ]
+    if io.is_dir(cand)
+      return Some(cand)
+  None()
+
+private
+is_version_char(b: Int) -> Bool = (b >= 48 and b <= 57) or b == 46
+
+extract_json_string_field(text: String, field: String) -> String
+  needle = "\"" + field + "\""
+  pos = strings.find(text, needle)
+  if pos < 0
+    return ""
+  n = len(text)
+  mut i = pos + len(needle)
+  while i < n and byte_at(text, i) != 58
+    i += 1
+  if i >= n
+    return ""
+  i += 1
+  while i < n and (byte_at(text, i) == 32 or byte_at(text, i) == 9 or byte_at(text, i) == 10 or byte_at(text, i) == 13)
+    i += 1
+  if i >= n or byte_at(text, i) != 34
+    return ""
+  i += 1
+  start = i
+  while i < n and byte_at(text, i) != 34
+    i += 1
+  if i >= n then "" else text[start:i]
+
+extract_plist_string_value(text: String, key_name: String) -> String
+  needle = "<key>" + key_name + "</key>"
+  pos = strings.find(text, needle)
+  if pos < 0
+    return ""
+  rest = text[pos + len(needle):]
+  open_pos = strings.find(rest, "<string>")
+  if open_pos < 0
+    return ""
+  after = rest[open_pos + 8:]
+  close_pos = strings.find(after, "</string>")
+  if close_pos < 0 then "" else strings.trim(after[:close_pos])
+
+is_clean_darwin_ver(v: String) -> Bool
+  n = len(v)
+  if n == 0
+    return false
+  mut has_digit = false
+  for i in 0..n
+    b = byte_at(v, i)
+    if not is_version_char(b)
+      return false
+    if b >= 48 and b <= 57
+      has_digit = true
+  has_digit
+
+public
+read_darwin_sdk_version(sdk_dir: String) -> String
+  settings = path_join(sdk_dir, "SDKSettings.json", false)
+  match io.read(settings)
+    io.FileRead(txt)
+      v = strings.trim(extract_json_string_field(txt, "Version"))
+      if is_clean_darwin_ver(v) then v else ""
+    io.ReadError(_, _) => ""
+
+read_darwin_os_version() -> String
+  match io.read("/System/Library/CoreServices/SystemVersion.plist")
+    io.FileRead(txt)
+      v = extract_plist_string_value(txt, "ProductVersion")
+      if is_clean_darwin_ver(v) then v else ""
+    io.ReadError(_, _) => ""
+
+normalize_darwin_triple_ver(ver: String) -> String
+  mut dots = 0
+  for i in 0..len(ver)
+    if byte_at(ver, i) == 46
+      dots += 1
+  if dots == 0 then ver + ".0.0" elif dots == 1 then ver + ".0" else ver
+
+private
+clang_basename_major(name: String) -> String
+  if not strings.starts_with(name, "clang-")
+    return ""
+  rest = name[6:]
+  if len(rest) == 0
+    return ""
+  for i in 0..len(rest)
+    b = byte_at(rest, i)
+    if b < 48 or b > 57
+      return ""
+  rest
+
+public
+find_darwin_clang_rt(clang: String) -> Optional[String]
+  real_cc = if io.exists(clang) then path_realpath(clang) else clang
+  prefix = path_parent(path_parent(real_cc, false), false)
+  maj = clang_basename_major(path_name(real_cc))
+  if maj != ""
+    cand = path_join(prefix, "lib/clang/" + maj + "/lib/darwin/libclang_rt.osx.a", false)
+    if io.is_file(cand)
+      return Some(cand)
+    return None()
+  for ver in ["25", "24", "23", "22", "21", "20", "19", "18", "17", "16"]
+    cand = path_join(prefix, "lib/clang/" + ver + "/lib/darwin/libclang_rt.osx.a", false)
+    if io.is_file(cand)
+      return Some(cand)
+  None()
+
+// ============================================================================
+// Target Triple Classification, SIMD & FP Flags
+// ============================================================================
+
+is_darwin_triple(triple: String) -> Bool
+  t = ascii_lower(triple)
+  strings.contains(t, "darwin") or strings.contains(t, "apple") or strings.contains(t, "macosx")
+
+is_linux_triple(triple: String) -> Bool = strings.contains(ascii_lower(triple), "linux")
+
+is_windows_triple(triple: String) -> Bool
+  t = ascii_lower(triple)
+  strings.contains(t, "windows") or strings.contains(t, "win32") or strings.contains(t, "mingw")
+
+is_aarch64_triple(triple: String) -> Bool
+  t = ascii_lower(triple)
+  strings.contains(t, "aarch64") or strings.contains(t, "arm64")
+
+is_x86_64_triple(triple: String) -> Bool
+  t = ascii_lower(triple)
+  strings.contains(t, "x86_64") or strings.contains(t, "amd64")
+
+llvm_fp_flags(fast_math: Bool, fma: Bool) -> List[String]
+  if fast_math
+    ["-ffast-math", "-ffp-contract=fast", "-Wno-override-module"]
+  elif fma
+    ["-ffp-contract=fast", "-Wno-override-module"]
+  else
+    ["-ffp-contract=off", "-fno-fast-math", "-Wno-override-module"]
+
+private
+linux_cpuinfo_has_flag(flag_name: String) -> Bool
+  match io.read("/proc/cpuinfo")
+    io.FileRead(text)
+      for line in strings.lines(text)
+        if strings.starts_with(line, "flags") and strings.contains(line, ":")
+          colon = strings.find(line, ":")
+          for tok in strings.split(line[colon + 1:], " ")
+            if tok == flag_name
+              return true
+          return false
+      false
+    io.ReadError(_, _)
+      false
+
+public
+llvm_target_simd_flags(tc: Toolchain, target_triple: String, cpu: String, fma: Bool) -> List[String]
+  t = ascii_lower(target_triple)
+  mut eff_cpu = cpu
+  if eff_cpu == "" and tc.host_os == "linux"
+    eff_cpu = match os.getenv("THEA_LINUX_CPU")
+      Some(v) => strings.trim(v)
+      None() => ""
+  if eff_cpu != ""
+    low_cpu = ascii_lower(eff_cpu)
+    if low_cpu == "portable" or low_cpu == "generic"
+      if is_aarch64_triple(t)
+        return ["-march=armv8-a"]
+      if is_x86_64_triple(t)
+        return ["-march=x86-64"]
+      return []
+    if is_aarch64_triple(t)
+      return if strings.starts_with(low_cpu, "armv") then ["-march=" + eff_cpu] else ["-mcpu=" + eff_cpu]
+    if fma and low_cpu != "native" and not is_darwin_triple(t)
+      return ["-march=" + eff_cpu, "-mfma"]
+    return ["-march=" + eff_cpu]
+  if is_darwin_triple(t) and is_aarch64_triple(t)
+    return ["-mcpu=native"]
+  if is_aarch64_triple(t)
+    if tc.host_os == "linux" and t == ascii_lower(tc.host_triple)
+      return ["-mcpu=native"]
+    return if is_linux_triple(t) then ["-march=armv8-a"] else []
+  if is_x86_64_triple(t)
+    if is_linux_triple(t)
+      if tc.host_os == "linux" and t == ascii_lower(tc.host_triple) and linux_cpuinfo_has_flag("avx2")
+        return if fma and linux_cpuinfo_has_flag("fma") then ["-mavx2", "-mfma"] else ["-mavx2"]
+      return []
+    return if is_windows_triple(t) and fma then ["-mavx2", "-mfma"] else ["-mavx2"]
+  []

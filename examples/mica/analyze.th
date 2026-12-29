@@ -1,0 +1,252 @@
+from syntax import MicaType, MicaInt, MicaBool, MicaString, same_mica_type, mica_type_text
+from syntax import MicaExpr, MicaIntExpr, MicaBoolExpr, MicaStringExpr, MicaNameExpr, MicaUnaryExpr, MicaBinaryExpr, MicaCallExpr
+from syntax import MicaStmt, MicaLetStmt, MicaSetStmt, MicaPrintStmt, MicaIfStmt, MicaWhileStmt, MicaReturnStmt, MicaExprStmt
+from syntax import MicaParam, MicaFunction, MicaProgram
+
+export CheckedMica, check_mica
+
+class CheckedMica
+  program: MicaProgram
+  errors: List[String]
+
+class Local
+  name: String
+  declared: MicaType
+
+class Signature
+  name: String
+  parameters: List[MicaType]
+  result: MicaType
+  line: Int
+
+class ExprCheck
+  value_type: MicaType
+  errors: List[String]
+
+class BlockCheck
+  locals: List[Local]
+  errors: List[String]
+  always_returns: Bool
+
+line_error(line: Int, message: String) -> String
+  "line " + number_text(line) + ": " + message
+
+reserved_name(name: String) -> Bool
+  name == "true" or name == "false" or name == "fn" or name == "let" or name == "set" or name == "if" or name == "else" or name == "while" or name == "return" or name == "print"
+
+find_local(locals: List[Local], name: String) -> List[Local]
+  if len(locals) == 0
+    []
+  elif head(locals).name == name
+    [head(locals)]
+  else
+    find_local(tail(locals), name)
+
+find_signature(signatures: List[Signature], name: String) -> List[Signature]
+  if len(signatures) == 0
+    []
+  elif head(signatures).name == name
+    [head(signatures)]
+  else
+    find_signature(tail(signatures), name)
+
+parameter_types(parameters: List[MicaParam], reversed: List[MicaType]) -> List[MicaType]
+  if len(parameters) == 0
+    list_reverse(reversed)
+  else
+    parameter_types(tail(parameters), [head(parameters).declared] + reversed)
+
+collect_signatures(functions: List[MicaFunction], signatures: List[Signature], errors: List[String]) -> CheckedSignatures
+  if len(functions) == 0
+    CheckedSignatures(list_reverse(signatures), errors)
+  else
+    function = head(functions)
+    duplicate = len(find_signature(signatures, function.name)) > 0
+    invalid = reserved_name(function.name)
+    next_errors = if duplicate then errors + [line_error(function.line, "duplicate function " + function.name)] else if invalid then errors + [line_error(function.line, "reserved function name " + function.name)] else errors
+    signature = Signature(function.name, parameter_types(function.parameters, []), function.result, function.line)
+    collect_signatures(tail(functions), [signature] + signatures, next_errors)
+
+class CheckedSignatures
+  values: List[Signature]
+  errors: List[String]
+
+binary_type(operator: String, left: MicaType, right: MicaType, line: Int, errors: List[String]) -> ExprCheck
+  if operator == "+"
+    if same_mica_type(left, MicaInt()) and same_mica_type(right, MicaInt())
+      ExprCheck(MicaInt(), errors)
+    elif same_mica_type(left, MicaString()) and same_mica_type(right, MicaString())
+      ExprCheck(MicaString(), errors)
+    else
+      ExprCheck(MicaInt(), errors + [line_error(line, "'+' needs two Int values or two String values")])
+  elif operator == "-" or operator == "*" or operator == "/" or operator == "%"
+    if same_mica_type(left, MicaInt()) and same_mica_type(right, MicaInt())
+      ExprCheck(MicaInt(), errors)
+    else
+      ExprCheck(MicaInt(), errors + [line_error(line, "'" + operator + "' needs two Int values")])
+  elif operator == "<" or operator == "<=" or operator == ">" or operator == ">="
+    if same_mica_type(left, right) and (same_mica_type(left, MicaInt()) or same_mica_type(left, MicaString()))
+      ExprCheck(MicaBool(), errors)
+    else
+      ExprCheck(MicaBool(), errors + [line_error(line, "'" + operator + "' needs matching Int or String values")])
+  elif operator == "==" or operator == "!="
+    if same_mica_type(left, right)
+      ExprCheck(MicaBool(), errors)
+    else
+      ExprCheck(MicaBool(), errors + [line_error(line, "equality operands have types " + mica_type_text(left) + " and " + mica_type_text(right))])
+  elif operator == "&&" or operator == "||"
+    if same_mica_type(left, MicaBool()) and same_mica_type(right, MicaBool())
+      ExprCheck(MicaBool(), errors)
+    else
+      ExprCheck(MicaBool(), errors + [line_error(line, "'" + operator + "' needs two Bool values")])
+  else
+    ExprCheck(MicaInt(), errors + [line_error(line, "unknown binary operator " + operator)])
+
+check_arguments(args: List[MicaExpr], expected: List[MicaType], index: Int, locals: List[Local], signatures: List[Signature], errors: List[String]) -> List[String]
+  if len(args) == 0
+    errors
+  else
+    checked = check_expr(head(args), locals, signatures)
+    if len(expected) == 0
+      check_arguments(tail(args), [], index + 1, locals, signatures, errors + checked.errors)
+    else
+      mismatch = if same_mica_type(checked.value_type, head(expected)) then [] else [line_error(expr_line(head(args)), "argument " + number_text(index + 1) + " has type " + mica_type_text(checked.value_type) + ", expected " + mica_type_text(head(expected)))]
+      check_arguments(tail(args), tail(expected), index + 1, locals, signatures, errors + checked.errors + mismatch)
+
+check_call(name: String, args: List[MicaExpr], line: Int, locals: List[Local], signatures: List[Signature]) -> ExprCheck
+  found = find_signature(signatures, name)
+  if len(found) == 0
+    ExprCheck(MicaInt(), [line_error(line, "undefined function " + name)])
+  else
+    signature = head(found)
+    arity_errors = if len(args) == len(signature.parameters) then [] else [line_error(line, "function " + name + " expects " + number_text(len(signature.parameters)) + " arguments, got " + number_text(len(args)))]
+    ExprCheck(signature.result, check_arguments(args, signature.parameters, 0, locals, signatures, arity_errors))
+
+check_expr(expr: MicaExpr, locals: List[Local], signatures: List[Signature]) -> ExprCheck
+  match expr
+    MicaIntExpr(value, line)
+      ExprCheck(MicaInt(), [])
+    MicaBoolExpr(value, line)
+      ExprCheck(MicaBool(), [])
+    MicaStringExpr(value, line)
+      ExprCheck(MicaString(), [])
+    MicaNameExpr(name, line)
+      found = find_local(locals, name)
+      if len(found) == 0 then ExprCheck(MicaInt(), [line_error(line, "undefined binding " + name)]) else ExprCheck(head(found).declared, [])
+    MicaUnaryExpr(operator, operand, line)
+      checked = check_expr(operand, locals, signatures)
+      if operator == "-"
+        if same_mica_type(checked.value_type, MicaInt()) then ExprCheck(MicaInt(), checked.errors) else ExprCheck(MicaInt(), checked.errors + [line_error(line, "unary '-' needs Int")])
+      else
+        if same_mica_type(checked.value_type, MicaBool()) then ExprCheck(MicaBool(), checked.errors) else ExprCheck(MicaBool(), checked.errors + [line_error(line, "'!' needs Bool")])
+    MicaBinaryExpr(operator, left, right, line)
+      left_check = check_expr(left, locals, signatures)
+      right_check = check_expr(right, locals, signatures)
+      binary_type(operator, left_check.value_type, right_check.value_type, line, left_check.errors + right_check.errors)
+    MicaCallExpr(name, args, line)
+      check_call(name, args, line, locals, signatures)
+
+expr_line(expr: MicaExpr) -> Int
+  match expr
+    MicaIntExpr(value, line)
+      line
+    MicaBoolExpr(value, line)
+      line
+    MicaStringExpr(value, line)
+      line
+    MicaNameExpr(name, line)
+      line
+    MicaUnaryExpr(operator, operand, line)
+      line
+    MicaBinaryExpr(operator, left, right, line)
+      line
+    MicaCallExpr(name, args, line)
+      line
+
+check_statement(statement: MicaStmt, locals: List[Local], signatures: List[Signature], result: MicaType) -> BlockCheck
+  match statement
+    MicaLetStmt(name, declared, value, line)
+      checked = check_expr(value, locals, signatures)
+      duplicate = len(find_local(locals, name)) > 0
+      name_errors = if duplicate then [line_error(line, "duplicate binding " + name)] else if reserved_name(name) then [line_error(line, "reserved binding name " + name)] else []
+      type_errors = if same_mica_type(checked.value_type, declared) then [] else [line_error(line, "binding " + name + " has type " + mica_type_text(checked.value_type) + ", declared " + mica_type_text(declared))]
+      BlockCheck([Local(name, declared)] + locals, checked.errors + name_errors + type_errors, false)
+    MicaSetStmt(name, value, line)
+      checked = check_expr(value, locals, signatures)
+      found = find_local(locals, name)
+      if len(found) == 0
+        BlockCheck(locals, checked.errors + [line_error(line, "cannot set undefined binding " + name)], false)
+      else
+        mismatch = if same_mica_type(checked.value_type, head(found).declared) then [] else [line_error(line, "assignment to " + name + " has type " + mica_type_text(checked.value_type) + ", expected " + mica_type_text(head(found).declared))]
+        BlockCheck(locals, checked.errors + mismatch, false)
+    MicaPrintStmt(value, line)
+      checked = check_expr(value, locals, signatures)
+      BlockCheck(locals, checked.errors, false)
+    MicaIfStmt(condition, consequent, alternative, line)
+      checked = check_expr(condition, locals, signatures)
+      condition_errors = if same_mica_type(checked.value_type, MicaBool()) then [] else [line_error(line, "if condition has type " + mica_type_text(checked.value_type) + ", expected Bool")]
+      then_check = check_block(consequent, locals, signatures, result)
+      else_check = check_block(alternative, locals, signatures, result)
+      BlockCheck(locals, checked.errors + condition_errors + then_check.errors + else_check.errors, len(alternative) > 0 and then_check.always_returns and else_check.always_returns)
+    MicaWhileStmt(condition, body, line)
+      checked = check_expr(condition, locals, signatures)
+      condition_errors = if same_mica_type(checked.value_type, MicaBool()) then [] else [line_error(line, "while condition has type " + mica_type_text(checked.value_type) + ", expected Bool")]
+      body_check = check_block(body, locals, signatures, result)
+      BlockCheck(locals, checked.errors + condition_errors + body_check.errors, false)
+    MicaReturnStmt(value, line)
+      checked = check_expr(value, locals, signatures)
+      mismatch = if same_mica_type(checked.value_type, result) then [] else [line_error(line, "return has type " + mica_type_text(checked.value_type) + ", expected " + mica_type_text(result))]
+      BlockCheck(locals, checked.errors + mismatch, true)
+    MicaExprStmt(value, line)
+      checked = check_expr(value, locals, signatures)
+      BlockCheck(locals, checked.errors, false)
+
+check_block(statements: List[MicaStmt], locals: List[Local], signatures: List[Signature], result: MicaType) -> BlockCheck
+  if len(statements) == 0
+    BlockCheck(locals, [], false)
+  else
+    first = check_statement(head(statements), locals, signatures, result)
+    rest = check_block(tail(statements), first.locals, signatures, result)
+    BlockCheck(rest.locals, first.errors + rest.errors, first.always_returns or rest.always_returns)
+
+parameter_locals(parameters: List[MicaParam], locals: List[Local], errors: List[String]) -> CheckedLocals
+  if len(parameters) == 0
+    CheckedLocals(locals, errors)
+  else
+    parameter = head(parameters)
+    duplicate = len(find_local(locals, parameter.name)) > 0
+    invalid = reserved_name(parameter.name)
+    next_errors = if duplicate then errors + [line_error(parameter.line, "duplicate parameter " + parameter.name)] else if invalid then errors + [line_error(parameter.line, "reserved parameter name " + parameter.name)] else errors
+    parameter_locals(tail(parameters), [Local(parameter.name, parameter.declared)] + locals, next_errors)
+
+class CheckedLocals
+  values: List[Local]
+  errors: List[String]
+
+check_functions(functions: List[MicaFunction], signatures: List[Signature], errors: List[String]) -> List[String]
+  if len(functions) == 0
+    errors
+  else
+    function = head(functions)
+    initial = parameter_locals(function.parameters, [], [])
+    body = check_block(function.body, initial.values, signatures, function.result)
+    return_error = if body.always_returns then [] else [line_error(function.line, "function " + function.name + " does not return on every path")]
+    check_functions(tail(functions), signatures, errors + initial.errors + body.errors + return_error)
+
+entry_errors(signatures: List[Signature]) -> List[String]
+  found = find_signature(signatures, "main")
+  if len(found) == 0
+    ["program has no main function"]
+  else
+    signature = head(found)
+    arity = if len(signature.parameters) == 0 then [] else [line_error(signature.line, "main must take no parameters")]
+    result = if same_mica_type(signature.result, MicaInt()) then [] else [line_error(signature.line, "main must return Int")]
+    arity + result
+
+check_mica(program: MicaProgram) -> CheckedMica
+  if len(program.errors) > 0
+    CheckedMica(program, program.errors)
+  else
+    collected = collect_signatures(program.functions, [], [])
+    errors = collected.errors + entry_errors(collected.values)
+    CheckedMica(program, check_functions(program.functions, collected.values, errors))

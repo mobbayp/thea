@@ -1,0 +1,64 @@
+// Thea-owned runtime model for portable TBC2 artifacts. This deliberately does
+// not import compiler passes: the artifact ABI is a runtime boundary.
+
+type VmValue
+  VmInt(value: Int)
+  VmFixedInt(kind: Int, bits: Int)
+  VmFloat(value: Float)
+  VmBool(value: Bool)
+  VmString(value: String)
+  VmList(values: List[VmValue])
+  VmArray(kind: Int, values: List[VmValue])
+  VmFunction(id: Int)
+  VmNative(name: String)
+  VmConstructor(type_name: String, name: String, field_names: List[String])
+  VmVariant(type_name: String, name: String, field_names: List[String], fields: List[VmValue])
+
+// The operand stack is deliberately not a List. List concatenation and slicing
+// preserve general sequence structure that a LIFO stack never needs, retaining
+// extra nodes until the program region is released.
+type VmStack
+  EmptyVmStack()
+  VmStackNode(value: VmValue, rest: VmStack)
+
+class TbcLineRun
+  end: Int
+  line: Int
+
+class TbcFunction
+  id: Int
+  name: String
+  arity: Int
+  local_count: Int
+  lines: List[TbcLineRun]
+  code: String
+  names: List[String]
+  constants: List[VmValue]
+
+class TbcProgram
+  format_version: Int
+  functions: List[TbcFunction]
+
+type VmSlots
+  NoVmSlots()
+  VmArgumentSlots(values: List[VmValue])
+  VmStackArgumentSlots(stack: VmStack, count: Int)
+  VmSlot(index: Int, value: VmValue, rest: VmSlots)
+
+type VmGlobals
+  NoVmGlobals()
+  VmGlobal(name: String, value: VmValue, rest: VmGlobals)
+
+type VmExecution
+  VmReturned(value: VmValue, globals: VmGlobals)
+  VmHalted(globals: VmGlobals)
+
+// Nullary variants are immutable. Reuse these sentinels instead of allocating
+// fresh records for every interpreted function entry.
+VM_EMPTY_STACK = EmptyVmStack()
+VM_NO_SLOTS = NoVmSlots()
+VM_NO_GLOBALS = NoVmGlobals()
+
+VM_ARRAY_FLOAT = 0
+VM_ARRAY_U8 = 1
+VM_ARRAY_SCALAR = 2

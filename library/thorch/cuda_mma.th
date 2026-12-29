@@ -1,0 +1,196 @@
+// Optional warp-wide Tensor Core path for thorch.cuda_ops.
+// PTX ISA section "Matrix Fragments for mma.m16n8k16 with floating point type".
+// In the general kernel a warp owns a 16x8 tile. All lanes reach every mma.
+// Only the memory operations are predicated, with zeroes outside the matrices.
+import cuda
+
+private
+// Two consecutive reduction elements make one BF16x2 register. The strides
+// address the original FP32 matrices in either orientation, including odd K.
+input_pair(dst: String, base: String, outer: String, bound: String, outer_stride: String, k_stride: String, offset: Int) -> String
+  mut code = "    setp.lt.u64 %valid, " + outer + ", " + bound + ";\n"
+  code = code + "    mul.lo.u64 %base, " + outer + ", " + outer_stride + ";\n"
+  for i in 0..2
+    code = code + "    add.u64 %q, %inner, " + number_text(offset + i) + ";\n"
+    code = code + "    setp.lt.and.u64 %inside, %q, %k, %valid;\n"
+    code = code + "    mad.lo.u64 %index, %q, " + k_stride + ", %base;\n"
+    code = code + "    shl.b64 %index, %index, 2;\n"
+    code = code + "    add.u64 %address, " + base + ", %index;\n"
+    code = code + "    mov.f32 %x, 0f00000000;\n"
+    code = code + "    @%inside ld.global.f32 %x, [%address];\n"
+    code = code + "    cvt.rn.bf16.f32 %h" + number_text(i) + ", %x;\n"
+  code + "    mov.b32 " + dst + ", {%h0, %h1};\n"
+
+public
+cuda_bf16_kernel() -> cuda.Kernel
+  mut code = "// Thea CUDA arguments 3 7 0\n// Thea CUDA buffers f32 f32 f32\n"
+  code = code + ".version 7.8\n"
+  code = code + ".target sm_80\n"
+  code = code + ".address_size 64\n"
+  code = code + ".visible .entry thea_mm_bf16(\n"
+  code = code + "    .param .u64 a, .param .u64 b, .param .u64 c,\n"
+  code = code + "    .param .u64 rows, .param .u64 cols, .param .u64 depth,\n"
+  code = code + "    .param .u64 a_row, .param .u64 a_k, .param .u64 b_k, .param .u64 b_col\n"
+  code = code + ")\n"
+  code = code + ".reqntid 32, 1, 1\n"
+  code = code + "{\n"
+  code = code + "    .reg .pred %valid, %inside, %more;\n"
+  code = code + "    .reg .b16 %h<2>;\n"
+  code = code + "    .reg .b32 %ra<4>, %rb<2>;\n"
+  code = code + "    .reg .f32 %x, %acc<4>;\n"
+  code = code + "    .reg .u64 %a, %b, %c, %m, %n, %k, %ar, %ak, %bk, %bc;\n"
+  code = code + "    .reg .u64 %tile, %inner, %q, %base, %index, %address;\n"
+  code = code + "    .reg .u64 %row0, %row1, %col0, %col1, %bcol, %lane, %pair, %group, %x0, %y0;\n"
+  code = code + "    ld.param.u64 %a, [a];\n"
+  code = code + "    ld.param.u64 %b, [b];\n"
+  code = code + "    ld.param.u64 %c, [c];\n"
+  code = code + "    ld.param.u64 %m, [rows];\n"
+  code = code + "    ld.param.u64 %n, [cols];\n"
+  code = code + "    ld.param.u64 %k, [depth];\n"
+  code = code + "    ld.param.u64 %ar, [a_row];\n"
+  code = code + "    ld.param.u64 %ak, [a_k];\n"
+  code = code + "    ld.param.u64 %bk, [b_k];\n"
+  code = code + "    ld.param.u64 %bc, [b_col];\n"
+  code = code + "    cvt.u64.u32 %lane, %tid.x;\n"
+  code = code + "    cvt.u64.u32 %x0, %ctaid.x;\n"
+  code = code + "    cvt.u64.u32 %y0, %ctaid.y;\n"
+  code = code + "    shl.b64 %x0, %x0, 3;\n"
+  code = code + "    shl.b64 %y0, %y0, 4;\n"
+  code = code + "    shr.u64 %group, %lane, 2;\n"
+  code = code + "    and.b64 %pair, %lane, 3;\n"
+  code = code + "    shl.b64 %pair, %pair, 1;\n"
+  code = code + "    add.u64 %row0, %y0, %group;\n"
+  code = code + "    add.u64 %row1, %row0, 8;\n"
+  code = code + "    add.u64 %bcol, %x0, %group;\n"
+  code = code + "    add.u64 %col0, %x0, %pair;\n"
+  code = code + "    add.u64 %col1, %col0, 1;\n"
+  code = code + "    mov.u64 %tile, 0;\n"
+  code = code + "    mov.f32 %acc0, 0f00000000;\n"
+  code = code + "    mov.f32 %acc1, 0f00000000;\n"
+  code = code + "    mov.f32 %acc2, 0f00000000;\n"
+  code = code + "    mov.f32 %acc3, 0f00000000;\n"
+  code = code + "reduce:\n"
+  code = code + "    add.u64 %inner, %tile, %pair;\n"
+  for half in 0..2
+    for r in 0..2
+      code = code + input_pair("%ra" + number_text(half * 2 + r), "%a", "%row" + number_text(r), "%m", "%ar", "%ak", half * 8)
+    code = code + input_pair("%rb" + number_text(half), "%b", "%bcol", "%n", "%bc", "%bk", half * 8)
+  code = code + "    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32\n"
+  code = code + "        {%acc0, %acc1, %acc2, %acc3},\n"
+  code = code + "        {%ra0, %ra1, %ra2, %ra3}, {%rb0, %rb1},\n"
+  code = code + "        {%acc0, %acc1, %acc2, %acc3};\n"
+  code = code + "    add.u64 %tile, %tile, 16;\n"
+  code = code + "    setp.lt.u64 %more, %tile, %k;\n"
+  code = code + "    @%more bra.uni reduce;\n"
+  for i in 0..4
+    row = "%row" + number_text(i / 2)
+    col = "%col" + number_text(i % 2)
+    code = code + "    setp.lt.u64 %valid, " + row + ", %m;\n"
+    code = code + "    setp.lt.and.u64 %inside, " + col + ", %n, %valid;\n"
+    code = code + "    mad.lo.u64 %index, " + row + ", %n, " + col + ";\n"
+    code = code + "    shl.b64 %index, %index, 2;\n"
+    code = code + "    add.u64 %address, %c, %index;\n"
+    code = code + "    @%inside st.global.f32 [%address], %acc" + number_text(i) + ";\n"
+  cuda.kernel_from_ptx("thea_mm_bf16", code + "    ret;\n}\n")
+
+private
+// Full tiles only. Each warp computes two 16-row groups by four 8-column
+// groups. The eight MMAs share two A fragments and four B fragments.
+// A block contains two adjacent warps, covering 32 rows by 64 columns.
+// As in the generic kernel, all matrix strides are in FP32 elements.
+mma_regs(prefix: String, first: Int, count: Int) -> String
+  mut regs = "{"
+  for i in 0..count
+    regs = regs + (if i == 0 then "" else ", ") + prefix + number_text(first + i)
+  regs + "}"
+
+// Orient the four lane pointers once. For contiguous K they address
+// rows/columns 0,8,16,24. For strided K they address depths 0,1,8,9.
+// The other dimension then needs only immediate byte displacements.
+tile_pointers(name: String, contiguous: Bool) -> String
+  p = "%p" + name
+  mut s = ""
+  if contiguous
+    s = "    shl.b64 %step, %k, 5;\n"
+    for i in 1..4
+      s = s + "    add.u64 " + p + number_text(i) + ", " + p + number_text(i - 1) + ", %step;\n"
+  else
+    s = "    shl.b64 %step, %" + name + "k, 2;\n"
+    s = s + "    add.u64 " + p + "1, " + p + "0, %step;\n"
+    s = s + "    shl.b64 %step, %step, 3;\n"
+    s = s + "    add.u64 " + p + "2, " + p + "0, %step;\n"
+    s = s + "    add.u64 " + p + "3, " + p + "1, %step;\n"
+  s
+
+tile_loads(name: String, contiguous: Bool) -> String
+  mut s = ""
+  p = "%p" + name
+  for r in 0..4
+    for half in 0..2
+      if contiguous
+        s = s + "    ld.global.v2.f32 {%x, %y}, [" + p + number_text(r) + "+" + number_text(half * 32) + "];\n"
+      else
+        for j in 0..2
+          dst = if j == 0 then "%x" else "%y"
+          s = s + "    ld.global.f32 " + dst + ", [" + p + number_text(half * 2 + j) + "+" + number_text(r * 32) + "];\n"
+      // The first source occupies the high half. The even K element is low.
+      index = if name == "a" then (r / 2) * 4 + 2 * half + r % 2 else r * 2 + half
+      s = s + "    cvt.rn.bf16x2.f32 %r" + name + number_text(index) + ", %y, %x;\n"
+  for i in 0..4
+    reg = p + number_text(i)
+    s = s + "    add.u64 " + reg + ", " + reg + ", %d" + name + ";\n"
+  s
+
+// Warp-uniform layout selection happens before reduction. Keep each
+// accumulator's original K order, including the final depth-16 step.
+tile_reduce(label: String, a_vec: Bool, b_vec: Bool) -> String
+  mut s = label + ":\n" + tile_pointers("a", a_vec) + tile_pointers("b", b_vec)
+  s = s + label + "_k:\n" + tile_loads("a", a_vec) + tile_loads("b", b_vec)
+  for r in 0..2
+    for col in 0..4
+      acc = mma_regs("%acc", 16 * r + 4 * col, 4)
+      s = s + "    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32\n"
+      s = s + "        " + acc + ", " + mma_regs("%ra", r * 4, 4) + ", " + mma_regs("%rb", col * 2, 2) + ", " + acc + ";\n"
+  s = s + "    sub.u64 %k, %k, 16;\n    setp.ne.u64 %more, %k, 0;\n"
+  s + "    @%more bra.uni " + label + "_k;\n    bra.uni store_tile;\n"
+
+public
+cuda_bf16_tiled_kernel() -> cuda.Kernel
+  mut s = "// Thea CUDA arguments 3 7 0\n// Thea CUDA buffers f32 f32 f32\n"
+  s = s + ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry thea_mm_bf16_tiled(\n"
+  s = s + "    .param .u64 a, .param .u64 b, .param .u64 c,\n"
+  s = s + "    .param .u64 rows, .param .u64 cols, .param .u64 depth,\n"
+  s = s + "    .param .u64 a_row, .param .u64 a_k, .param .u64 b_k, .param .u64 b_col\n"
+  s = s + ")\n.reqntid 64, 1, 1\n{\n"
+  s = s + "    .reg .pred %av, %bv, %both, %more;\n"
+  s = s + "    .reg .b32 %ra<8>, %rb<8>;\n    .reg .f32 %x, %y, %acc<32>;\n"
+  s = s + "    .reg .u64 %pa<4>, %pb<4>, %c, %k, %n, %ar, %ak, %bk, %bc, %da, %db;\n"
+  s = s + "    .reg .u64 %thread, %warp, %group, %pair, %row, %col, %bcol, %index, %step;\n"
+  for param in [("pa0", "a"), ("pb0", "b"), ("c", "c"), ("n", "cols"), ("k", "depth"), ("ar", "a_row"), ("ak", "a_k"), ("bk", "b_k"), ("bc", "b_col")]
+    s = s + "    ld.param.u64 %" + param.0 + ", [" + param.1 + "];\n"
+  s = s + "    cvt.u64.u32 %thread, %tid.x;\n    and.b64 %warp, %thread, 32;\n"
+  s = s + "    and.b64 %group, %thread, 31;\n    shr.u64 %group, %group, 2;\n"
+  s = s + "    and.b64 %pair, %thread, 3;\n    shl.b64 %pair, %pair, 1;\n"
+  s = s + "    cvt.u64.u32 %row, %ctaid.y;\n    shl.b64 %row, %row, 5;\n    add.u64 %row, %row, %group;\n"
+  s = s + "    cvt.u64.u32 %col, %ctaid.x;\n    shl.b64 %col, %col, 6;\n    add.u64 %col, %col, %warp;\n"
+  s = s + "    add.u64 %bcol, %col, %group;\n    add.u64 %col, %col, %pair;\n"
+  for op in [("a", "row", "ar"), ("b", "bcol", "bc")]
+    s = s + "    mul.lo.u64 %index, %" + op.1 + ", %" + op.2 + ";\n"
+    s = s + "    mad.lo.u64 %index, %pair, %" + op.0 + "k, %index;\n"
+    s = s + "    shl.b64 %index, %index, 2;\n    add.u64 %p" + op.0 + "0, %p" + op.0 + "0, %index;\n"
+    s = s + "    shl.b64 %d" + op.0 + ", %" + op.0 + "k, 6;\n"
+  for i in 0..32
+    s = s + "    mov.f32 %acc" + number_text(i) + ", 0f00000000;\n"
+  s = s + "    setp.eq.u64 %av, %ak, 1;\n    setp.eq.u64 %bv, %bk, 1;\n"
+  s = s + "    and.pred %both, %av, %bv;\n    @%both bra.uni tile_vv;\n    @%av bra.uni tile_vs;\n    @%bv bra.uni tile_sv;\n"
+  s = s + tile_reduce("tile_ss", false, false) + tile_reduce("tile_vv", true, true)
+  s = s + tile_reduce("tile_vs", true, false) + tile_reduce("tile_sv", false, true)
+  s = s + "store_tile:\n    mad.lo.u64 %index, %row, %n, %col;\n    shl.b64 %index, %index, 2;\n"
+  s = s + "    add.u64 %c, %c, %index;\n    shl.b64 %step, %n, 5;\n"
+  for r in 0..4
+    if r > 0
+      s = s + "    add.u64 %c, %c, %step;\n"
+    for col in 0..4
+      index = (r / 2) * 16 + 4 * col + (r % 2) * 2
+      s = s + "    st.global.v2.f32 [%c+" + number_text(32 * col) + "], " + mma_regs("%acc", index, 2) + ";\n"
+  cuda.kernel_from_ptx("thea_mm_bf16_tiled", s + "    ret;\n}\n")

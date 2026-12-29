@@ -1,0 +1,586 @@
+// Pure-Thea RFC 4180 Streaming CSV & TSV Parser and Writer (`import csv`).
+// 100% pure Thea (zero C FFI, zero legacy `export`), backward compatible with
+// `parse`, `parse_with_limits`, `fold_file`, `stringify`, and `stringify_with_limits`,
+// and extended with custom delimiters (`','`, `'\t'`, `';'`, ...), strict vs lenient
+// malformed-quote handling, zero-copy fast-path unquoted/simple-quoted field slicing,
+// and streaming `CsvReader` / `CsvWriter` cursors.
+import io
+from bytes import ChunkedBuffer, chunked_buffer
+from option import Optional, Some, None, Result, Ok, Err
+
+public
+
+class CsvError
+  message: String
+  offset: Int
+  line: Int
+  column: Int
+
+class CsvLimits
+  max_bytes: Int
+  max_rows: Int
+  max_columns: Int
+  max_field_bytes: Int
+  max_cells: Int
+  allow_lf: Bool
+
+class CsvOptions
+  delimiter: Int
+  strict_quotes: Bool
+  allow_lf: Bool
+  crlf_output: Bool
+  limits: CsvLimits
+
+default_limits() -> CsvLimits = CsvLimits(8388608, 100000, 4096, 1048576, 1000000, true)
+
+default_options() -> CsvOptions = CsvOptions(44, true, true, true, default_limits())
+
+tsv_options() -> CsvOptions = CsvOptions(9, true, true, true, default_limits())
+
+options(delimiter: String = ",", strict_quotes: Bool = true, allow_lf: Bool = true, crlf_output: Bool = true, limits: CsvLimits = default_limits()) -> Result[CsvOptions, CsvError]
+  if len(delimiter) != 1
+    return Err(CsvError("CSV delimiter must be a single byte", 0, 1, 1))
+  d = byte_at(delimiter, 0)
+  if d == 0 or d == 10 or d == 13 or d == 34
+    return Err(CsvError("CSV delimiter cannot be NUL, CR, LF, or quote", 0, 1, 1))
+  if not valid_limits(limits)
+    return Err(CsvError("CSV limits must be nonnegative", 0, 1, 1))
+  Ok(CsvOptions(d, strict_quotes, allow_lf, crlf_output, limits))
+
+private
+
+type Problem
+  NoProblem()
+  Failed(error: CsvError)
+
+has_problem(problem: Problem) -> Bool
+  match problem
+    NoProblem() => false
+    Failed(_) => true
+
+error_at(source: String, at: Int, message: String) -> CsvError
+  mut index = 0
+  mut line = 1
+  mut column = 1
+  n = len(source)
+  while index < at and index < n
+    if byte_at(source, index) == 10
+      line = line + 1
+      column = 1
+    else
+      column = column + 1
+    index = index + 1
+  CsvError(message, at, line, column)
+
+valid_limits(limits: CsvLimits) -> Bool
+  limits.max_bytes >= 0 and limits.max_rows >= 0 and limits.max_columns >= 0 and limits.max_field_bytes >= 0 and limits.max_cells >= 0
+
+valid_options(opts: CsvOptions) -> Bool
+  d = opts.delimiter
+  d > 0 and d <= 255 and d != 10 and d != 13 and d != 34 and valid_limits(opts.limits)
+
+repeat_text(piece: String, count: Int) -> String
+  if count == 0
+    ""
+  elif count == 1
+    piece
+  else
+    half = repeat_text(piece, count / 2)
+    if count % 2 == 0 then half + half else half + half + piece
+
+delim_string(d: Int) -> String
+  if d == 44
+    ","
+  elif d == 9
+    "\t"
+  elif d == 59
+    ";"
+  else
+    chunked_buffer().append(byte_text(d)).finish()
+
+public
+
+// --- Streaming Row-by-Row RFC 4180 CSV/TSV Cursor (`CsvReader`) ---
+
+class CsvReader
+  private source: String
+  private len_src: Int
+  private pos: Int
+  private opts: CsvOptions
+  private rows_seen: Int
+  private cells_seen: Int
+  private checked_head: Bool
+
+  is_eof(self) -> Bool = self.pos >= self.len_src
+
+  position(self) -> Int = self.pos
+
+  rows_read(self) -> Int = self.rows_seen
+
+  next_row(mut self) -> Result[Optional[List[String]], CsvError]
+    limits = self.opts.limits
+    if not self.checked_head
+      if not valid_options(self.opts)
+        return Err(error_at(self.source, 0, "CSV options or limits are invalid"))
+      if self.len_src > limits.max_bytes
+        return Err(error_at(self.source, 0, "CSV input exceeds configured byte limit"))
+      self.checked_head = true
+
+    src = self.source
+    n = self.len_src
+    if self.pos >= n
+      return Ok(None())
+    if self.rows_seen >= limits.max_rows
+      return Err(error_at(src, self.pos, "CSV row count exceeds configured limit"))
+
+    delim = self.opts.delimiter
+    strict = self.opts.strict_quotes
+    allow_lf = self.opts.allow_lf and limits.allow_lf
+    max_cols = limits.max_columns
+    max_cells = limits.max_cells
+    max_field = limits.max_field_bytes
+
+    mut i = self.pos
+    mut fields: List[String] = []
+    mut col_count = 0
+    mut cells = self.cells_seen
+    mut row_done = false
+
+    // Empty line at start of record (`\r\n` or `\n`) produces an empty row `[]`
+    b_start = byte_at(src, i)
+    if b_start == 10
+      if not allow_lf
+        return Err(error_at(src, i, "CSV record requires CRLF"))
+      self.pos = i + 1
+      self.rows_seen = self.rows_seen + 1
+      return Ok(Some([]))
+    if b_start == 13
+      if i + 1 < n and byte_at(src, i + 1) == 10
+        self.pos = i + 2
+        self.rows_seen = self.rows_seen + 1
+        return Ok(Some([]))
+      elif strict
+        return Err(error_at(src, i, "bare CR outside a quoted CSV field"))
+      else
+        self.pos = i + 1
+        self.rows_seen = self.rows_seen + 1
+        return Ok(Some([]))
+
+    while not row_done
+      if i >= n
+        // Trailing empty field after final delimiter at EOF (e.g. "a,")
+        if col_count >= max_cols or cells >= max_cells
+          return Err(error_at(src, i, "CSV column or cell count exceeds configured limit"))
+        fields = [""] + fields
+        col_count = col_count + 1
+        cells = cells + 1
+        row_done = true
+      else
+        b0 = byte_at(src, i)
+        if b0 == 34
+          // Quoted RFC 4180 field
+          i = i + 1
+          mut seg_start = i
+          mut used_buf = false
+          mut buf = chunked_buffer()
+          mut fsize = 0
+          mut closed = false
+
+          while i < n and not closed
+            c = byte_at(src, i)
+            if c == 34
+              seg_len = i - seg_start
+              if seg_len > max_field - fsize
+                return Err(error_at(src, i, "CSV field exceeds configured byte limit"))
+              if i + 1 < n and byte_at(src, i + 1) == 34
+                // Escaped doubled quote `""`
+                if not used_buf
+                  used_buf = true
+                  buf = chunked_buffer()
+                buf = buf.append(src[seg_start:i])
+                fsize = fsize + seg_len
+                mut reps = 0
+                while i + 1 < n and byte_at(src, i) == 34 and byte_at(src, i + 1) == 34 and reps <= max_field - fsize
+                  reps = reps + 1
+                  i = i + 2
+                if reps > max_field - fsize
+                  return Err(error_at(src, i, "CSV field exceeds configured byte limit"))
+                if reps == 1
+                  buf = buf.append("\"")
+                else
+                  buf = buf.append(repeat_text("\"", reps))
+                fsize = fsize + reps
+                seg_start = i
+              else
+                // Closing quote!
+                closed = true
+                if used_buf
+                  buf = buf.append(src[seg_start:i])
+                fsize = fsize + seg_len
+                i = i + 1
+            else
+              if i - seg_start >= max_field - fsize
+                return Err(error_at(src, i + 1, "CSV field exceeds configured byte limit"))
+              i = i + 1
+
+          if not closed
+            if strict
+              return Err(error_at(src, i, "unterminated quoted CSV field"))
+            seg_len = i - seg_start
+            if seg_len > max_field - fsize
+              return Err(error_at(src, i, "CSV field exceeds configured byte limit"))
+            fsize = fsize + seg_len
+            if used_buf
+              buf = buf.append(src[seg_start:i])
+
+          // Extract decoded quoted field (zero-copy slice when no `""` escapes!)
+          mut fval = if used_buf then buf.finish() else src[seg_start:(if closed then i - 1 else i)]
+
+          // Consume trailing bytes after closing quote (strict rejects, lenient appends until delim/EOL)
+          if closed and i < n
+            nxt = byte_at(src, i)
+            if nxt != delim and nxt != 10 and nxt != 13
+              if strict
+                return Err(error_at(src, i, "unexpected byte after closing CSV quote"))
+              t_start = i
+              while i < n
+                tc = byte_at(src, i)
+                if tc == delim or tc == 10 or tc == 13
+                  break
+                i = i + 1
+              t_len = i - t_start
+              if t_len > max_field - fsize
+                return Err(error_at(src, i, "CSV field exceeds configured byte limit"))
+              fval = fval + src[t_start:i]
+
+          if col_count >= max_cols or cells >= max_cells
+            return Err(error_at(src, i, "CSV column or cell count exceeds configured limit"))
+          fields = [fval] + fields
+          col_count = col_count + 1
+          cells = cells + 1
+        else
+          // Fast path: unquoted field (zero ChunkedBuffer allocation!)
+          f_start = i
+          mut hit_term = false
+          while i < n and not hit_term
+            c = byte_at(src, i)
+            if c == delim or c == 10 or c == 13
+              hit_term = true
+            elif c == 34 and strict
+              return Err(error_at(src, i, "quote inside unquoted CSV field"))
+            else
+              if i - f_start >= max_field
+                return Err(error_at(src, i + 1, "CSV field exceeds configured byte limit"))
+              i = i + 1
+          fval = src[f_start:i]
+          if col_count >= max_cols or cells >= max_cells
+            return Err(error_at(src, i, "CSV column or cell count exceeds configured limit"))
+          fields = [fval] + fields
+          col_count = col_count + 1
+          cells = cells + 1
+
+        // Inspect field terminator (delimiter, CRLF/LF, or EOF)
+        if i >= n
+          row_done = true
+        else
+          term = byte_at(src, i)
+          if term == delim
+            i = i + 1
+          elif term == 10
+            if not allow_lf
+              return Err(error_at(src, i, "CSV record requires CRLF"))
+            i = i + 1
+            row_done = true
+          elif term == 13
+            if i + 1 < n and byte_at(src, i + 1) == 10
+              i = i + 2
+              row_done = true
+            elif strict
+              return Err(error_at(src, i, "bare CR outside a quoted CSV field"))
+            else
+              i = i + 1
+              row_done = true
+          else
+            return Err(error_at(src, i, "unexpected byte after CSV field"))
+
+    self.pos = i
+    self.rows_seen = self.rows_seen + 1
+    self.cells_seen = cells
+    Ok(Some(list_compact(list_reverse(fields))))
+
+reader(source: String, opts: CsvOptions = default_options()) -> CsvReader
+  CsvReader(source, len(source), 0, opts, 0, 0, false)
+
+// --- One-Shot Parse APIs ---
+
+parse_with_options(source: String, opts: CsvOptions) -> Result[List[List[String]], CsvError]
+  if not valid_options(opts)
+    return Err(error_at(source, 0, "CSV options or limits are invalid"))
+  if len(source) > opts.limits.max_bytes
+    return Err(error_at(source, 0, "CSV input exceeds configured byte limit"))
+  mut r = reader(source, opts)
+  mut rows: List[List[String]] = []
+  mut done = false
+  while not done
+    match r.next_row()
+      Err(e)
+        return Err(e)
+      Ok(opt_row)
+        match opt_row
+          None()
+            done = true
+          Some(row)
+            rows = [row] + rows
+  Ok(list_compact(list_reverse(rows)))
+
+parse_with_limits(source: String, limits: CsvLimits) -> Result[List[List[String]], CsvError]
+  if not valid_limits(limits)
+    return Err(error_at(source, 0, "CSV limits must be nonnegative"))
+  parse_with_options(source, CsvOptions(44, true, limits.allow_lf, true, limits))
+
+parse(source: String) -> Result[List[List[String]], CsvError] = parse_with_limits(source, default_limits())
+
+parse_tsv(source: String) -> Result[List[List[String]], CsvError] = parse_with_options(source, tsv_options())
+
+// --- Streaming File Fold (Backward Compatible `fold_file`) ---
+
+private
+
+class CsvFold[A]
+  value: A
+  partial: ChunkedBuffer
+  partial_bytes: Int
+  mode: Int
+  record_offset: Int
+  record_line: Int
+  line: Int
+  column: Int
+  rows: Int
+  cells: Int
+
+csv_location(offset: Int, line: Int, column: Int, message: String) -> String
+  "CSV byte " + number_text(offset) + " (line " + number_text(line) + ", column " + number_text(column) + "): " + message
+
+csv_fold_record[A](value: A, source: String, step: (A, Int, List[String]) -> Result[A, String], limits: CsvLimits, row: Int, cells: Int, offset: Int, line: Int) -> Result[(A, Int), String]
+  if row >= limits.max_rows
+    return Err(csv_location(offset, line, 1, "CSV row count exceeds configured limit"))
+  match parse_with_limits(source, limits.with(max_rows = 1, max_cells = limits.max_cells - cells))
+    Err(error)
+      Err(csv_location(offset + error.offset, line + (error.line - 1), error.column, error.message))
+    Ok(rows)
+      fields = head(rows)
+      match step(value, row + 1, fields)
+        Err(error)
+          Err(csv_location(offset, line, 1, "row callback failed: " + error))
+        Ok(next)
+          Ok((next, cells + len(fields)))
+
+csv_fold_chunk[A](state: CsvFold[A], offset: Int, chunk: String, step: (A, Int, List[String]) -> Result[A, String], limits: CsvLimits, max_record_bytes: Int) -> Result[CsvFold[A], String]
+  mut value = state.value
+  mut partial = state.partial
+  mut partial_bytes = state.partial_bytes
+  mut mode = state.mode
+  mut record_offset = state.record_offset
+  mut record_line = state.record_line
+  mut line = state.line
+  mut column = state.column
+  mut rows = state.rows
+  mut cells = state.cells
+  mut start = 0
+  mut i = 0
+  while i < len(chunk)
+    code = byte_at(chunk, i)
+    if partial_bytes == max_record_bytes
+      return Err(csv_location(offset + i, line, column, "CSV record exceeds configured byte limit"))
+    if mode == 4 and code != 10
+      return Err(csv_location(offset + i - 1, line, column - 1, "bare CR outside a quoted CSV field"))
+    partial_bytes += 1
+    if code == 10 and mode != 2
+      if mode != 4 and not limits.allow_lf
+        return Err(csv_location(offset + i, line, column, "CSV record requires CRLF"))
+      source = partial.append(chunk[start:i + 1]).finish()
+      match csv_fold_record(value, source, step, limits, rows, cells, record_offset, record_line)
+        Err(error)
+          return Err(error)
+        Ok((next, count))
+          value = next
+          cells = count
+      rows += 1
+      start = i + 1
+      partial = chunked_buffer()
+      partial_bytes = 0
+      mode = 0
+      record_offset = offset + start
+      record_line = line + 1
+    elif mode == 2
+      if code == 34
+        mode = 3
+    elif code == 13
+      mode = 4
+    elif code == 44
+      mode = 0
+    elif code == 34
+      if mode != 0 and mode != 3
+        return Err(csv_location(offset + i, line, column, "quote inside unquoted CSV field"))
+      mode = 2
+    elif mode == 3
+      return Err(csv_location(offset + i, line, column, "unexpected byte after closing CSV quote"))
+    else
+      mode = 1
+    if code == 10
+      line += 1
+      column = 1
+    else
+      column += 1
+    i += 1
+  Ok(CsvFold(value, partial.append(chunk[start:]), partial_bytes, mode, record_offset, record_line, line, column, rows, cells))
+
+public
+
+fold_file[A](path: String, initial: A, step: (A, Int, List[String]) -> Result[A, String], limits: CsvLimits = default_limits(), max_record_bytes: Int = 8388608, chunk_bytes: Int = 65536) -> Result[A, String]
+  if not valid_limits(limits) or max_record_bytes < 0
+    return Err("CSV limits must be nonnegative")
+  scan(state: CsvFold[A], offset: Int, chunk: String) -> Result[CsvFold[A], String]
+    csv_fold_chunk(state, offset, chunk, step, limits, max_record_bytes)
+  match io.fold_file(path, CsvFold(initial, chunked_buffer(), 0, 0, 0, 1, 1, 1, 0, 0), scan, chunk_bytes, limits.max_bytes)
+    Err(error)
+      Err(error)
+    Ok(state)
+      if state.partial_bytes == 0
+        Ok(state.value)
+      else
+        match csv_fold_record(state.value, state.partial.finish(), step, limits, state.rows, state.cells, state.record_offset, state.record_line)
+          Err(error)
+            Err(error)
+          Ok((next, _))
+            Ok(next)
+
+// --- Streaming & One-Shot RFC 4180 CSV/TSV Writer ---
+
+private
+
+class WriterState
+  output: ChunkedBuffer
+  size: Int
+  problem: Problem
+
+w_append(st: WriterState, piece: String, max_bytes: Int) -> WriterState
+  if has_problem(st.problem) or len(piece) == 0
+    st
+  elif len(piece) > max_bytes - st.size
+    st.with(problem = Failed(CsvError("CSV output exceeds configured byte limit", 0, 1, 1)))
+  else
+    st.with(output = st.output.append(piece), size = st.size + len(piece))
+
+w_append_repeated(st: WriterState, piece: String, count: Int, max_bytes: Int) -> WriterState
+  if has_problem(st.problem)
+    st
+  elif count > (max_bytes - st.size) / len(piece)
+    st.with(problem = Failed(CsvError("CSV output exceeds configured byte limit", 0, 1, 1)))
+  else
+    w_append(st, repeat_text(piece, count), max_bytes)
+
+w_write_field(value: String, st: WriterState, delim: Int, force_quote: Bool, limits: CsvLimits) -> WriterState
+  if len(value) > limits.max_field_bytes
+    return st.with(problem = Failed(CsvError("CSV field exceeds configured byte limit", 0, 1, 1)))
+  mut quoted = force_quote
+  n = len(value)
+  mut idx = 0
+  while idx < n and not quoted
+    code = byte_at(value, idx)
+    if code == 34 or code == delim or code == 10 or code == 13
+      quoted = true
+    idx = idx + 1
+  if not quoted
+    w_append(st, value, limits.max_bytes)
+  else
+    mut cur = w_append(st, "\"", limits.max_bytes)
+    mut start = 0
+    mut i = 0
+    while i < n and not has_problem(cur.problem)
+      if byte_at(value, i) == 34
+        cur = w_append(cur, value[start:i], limits.max_bytes)
+        mut after = i + 1
+        while after < n and byte_at(value, after) == 34
+          after = after + 1
+        cur = w_append_repeated(cur, "\"\"", after - i, limits.max_bytes)
+        i = after
+        start = i
+      else
+        i = i + 1
+    cur = w_append(cur, value[start:i], limits.max_bytes)
+    w_append(cur, "\"", limits.max_bytes)
+
+public
+
+class CsvWriter
+  private output: ChunkedBuffer
+  private size: Int
+  private opts: CsvOptions
+  private rows_written: Int
+  private cells_written: Int
+  private delim_s: String
+  private eol_s: String
+
+  rows(self) -> Int = self.rows_written
+
+  bytes_written(self) -> Int = self.size
+
+  write_row(mut self, row: List[String]) -> Result[Unit, CsvError]
+    if not valid_options(self.opts)
+      return Err(CsvError("CSV options or limits are invalid", 0, 1, 1))
+    limits = self.opts.limits
+    if self.rows_written >= limits.max_rows
+      return Err(CsvError("CSV row count exceeds configured limit", 0, 1, 1))
+    rc = len(row)
+    if rc > limits.max_columns or rc > limits.max_cells - self.cells_written
+      return Err(CsvError("CSV column or cell count exceeds configured limit", 0, 1, 1))
+    mut st = WriterState(self.output, self.size, NoProblem())
+    mut first = true
+    for field in row
+      if not first
+        st = w_append(st, self.delim_s, limits.max_bytes)
+      st = w_write_field(field, st, self.opts.delimiter, rc == 1 and len(field) == 0, limits)
+      first = false
+    st = w_append(st, self.eol_s, limits.max_bytes)
+    match st.problem
+      Failed(err)
+        Err(err)
+      NoProblem()
+        self.output = st.output
+        self.size = st.size
+        self.rows_written = self.rows_written + 1
+        self.cells_written = self.cells_written + rc
+        Ok(unit)
+
+  finish(self) -> String = self.output.finish()
+
+writer(opts: CsvOptions = default_options()) -> CsvWriter
+  CsvWriter(
+    chunked_buffer(), 0, opts, 0, 0,
+    if valid_options(opts) then delim_string(opts.delimiter) else "",
+    if opts.crlf_output then "\r\n" else "\n"
+  )
+
+stringify_with_options(rows: List[List[String]], opts: CsvOptions) -> Result[String, CsvError]
+  if not valid_options(opts)
+    return Err(CsvError("CSV options or limits are invalid", 0, 1, 1))
+  if len(rows) > opts.limits.max_rows
+    return Err(CsvError("CSV row count exceeds configured limit", 0, 1, 1))
+  mut w = writer(opts)
+  for row in rows
+    match w.write_row(row)
+      Err(err)
+        return Err(err)
+      Ok(_)
+        unit
+  Ok(w.finish())
+
+stringify_with_limits(rows: List[List[String]], limits: CsvLimits) -> Result[String, CsvError]
+  if not valid_limits(limits)
+    return Err(CsvError("CSV limits must be nonnegative", 0, 1, 1))
+  stringify_with_options(rows, CsvOptions(44, true, limits.allow_lf, true, limits))
+
+stringify(rows: List[List[String]]) -> Result[String, CsvError] = stringify_with_limits(rows, default_limits())
+
+stringify_tsv(rows: List[List[String]]) -> Result[String, CsvError] = stringify_with_options(rows, tsv_options())

@@ -1,0 +1,112 @@
+import math
+from math import complex
+from complex import Complex
+from math import TAU
+
+private
+convolution_value(left: List[Float], right: List[Float], output_index: Int, left_index: Int, total: Float) -> Float
+  if left_index == len(left)
+    total
+  else
+    right_index = output_index - left_index
+    if right_index < 0 or right_index >= len(right)
+      convolution_value(left, right, output_index, left_index + 1, total)
+    else
+      product = left[left_index] * right[right_index]
+      convolution_value(left, right, output_index, left_index + 1, total + product)
+
+convolution_values(left: List[Float], right: List[Float], output_index: Int, count: Int) -> List[Float]
+  if output_index == count
+    []
+  else
+    value = convolution_value(left, right, output_index, 0, 0.0)
+    [value] + convolution_values(left, right, output_index + 1, count)
+
+public
+convolution(left: List[Float], right: List[Float]) -> List[Float]
+  if len(left) == 0 or len(right) == 0
+    abort("convolution() needs non-empty signals")
+  else
+    convolution_values(left, right, 0, len(left) + len(right) - 1)
+
+private
+autocorrelation_value(values: List[Float], lag: Int, index: Int, total: Float) -> Float
+  if index + lag >= len(values)
+    total
+  else
+    autocorrelation_value(values, lag, index + 1, total + values[index] * values[index + lag])
+
+public
+autocorrelation(values: List[Float], lag: Int) -> Float
+  if lag < 0 or lag >= len(values)
+    abort("autocorrelation() lag is out of range")
+  else
+    autocorrelation_value(values, lag, 0, 0.0)
+
+private
+dft_bin(values: List[Float], frequency: Int, index: Int, real: Float, imaginary: Float) -> Complex
+  if index == len(values)
+    Complex(real, imaginary)
+  else
+    angle = (0.0 - TAU) * Float(frequency) * Float(index) / Float(len(values))
+    sample = values[index]
+    next_real = real + sample * cos(angle)
+    next_imaginary = imaginary + sample * sin(angle)
+    dft_bin(values, frequency, index + 1, next_real, next_imaginary)
+
+dft_bins(values: List[Float], frequency: Int) -> List[Complex]
+  dft_bins_range(values, frequency, len(values) - frequency)
+
+dft_bins_range(values: List[Float], start: Int, count: Int) -> List[Complex]
+  if count == 0
+    []
+  else
+    if count == 1
+      [dft_bin(values, start, 0, 0.0, 0.0)]
+    else
+      left = count / 2
+      dft_bins_range(values, start, left) + dft_bins_range(values, start + left, count - left)
+
+public
+discrete_fourier_transform(values: List[Float]) -> List[Complex]
+  if len(values) == 0
+    abort("discrete_fourier_transform() needs a non-empty signal")
+  else
+    dft_bins(values, 0)
+
+private
+power_spectrum_bins(values: List[Complex]) -> List[Float]
+  power_spectrum_range(list_compact(values), 0, len(values))
+
+power_spectrum_range(values: List[Complex], start: Int, count: Int) -> List[Float]
+  if count == 0
+    []
+  else
+    if count == 1
+      value = values[start]
+      [value.real * value.real + value.imaginary * value.imaginary]
+    else
+      left = count / 2
+      power_spectrum_range(values, start, left) + power_spectrum_range(values, start + left, count - left)
+
+public
+power_spectrum(values: List[Float]) -> List[Float]
+  power_spectrum_bins(discrete_fourier_transform(values))
+
+private
+hann_window_at(values: List[Float], index: Int, denominator: Float) -> List[Float]
+  if index == len(values)
+    []
+  else
+    weight = 0.5 * (1.0 - cos(TAU * Float(index) / denominator))
+    [values[index] * weight] + hann_window_at(values, index + 1, denominator)
+
+public
+hann_window(values: List[Float]) -> List[Float]
+  if len(values) == 0
+    []
+  else
+    if len(values) == 1
+      values
+    else
+      hann_window_at(values, 0, Float(len(values) - 1))

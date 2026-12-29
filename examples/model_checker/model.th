@@ -1,0 +1,263 @@
+from strings import split
+
+export Model, Response, Expr, Constant, Variable, Negate, Binary, parse_model, evaluate
+
+// Expressions refer to one frame: state variables first, then nondeterministic inputs.
+type Expr
+  Constant(value: Bool)
+  Variable(index: Int)
+  Negate(value: Expr)
+  Binary(operator: String, left: Expr, right: Expr)
+
+class Response
+  trigger: Expr
+  goal: Expr
+
+class Model
+  names: List[String]
+  initial: List[Int]
+  transitions: List[Expr]
+  assumptions: List[Expr]
+  properties: List[Expr]
+  fairness: List[Expr]
+  responses: List[Response]
+
+class Token
+  kind: String
+  text: String
+  column: Int
+
+class Parsed
+  value: Expr
+  next: Int
+
+class NextRule
+  index: Int
+  value: Expr
+
+fail(line: Int, column: Int, message: String) -> Never
+  abort("model line " + number_text(line) + ":" + number_text(column) + ": " + message)
+
+letter(code: Int) -> Bool
+  (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95
+
+name_byte(code: Int) -> Bool = letter(code) or (code >= 48 and code <= 57)
+
+name_end(source: String, start: Int) -> Int
+  if start < len(source) and name_byte(byte_at(source, start)) then name_end(source, start + 1) else start
+
+two(source: String, index: Int, left: Int, right: Int) -> Bool
+  index + 1 < len(source) and byte_at(source, index) == left and byte_at(source, index + 1) == right
+
+punctuation(code: Int) -> String
+  if code == 40 then "(" elif code == 41 then ")" elif code == 33 then "!" elif code == 38 then "&" elif code == 94 then "^" elif code == 124 then "|" elif code == 61 then "=" elif code == 42 then "*" else ""
+
+lex_from(source: String, index: Int, line: Int, reversed: List[Token]) -> List[Token]
+  if index >= len(source) or byte_at(source, index) == 35
+    list_reverse([Token("end", "", index + 1)] + reversed)
+  else
+    code = byte_at(source, index)
+    if code == 32 or code == 9 or code == 13
+      lex_from(source, index + 1, line, reversed)
+    elif letter(code)
+      ending = name_end(source, index + 1)
+      lex_from(source, ending, line, [Token("name", source[index:ending], index + 1)] + reversed)
+    elif code == 48 or code == 49
+      lex_from(source, index + 1, line, [Token("constant", source[index:index + 1], index + 1)] + reversed)
+    elif two(source, index, 61, 61)
+      lex_from(source, index + 2, line, [Token("==", "==", index + 1)] + reversed)
+    elif two(source, index, 61, 62)
+      lex_from(source, index + 2, line, [Token("=>", "=>", index + 1)] + reversed)
+    elif two(source, index, 33, 61)
+      lex_from(source, index + 2, line, [Token("!=", "!=", index + 1)] + reversed)
+    elif two(source, index, 45, 62)
+      lex_from(source, index + 2, line, [Token("->", "->", index + 1)] + reversed)
+    else
+      mark = punctuation(code)
+      if mark == ""
+        fail(line, index + 1, "unexpected byte " + number_text(code))
+      else
+        lex_from(source, index + 1, line, [Token(mark, mark, index + 1)] + reversed)
+
+find_name(names: List[String], name: String, at: Int) -> Int
+  if at == len(names) then -1 elif names[at] == name then at else find_name(names, name, at + 1)
+
+precedence(operator: String) -> Int
+  if operator == "->" then 1 elif operator == "==" or operator == "!=" then 2 elif operator == "|" then 3 elif operator == "^" then 4 elif operator == "&" then 5 else 0
+
+parse_unary(tokens: List[Token], index: Int, names: List[String], line: Int, depth: Int) -> Parsed
+  if depth > 128
+    fail(line, tokens[index].column, "expression nesting exceeds 128")
+  else
+    token = tokens[index]
+    if token.kind == "!"
+      inner = parse_unary(tokens, index + 1, names, line, depth + 1)
+      Parsed(Negate(inner.value), inner.next)
+    elif token.kind == "("
+      inner = parse_binary(tokens, index + 1, 1, names, line, depth + 1)
+      if tokens[inner.next].kind != ")"
+        fail(line, tokens[inner.next].column, "expected ')'")
+      else
+        Parsed(inner.value, inner.next + 1)
+    elif token.kind == "constant"
+      Parsed(Constant(token.text == "1"), index + 1)
+    elif token.kind == "name"
+      found = find_name(names, token.text, 0)
+      if found < 0 then fail(line, token.column, "unknown symbol '" + token.text + "'") else Parsed(Variable(found), index + 1)
+    else
+      fail(line, token.column, "expected Boolean expression")
+
+parse_binary(tokens: List[Token], start: Int, minimum: Int, names: List[String], line: Int, depth: Int) -> Parsed
+  first = parse_unary(tokens, start, names, line, depth)
+  mut expression = first.value
+  mut index = first.next
+  while precedence(tokens[index].kind) >= minimum
+    operator = tokens[index].kind
+    level = precedence(operator)
+    right_minimum = if operator == "->" then level else level + 1
+    right = parse_binary(tokens, index + 1, right_minimum, names, line, depth + 1)
+    expression = Binary(operator, expression, right.value)
+    index = right.next
+  Parsed(expression, index)
+
+parse_expression(tokens: List[Token], start: Int, names: List[String], line: Int) -> Expr
+  if len(tokens) - start - 1 > 256
+    fail(line, tokens[start].column, "expression exceeds 256 tokens")
+  parsed = parse_binary(tokens, start, 1, names, line, 0)
+  if tokens[parsed.next].kind != "end"
+    fail(line, tokens[parsed.next].column, "unexpected token '" + tokens[parsed.next].text + "' after expression")
+  else
+    parsed.value
+
+expect(tokens: List[Token], index: Int, kind: String, line: Int) -> Unit
+  if index >= len(tokens)
+    fail(line, 1, "incomplete declaration")
+  elif tokens[index].kind != kind
+    fail(line, tokens[index].column, "expected " + kind)
+  else
+    ()
+
+has_next(rules: List[NextRule], index: Int) -> Bool
+  len(rules) > 0 and (head(rules).index == index or has_next(tail(rules), index))
+
+next_value(rules: List[NextRule], index: Int) -> Expr
+  if head(rules).index == index then head(rules).value else next_value(tail(rules), index)
+
+parse_response(tokens: List[Token], names: List[String], line: Int) -> Response
+  mut separator = -1
+  mut index = 1
+  while index < len(tokens)
+    if tokens[index].kind == "=>"
+      if separator >= 0
+        fail(line, tokens[index].column, "response needs exactly one '=>' separator")
+      separator = index
+    index = index + 1
+  if separator < 0
+    fail(line, tokens[0].column, "response requires TRIGGER => GOAL")
+  left_tokens = tokens[:separator] + [Token("end", "", tokens[separator].column)]
+  trigger = parse_expression(left_tokens, 1, names, line)
+  goal = parse_expression(tokens, separator + 1, names, line)
+  Response(trigger, goal)
+
+parse_model(source: String) -> Model
+  mut names = []
+  mut initial = []
+  mut next_rules = []
+  mut assumptions = []
+  mut properties = []
+  mut fairness = []
+  mut responses = []
+  mut seen_inputs = false
+  mut seen_rules = false
+  mut line = 0
+  for text in split(source, "\n")
+    line = line + 1
+    tokens = list_compact(lex_from(text, 0, line, []))
+    if len(tokens) > 1
+      command = tokens[0].text
+      if command == "state" or command == "input"
+        if seen_rules
+          fail(line, tokens[0].column, "declarations must precede model rules")
+        expect(tokens, 1, "name", line)
+        name = tokens[1].text
+        if find_name(names, name, 0) >= 0
+          fail(line, tokens[1].column, "duplicate symbol '" + name + "'")
+        if command == "state"
+          if seen_inputs
+            fail(line, 1, "state declarations must precede inputs")
+          expect(tokens, 2, "=", line)
+          if len(tokens) != 5
+            fail(line, tokens[2].column, "state requires exactly NAME = 0, 1, or *")
+          if tokens[3].kind != "constant" and tokens[3].kind != "*"
+            fail(line, tokens[3].column, "initial state must be 0, 1, or *")
+          value = if tokens[3].kind == "*" then -1 elif tokens[3].text == "1" then 1 else 0
+          initial = initial + [value]
+          ()
+        else
+          if len(tokens) != 3
+            fail(line, tokens[2].column, "input requires exactly one name")
+          seen_inputs = true
+          ()
+        names = names + [name]
+        ()
+      elif command == "next"
+        seen_rules = true
+        expect(tokens, 1, "name", line)
+        expect(tokens, 2, "=", line)
+        index = find_name(names, tokens[1].text, 0)
+        if index < 0
+          fail(line, tokens[1].column, "unknown next-state symbol '" + tokens[1].text + "'")
+        if index >= len(initial)
+          fail(line, tokens[1].column, "input cannot have a next-state rule")
+        if has_next(next_rules, index)
+          fail(line, tokens[1].column, "duplicate next-state rule for '" + tokens[1].text + "'")
+        next_rules = [NextRule(index, parse_expression(tokens, 3, names, line))] + next_rules
+        ()
+      elif command == "assume"
+        seen_rules = true
+        assumptions = assumptions + [parse_expression(tokens, 1, names, line)]
+        ()
+      elif command == "assert"
+        seen_rules = true
+        properties = properties + [parse_expression(tokens, 1, names, line)]
+        ()
+      elif command == "fair"
+        seen_rules = true
+        fairness = fairness + [parse_expression(tokens, 1, names, line)]
+        ()
+      elif command == "response"
+        seen_rules = true
+        responses = responses + [parse_response(tokens, names, line)]
+        ()
+      else
+        fail(line, tokens[0].column, "expected state, input, next, assume, assert, fair, or response")
+  if len(properties) == 0 and len(responses) == 0
+    fail(line, 1, "model needs at least one assert or response")
+  mut transitions = []
+  mut index = 0
+  while index < len(initial)
+    if not has_next(next_rules, index)
+      fail(line, 1, "missing next-state rule for '" + names[index] + "'")
+    transitions = transitions + [next_value(next_rules, index)]
+    index = index + 1
+  Model(list_compact(names), list_compact(initial), list_compact(transitions), list_compact(assumptions), list_compact(properties), list_compact(fairness), list_compact(responses))
+
+evaluate(expression: Expr, values: List[Bool]) -> Bool
+  match expression
+    Constant(value)
+      value
+    Variable(index)
+      values[index]
+    Negate(value)
+      not evaluate(value, values)
+    Binary(operator, left, right)
+      if operator == "&"
+        evaluate(left, values) and evaluate(right, values)
+      elif operator == "|"
+        evaluate(left, values) or evaluate(right, values)
+      elif operator == "^" or operator == "!="
+        evaluate(left, values) != evaluate(right, values)
+      elif operator == "=="
+        evaluate(left, values) == evaluate(right, values)
+      else
+        not evaluate(left, values) or evaluate(right, values)

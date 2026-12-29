@@ -1,0 +1,174 @@
+// Drive a real widget state transition without opening a window.
+from ui.widgets import MOD_SHIFT, ui_state_new, ui_state_inject_key, ui_cycle_focus, set_focus
+from ui.widgets import text_edit_keyboard, text_edit_selection_edges
+from ui.editor import code_edit_from_lines, code_edit_cursor_key, code_edit_delete_cursors, CodeCursor, rope_to_lines
+from ui.widgets import ui_begin, ui_begin_overlay, ui_record_hit, ui_end, ui_end_overlay, ui_merge_overlay_state
+from ui.style import Theme, Rect, theme_obsidian, rect
+from ui.render import FontSet, font_set_fallback, Xform2D as RenderTransform, xform_identity as render_identity
+from ui.transform import Xform2D, xform_apply_x
+from ui.widgets import Ui, UiFrame, UiState, ui_end_with_focus_restore
+from strings import contains
+from ui.scene import RetainedScene
+
+require(ok: Bool, reason: String) -> Int
+  if not ok
+    abort("widget modal focus: " + reason)
+  0
+
+// Existing imports and the renderer-free API name the same type.
+from_renderer(v: RenderTransform) -> Xform2D = v
+
+test_grapheme_keys() -> Int
+  left = ui_state_inject_key(ui_state_new(), 123)
+  right = ui_state_inject_key(ui_state_new(), 124)
+  shift_left = ui_state_inject_key(ui_state_new(), 123, MOD_SHIFT)
+  shift_right = ui_state_inject_key(ui_state_new(), 124, MOD_SHIFT)
+  back = ui_state_inject_key(ui_state_new(), 51)
+  forward = ui_state_inject_key(ui_state_new(), 117)
+  accent = "é"
+  sample = "A" + accent + "Z"
+  aend = 1 + len(accent)
+  step_left = text_edit_keyboard(sample, aend, aend, left)
+  require(step_left.0 == sample and step_left.1 == 1 and step_left.2 == 1, "Left jumps across a decomposed accent")
+  step_right = text_edit_keyboard(sample, 1, 1, right)
+  require(step_right.1 == aend and step_right.2 == aend, "Right jumps across a decomposed accent")
+  select_left = text_edit_keyboard(sample, aend, aend, shift_left)
+  select_right = text_edit_keyboard(sample, 1, 1, shift_right)
+  require(select_left.1 == 1 and select_left.2 == aend, "Shift+Left preserves reverse selection")
+  require(select_right.1 == aend and select_right.2 == 1, "Shift+Right preserves forward selection")
+  removed_reverse = text_edit_keyboard(sample, select_left.1, select_left.2, back)
+  removed_forward = text_edit_keyboard(sample, select_right.1, select_right.2, forward)
+  require(removed_reverse.0 == "AZ" and removed_reverse.1 == 1 and removed_reverse == removed_forward,
+          "selection deletion removes exactly one grapheme in either direction")
+  flag = "🇺🇸"
+  padded = "p" + flag + "q"
+  erased_right = text_edit_keyboard(padded, 1, 1, forward)
+  erased_left = text_edit_keyboard(padded, 1 + len(flag), 1 + len(flag), back)
+  require(erased_right.0 == "pq" and erased_right.1 == 1 and erased_right == erased_left,
+          "one delete removes both regional-indicator code points")
+  snapped = text_edit_selection_edges(padded, 7, 4)
+  require(snapped.0 == 1 + len(flag) and snapped.1 == 1, "byte offsets inside the flag select it whole")
+
+  astronaut = "👩🏽‍🚀"
+  conjunct = "क्‍ष"
+  ed = code_edit_from_lines(["a" + astronaut, accent + "x", conjunct + "!"])
+  first_end = 1 + len(astronaut)
+  move = code_edit_cursor_key(ed.rope, CodeCursor(0, first_end, 0, first_end), shift_left)
+  require(move.line == 0 and move.col == 1 and move.anchor_col == first_end, "editor treats emoji ZWJ sequence as one caret step")
+  erase_all = code_edit_delete_cursors(ed.rope, 0, first_end, 0, first_end,
+               [CodeCursor(1, len(accent), 1, len(accent)), CodeCursor(2, len(conjunct), 2, len(conjunct))], true)
+  require(rope_to_lines(erase_all.rope) == ["a", "x", "!"] and erase_all.col == 1 and len(erase_all.extras) == 2,
+          "multi-cursor delete preserves adjacent source bytes in three scripts")
+  row = code_edit_from_lines([padded])
+  nonoverlap = code_edit_delete_cursors(row.rope, 0, 1 + len(flag), 0, 1 + len(flag),
+               [CodeCursor(0, 5, 0, 7)], true)
+  require(rope_to_lines(nonoverlap.rope) == ["pq"] and len(nonoverlap.extras) == 0, "overlap merges before deleting")
+  mark = "́"
+  join_ed = code_edit_from_lines(["a" + astronaut, mark + "x", conjunct + "!"])
+  joined = code_edit_delete_cursors(join_ed.rope, 1, 0, 1, 0, [], true)
+  require(rope_to_lines(joined.rope) == ["a" + astronaut + mark + "x", conjunct + "!"] and
+          joined.col == first_end + len(mark) and joined.anchor_col == joined.col,
+          "line merge reanchors caret if adjacent scalars form one grapheme")
+  print("ok  widget and editor graphemes: injected arrows, directional selection, deletes, multi-cursor and line joins")
+  0
+
+test_modal_lifecycle(theme: Theme, fonts: FontSet, vp: Rect) -> Int
+  // Render a real modal pass before the base and commit the merged state,
+  // just as a host app does each frame.
+  base = ui_end(ui_record_hit(ui_begin(theme, fonts, set_focus(ui_state_new(), "opener"), vp),
+      "opener", vp, true, false, true, "button", "Open")).state
+  opener = base.focused_id
+  st = modal_frame(theme, fonts, vp, base, true)
+  require(st.focused_id == "" and st.focus_layer == 0, "opening does not give a background ID to the dialog")
+  require(not contains(st.last_ax_spec, "opener") and contains(st.last_ax_spec, "first"), "AX hides the background while modal")
+  first = ui_state_inject_key(st, 48)
+  require(first.focused_id == "first" and first.focus_layer == 1 and not first.key_tab, "Tab enters the dialog")
+  first_frame = modal_frame(theme, fonts, vp, first, true)
+  second = ui_state_inject_key(first_frame, 48)
+  require(second.focused_id == "second" and second.focus_layer == 1, "Tab reaches the second dialog control")
+  wrap = ui_state_inject_key(second, 48)
+  require(wrap.focused_id == "first", "Tab wraps without reaching the opener")
+  rev = ui_state_inject_key(wrap, 48, MOD_SHIFT)
+  require(rev.focused_id == "second", "Shift+Tab wraps in reverse")
+
+  // The focused dialog receives Enter, while its background is masked.
+  accept = ui_state_inject_key(rev, 36)
+  active_top = ui_record_hit(ui_begin_overlay(theme, fonts, accept, vp), "second", vp, true, false, true, "button", "OK")
+  require(active_top.state.key_enter and active_top.state.focused_id == "second", "Enter reaches the focused dialog control")
+  overlay = ui_end_overlay(active_top, vp, true)
+  require(not overlay.lower_state.key_enter and overlay.lower_state.focused_id == "", "modal consumes background Enter")
+  nested_top = ui_record_hit(ui_begin_overlay(theme, fonts, rev, vp), "inner", vp, true, false, true, "button", "Inner")
+  nested = ui_end_overlay(nested_top, vp, true)
+  nested_state = ui_merge_overlay_state(nested.state, rev)
+  require(nested_state.focused_id == "" and not contains(nested_state.last_ax_spec, "second"),
+          "a replacement dialog cannot inherit the previous dialog's control")
+  nested_focus = ui_state_inject_key(nested_state, 48)
+  require(nested_focus.focused_id == "inner", "Tab enters the replacement dialog")
+  resumed = modal_frame(theme, fonts, vp, set_focus(nested_focus, "second"), true)
+  require(resumed.focused_id == "second", "a caller can explicitly resume its still-valid parent dialog focus")
+
+  empty = modal_frame(theme, fonts, vp, rev, false)
+  require(empty.focused_id == "", "an empty loading frame drops stale dialog focus")
+  require(ui_state_inject_key(empty, 48).focused_id == "", "empty loading frame still owns Tab")
+  cancelled = ui_state_inject_key(empty, 53)
+  require(cancelled.key_escape and not cancelled.key_enter and not cancelled.key_tab, "Escape is a single input event")
+  restored = ui_end_with_focus_restore(ui_record_hit(ui_begin(theme, fonts, cancelled, vp),
+      "opener", vp, true, false, true, "button", "Open"), opener).state
+  require(restored.focused_id == "opener" and restored.focus_layer == 0 and not restored.scene.modal_active,
+          "closing a dialog restores its still-focusable opener")
+  require(not restored.key_escape and not restored.key_cmd_k, "closing events do not leak into the restored frame")
+  require(restored.ax_dirty and contains(restored.last_ax_spec, "opener") and not contains(restored.last_ax_spec, "second"),
+          "on close the AX snapshot drops the dialog and re-exposes the opener")
+  missing = ui_end_with_focus_restore(ui_begin(theme, fonts, cancelled, vp), opener).state
+  require(missing.focused_id == "", "closing does not restore a removed opener")
+  explicit = ui_end_with_focus_restore(ui_record_hit(ui_begin(theme, fonts, set_focus(cancelled, "elsewhere"), vp),
+      "elsewhere", vp, true, false, true, "button", "Elsewhere"), opener).state
+  require(explicit.focused_id == "elsewhere" and explicit.focus_layer == 0, "explicit live base focus wins over restoration")
+  popup = ui_end_overlay(ui_begin_overlay(theme, fonts, base, vp), vp, false)
+  popup_base = ui_end(ui_record_hit(ui_begin(theme, fonts, popup.lower_state, vp),
+      "opener", vp, true, false, true, "button", "Open")).state
+  popup_state = ui_merge_overlay_state(popup.state, popup_base)
+  require(not popup_state.scene.modal_active and popup_state.focused_id == "opener", "nonmodal popup preserves base focus")
+  print("ok  widget modal lifecycle: scoped keyboard and AX, loading frame, opener restoration, nonmodal popup")
+  0
+
+modal_frame(theme: Theme, fonts: FontSet, vp: Rect, st: UiState, controls: Bool) -> UiState
+  mut dialog = ui_begin_overlay(theme, fonts, st, vp)
+  if controls
+    dialog = ui_record_hit(dialog, "first", vp, true, false, true, "button", "First")
+    dialog = ui_record_hit(dialog, "second", vp, true, false, true, "button", "Second")
+  overlay = ui_end_overlay(dialog, vp, true)
+  base = ui_end(ui_record_hit(ui_begin(theme, fonts, overlay.lower_state, vp),
+      "opener", vp, true, false, true, "button", "Open")).state
+  ui_merge_overlay_state(overlay.state, base)
+
+run() -> Int
+  legacy_end: (Ui) -> UiFrame = ui_end
+  legacy = RetainedScene([], [], false, "", -1000, "")
+  require(not legacy.modal_active, "legacy direct RetainedScene constructor remains source-compatible")
+  require(xform_apply_x(from_renderer(render_identity()), 6.0, -2.0) == 6.0, "legacy transform import is compatible")
+  theme = theme_obsidian()
+  fonts = font_set_fallback()
+  vp = rect(0.0, 0.0, 100.0, 100.0)
+  st = set_focus(ui_state_new(), "behind")
+  base = legacy_end(ui_record_hit(ui_begin(theme, fonts, st, vp), "behind", vp, true, false, true, "button", "Behind")).state
+
+  // Empty scrim like one produced by a network-loading dialog.
+  top = ui_end_overlay(ui_begin_overlay(theme, fonts, st, vp), vp, true).state
+  merged = ui_merge_overlay_state(top, base)
+  require(merged.scene.modal_active and merged.last_ax_spec == "", "empty overlay still hides background accessibility")
+  for mods in [0, MOD_SHIFT]
+    tab = ui_state_inject_key(merged, 48, mods)
+    require(not tab.key_tab and tab.focused_id == "" and tab.focus_layer == 0, "modal consumes Tab with no target")
+    require(ui_cycle_focus(tab, ["behind"]).focused_id == "", "manual Tab fallback cannot focus behind the modal")
+
+  // Without a modal, the fallback for empty retained scenes still works.
+  manual = ui_state_inject_key(ui_state_new(), 48)
+  require(manual.key_tab and ui_cycle_focus(manual, ["manual"]).focused_id == "manual",
+          "nonmodal callers can still supply a manual focus order")
+  test_modal_lifecycle(theme, fonts, vp)
+  test_grapheme_keys()
+  print("ok  widget modal focus: Tab ownership, AX snapshot, manual fallback and legacy affine imports")
+  0
+
+exit(run())

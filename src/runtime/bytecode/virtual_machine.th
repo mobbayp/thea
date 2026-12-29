@@ -1,0 +1,3457 @@
+from thea.runtime.bytecode.read_tbc2 import *
+from thea.runtime.bytecode.machine import *
+from thea.language.program.builtins import *
+from thea.language.program.exact_width import *
+
+from thea.runtime.bytecode.opcodes import *
+
+vm_function(program: TbcProgram, id: Int) -> TbcFunction
+  if id < 0
+    abort("TBC2 references a negative function")
+  else
+    if id >= len(program.functions)
+      abort("TBC2 references an unknown function")
+    else
+      program.functions[id]
+
+vm_arguments(stack: VmStack, count: Int, values: List[VmValue]) -> List[VmValue]
+  if count == 0
+    values
+  else
+    match stack
+      EmptyVmStack()
+        abort("bytecode stack underflow during call")
+      VmStackNode(value, rest)
+        vm_arguments(rest, count - 1, [value] + values)
+
+vm_drop(stack: VmStack, count: Int, what: String) -> VmStack
+  if count == 0
+    stack
+  else
+    match stack
+      EmptyVmStack()
+        abort("bytecode stack underflow during " + what)
+      VmStackNode(value, rest)
+        vm_drop(rest, count - 1, what)
+
+vm_slot_get(slots, index)
+  match slots
+    NoVmSlots()
+      VmInt(0)
+    VmArgumentSlots(values)
+      if index < len(values)
+        values[index]
+      else
+        VmInt(0)
+    VmStackArgumentSlots(stack, count)
+      if index < count
+        vm_stack_argument_get(stack, count - index - 1)
+      else
+        VmInt(0)
+    VmSlot(slot, value, rest)
+      if slot == index
+        value
+      else
+        vm_slot_get(rest, index)
+
+vm_stack_argument_get(stack: VmStack, offset: Int) -> VmValue
+  match stack
+    EmptyVmStack()
+      abort("bytecode stack underflow during argument lookup")
+    VmStackNode(value, rest)
+      if offset == 0
+        value
+      else
+        vm_stack_argument_get(rest, offset - 1)
+
+// Replace a slot's current binding; retaining every overwritten binding keeps
+// an interpreter's entire execution history alive even after heap collection.
+vm_slot_put(slots: VmSlots, index: Int, value: VmValue) -> VmSlots
+  match slots
+    NoVmSlots()
+      VmSlot(index, value, slots)
+    VmArgumentSlots(values)
+      VmSlot(index, value, slots)
+    VmStackArgumentSlots(stack, count)
+      VmSlot(index, value, slots)
+    VmSlot(old_index, old_value, rest)
+      if old_index == index
+        VmSlot(index, value, rest)
+      else
+        VmSlot(old_index, old_value, vm_slot_put(rest, index, value))
+
+vm_argument_slots(values: List[VmValue]) -> VmSlots
+  if len(values) == 0
+    VM_NO_SLOTS
+  else
+    VmArgumentSlots(values)
+
+vm_stack_argument_slots(stack: VmStack, count: Int) -> VmSlots
+  if count == 0
+    VM_NO_SLOTS
+  else
+    VmStackArgumentSlots(stack, count)
+
+vm_builtin(name)
+  if thea_typed_storage_name(name) or name == "list_compact" or name == "list_reverse" or name == "host_read_file" or name == "host_read_file_bounded" or name == "host_read_file_range" or name == "host_write_file" or thea_math_name(name) or thea_numeric_conversion_name(name) or thea_array_builtin_name(name) or name == THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME or name == THEA_U8_ARRAY_FILLED_RUNTIME or name == THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME or name == THEA_SCALAR_ARRAY_FILLED_RUNTIME or thea_packed_array_runtime_name(name)
+    true
+  else
+    if name == "print"
+      true
+    else
+      if name == "len"
+        true
+      else
+        if name == "head"
+          true
+        else
+          if name == "tail"
+            true
+          else
+            if name == "arguments" or name == "host_windows_paths"
+              true
+            else
+              if name == "read_file"
+                true
+              else
+                if name == "write_file"
+                  true
+                else
+                  if name == "host_process_wait" or name == "host_process_start" or name == "host_process_status" or name == "host_memory_control"
+                    true
+                  else
+                    if name == "parse_number"
+                      true
+                    else
+                      if name == "number_text"
+                        true
+                      else
+                        if name == "parse_float"
+                          true
+                        else
+                          if name == "float_text"
+                            true
+                          else
+                            if name == "byte_code"
+                              true
+                            else
+                              if name == "byte_at"
+                                true
+                              else
+                                if name == "byte_text"
+                                  true
+                                else
+                                  name == "abort" or name == "exit" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul" or name == "scalars" or name == "scalar_count" or name == "buffer" or name == "buffer_push" or name == "buffer_len" or name == "freeze"
+
+vm_global_get(globals, name)
+  match globals
+    NoVmGlobals()
+      if vm_builtin(name)
+        VmNative(name)
+      else
+        abort("undefined bytecode global '" + name + "'")
+    VmGlobal(bound, value, rest)
+      if bound == name
+        value
+      else
+        vm_global_get(rest, name)
+
+vm_global_restore(reversed: VmGlobals, restored: VmGlobals) -> VmGlobals
+  match reversed
+    NoVmGlobals()
+      restored
+    VmGlobal(name, value, rest)
+      vm_global_restore(rest, VmGlobal(name, value, restored))
+
+vm_global_put_from(globals: VmGlobals, name: String, value: VmValue, reversed: VmGlobals) -> VmGlobals
+  match globals
+    NoVmGlobals()
+      vm_global_restore(reversed, VmGlobal(name, value, globals))
+    VmGlobal(old_name, old_value, rest)
+      if old_name == name
+        vm_global_restore(reversed, VmGlobal(name, value, rest))
+      else
+        vm_global_put_from(rest, name, value, VmGlobal(old_name, old_value, reversed))
+
+vm_global_put(globals: VmGlobals, name: String, value: VmValue) -> VmGlobals
+  vm_global_put_from(globals, name, value, NoVmGlobals())
+
+vm_string_values(values)
+  if len(values) == 0
+    []
+  else
+    [VmString(head(values))] + vm_string_values(tail(values))
+
+vm_value_equal(left, right)
+  match left
+    VmInt(a)
+      match right
+        VmInt(b)
+          a == b
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmFixedInt(a_kind, a)
+      match right
+        VmFixedInt(b_kind, b)
+          a_kind == b_kind and a == b
+        VmInt(b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmFloat(a)
+      match right
+        VmFloat(b)
+          a == b
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmBool(a)
+      match right
+        VmBool(b)
+          a == b
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmString(a)
+      match right
+        VmString(b)
+          a == b
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmList(a)
+      match right
+        VmList(b)
+          vm_list_equal(a, b)
+        VmArray(b_kind, b)
+          false
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmFunction(a)
+      match right
+        VmFunction(b)
+          a == b
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmNative(a)
+      match right
+        VmNative(b)
+          a == b
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmConstructor(at, an, af)
+      match right
+        VmConstructor(bt, bn, bf)
+          at == bt and an == bn
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+    VmVariant(at, an, af, av)
+      match right
+        VmVariant(bt, bn, bf, bv)
+          at == bt and an == bn and vm_list_equal(av, bv)
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmArray(b_kind, b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+    VmArray(a_kind, a)
+      match right
+        VmArray(b_kind, b)
+          a_kind == b_kind and vm_list_equal(a, b)
+        VmInt(b)
+          false
+        VmFixedInt(b_kind, b)
+          false
+        VmFloat(b)
+          false
+        VmBool(b)
+          false
+        VmString(b)
+          false
+        VmList(b)
+          false
+        VmFunction(b)
+          false
+        VmNative(b)
+          false
+        VmConstructor(bt, bn, bf)
+          false
+        VmVariant(bt, bn, bf, bv)
+          false
+
+vm_list_equal(left, right)
+  if len(left) != len(right)
+    false
+  else
+    if len(left) == 0
+      true
+    else
+      if vm_value_equal(head(left), head(right))
+        vm_list_equal(tail(left), tail(right))
+      else
+        false
+
+vm_string_repr_bytes(value, index, output)
+  if index == len(value)
+    output
+  else
+    byte = byte_at(value, index)
+    if byte == 34
+      vm_string_repr_bytes(value, index + 1, output + "\\\"")
+    else
+      if byte == 92
+        vm_string_repr_bytes(value, index + 1, output + "\\\\")
+      else
+        if byte == 10
+          vm_string_repr_bytes(value, index + 1, output + "\\n")
+        else
+          if byte == 13
+            vm_string_repr_bytes(value, index + 1, output + "\\r")
+          else
+            if byte == 9
+              vm_string_repr_bytes(value, index + 1, output + "\\t")
+            else
+              vm_string_repr_bytes(value, index + 1, output + value[index])
+
+vm_list_text(values, output)
+  if len(values) == 0
+    output + "]"
+  else
+    next = vm_value_repr(head(values))
+    if output == "["
+      vm_list_text(tail(values), output + next)
+    else
+      vm_list_text(tail(values), output + ", " + next)
+
+vm_array_text(values)
+  "Array(" + vm_list_text(values, "[") + ")"
+
+vm_fields_text(names, values, output)
+  if len(values) == 0
+    output + ")"
+  else
+    field = vm_field_prefix(names)
+    next = field + vm_value_repr(head(values))
+    if output[len(output) - 1:] == "("
+      vm_fields_text(vm_rest_names(names), tail(values), output + next)
+    else
+      vm_fields_text(vm_rest_names(names), tail(values), output + ", " + next)
+
+vm_field_prefix(names)
+  if len(names) == 0
+    ""
+  else
+    head(names) + "="
+
+vm_rest_names(names)
+  if len(names) == 0
+    []
+  else
+    tail(names)
+
+vm_decimal_digit_at(value, index)
+  if index < 0
+    0
+  else
+    byte_at(value, index) - 48
+
+vm_decimal_add_at(left, right, left_index, right_index, carry)
+  if left_index < 0 and right_index < 0
+    if carry == 0
+      ""
+    else
+      byte_text(48 + carry)
+  else
+    left_digit = vm_decimal_digit_at(left, left_index)
+    right_digit = vm_decimal_digit_at(right, right_index)
+    total = left_digit + right_digit + carry
+    prefix = vm_decimal_add_at(left, right, left_index - 1, right_index - 1, total / 10)
+    prefix + byte_text(48 + total % 10)
+
+vm_u64_text(bits)
+  if bits >= 0
+    number_text(bits)
+  else
+    low = bits & 9223372036854775807
+    low_text = number_text(low)
+    vm_decimal_add_at("9223372036854775808", low_text, 18, len(low_text) - 1, 0)
+
+vm_value_text(value)
+  match value
+    VmInt(number)
+      number_text(number)
+    VmFixedInt(kind, number)
+      if kind == EXACT_U64
+        vm_u64_text(number)
+      else
+        number_text(number)
+    VmFloat(number)
+      float_text(number)
+    VmBool(flag)
+      if flag
+        "true"
+      else
+        "false"
+    VmString(text)
+      text
+    VmList(values)
+      vm_list_text(values, "[")
+    VmArray(kind, values)
+      vm_array_text(values)
+    VmFunction(id)
+      "fn/" + number_text(id)
+    VmNative(name)
+      name
+    VmConstructor(type_name, name, field_names)
+      "constructor " + name
+    VmVariant(type_name, name, field_names, fields)
+      vm_fields_text([], fields, name + "(")
+
+vm_value_repr(value)
+  match value
+    VmString(text)
+      "\"" + vm_string_repr_bytes(text, 0, "") + "\""
+    VmInt(number)
+      vm_value_text(value)
+    VmFixedInt(kind, number)
+      vm_value_text(value)
+    VmFloat(number)
+      vm_value_text(value)
+    VmBool(flag)
+      vm_value_text(value)
+    VmList(values)
+      vm_value_text(value)
+    VmArray(kind, values)
+      vm_value_text(value)
+    VmFunction(id)
+      vm_value_text(value)
+    VmNative(name)
+      vm_value_text(value)
+    VmConstructor(type_name, name, field_names)
+      vm_value_text(value)
+    VmVariant(type_name, name, field_names, fields)
+      vm_value_text(value)
+
+vm_native_arguments(values)
+  if len(values) == 0
+    []
+  else
+    [VmString(head(values))] + vm_native_arguments(tail(values))
+
+vm_process_argument(value)
+  match value
+    VmString(text)
+      text
+    VmInt(inner)
+      abort("host_process_wait() arguments need Strings")
+    VmFixedInt(kind, inner)
+      abort("host_process_wait() arguments need Strings")
+    VmFloat(inner)
+      abort("host_process_wait() arguments need Strings")
+    VmBool(inner)
+      abort("host_process_wait() arguments need Strings")
+    VmList(inner)
+      abort("host_process_wait() arguments need Strings")
+    VmArray(kind, inner)
+      abort("host_process_wait() arguments need Strings")
+    VmFunction(inner)
+      abort("host_process_wait() arguments need Strings")
+    VmNative(inner)
+      abort("host_process_wait() arguments need Strings")
+    VmConstructor(type_name, inner, fields)
+      abort("host_process_wait() arguments need Strings")
+    VmVariant(type_name, inner, fields, values)
+      abort("host_process_wait() arguments need Strings")
+
+vm_process_arguments(values)
+  if len(values) == 0
+    []
+  else
+    [vm_process_argument(head(values))] + vm_process_arguments(tail(values))
+
+vm_process_argument_list(value)
+  match value
+    VmList(values)
+      vm_process_arguments(values)
+    VmArray(kind, values)
+      abort("host_process_wait() needs (String, List[String])")
+    VmInt(inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmFixedInt(kind, inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmFloat(inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmBool(inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmString(inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmFunction(inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmNative(inner)
+      abort("host_process_wait() needs (String, List[String])")
+    VmConstructor(type_name, inner, fields)
+      abort("host_process_wait() needs (String, List[String])")
+    VmVariant(type_name, inner, fields, values)
+      abort("host_process_wait() needs (String, List[String])")
+
+vm_expect_arity(name, args, expected)
+  if len(args) != expected
+    abort(name + "() takes " + number_text(expected) + " arguments, got " + number_text(len(args)))
+  else
+    0
+
+vm_unary_math(name, value)
+  if name == "sqrt"
+    sqrt(value)
+  else
+    if name == "cbrt"
+      cbrt(value)
+    else
+      if name == "exp"
+        exp(value)
+      else
+        if name == "exp2"
+          exp2(value)
+        else
+          if name == "expm1"
+            expm1(value)
+          else
+            if name == "ln"
+              ln(value)
+            else
+              if name == "log2"
+                log2(value)
+              else
+                if name == "log10"
+                  log10(value)
+                else
+                  if name == "log1p"
+                    log1p(value)
+                  else
+                    if name == "sin"
+                      sin(value)
+                    else
+                      if name == "cos"
+                        cos(value)
+                      else
+                        if name == "tan"
+                          tan(value)
+                        else
+                          if name == "asin"
+                            asin(value)
+                          else
+                            if name == "acos"
+                              acos(value)
+                            else
+                              if name == "atan"
+                                atan(value)
+                              else
+                                if name == "sinh"
+                                  sinh(value)
+                                else
+                                  if name == "cosh"
+                                    cosh(value)
+                                  else
+                                    if name == "tanh"
+                                      tanh(value)
+                                    else
+                                      if name == "asinh"
+                                        asinh(value)
+                                      else
+                                        if name == "acosh"
+                                          acosh(value)
+                                        else
+                                          if name == "atanh"
+                                            atanh(value)
+                                          else
+                                            if name == "erf"
+                                              erf(value)
+                                            else
+                                              if name == "erfc"
+                                                erfc(value)
+                                              else
+                                                if name == "gamma"
+                                                  gamma(value)
+                                                else
+                                                  if name == "ln_gamma"
+                                                    ln_gamma(value)
+                                                  else
+                                                    if name == "floor"
+                                                      floor(value)
+                                                    else
+                                                      if name == "ceil"
+                                                        ceil(value)
+                                                      else
+                                                        if name == "round"
+                                                          round(value)
+                                                        else
+                                                          if name == "trunc"
+                                                            trunc(value)
+                                                          else
+                                                            if name == "abs_float"
+                                                              abs_float(value)
+                                                            else
+                                                              abort("unknown unary math builtin " + name)
+
+vm_binary_math(name, left, right)
+  if name == "atan2"
+    atan2(left, right)
+  else
+    if name == "hypot"
+      hypot(left, right)
+    else
+      if name == "pow"
+        pow(left, right)
+      else
+        if name == "fmod"
+          fmod(left, right)
+        else
+          if name == "copysign"
+            copysign(left, right)
+          else
+            if name == "remainder"
+              remainder(left, right)
+            else
+              abort("unknown binary math builtin " + name)
+
+vm_call_unary_math(name, args)
+  checked = vm_expect_arity(name, args, 1)
+  match head(args)
+    VmFloat(value)
+      VmFloat(vm_unary_math(name, value))
+    VmInt(value)
+      abort(name + "() needs a Float")
+    VmFixedInt(kind, value)
+      abort(name + "() needs a Float")
+    VmBool(value)
+      abort(name + "() needs a Float")
+    VmString(value)
+      abort(name + "() needs a Float")
+    VmList(value)
+      abort(name + "() needs a Float")
+    VmArray(kind, value)
+      abort(name + "() needs a Float")
+    VmFunction(value)
+      abort(name + "() needs a Float")
+    VmNative(value)
+      abort(name + "() needs a Float")
+    VmConstructor(type_name, value, fields)
+      abort(name + "() needs a Float")
+    VmVariant(type_name, value, fields, values)
+      abort(name + "() needs a Float")
+
+vm_call_binary_math(name, args)
+  checked = vm_expect_arity(name, args, 2)
+  match head(args)
+    VmFloat(left)
+      match head(tail(args))
+        VmFloat(right)
+          VmFloat(vm_binary_math(name, left, right))
+        VmInt(value)
+          abort(name + "() needs two Floats")
+        VmFixedInt(kind, value)
+          abort(name + "() needs two Floats")
+        VmBool(value)
+          abort(name + "() needs two Floats")
+        VmString(value)
+          abort(name + "() needs two Floats")
+        VmList(value)
+          abort(name + "() needs two Floats")
+        VmArray(kind, value)
+          abort(name + "() needs two Floats")
+        VmFunction(value)
+          abort(name + "() needs two Floats")
+        VmNative(value)
+          abort(name + "() needs two Floats")
+        VmConstructor(type_name, value, fields)
+          abort(name + "() needs two Floats")
+        VmVariant(type_name, value, fields, values)
+          abort(name + "() needs two Floats")
+    VmInt(value)
+      abort(name + "() needs two Floats")
+    VmFixedInt(kind, value)
+      abort(name + "() needs two Floats")
+    VmBool(value)
+      abort(name + "() needs two Floats")
+    VmString(value)
+      abort(name + "() needs two Floats")
+    VmList(value)
+      abort(name + "() needs two Floats")
+    VmArray(kind, value)
+      abort(name + "() needs two Floats")
+    VmFunction(value)
+      abort(name + "() needs two Floats")
+    VmNative(value)
+      abort(name + "() needs two Floats")
+    VmConstructor(type_name, value, fields)
+      abort(name + "() needs two Floats")
+    VmVariant(type_name, value, fields, values)
+      abort(name + "() needs two Floats")
+
+vm_call_float_conversion(args)
+  checked = vm_expect_arity("Float", args, 1)
+  match head(args)
+    VmInt(value)
+      VmFloat(Float(value))
+    VmFixedInt(kind, value)
+      abort("Float() needs an Int")
+    VmFloat(value)
+      abort("Float() needs an Int")
+    VmBool(value)
+      abort("Float() needs an Int")
+    VmString(value)
+      abort("Float() needs an Int")
+    VmList(value)
+      abort("Float() needs an Int")
+    VmArray(kind, value)
+      abort("Float() needs an Int")
+    VmFunction(value)
+      abort("Float() needs an Int")
+    VmNative(value)
+      abort("Float() needs an Int")
+    VmConstructor(type_name, value, fields)
+      abort("Float() needs an Int")
+    VmVariant(type_name, value, fields, values)
+      abort("Float() needs an Int")
+
+vm_call_fixed_conversion(name, args)
+  checked = vm_expect_arity(name, args, 1)
+  kind = exact_width_kind(name)
+  match head(args)
+    VmInt(value)
+      if exact_width_accepts_int(kind, value) == false
+        abort(name + "() needs an Int from " + number_text(exact_width_minimum(kind)) + " through " + number_text(exact_width_maximum(kind)))
+      else
+        VmFixedInt(kind, exact_width_normalize(kind, value))
+    VmFixedInt(other_kind, value)
+      abort(name + "() needs an Int")
+    VmFloat(value)
+      abort(name + "() needs an Int")
+    VmBool(value)
+      abort(name + "() needs an Int")
+    VmString(value)
+      abort(name + "() needs an Int")
+    VmList(value)
+      abort(name + "() needs an Int")
+    VmArray(array_kind, value)
+      abort(name + "() needs an Int")
+    VmFunction(value)
+      abort(name + "() needs an Int")
+    VmNative(value)
+      abort(name + "() needs an Int")
+    VmConstructor(type_name, value, fields)
+      abort(name + "() needs an Int")
+    VmVariant(type_name, value, fields, values)
+      abort(name + "() needs an Int")
+
+vm_call_int_conversion(args)
+  checked = vm_expect_arity("Int", args, 1)
+  match head(args)
+    VmFixedInt(kind, value)
+      if kind == EXACT_U64 and value < 0
+        abort("Int() cannot represent this U64 value")
+      else
+        VmInt(value)
+    VmInt(value)
+      abort("Int() needs an exact-width integer")
+    VmFloat(value)
+      abort("Int() needs an exact-width integer")
+    VmBool(value)
+      abort("Int() needs an exact-width integer")
+    VmString(value)
+      abort("Int() needs an exact-width integer")
+    VmList(value)
+      abort("Int() needs an exact-width integer")
+    VmArray(kind, value)
+      abort("Int() needs an exact-width integer")
+    VmFunction(value)
+      abort("Int() needs an exact-width integer")
+    VmNative(value)
+      abort("Int() needs an exact-width integer")
+    VmConstructor(type_name, value, fields)
+      abort("Int() needs an exact-width integer")
+    VmVariant(type_name, value, fields, values)
+      abort("Int() needs an exact-width integer")
+
+vm_float_magnitude_to_int(remaining: Float, pow2: Float, bit_val: Int, acc: Int) -> Int
+  if bit_val == 0
+    acc
+  else
+    if remaining >= pow2
+      vm_float_magnitude_to_int(remaining - pow2, pow2 * 0.5, bit_val >> 1, acc | bit_val)
+    else
+      vm_float_magnitude_to_int(remaining, pow2 * 0.5, bit_val >> 1, acc)
+
+vm_float_to_int_exact(name: String, value: Float) -> Int
+  rounded = if name == "trunc_to_int" or name == "trunc_int" then trunc(value) else (if name == "floor_to_int" or name == "floor_int" then floor(value) else (if name == "ceil_to_int" or name == "ceil_int" then ceil(value) else round(value)))
+  min_f = -9223372036854775808.0
+  max_f = 9223372036854775808.0
+  if not (rounded >= min_f and rounded < max_f)
+    abort(name + "(): Float value is outside Int range")
+  else
+    if rounded == min_f
+      -9223372036854775807 - 1
+    else
+      negative = rounded < 0.0
+      magnitude = if negative then 0.0 - rounded else rounded
+      result = vm_float_magnitude_to_int(magnitude, 4611686018427387904.0, 4611686018427387904, 0)
+      if negative then 0 - result else result
+
+vm_call_float_to_int_conversion(name, args)
+  checked = vm_expect_arity(name, args, 1)
+  match head(args)
+    VmFloat(value)
+      VmInt(vm_float_to_int_exact(name, value))
+    VmInt(value)
+      abort(name + "() needs a Float")
+    VmFixedInt(kind, value)
+      abort(name + "() needs a Float")
+    VmBool(value)
+      abort(name + "() needs a Float")
+    VmString(value)
+      abort(name + "() needs a Float")
+    VmList(value)
+      abort(name + "() needs a Float")
+    VmArray(kind, value)
+      abort(name + "() needs a Float")
+    VmFunction(value)
+      abort(name + "() needs a Float")
+    VmNative(value)
+      abort(name + "() needs a Float")
+    VmConstructor(type_name, value, fields)
+      abort(name + "() needs a Float")
+    VmVariant(type_name, value, fields, values)
+      abort(name + "() needs a Float")
+
+vm_list_values(value, name)
+  match value
+    VmList(values)
+      values
+    VmInt(inner)
+      abort(name + " needs a List")
+    VmFixedInt(kind, inner)
+      abort(name + " needs a List")
+    VmFloat(inner)
+      abort(name + " needs a List")
+    VmBool(inner)
+      abort(name + " needs a List")
+    VmString(inner)
+      abort(name + " needs a List")
+    VmArray(kind, values)
+      abort(name + " needs a List")
+    VmFunction(inner)
+      abort(name + " needs a List")
+    VmNative(inner)
+      abort(name + " needs a List")
+    VmConstructor(type_name, inner, fields)
+      abort(name + " needs a List")
+    VmVariant(type_name, inner, fields, values)
+      abort(name + " needs a List")
+
+vm_array_kind_text(kind)
+  if kind == VM_ARRAY_U8
+    "Array[U8]"
+  elif kind == VM_ARRAY_SCALAR
+    "Array[scalar]"
+  else
+    "Array[Float]"
+
+vm_array_values(value, expected_kind, name)
+  match value
+    VmArray(kind, values)
+      if kind == expected_kind
+        values
+      else
+        abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmInt(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmFixedInt(kind, inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmFloat(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmBool(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmString(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmList(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmFunction(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmNative(inner)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmConstructor(type_name, inner, fields)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+    VmVariant(type_name, inner, fields, values)
+      abort(name + " needs an " + vm_array_kind_text(expected_kind))
+
+vm_array_int(value, name)
+  match value
+    VmInt(inner)
+      inner
+    VmFixedInt(kind, inner)
+      abort(name + " dimensions need Int values")
+    VmFloat(inner)
+      abort(name + " dimensions need Int values")
+    VmBool(inner)
+      abort(name + " dimensions need Int values")
+    VmString(inner)
+      abort(name + " dimensions need Int values")
+    VmList(inner)
+      abort(name + " dimensions need Int values")
+    VmArray(array_kind, inner)
+      abort(name + " dimensions need Int values")
+    VmFunction(inner)
+      abort(name + " dimensions need Int values")
+    VmNative(inner)
+      abort(name + " dimensions need Int values")
+    VmConstructor(type_name, inner, fields)
+      abort(name + " dimensions need Int values")
+    VmVariant(type_name, inner, fields, values)
+      abort(name + " dimensions need Int values")
+
+vm_array_float(value, name)
+  match value
+    VmFloat(inner)
+      inner
+    VmInt(inner)
+      abort(name + " needs only Float elements")
+    VmFixedInt(kind, inner)
+      abort(name + " needs only Float elements")
+    VmBool(inner)
+      abort(name + " needs only Float elements")
+    VmString(inner)
+      abort(name + " needs only Float elements")
+    VmList(inner)
+      abort(name + " needs only Float elements")
+    VmArray(array_kind, inner)
+      abort(name + " needs only Float elements")
+    VmFunction(inner)
+      abort(name + " needs only Float elements")
+    VmNative(inner)
+      abort(name + " needs only Float elements")
+    VmConstructor(type_name, inner, fields)
+      abort(name + " needs only Float elements")
+    VmVariant(type_name, inner, fields, values)
+      abort(name + " needs only Float elements")
+
+vm_validate_array_values(values)
+  if len(values) == 0
+    0
+  else
+    checked = vm_array_float(head(values), "Array()")
+    vm_validate_array_values(tail(values))
+
+vm_validate_u8_array_values(values)
+  if len(values) == 0
+    0
+  else
+    match head(values)
+      VmFixedInt(kind, bits)
+        if kind == EXACT_U8
+          vm_validate_u8_array_values(tail(values))
+        else
+          abort("Array() needs only U8 elements")
+      VmInt(value)
+        abort("Array() needs only U8 elements")
+      VmFloat(value)
+        abort("Array() needs only U8 elements")
+      VmBool(value)
+        abort("Array() needs only U8 elements")
+      VmString(value)
+        abort("Array() needs only U8 elements")
+      VmList(value)
+        abort("Array() needs only U8 elements")
+      VmArray(array_kind, value)
+        abort("Array() needs only U8 elements")
+      VmFunction(value)
+        abort("Array() needs only U8 elements")
+      VmNative(value)
+        abort("Array() needs only U8 elements")
+      VmConstructor(type_name, value, fields)
+        abort("Array() needs only U8 elements")
+      VmVariant(type_name, value, fields, field_values)
+        abort("Array() needs only U8 elements")
+
+reverse_vm_values(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_vm_values(tail(input), [head(input)] + output)
+
+vm_array_matmul_cell(left, right, inner, columns, row, column, k, total)
+  if k == inner
+    total
+  else
+    left_value = vm_array_float(left[row * inner + k], "array_matmul()")
+    right_value = vm_array_float(right[k * columns + column], "array_matmul()")
+    vm_array_matmul_cell(left, right, inner, columns, row, column, k + 1, total + left_value * right_value)
+
+vm_array_matmul_values(left, right, rows, inner, columns, index, reversed)
+  if index == rows * columns
+    reverse_vm_values(reversed, [])
+  else
+    row = index / columns
+    column = index - row * columns
+    value = vm_array_matmul_cell(left, right, inner, columns, row, column, 0, 0.0)
+    vm_array_matmul_values(left, right, rows, inner, columns, index + 1, [VmFloat(value)] + reversed)
+
+vm_is_scalar_value(value)
+  match value
+    VmInt(inner)
+      true
+    VmFixedInt(kind, inner)
+      true
+    VmFloat(inner)
+      true
+    VmBool(inner)
+      true
+    VmString(inner)
+      false
+    VmList(inner)
+      false
+    VmArray(array_kind, inner)
+      false
+    VmFunction(inner)
+      false
+    VmNative(inner)
+      false
+    VmConstructor(type_name, inner, fields)
+      false
+    VmVariant(type_name, inner, fields, values)
+      false
+
+vm_validate_scalar_array_values(values)
+  if len(values) == 0
+    0
+  else
+    if vm_is_scalar_value(head(values))
+      vm_validate_scalar_array_values(tail(values))
+    else
+      abort("Array() needs only scalar elements")
+
+vm_call_array_constructor(args, kind)
+  checked = vm_expect_arity("Array", args, 1)
+  values = vm_list_values(head(args), "Array()")
+  if kind == VM_ARRAY_U8
+    valid = vm_validate_u8_array_values(values)
+    VmArray(kind, values)
+  elif kind == VM_ARRAY_SCALAR
+    valid = vm_validate_scalar_array_values(values)
+    VmArray(kind, values)
+  else
+    valid = vm_validate_array_values(values)
+    VmArray(kind, values)
+
+vm_call_array_matmul(args)
+  checked = vm_expect_arity("array_matmul", args, 5)
+  left = vm_array_values(args[0], VM_ARRAY_FLOAT, "array_matmul()")
+  rows = vm_array_int(args[1], "array_matmul()")
+  inner = vm_array_int(args[2], "array_matmul()")
+  right = vm_array_values(args[3], VM_ARRAY_FLOAT, "array_matmul()")
+  columns = vm_array_int(args[4], "array_matmul()")
+  if rows < 0 or inner < 0 or columns < 0
+    abort("array_matmul() dimensions cannot be negative")
+  else
+    if len(left) != rows * inner
+      abort("array_matmul() left length does not match rows * inner")
+    else
+      if len(right) != inner * columns
+        abort("array_matmul() right length does not match inner * columns")
+      else
+        VmArray(VM_ARRAY_FLOAT, vm_array_matmul_values(left, right, rows, inner, columns, 0, []))
+
+vm_array_fill_values(remaining, value, reversed)
+  if remaining == 0
+    reverse_vm_values(reversed, [])
+  else
+    vm_array_fill_values(remaining - 1, value, [VmFloat(value)] + reversed)
+
+vm_call_array_filled(args)
+  checked = vm_expect_arity("array_filled", args, 2)
+  count = vm_array_int(args[0], "array_filled()")
+  value = vm_array_float(args[1], "array_filled()")
+  if count < 0
+    abort("array_filled() count cannot be negative")
+  else
+    VmArray(VM_ARRAY_FLOAT, vm_array_fill_values(count, value, []))
+
+vm_array_fill_u8_values(remaining, value, reversed)
+  if remaining == 0
+    reverse_vm_values(reversed, [])
+  else
+    vm_array_fill_u8_values(remaining - 1, value, [value] + reversed)
+
+vm_call_array_filled_scalar(args)
+  checked = vm_expect_arity("array_filled", args, 2)
+  count = vm_array_int(args[0], "array_filled()")
+  if not vm_is_scalar_value(args[1])
+    abort("array_filled() needs a scalar value")
+  elif count < 0
+    abort("array_filled() count cannot be negative")
+  else
+    VmArray(VM_ARRAY_SCALAR, vm_array_fill_u8_values(count, args[1], []))
+
+vm_call_array_filled_u8(args)
+  checked = vm_expect_arity("array_filled", args, 2)
+  count = vm_array_int(args[0], "array_filled()")
+  match args[1]
+    VmFixedInt(kind, bits)
+      if kind != EXACT_U8
+        abort("array_filled() needs a U8 value")
+      else
+        if count < 0
+          abort("array_filled() count cannot be negative")
+        else
+          value = VmFixedInt(EXACT_U8, bits)
+          VmArray(VM_ARRAY_U8, vm_array_fill_u8_values(count, value, []))
+    VmInt(value)
+      abort("array_filled() needs a U8 value")
+    VmFloat(value)
+      abort("array_filled() needs a U8 value")
+    VmBool(value)
+      abort("array_filled() needs a U8 value")
+    VmString(value)
+      abort("array_filled() needs a U8 value")
+    VmList(value)
+      abort("array_filled() needs a U8 value")
+    VmArray(array_kind, value)
+      abort("array_filled() needs a U8 value")
+    VmFunction(value)
+      abort("array_filled() needs a U8 value")
+    VmNative(value)
+      abort("array_filled() needs a U8 value")
+    VmConstructor(type_name, value, fields)
+      abort("array_filled() needs a U8 value")
+    VmVariant(type_name, value, fields, values)
+      abort("array_filled() needs a U8 value")
+
+VM_U8_STRING_CHUNK_BYTES = 256
+
+vm_u8_array_byte(value)
+  match value
+    VmFixedInt(kind, bits)
+      if kind == EXACT_U8
+        byte_text(bits)
+      else
+        abort("byte_string() received a corrupt Array[U8]")
+    VmInt(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmFloat(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmBool(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmString(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmList(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmArray(kind, inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmFunction(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmNative(inner)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmConstructor(type_name, inner, fields)
+      abort("byte_string() received a corrupt Array[U8]")
+    VmVariant(type_name, inner, fields, nested)
+      abort("byte_string() received a corrupt Array[U8]")
+
+vm_u8_array_chunks(values, chunk, chunk_bytes, reversed)
+  if len(values) == 0
+    if chunk_bytes == 0
+      reversed
+    else
+      [chunk] + reversed
+  else
+    byte = vm_u8_array_byte(head(values))
+    if chunk_bytes == VM_U8_STRING_CHUNK_BYTES
+      vm_u8_array_chunks(tail(values), byte, 1, [chunk] + reversed)
+    else
+      vm_u8_array_chunks(tail(values), chunk + byte, chunk_bytes + 1, reversed)
+
+vm_reverse_string_chunks(input, output)
+  if len(input) == 0
+    output
+  else
+    vm_reverse_string_chunks(tail(input), [head(input)] + output)
+
+vm_merge_string_chunk_pairs(input, reversed)
+  if len(input) == 0
+    vm_reverse_string_chunks(reversed, [])
+  else
+    if len(input) == 1
+      vm_reverse_string_chunks([head(input)] + reversed, [])
+    else
+      merged = head(input) + head(tail(input))
+      vm_merge_string_chunk_pairs(tail(tail(input)), [merged] + reversed)
+
+vm_join_string_chunks(chunks)
+  if len(chunks) == 0
+    ""
+  else
+    if len(chunks) == 1
+      head(chunks)
+    else
+      vm_join_string_chunks(vm_merge_string_chunk_pairs(chunks, []))
+
+vm_u8_array_string(values)
+  reversed = vm_u8_array_chunks(values, "", 0, [])
+  vm_join_string_chunks(vm_reverse_string_chunks(reversed, []))
+
+vm_call_byte_string(args)
+  checked = vm_expect_arity("byte_string", args, 1)
+  values = vm_array_values(head(args), VM_ARRAY_U8, "byte_string()")
+  VmString(vm_u8_array_string(values))
+
+vm_normalize_array_index(index, count)
+  if index < 0
+    index + count
+  else
+    index
+
+vm_call_array_set(args)
+  checked = vm_expect_arity("array_set", args, 3)
+  values = vm_array_values(args[0], VM_ARRAY_FLOAT, "array_set()")
+  raw_index = vm_array_int(args[1], "array_set()")
+  value = vm_array_float(args[2], "array_set()")
+  index = vm_normalize_array_index(raw_index, len(values))
+  if index < 0 or index >= len(values)
+    abort("array_set() index is out of bounds")
+  else
+    VmArray(VM_ARRAY_FLOAT, values[0:index] + [VmFloat(value)] + values[index + 1:])
+
+vm_byte_at_text(value)
+  match value
+    VmString(text)
+      text
+    VmInt(inner)
+      abort("byte_at() needs (String, Int)")
+    VmFixedInt(kind, inner)
+      abort("byte_at() needs (String, Int)")
+    VmFloat(inner)
+      abort("byte_at() needs (String, Int)")
+    VmBool(inner)
+      abort("byte_at() needs (String, Int)")
+    VmList(inner)
+      abort("byte_at() needs (String, Int)")
+    VmArray(kind, inner)
+      abort("byte_at() needs (String, Int)")
+    VmFunction(inner)
+      abort("byte_at() needs (String, Int)")
+    VmNative(inner)
+      abort("byte_at() needs (String, Int)")
+    VmConstructor(type_name, inner, fields)
+      abort("byte_at() needs (String, Int)")
+    VmVariant(type_name, inner, fields, values)
+      abort("byte_at() needs (String, Int)")
+
+vm_byte_at_index(value)
+  match value
+    VmInt(index)
+      index
+    VmFixedInt(kind, inner)
+      abort("byte_at() needs (String, Int)")
+    VmFloat(inner)
+      abort("byte_at() needs (String, Int)")
+    VmBool(inner)
+      abort("byte_at() needs (String, Int)")
+    VmString(inner)
+      abort("byte_at() needs (String, Int)")
+    VmList(inner)
+      abort("byte_at() needs (String, Int)")
+    VmArray(kind, inner)
+      abort("byte_at() needs (String, Int)")
+    VmFunction(inner)
+      abort("byte_at() needs (String, Int)")
+    VmNative(inner)
+      abort("byte_at() needs (String, Int)")
+    VmConstructor(type_name, inner, fields)
+      abort("byte_at() needs (String, Int)")
+    VmVariant(type_name, inner, fields, values)
+      abort("byte_at() needs (String, Int)")
+
+vm_call_byte_at(args)
+  checked = vm_expect_arity("byte_at", args, 2)
+  text = vm_byte_at_text(args[0])
+  raw_index = vm_byte_at_index(args[1])
+  index = vm_normalize_array_index(raw_index, len(text))
+  if index < 0 or index >= len(text)
+    abort("index " + number_text(raw_index) + " is out of bounds for length " + number_text(len(text)))
+  else
+    VmInt(byte_at(text, index))
+
+vm_accelerate_input(values, reversed)
+  if len(values) == 0
+    list_reverse(reversed)
+  else
+    vm_accelerate_input(tail(values), [vm_array_float(head(values), "accelerate.matmul()")] + reversed)
+
+vm_accelerate_output(values: Array[Float], index: Int, reversed: List[VmValue]) -> List[VmValue]
+  if index == len(values)
+    reverse_vm_values(reversed, [])
+  else
+    vm_accelerate_output(values, index + 1, [VmFloat(values[index])] + reversed)
+
+vm_call_accelerate_matmul(args)
+  checked = vm_expect_arity("host_accelerate_matmul", args, 5)
+  left = vm_array_values(args[0], VM_ARRAY_FLOAT, "accelerate.matmul()")
+  rows = vm_array_int(args[1], "accelerate.matmul()")
+  inner = vm_array_int(args[2], "accelerate.matmul()")
+  right = vm_array_values(args[3], VM_ARRAY_FLOAT, "accelerate.matmul()")
+  columns = vm_array_int(args[4], "accelerate.matmul()")
+  product = host_accelerate_matmul(Array(vm_accelerate_input(left, [])), rows, inner, Array(vm_accelerate_input(right, [])), columns)
+  VmArray(VM_ARRAY_FLOAT, vm_accelerate_output(product, 0, []))
+
+vm_call_native(name, args, process_args, format_version)
+  if name == "host_accelerate_matmul"
+    if format_version < 10
+      abort("host_accelerate_matmul requires TBC2 format version 10")
+    else
+      vm_call_accelerate_matmul(args)
+  else
+    vm_call_native_existing(name, args, process_args, format_version)
+
+vm_call_native_existing(name, args, process_args, format_version)
+  if name == "byte_at"
+    if format_version < 8
+      abort("byte_at requires TBC2 format version 8")
+    else
+      vm_call_byte_at(args)
+  else
+    if name == "Float"
+      vm_call_float_conversion(args)
+    else
+      if exact_width_kind(name) >= 0
+        vm_call_fixed_conversion(name, args)
+      else
+        if name == "Int"
+          vm_call_int_conversion(args)
+        elif thea_float_to_int_name(name)
+          vm_call_float_to_int_conversion(name, args)
+        else
+          if name == "Array"
+            vm_call_array_constructor(args, VM_ARRAY_FLOAT)
+          elif name == THEA_U8_ARRAY_CONSTRUCTOR_RUNTIME
+            vm_call_array_constructor(args, VM_ARRAY_U8)
+          elif name == THEA_SCALAR_ARRAY_CONSTRUCTOR_RUNTIME or thea_packed_array_constructor_runtime(name)
+            vm_call_array_constructor(args, VM_ARRAY_SCALAR)
+          elif name == "array_matmul"
+            vm_call_array_matmul(args)
+          elif name == "array_filled"
+            vm_call_array_filled(args)
+          elif name == THEA_U8_ARRAY_FILLED_RUNTIME
+            vm_call_array_filled_u8(args)
+          elif name == THEA_SCALAR_ARRAY_FILLED_RUNTIME or thea_packed_array_filled_runtime(name)
+            vm_call_array_filled_scalar(args)
+          elif name == "array_set"
+            vm_call_array_set(args)
+          elif name == "byte_string"
+            vm_call_byte_string(args)
+          elif thea_unary_math_name(name)
+            vm_call_unary_math(name, args)
+          elif thea_binary_math_name(name)
+            vm_call_binary_math(name, args)
+          else
+            vm_call_non_math_native(name, args, process_args)
+vm_call_non_math_native(name, args, process_args)
+  if thea_typed_storage_name(name)
+    vm_call_typed_storage(name, args)
+  elif name == "list_compact" or name == "list_reverse"
+    checked = vm_expect_arity(name, args, 1)
+    values = vm_file_list(head(args), name)
+    if name == "list_compact"
+      VmList(list_compact(values))
+    else
+      VmList(list_reverse(values))
+  else
+    vm_call_host_native(name, args, process_args)
+
+vm_call_host_native(name, args, process_args)
+  if name == "host_read_file"
+    checked = vm_expect_arity(name, args, 1)
+    VmList(vm_file_strings(host_read_file(vm_file_text(head(args))), []))
+  else
+    if name == "host_read_file_bounded"
+      checked = vm_expect_arity(name, args, 2)
+      VmList(vm_file_strings(host_read_file_bounded(vm_file_text(head(args)), vm_file_int(args[1], name)), []))
+    else
+      if name == "host_read_file_range"
+        checked = vm_expect_arity(name, args, 3)
+        VmList(vm_file_strings(host_read_file_range(vm_file_text(head(args)), vm_file_int(args[1], name), vm_file_int(args[2], name)), []))
+      else
+        if name == "host_write_file"
+          checked = vm_expect_arity(name, args, 2)
+          VmInt(host_write_file(vm_file_text(head(args)), vm_file_text(args[1])))
+        else
+          vm_call_existing_non_math_native(name, args, process_args)
+
+
+vm_call_existing_non_math_native(name, args, process_args)
+  if name == "print"
+    checked = vm_expect_arity(name, args, 1)
+    value = head(args)
+    printed = print(vm_value_text(value))
+    value
+  else
+    if name == "len"
+      checked = vm_expect_arity(name, args, 1)
+      match head(args)
+        VmString(value)
+          VmInt(len(value))
+        VmList(values)
+          VmInt(len(values))
+        VmArray(kind, values)
+          VmInt(len(values))
+        VmInt(value)
+          abort("len() needs a String or List")
+        VmFixedInt(kind, value)
+          abort("len() needs a String or List")
+        VmFloat(value)
+          abort("len() needs a String or List")
+        VmBool(value)
+          abort("len() needs a String or List")
+        VmFunction(id)
+          abort("len() needs a String or List")
+        VmNative(value)
+          abort("len() needs a String or List")
+        VmConstructor(type_name, value, field_names)
+          abort("len() needs a String or List")
+        VmVariant(type_name, value, field_names, fields)
+          abort("len() needs a String or List")
+    else
+      if name == "head"
+        checked = vm_expect_arity(name, args, 1)
+        match head(args)
+          VmList(values)
+            if len(values) == 0
+              abort("head() needs a non-empty List")
+            else
+              head(values)
+          VmArray(kind, values)
+            abort("head() needs a List")
+          VmInt(value)
+            abort("head() needs a List")
+          VmFixedInt(kind, value)
+            abort("head() needs a List")
+          VmFloat(value)
+            abort("head() needs a List")
+          VmBool(value)
+            abort("head() needs a List")
+          VmString(value)
+            abort("head() needs a List")
+          VmFunction(id)
+            abort("head() needs a List")
+          VmNative(value)
+            abort("head() needs a List")
+          VmConstructor(type_name, value, field_names)
+            abort("head() needs a List")
+          VmVariant(type_name, value, field_names, fields)
+            abort("head() needs a List")
+      else
+        if name == "tail"
+          checked = vm_expect_arity(name, args, 1)
+          match head(args)
+            VmList(values)
+              if len(values) == 0
+                abort("tail() needs a non-empty List")
+              else
+                VmList(tail(values))
+            VmArray(kind, values)
+              abort("tail() needs a List")
+            VmInt(value)
+              abort("tail() needs a List")
+            VmFixedInt(kind, value)
+              abort("tail() needs a List")
+            VmFloat(value)
+              abort("tail() needs a List")
+            VmBool(value)
+              abort("tail() needs a List")
+            VmString(value)
+              abort("tail() needs a List")
+            VmFunction(id)
+              abort("tail() needs a List")
+            VmNative(value)
+              abort("tail() needs a List")
+            VmConstructor(type_name, value, field_names)
+              abort("tail() needs a List")
+            VmVariant(type_name, value, field_names, fields)
+              abort("tail() needs a List")
+        else
+          if name == "host_windows_paths"
+            checked = vm_expect_arity(name, args, 0)
+            VmBool(host_windows_paths())
+          elif name == "arguments"
+            checked = vm_expect_arity(name, args, 0)
+            VmList(vm_native_arguments(process_args))
+          else
+            if name == "read_file"
+              checked = vm_expect_arity(name, args, 1)
+              match head(args)
+                VmString(path)
+                  VmString(read_file(path))
+                VmInt(value)
+                  abort("read_file() needs a String")
+                VmFixedInt(kind, value)
+                  abort("read_file() needs a String")
+                VmFloat(value)
+                  abort("read_file() needs a String")
+                VmBool(value)
+                  abort("read_file() needs a String")
+                VmList(value)
+                  abort("read_file() needs a String")
+                VmArray(kind, value)
+                  abort("read_file() needs a String")
+                VmFunction(id)
+                  abort("read_file() needs a String")
+                VmNative(value)
+                  abort("read_file() needs a String")
+                VmConstructor(type_name, value, field_names)
+                  abort("read_file() needs a String")
+                VmVariant(type_name, value, field_names, fields)
+                  abort("read_file() needs a String")
+            else
+              if name == "write_file"
+                checked = vm_expect_arity(name, args, 2)
+                match head(args)
+                  VmString(path)
+                    match head(tail(args))
+                      VmString(contents)
+                        written = write_file(path, contents)
+                        VmInt(written)
+                      VmInt(value)
+                        abort("write_file() needs (String, String)")
+                      VmFixedInt(kind, value)
+                        abort("write_file() needs (String, String)")
+                      VmFloat(value)
+                        abort("write_file() needs (String, String)")
+                      VmBool(value)
+                        abort("write_file() needs (String, String)")
+                      VmList(value)
+                        abort("write_file() needs (String, String)")
+                      VmArray(kind, value)
+                        abort("write_file() needs (String, String)")
+                      VmFunction(id)
+                        abort("write_file() needs (String, String)")
+                      VmNative(value)
+                        abort("write_file() needs (String, String)")
+                      VmConstructor(type_name, value, field_names)
+                        abort("write_file() needs (String, String)")
+                      VmVariant(type_name, value, field_names, fields)
+                        abort("write_file() needs (String, String)")
+                  VmInt(value)
+                    abort("write_file() needs (String, String)")
+                  VmFixedInt(kind, value)
+                    abort("write_file() needs (String, String)")
+                  VmFloat(value)
+                    abort("write_file() needs (String, String)")
+                  VmBool(value)
+                    abort("write_file() needs (String, String)")
+                  VmList(value)
+                    abort("write_file() needs (String, String)")
+                  VmArray(kind, value)
+                    abort("write_file() needs (String, String)")
+                  VmFunction(id)
+                    abort("write_file() needs (String, String)")
+                  VmNative(value)
+                    abort("write_file() needs (String, String)")
+                  VmConstructor(type_name, value, field_names)
+                    abort("write_file() needs (String, String)")
+                  VmVariant(type_name, value, field_names, fields)
+                    abort("write_file() needs (String, String)")
+              else
+                if name == "host_process_wait" or name == "host_process_start"
+                  checked = vm_expect_arity(name, args, 2)
+                  executable = vm_process_argument(head(args))
+                  process_arguments = vm_process_argument_list(head(tail(args)))
+                  VmInt(if name == "host_process_start" then host_process_start(executable, process_arguments) else host_process_wait(executable, process_arguments))
+                elif name == "host_process_status"
+                  checked = vm_expect_arity(name, args, 2)
+                  VmInt(host_process_status(vm_expect_int(name, args[0]), vm_expect_int(name, args[1])))
+                elif name == "host_memory_control"
+                  checked = vm_expect_arity(name, args, 2)
+                  operation = vm_expect_int(name, args[0])
+                  value = vm_expect_int(name, args[1])
+                  if operation == 9 then VmInt(0) else abort("memory controls require a native executable")
+                else
+                  vm_call_language_native(name, args)
+
+vm_utf8_is_cont(b) = b >= 128 and b < 192
+
+vm_utf8_scalar(text, index)
+  length = len(text)
+  if index >= length
+    abort("internal: truncated UTF-8")
+  else
+    lead = byte_at(text, index)
+    if lead < 128
+      VmUtf8(lead, index + 1)
+    elif lead >= 194 and lead <= 223
+      if index + 1 < length
+        b1 = byte_at(text, index + 1)
+        if vm_utf8_is_cont(b1)
+          VmUtf8((lead - 192) * 64 + (b1 - 128), index + 2)
+        else
+          VmUtf8(65533, index + 1)
+      else
+        VmUtf8(65533, index + 1)
+    elif lead >= 224 and lead <= 239
+      if index + 2 < length
+        b1 = byte_at(text, index + 1)
+        b2 = byte_at(text, index + 2)
+        if vm_utf8_is_cont(b1) and vm_utf8_is_cont(b2)
+          cp = (lead - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+          if cp >= 2048 and (cp < 55296 or cp >= 57344)
+            VmUtf8(cp, index + 3)
+          else
+            VmUtf8(65533, index + 1)
+        else
+          VmUtf8(65533, index + 1)
+      else
+        VmUtf8(65533, index + 1)
+    elif lead >= 240 and lead <= 244
+      if index + 3 < length
+        b1 = byte_at(text, index + 1)
+        b2 = byte_at(text, index + 2)
+        b3 = byte_at(text, index + 3)
+        if vm_utf8_is_cont(b1) and vm_utf8_is_cont(b2) and vm_utf8_is_cont(b3)
+          cp = (lead - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+          if cp >= 65536 and cp <= 1114111
+            VmUtf8(cp, index + 4)
+          else
+            VmUtf8(65533, index + 1)
+        else
+          VmUtf8(65533, index + 1)
+      else
+        VmUtf8(65533, index + 1)
+    else
+      VmUtf8(65533, index + 1)
+
+type VmUtf8
+  VmUtf8(value: Int, next: Int)
+
+vm_decode_scalars(text, index, reversed)
+  if index >= len(text)
+    VmList(reverse_vm_ints(reversed, []))
+  else
+    match vm_utf8_scalar(text, index)
+      VmUtf8(value, next)
+        vm_decode_scalars(text, next, [VmInt(value)] + reversed)
+
+reverse_vm_ints(input, output)
+  if len(input) == 0
+    output
+  else
+    reverse_vm_ints(tail(input), [head(input)] + output)
+
+vm_count_scalars(text, index, count)
+  if index >= len(text)
+    VmInt(count)
+  else
+    match vm_utf8_scalar(text, index)
+      VmUtf8(value, next)
+        vm_count_scalars(text, next, count + 1)
+
+vm_expect_int(name, value)
+  match value
+    VmInt(number)
+      number
+    VmFixedInt(kind, number)
+      abort(name + "() needs Int")
+    VmFloat(number)
+      abort(name + "() needs Int")
+    VmBool(flag)
+      abort(name + "() needs Int")
+    VmString(text)
+      abort(name + "() needs Int")
+    VmList(values)
+      abort(name + "() needs Int")
+    VmArray(kind, values)
+      abort(name + "() needs Int")
+    VmFunction(id)
+      abort(name + "() needs Int")
+    VmNative(native)
+      abort(name + "() needs Int")
+    VmConstructor(type_name, constructor, fields)
+      abort(name + "() needs Int")
+    VmVariant(type_name, constructor, fields, values)
+      abort(name + "() needs Int")
+
+WRAP32 = 4294967295
+
+int_wrapping_add(a, b)
+  low = (a & WRAP32) + (b & WRAP32)
+  high = ((a >> 32) & WRAP32) + ((b >> 32) & WRAP32) + (low >> 32)
+  ((high & WRAP32) << 32) | (low & WRAP32)
+
+int_wrapping_sub(a, b)
+  int_wrapping_add(a, int_wrapping_add((0 - 1) ^ b, 1))
+
+vm_call_language_native(name, args)
+  if name == "wrapping_add"
+    checked = vm_expect_arity(name, args, 2)
+    VmInt(int_wrapping_add(vm_expect_int(name, head(args)), vm_expect_int(name, args[1])))
+  else
+    if name == "wrapping_sub"
+      checked = vm_expect_arity(name, args, 2)
+      VmInt(int_wrapping_sub(vm_expect_int(name, head(args)), vm_expect_int(name, args[1])))
+    else
+      if name == "wrapping_mul"
+        checked = vm_expect_arity(name, args, 2)
+        VmInt(wrapping_mul(vm_expect_int(name, head(args)), vm_expect_int(name, args[1])))
+      else
+        if name == "scalars"
+          checked = vm_expect_arity(name, args, 1)
+          match head(args)
+            VmString(text)
+              vm_decode_scalars(text, 0, [])
+            VmInt(value)
+              abort("scalars() needs a String")
+            VmFixedInt(kind, value)
+              abort("scalars() needs a String")
+            VmFloat(value)
+              abort("scalars() needs a String")
+            VmBool(value)
+              abort("scalars() needs a String")
+            VmList(values)
+              abort("scalars() needs a String")
+            VmArray(kind, values)
+              abort("scalars() needs a String")
+            VmFunction(id)
+              abort("scalars() needs a String")
+            VmNative(value)
+              abort("scalars() needs a String")
+            VmConstructor(type_name, value, field_names)
+              abort("scalars() needs a String")
+            VmVariant(type_name, value, field_names, fields)
+              abort("scalars() needs a String")
+        else
+          if name == "scalar_count"
+            checked = vm_expect_arity(name, args, 1)
+            match head(args)
+              VmString(text)
+                vm_count_scalars(text, 0, 0)
+              VmInt(value)
+                abort("scalar_count() needs a String")
+              VmFixedInt(kind, value)
+                abort("scalar_count() needs a String")
+              VmFloat(value)
+                abort("scalar_count() needs a String")
+              VmBool(value)
+                abort("scalar_count() needs a String")
+              VmList(values)
+                abort("scalar_count() needs a String")
+              VmArray(kind, values)
+                abort("scalar_count() needs a String")
+              VmFunction(id)
+                abort("scalar_count() needs a String")
+              VmNative(value)
+                abort("scalar_count() needs a String")
+              VmConstructor(type_name, value, field_names)
+                abort("scalar_count() needs a String")
+              VmVariant(type_name, value, field_names, fields)
+                abort("scalar_count() needs a String")
+          else
+            if name == "buffer"
+              checked = vm_expect_arity(name, args, 0)
+              VmList([])
+            else
+              if name == "buffer_push"
+                checked = vm_expect_arity(name, args, 2)
+                match head(args)
+                  VmList(values)
+                    VmList(values + [args[1]])
+                  VmInt(value)
+                    abort("buffer_push() needs a List")
+                  VmFixedInt(kind, value)
+                    abort("buffer_push() needs a List")
+                  VmFloat(value)
+                    abort("buffer_push() needs a List")
+                  VmBool(value)
+                    abort("buffer_push() needs a List")
+                  VmString(text)
+                    abort("buffer_push() needs a List")
+                  VmArray(kind, values)
+                    abort("buffer_push() needs a List")
+                  VmFunction(id)
+                    abort("buffer_push() needs a List")
+                  VmNative(value)
+                    abort("buffer_push() needs a List")
+                  VmConstructor(type_name, value, field_names)
+                    abort("buffer_push() needs a List")
+                  VmVariant(type_name, value, field_names, fields)
+                    abort("buffer_push() needs a List")
+              else
+                if name == "buffer_len"
+                  checked = vm_expect_arity(name, args, 1)
+                  match head(args)
+                    VmList(values)
+                      VmInt(len(values))
+                    VmInt(value)
+                      abort("buffer_len() needs a List")
+                    VmFixedInt(kind, value)
+                      abort("buffer_len() needs a List")
+                    VmFloat(value)
+                      abort("buffer_len() needs a List")
+                    VmBool(value)
+                      abort("buffer_len() needs a List")
+                    VmString(text)
+                      abort("buffer_len() needs a List")
+                    VmArray(kind, values)
+                      abort("buffer_len() needs a List")
+                    VmFunction(id)
+                      abort("buffer_len() needs a List")
+                    VmNative(value)
+                      abort("buffer_len() needs a List")
+                    VmConstructor(type_name, value, field_names)
+                      abort("buffer_len() needs a List")
+                    VmVariant(type_name, value, field_names, fields)
+                      abort("buffer_len() needs a List")
+                else
+                  if name == "freeze"
+                    checked = vm_expect_arity(name, args, 1)
+                    head(args)
+                  else
+                    vm_call_scalar_native(name, args)
+
+vm_call_scalar_native(name, args)
+  checked = vm_expect_arity(name, args, 1)
+  value = head(args)
+  if name == "parse_number"
+    match value
+      VmString(text)
+        VmInt(parse_number(text))
+      VmInt(inner)
+        abort("parse_number() needs a String")
+      VmFixedInt(kind, inner)
+        abort("parse_number() needs a String")
+      VmFloat(inner)
+        abort("parse_number() needs a String")
+      VmBool(inner)
+        abort("parse_number() needs a String")
+      VmList(inner)
+        abort("parse_number() needs a String")
+      VmArray(kind, inner)
+        abort("parse_number() needs a String")
+      VmFunction(inner)
+        abort("parse_number() needs a String")
+      VmNative(inner)
+        abort("parse_number() needs a String")
+      VmConstructor(type_name, inner, fields)
+        abort("parse_number() needs a String")
+      VmVariant(type_name, inner, fields, values)
+        abort("parse_number() needs a String")
+  else
+    if name == "number_text"
+      match value
+        VmInt(number)
+          VmString(number_text(number))
+        VmFixedInt(kind, inner)
+          abort("number_text() needs an Int")
+        VmFloat(inner)
+          abort("number_text() needs an Int")
+        VmBool(inner)
+          abort("number_text() needs an Int")
+        VmString(inner)
+          abort("number_text() needs an Int")
+        VmList(inner)
+          abort("number_text() needs an Int")
+        VmArray(kind, inner)
+          abort("number_text() needs an Int")
+        VmFunction(inner)
+          abort("number_text() needs an Int")
+        VmNative(inner)
+          abort("number_text() needs an Int")
+        VmConstructor(type_name, inner, fields)
+          abort("number_text() needs an Int")
+        VmVariant(type_name, inner, fields, values)
+          abort("number_text() needs an Int")
+    else
+      if name == "parse_float"
+        match value
+          VmString(text)
+            VmFloat(parse_float(text))
+          VmInt(inner)
+            abort("parse_float() needs a String")
+          VmFixedInt(kind, inner)
+            abort("parse_float() needs a String")
+          VmFloat(inner)
+            abort("parse_float() needs a String")
+          VmBool(inner)
+            abort("parse_float() needs a String")
+          VmList(inner)
+            abort("parse_float() needs a String")
+          VmArray(kind, inner)
+            abort("parse_float() needs a String")
+          VmFunction(inner)
+            abort("parse_float() needs a String")
+          VmNative(inner)
+            abort("parse_float() needs a String")
+          VmConstructor(type_name, inner, fields)
+            abort("parse_float() needs a String")
+          VmVariant(type_name, inner, fields, values)
+            abort("parse_float() needs a String")
+      else
+        if name == "float_text"
+          match value
+            VmFloat(number)
+              VmString(float_text(number))
+            VmInt(inner)
+              abort("float_text() needs a Float")
+            VmFixedInt(kind, inner)
+              abort("float_text() needs a Float")
+            VmBool(inner)
+              abort("float_text() needs a Float")
+            VmString(inner)
+              abort("float_text() needs a Float")
+            VmList(inner)
+              abort("float_text() needs a Float")
+            VmArray(kind, inner)
+              abort("float_text() needs a Float")
+            VmFunction(inner)
+              abort("float_text() needs a Float")
+            VmNative(inner)
+              abort("float_text() needs a Float")
+            VmConstructor(type_name, inner, fields)
+              abort("float_text() needs a Float")
+            VmVariant(type_name, inner, fields, values)
+              abort("float_text() needs a Float")
+        else
+          if name == "byte_code"
+            match value
+              VmString(text)
+                if len(text) == 1
+                  VmInt(byte_code(text))
+                else
+                  abort("byte_code() needs one byte")
+              VmInt(inner)
+                abort("byte_code() needs a String")
+              VmFixedInt(kind, inner)
+                abort("byte_code() needs a String")
+              VmFloat(inner)
+                abort("byte_code() needs a String")
+              VmBool(inner)
+                abort("byte_code() needs a String")
+              VmList(inner)
+                abort("byte_code() needs a String")
+              VmArray(kind, inner)
+                abort("byte_code() needs a String")
+              VmFunction(inner)
+                abort("byte_code() needs a String")
+              VmNative(inner)
+                abort("byte_code() needs a String")
+              VmConstructor(type_name, inner, fields)
+                abort("byte_code() needs a String")
+              VmVariant(type_name, inner, fields, values)
+                abort("byte_code() needs a String")
+          else
+            if name == "byte_text"
+              match value
+                VmInt(number)
+                  VmString(byte_text(number))
+                VmFixedInt(kind, inner)
+                  abort("byte_text() needs an Int")
+                VmFloat(inner)
+                  abort("byte_text() needs an Int")
+                VmBool(inner)
+                  abort("byte_text() needs an Int")
+                VmString(inner)
+                  abort("byte_text() needs an Int")
+                VmList(inner)
+                  abort("byte_text() needs an Int")
+                VmArray(kind, inner)
+                  abort("byte_text() needs an Int")
+                VmFunction(inner)
+                  abort("byte_text() needs an Int")
+                VmNative(inner)
+                  abort("byte_text() needs an Int")
+                VmConstructor(type_name, inner, fields)
+                  abort("byte_text() needs an Int")
+                VmVariant(type_name, inner, fields, values)
+                  abort("byte_text() needs an Int")
+            else
+              if name == "exit"
+                match value
+                  VmInt(code)
+                    exit(code)
+                  VmFixedInt(kind, inner)
+                    abort("exit() needs an Int")
+                  VmFloat(inner)
+                    abort("exit() needs an Int")
+                  VmBool(inner)
+                    abort("exit() needs an Int")
+                  VmString(inner)
+                    abort("exit() needs an Int")
+                  VmList(inner)
+                    abort("exit() needs an Int")
+                  VmArray(kind, inner)
+                    abort("exit() needs an Int")
+                  VmFunction(inner)
+                    abort("exit() needs an Int")
+                  VmNative(inner)
+                    abort("exit() needs an Int")
+                  VmConstructor(type_name, inner, fields)
+                    abort("exit() needs an Int")
+                  VmVariant(type_name, inner, fields, values)
+                    abort("exit() needs an Int")
+              else
+                if name == "abort"
+                  match value
+                    VmString(message)
+                      abort(message)
+                    VmInt(inner)
+                      abort("abort() needs a String")
+                    VmFixedInt(kind, inner)
+                      abort("abort() needs a String")
+                    VmFloat(inner)
+                      abort("abort() needs a String")
+                    VmBool(inner)
+                      abort("abort() needs a String")
+                    VmList(inner)
+                      abort("abort() needs a String")
+                    VmArray(kind, inner)
+                      abort("abort() needs a String")
+                    VmFunction(inner)
+                      abort("abort() needs a String")
+                    VmNative(inner)
+                      abort("abort() needs a String")
+                    VmConstructor(type_name, inner, fields)
+                      abort("abort() needs a String")
+                    VmVariant(type_name, inner, fields, values)
+                      abort("abort() needs a String")
+                else
+                  abort("unknown bytecode native " + name)
+
+vm_construct(type_name: String, name: String, field_names: List[String], args: List[VmValue]) -> VmValue
+  if len(args) != len(field_names)
+    abort(name + "() has the wrong arity")
+  else
+    VmVariant(type_name, name, field_names, args)
+
+vm_bool(value, version)
+  match value
+    VmBool(flag)
+      flag
+    VmInt(number)
+      if version == 0
+        number != 0
+      else
+        abort("format-1 condition is not Bool")
+    VmFixedInt(kind, number)
+      abort("condition is not Bool")
+    VmFloat(number)
+      abort("condition is not Bool")
+    VmString(text)
+      abort("condition is not Bool")
+    VmList(values)
+      abort("condition is not Bool")
+    VmArray(kind, values)
+      abort("condition is not Bool")
+    VmFunction(id)
+      abort("condition is not Bool")
+    VmNative(name)
+      abort("condition is not Bool")
+    VmConstructor(type_name, name, fields)
+      abort("condition is not Bool")
+    VmVariant(type_name, name, fields, values)
+      abort("condition is not Bool")
+
+vm_neg(value)
+  match value
+    VmInt(number)
+      if number == 0 - 9223372036854775807 - 1
+        abort("Int overflow")
+      else
+        VmInt(0 - number)
+    VmFixedInt(kind, number)
+      abort("cannot negate " + exact_width_name(kind))
+    VmFloat(number)
+      VmFloat(-number)
+    VmBool(flag)
+      abort("cannot negate Bool")
+    VmString(text)
+      abort("cannot negate String")
+    VmList(values)
+      abort("cannot negate List")
+    VmArray(kind, values)
+      abort("cannot negate Array")
+    VmFunction(id)
+      abort("cannot negate function")
+    VmNative(name)
+      abort("cannot negate native")
+    VmConstructor(type_name, name, fields)
+      abort("cannot negate constructor")
+    VmVariant(type_name, name, fields, values)
+      abort("cannot negate value")
+
+vm_bit_not(value)
+  match value
+    VmInt(number)
+      VmInt(~number)
+    VmFixedInt(kind, number)
+      VmFixedInt(kind, exact_width_normalize(kind, ~number))
+    VmFloat(number)
+      abort("cannot apply ~ to Float")
+    VmBool(flag)
+      abort("cannot apply ~ to Bool")
+    VmString(text)
+      abort("cannot apply ~ to String")
+    VmList(values)
+      abort("cannot apply ~ to List")
+    VmArray(kind, values)
+      abort("cannot apply ~ to Array")
+    VmFunction(id)
+      abort("cannot apply ~ to function")
+    VmNative(name)
+      abort("cannot apply ~ to native")
+    VmConstructor(type_name, name, fields)
+      abort("cannot apply ~ to constructor")
+    VmVariant(type_name, name, fields, values)
+      abort("cannot apply ~ to value")
+
+vm_binary(op, left, right, format_version)
+  if op == VM_OP_EQUAL
+    VmBool(vm_value_equal(left, right))
+  else
+    if op == VM_OP_NOT_EQUAL
+      VmBool(vm_value_equal(left, right) == false)
+    else
+      vm_binary_typed(op, left, right, format_version)
+
+vm_exact_arithmetic_opcode(op)
+  op == VM_OP_ADD_INT or op == VM_OP_SUB_INT or op == VM_OP_MUL_INT or op == VM_OP_DIV_INT or op == VM_OP_REMAINDER_INT
+
+vm_binary_typed(op, left, right, format_version)
+  match left
+    VmInt(a)
+      match right
+        VmInt(b)
+          vm_binary_int(op, a, b)
+        VmFixedInt(kind, b)
+          abort("mixed Int and exact-width bytecode operation")
+        VmFloat(b)
+          abort("mixed Int and Float bytecode operation")
+        VmBool(b)
+          abort("invalid Int bytecode operation")
+        VmString(b)
+          abort("invalid Int bytecode operation")
+        VmList(b)
+          abort("invalid Int bytecode operation")
+        VmArray(kind, b)
+          abort("invalid Int bytecode operation")
+        VmFunction(b)
+          abort("invalid Int bytecode operation")
+        VmNative(b)
+          abort("invalid Int bytecode operation")
+        VmConstructor(bt, bn, bf)
+          abort("invalid Int bytecode operation")
+        VmVariant(bt, bn, bf, bv)
+          abort("invalid Int bytecode operation")
+    VmFixedInt(a_kind, a)
+      match right
+        VmFixedInt(b_kind, b)
+          if a_kind == b_kind
+            if format_version < 7 and vm_exact_arithmetic_opcode(op)
+              abort("exact-width arithmetic requires TBC2 format version 7")
+            else
+              vm_binary_fixed(op, a_kind, a, b)
+          else
+            abort("mixed exact-width bytecode operation")
+        VmInt(b)
+          if op == VM_OP_SHIFT_LEFT or op == VM_OP_SHIFT_RIGHT
+            if format_version < 7
+              abort("exact-width shifts require TBC2 format version 7")
+            else
+              vm_binary_fixed_shift(op, a_kind, a, b)
+          else
+            abort("mixed exact-width and Int bytecode operation")
+        VmFloat(b)
+          abort("mixed exact-width and Float bytecode operation")
+        VmBool(b)
+          abort("invalid exact-width bytecode operation")
+        VmString(b)
+          abort("invalid exact-width bytecode operation")
+        VmList(b)
+          abort("invalid exact-width bytecode operation")
+        VmArray(kind, b)
+          abort("invalid exact-width bytecode operation")
+        VmFunction(b)
+          abort("invalid exact-width bytecode operation")
+        VmNative(b)
+          abort("invalid exact-width bytecode operation")
+        VmConstructor(bt, bn, bf)
+          abort("invalid exact-width bytecode operation")
+        VmVariant(bt, bn, bf, bv)
+          abort("invalid exact-width bytecode operation")
+    VmFloat(a)
+      match right
+        VmFloat(b)
+          vm_binary_float(op, a, b)
+        VmInt(b)
+          abort("mixed Float and Int bytecode operation")
+        VmFixedInt(kind, b)
+          abort("mixed Float and exact-width bytecode operation")
+        VmBool(b)
+          abort("invalid Float bytecode operation")
+        VmString(b)
+          abort("invalid Float bytecode operation")
+        VmList(b)
+          abort("invalid Float bytecode operation")
+        VmArray(kind, b)
+          abort("invalid Float bytecode operation")
+        VmFunction(b)
+          abort("invalid Float bytecode operation")
+        VmNative(b)
+          abort("invalid Float bytecode operation")
+        VmConstructor(bt, bn, bf)
+          abort("invalid Float bytecode operation")
+        VmVariant(bt, bn, bf, bv)
+          abort("invalid Float bytecode operation")
+    VmString(a)
+      match right
+        VmString(b)
+          if op == VM_OP_CONCAT_STRING
+            VmString(a + b)
+          else
+            vm_binary_string_order(op, a, b)
+        VmInt(b)
+          abort("invalid String bytecode operation")
+        VmFixedInt(kind, b)
+          abort("invalid String bytecode operation")
+        VmFloat(b)
+          abort("invalid String bytecode operation")
+        VmBool(b)
+          abort("invalid String bytecode operation")
+        VmList(b)
+          abort("invalid String bytecode operation")
+        VmArray(kind, b)
+          abort("invalid String bytecode operation")
+        VmFunction(b)
+          abort("invalid String bytecode operation")
+        VmNative(b)
+          abort("invalid String bytecode operation")
+        VmConstructor(bt, bn, bf)
+          abort("invalid String bytecode operation")
+        VmVariant(bt, bn, bf, bv)
+          abort("invalid String bytecode operation")
+    VmList(a)
+      match right
+        VmList(b)
+          if op == VM_OP_CONCAT_LIST
+            VmList(a + b)
+          else
+            abort("invalid List bytecode operation")
+        VmArray(kind, b)
+          abort("invalid List bytecode operation")
+        VmInt(b)
+          abort("invalid List bytecode operation")
+        VmFixedInt(kind, b)
+          abort("invalid List bytecode operation")
+        VmFloat(b)
+          abort("invalid List bytecode operation")
+        VmBool(b)
+          abort("invalid List bytecode operation")
+        VmString(b)
+          abort("invalid List bytecode operation")
+        VmFunction(b)
+          abort("invalid List bytecode operation")
+        VmNative(b)
+          abort("invalid List bytecode operation")
+        VmConstructor(bt, bn, bf)
+          abort("invalid List bytecode operation")
+        VmVariant(bt, bn, bf, bv)
+          abort("invalid List bytecode operation")
+    VmBool(a)
+      abort("invalid Bool bytecode operation")
+    VmArray(kind, values)
+      abort("invalid Array bytecode operation")
+    VmFunction(a)
+      abort("invalid function bytecode operation")
+    VmNative(a)
+      abort("invalid native bytecode operation")
+    VmConstructor(at, an, af)
+      abort("invalid constructor bytecode operation")
+    VmVariant(at, an, af, av)
+      abort("invalid value bytecode operation")
+
+vm_string_compare_at(left, right, index)
+  left_len = len(left)
+  right_len = len(right)
+  if index == left_len
+    if index == right_len
+      0
+    else
+      -1
+  else
+    if index == right_len
+      1
+    else
+      left_byte = byte_at(left, index)
+      right_byte = byte_at(right, index)
+      if left_byte == right_byte
+        vm_string_compare_at(left, right, index + 1)
+      else
+        if left_byte < right_byte
+          -1
+        else
+          1
+
+vm_binary_string_order(op, left, right)
+  order = vm_string_compare_at(left, right, 0)
+  if op == VM_OP_LESS_STRING
+    VmBool(order < 0)
+  else
+    if op == VM_OP_GREATER_STRING
+      VmBool(order > 0)
+    else
+      if op == VM_OP_LESS_EQUAL_STRING
+        VmBool(order <= 0)
+      else
+        if op == VM_OP_GREATER_EQUAL_STRING
+          VmBool(order >= 0)
+        else
+          abort("invalid String bytecode operation")
+
+INT64_MAX = 9223372036854775807
+INT64_MIN = 0 - 9223372036854775807 - 1
+
+int_add_overflows(a, b)
+  if b >= 0
+    a > INT64_MAX - b
+  else
+    a < INT64_MIN - b
+
+int_sub_overflows(a, b)
+  if b == INT64_MIN
+    a >= 0
+  else
+    int_add_overflows(a, 0 - b)
+
+int_mul_overflows(a, b)
+  if a == 0 or b == 0
+    false
+  else
+    if a == -1
+      b == INT64_MIN
+    else
+      if b == -1
+        a == INT64_MIN
+      else
+        if a > 0
+          if b > 0
+            a > INT64_MAX / b
+          else
+            b < INT64_MIN / a
+        else
+          if b > 0
+            a < INT64_MIN / b
+          else
+            a < INT64_MAX / b
+
+vm_binary_int(op, a, b)
+  if op == VM_OP_ADD_INT
+    if int_add_overflows(a, b)
+      abort("Int overflow")
+    else
+      VmInt(a + b)
+  else
+    if op == VM_OP_SUB_INT
+      if int_sub_overflows(a, b)
+        abort("Int overflow")
+      else
+        VmInt(a - b)
+    else
+      if op == VM_OP_MUL_INT
+        if int_mul_overflows(a, b)
+          abort("Int overflow")
+        else
+          VmInt(a * b)
+      else
+        if op == VM_OP_DIV_INT
+          if a == INT64_MIN and b == -1
+            abort("Int division overflow")
+          else
+            VmInt(a / b)
+        else
+          if op == VM_OP_LESS_INT
+            VmBool(a < b)
+          else
+            if op == VM_OP_GREATER_INT
+              VmBool(a > b)
+            else
+              if op == VM_OP_LESS_EQUAL_INT
+                VmBool(a <= b)
+              else
+                if op == VM_OP_GREATER_EQUAL_INT
+                  VmBool(a >= b)
+                else
+                  if op == VM_OP_REMAINDER_INT
+                    VmInt(a % b)
+                  else
+                    if op == VM_OP_POWER_INT
+                      VmInt(vm_int_power(a, b, 1))
+                    else
+                      if op == VM_OP_BIT_AND
+                        VmInt(a & b)
+                      else
+                        if op == VM_OP_BIT_OR
+                          VmInt(a | b)
+                        else
+                          if op == VM_OP_BIT_XOR
+                            VmInt(a ^ b)
+                          else
+                            if op == VM_OP_SHIFT_LEFT
+                              VmInt(a << (b & 63))
+                            else
+                              if op == VM_OP_SHIFT_RIGHT
+                                VmInt(a >> (b & 63))
+                              else
+                                abort("invalid Int bytecode opcode")
+
+vm_binary_fixed(op, kind, a, b)
+  if op == VM_OP_ADD_INT
+    VmFixedInt(kind, exact_width_normalize(kind, wrapping_add(a, b)))
+  else
+    if op == VM_OP_SUB_INT
+      VmFixedInt(kind, exact_width_normalize(kind, wrapping_sub(a, b)))
+    else
+      if op == VM_OP_MUL_INT
+        VmFixedInt(kind, exact_width_normalize(kind, wrapping_mul(a, b)))
+      else
+        if op == VM_OP_DIV_INT
+          VmFixedInt(kind, exact_width_normalize(kind, exact_width_divide(kind, a, b)))
+        else
+          if op == VM_OP_REMAINDER_INT
+            VmFixedInt(kind, exact_width_normalize(kind, exact_width_remainder(kind, a, b)))
+          else
+            if op == VM_OP_BIT_AND
+              VmFixedInt(kind, exact_width_normalize(kind, a & b))
+            else
+              if op == VM_OP_BIT_OR
+                VmFixedInt(kind, exact_width_normalize(kind, a | b))
+              else
+                if op == VM_OP_BIT_XOR
+                  VmFixedInt(kind, exact_width_normalize(kind, a ^ b))
+                else
+                  if op == VM_OP_LESS_INT
+                    VmBool(exact_width_less(kind, a, b))
+                  else
+                    if op == VM_OP_GREATER_INT
+                      VmBool(exact_width_less(kind, b, a))
+                    else
+                      if op == VM_OP_LESS_EQUAL_INT
+                        VmBool(exact_width_less(kind, b, a) == false)
+                      else
+                        if op == VM_OP_GREATER_EQUAL_INT
+                          VmBool(exact_width_less(kind, a, b) == false)
+                        else
+                          abort("invalid exact-width bytecode opcode")
+
+vm_binary_fixed_shift(op, kind, value, count)
+  if op == VM_OP_SHIFT_LEFT
+    VmFixedInt(kind, exact_width_shift_left(kind, value, count))
+  else
+    if op == VM_OP_SHIFT_RIGHT
+      VmFixedInt(kind, exact_width_shift_right(kind, value, count))
+    else
+      abort("invalid exact-width shift opcode")
+
+vm_int_power(base, exponent, result)
+  if exponent < 0
+    abort("negative Int exponent")
+  else
+    if exponent == 0
+      result
+    else
+      half = exponent / 2
+      if half * 2 == exponent
+        vm_int_power(wrapping_mul(base, base), half, result)
+      else
+        vm_int_power(wrapping_mul(base, base), half, wrapping_mul(result, base))
+
+vm_binary_float(op, a, b)
+  if op == VM_OP_ADD_FLOAT
+    VmFloat(a + b)
+  else
+    if op == VM_OP_SUB_FLOAT
+      VmFloat(a - b)
+    else
+      if op == VM_OP_MUL_FLOAT
+        VmFloat(a * b)
+      else
+        if op == VM_OP_DIV_FLOAT
+          VmFloat(a / b)
+        else
+          if op == VM_OP_LESS_FLOAT
+            VmBool(a < b)
+          else
+            if op == VM_OP_GREATER_FLOAT
+              VmBool(a > b)
+            else
+              if op == VM_OP_LESS_EQUAL_FLOAT
+                VmBool(a <= b)
+              else
+                if op == VM_OP_GREATER_EQUAL_FLOAT
+                  VmBool(a >= b)
+                else
+                  if op == VM_OP_REMAINDER_FLOAT
+                    VmFloat(fmod(a, b))
+                  else
+                    if op == VM_OP_POWER_FLOAT
+                      VmFloat(pow(a, b))
+                    else
+                      abort("invalid Float bytecode opcode")
+
+vm_read_u16(code, ip)
+  if ip + 2 >= len(code)
+    abort("truncated bytecode operand")
+  else
+    byte_at(code, ip + 1) * 256 + byte_at(code, ip + 2)
+
+vm_read_i16(code, ip)
+  raw = vm_read_u16(code, ip)
+  if raw >= 32768
+    raw - 65536
+  else
+    raw
+
+vm_normal_index(raw, length)
+  value = vm_negative_relative(raw, length)
+  if value < 0
+    abort("negative index is out of bounds")
+  else
+    if value >= length
+      abort("index is out of bounds")
+    else
+      value
+
+vm_slice_bound(raw, length)
+  value = vm_negative_relative(raw, length)
+  if value < 0
+    0
+  else
+    if value > length
+      length
+    else
+      value
+
+vm_negative_relative(raw, length)
+  if raw < 0
+    raw + length
+  else
+    raw
+
+vm_index_value(target, index, mode)
+  match index
+    VmInt(raw)
+      match target
+        VmString(text)
+          if mode == VM_OP_INDEX_STRING
+            VmString(text[vm_normal_index(raw, len(text))])
+          else
+            abort("non-String index received a String")
+        VmList(values)
+          if mode == VM_OP_INDEX_LIST
+            values[vm_normal_index(raw, len(values))]
+          else
+            abort("non-List index received a List")
+        VmArray(kind, values)
+          if mode == VM_OP_INDEX_ARRAY
+            values[vm_normal_index(raw, len(values))]
+          else
+            abort("non-Array index received an Array")
+        VmInt(value)
+          abort("index target is not a sequence")
+        VmFixedInt(kind, value)
+          abort("index target is not a sequence")
+        VmFloat(value)
+          abort("index target is not a sequence")
+        VmBool(value)
+          abort("index target is not a sequence")
+        VmFunction(value)
+          abort("index target is not a sequence")
+        VmNative(value)
+          abort("index target is not a sequence")
+        VmConstructor(type_name, value, fields)
+          abort("index target is not a sequence")
+        VmVariant(type_name, value, fields, values)
+          abort("index target is not a sequence")
+    VmFloat(value)
+      abort("index needs an Int")
+    VmFixedInt(kind, value)
+      abort("index needs an Int")
+    VmBool(value)
+      abort("index needs an Int")
+    VmString(value)
+      abort("index needs an Int")
+    VmList(value)
+      abort("index needs an Int")
+    VmArray(kind, value)
+      abort("index needs an Int")
+    VmFunction(expected_value)
+      abort("index needs an Int")
+    VmNative(expected_value)
+      abort("index needs an Int")
+    VmConstructor(type_name, value, fields)
+      abort("index needs an Int")
+    VmVariant(type_name, expected_value, fields, values)
+      abort("index needs an Int")
+
+vm_optional_bound(value, length)
+  match value
+    VmInt(raw)
+      vm_slice_bound(raw, length)
+    VmFixedInt(kind, raw)
+      abort("slice bound needs an Int")
+    VmFloat(raw)
+      abort("slice bound needs an Int")
+    VmBool(raw)
+      abort("slice bound needs an Int")
+    VmString(raw)
+      abort("slice bound needs an Int")
+    VmList(raw)
+      abort("slice bound needs an Int")
+    VmArray(kind, raw)
+      abort("slice bound needs an Int")
+    VmFunction(raw)
+      abort("slice bound needs an Int")
+    VmNative(raw)
+      abort("slice bound needs an Int")
+    VmConstructor(type_name, raw, fields)
+      abort("slice bound needs an Int")
+    VmVariant(type_name, raw, fields, values)
+      abort("slice bound needs an Int")
+
+vm_slice_value(target, start_value, end_value, has_start, has_end, list_mode)
+  match target
+    VmString(text)
+      if list_mode
+        abort("list slice received a String")
+      else
+        start = vm_bound_or(start_value, has_start, len(text), 0)
+        end = vm_bound_or(end_value, has_end, len(text), len(text))
+        if end < start
+          VmString("")
+        else
+          VmString(text[start:end])
+    VmList(values)
+      if list_mode
+        start = vm_bound_or(start_value, has_start, len(values), 0)
+        end = vm_bound_or(end_value, has_end, len(values), len(values))
+        if end < start
+          VmList([])
+        else
+          VmList(values[start:end])
+      else
+        abort("String slice received a List")
+    VmArray(kind, values)
+      abort("Array slicing is not supported")
+    VmInt(value)
+      abort("slice target is not a sequence")
+    VmFixedInt(kind, value)
+      abort("slice target is not a sequence")
+    VmFloat(value)
+      abort("slice target is not a sequence")
+    VmBool(value)
+      abort("slice target is not a sequence")
+    VmFunction(value)
+      abort("slice target is not a sequence")
+    VmNative(value)
+      abort("slice target is not a sequence")
+    VmConstructor(type_name, value, fields)
+      abort("slice target is not a sequence")
+    VmVariant(type_name, value, fields, values)
+      abort("slice target is not a sequence")
+
+vm_bound_or(value, present, length, fallback)
+  if present
+    vm_optional_bound(value, length)
+  else
+    fallback
+
+vm_variant_matches(value, expected)
+  match expected
+    VmConstructor(et, en, ef)
+      match value
+        VmVariant(at, an, af, av)
+          et == at and en == an
+        VmInt(a)
+          false
+        VmFixedInt(kind, a)
+          false
+        VmFloat(a)
+          false
+        VmBool(a)
+          false
+        VmString(a)
+          false
+        VmList(a)
+          false
+        VmArray(kind, a)
+          false
+        VmFunction(a)
+          false
+        VmNative(a)
+          false
+        VmConstructor(at, an, af)
+          false
+    VmInt(expected_value)
+      abort("variant test constant is not a constructor")
+    VmFixedInt(kind, expected_value)
+      abort("variant test constant is not a constructor")
+    VmFloat(expected_value)
+      abort("variant test constant is not a constructor")
+    VmBool(expected_value)
+      abort("variant test constant is not a constructor")
+    VmString(expected_value)
+      abort("variant test constant is not a constructor")
+    VmList(expected_value)
+      abort("variant test constant is not a constructor")
+    VmArray(kind, expected_value)
+      abort("variant test constant is not a constructor")
+    VmFunction(expected_value)
+      abort("variant test constant is not a constructor")
+    VmNative(expected_value)
+      abort("variant test constant is not a constructor")
+    VmVariant(type_name, expected_value, fields, values)
+      abort("variant test constant is not a constructor")
+
+vm_variant_field(value, index)
+  match value
+    VmVariant(type_name, name, field_names, fields)
+      if index < 0
+        abort("negative variant field")
+      else
+        if index >= len(fields)
+          abort("bad variant field")
+        else
+          fields[index]
+    VmInt(inner)
+      abort("field target is not a variant")
+    VmFixedInt(kind, inner)
+      abort("field target is not a variant")
+    VmFloat(inner)
+      abort("field target is not a variant")
+    VmBool(inner)
+      abort("field target is not a variant")
+    VmString(inner)
+      abort("field target is not a variant")
+    VmList(inner)
+      abort("field target is not a variant")
+    VmArray(kind, inner)
+      abort("field target is not a variant")
+    VmFunction(inner)
+      abort("field target is not a variant")
+    VmNative(inner)
+      abort("field target is not a variant")
+    VmConstructor(type_name, inner, fields)
+      abort("field target is not a variant")
+
+vm_call_from_stack(program: TbcProgram, function: TbcFunction, ip: Int, stack: VmStack, locals: VmSlots, globals: VmGlobals, argc: Int, tail_call: Bool, process_args: List[String], allow_halt: Bool) -> VmExecution
+  with_callee = vm_drop(stack, argc, "call")
+  match with_callee
+    EmptyVmStack()
+      abort("bytecode stack underflow during callee")
+    VmStackNode(callee, rest)
+      if tail_call
+        match callee
+          VmFunction(id)
+            // Trampoline a bytecode tail call directly into the next
+            // function. A native VM frame per logical tail call would
+            // eventually overflow the host stack even though the bytecode
+            // itself is tail-recursive.
+            vm_run_function_from_stack(program, id, stack, argc, globals, process_args, false)
+          VmNative(name)
+            args = vm_arguments(stack, argc, [])
+            VmReturned(vm_call_native(name, args, process_args, program.format_version), globals)
+          VmConstructor(type_name, name, field_names)
+            args = vm_arguments(stack, argc, [])
+            vm_construct_call(type_name, name, field_names, args, globals)
+          VmInt(expected_value)
+            abort("bytecode tried to tail-call an Int")
+          VmFixedInt(kind, expected_value)
+            abort("bytecode tried to tail-call an exact-width integer")
+          VmFloat(expected_value)
+            abort("bytecode tried to tail-call a Float")
+          VmBool(expected_value)
+            abort("bytecode tried to tail-call a Bool")
+          VmString(expected_value)
+            abort("bytecode tried to tail-call a String")
+          VmList(expected_value)
+            abort("bytecode tried to tail-call a List")
+          VmArray(kind, expected_value)
+            abort("bytecode tried to tail-call an Array")
+          VmVariant(type_name, name, fields, values)
+            if type_name == "<closure>"
+              vm_call_closure_from_stack(program, callee, values, stack, argc, globals, process_args)
+            else
+              abort("bytecode tried to tail-call a value")
+      else
+        match callee
+          VmFunction(id)
+            match vm_run_function_from_stack(program, id, stack, argc, globals, process_args, false)
+              VmReturned(value, next_globals)
+                vm_run_loop(program, function, ip + 2, VmStackNode(value, rest), locals, next_globals, process_args, allow_halt)
+              VmHalted(next_globals)
+                abort("bytecode function halted without returning")
+          VmNative(name)
+            args = vm_arguments(stack, argc, [])
+            value = vm_call_native(name, args, process_args, program.format_version)
+            vm_run_loop(program, function, ip + 2, VmStackNode(value, rest), locals, globals, process_args, allow_halt)
+          VmConstructor(type_name, name, field_names)
+            args = vm_arguments(stack, argc, [])
+            match vm_construct_call(type_name, name, field_names, args, globals)
+              VmReturned(value, next_globals)
+                vm_run_loop(program, function, ip + 2, VmStackNode(value, rest), locals, next_globals, process_args, allow_halt)
+              VmHalted(next_globals)
+                abort("internal: constructor halted")
+          VmInt(expected_value)
+            abort("bytecode tried to call an Int")
+          VmFixedInt(kind, expected_value)
+            abort("bytecode tried to call an exact-width integer")
+          VmFloat(expected_value)
+            abort("bytecode tried to call a Float")
+          VmBool(expected_value)
+            abort("bytecode tried to call a Bool")
+          VmString(expected_value)
+            abort("bytecode tried to call a String")
+          VmList(expected_value)
+            abort("bytecode tried to call a List")
+          VmArray(kind, expected_value)
+            abort("bytecode tried to call an Array")
+          VmVariant(type_name, name, fields, values)
+            if type_name == "<closure>"
+              match vm_call_closure_from_stack(program, callee, values, stack, argc, globals, process_args)
+                VmReturned(value, next_globals)
+                  vm_run_loop(program, function, ip + 2, VmStackNode(value, rest), locals, next_globals, process_args, allow_halt)
+                VmHalted(next_globals)
+                  abort("bytecode closure halted without returning")
+            else
+              abort("bytecode tried to call a value")
+
+// Keep the hot interpreter state in tail-call parameters. Rebuilding a
+// VmMachine record for every opcode retained one heap object per instruction.
+vm_run_loop(program: TbcProgram, function: TbcFunction, ip: Int, stack: VmStack, locals: VmSlots, globals: VmGlobals, process_args: List[String], allow_halt: Bool) -> VmExecution
+  if ip < 0
+    vm_source_failure(function, ip, "bytecode jumped before function start")
+  else
+    if ip >= len(function.code)
+      vm_source_failure(function, ip, "bytecode ran past function end")
+    else
+      op = byte_at(function.code, ip)
+      if op == VM_OP_CONST
+        index = vm_read_u16(function.code, ip)
+        if index >= len(function.constants)
+          vm_source_failure(function, ip, "bad bytecode constant")
+        else
+          vm_run_loop(program, function, ip + 3, VmStackNode(function.constants[index], stack), locals, globals, process_args, allow_halt)
+      else
+        if op == VM_OP_NEG
+          match stack
+            EmptyVmStack()
+              vm_source_failure(function, ip, "bytecode stack underflow during negation")
+            VmStackNode(value, rest)
+              vm_run_loop(program, function, ip + 1, VmStackNode(vm_neg(value), rest), locals, globals, process_args, allow_halt)
+        else
+          if op == VM_OP_POP
+            match stack
+              EmptyVmStack()
+                vm_source_failure(function, ip, "bytecode stack underflow during pop")
+              VmStackNode(value, rest)
+                vm_run_loop(program, function, ip + 1, rest, locals, globals, process_args, allow_halt)
+          else
+            if op == VM_OP_DUP
+              match stack
+                EmptyVmStack()
+                  vm_source_failure(function, ip, "bytecode stack underflow during dup")
+                VmStackNode(value, rest)
+                  vm_run_loop(program, function, ip + 1, VmStackNode(value, VmStackNode(value, rest)), locals, globals, process_args, allow_halt)
+            else
+              if op == VM_OP_GET_LOCAL
+                slot = byte_at(function.code, ip + 1)
+                value = vm_slot_get(locals, slot)
+                vm_run_loop(program, function, ip + 2, VmStackNode(value, stack), locals, globals, process_args, allow_halt)
+              else
+                if op == VM_OP_SET_LOCAL
+                  slot = byte_at(function.code, ip + 1)
+                  match stack
+                    EmptyVmStack()
+                      vm_source_failure(function, ip, "bytecode stack underflow during set local")
+                    VmStackNode(value, rest)
+                      next_locals = vm_slot_put(locals, slot, value)
+                      vm_run_loop(program, function, ip + 2, rest, next_locals, globals, process_args, allow_halt)
+                else
+                  if op == VM_OP_GET_GLOBAL
+                    index = vm_read_u16(function.code, ip)
+                    if index >= len(function.names)
+                      vm_source_failure(function, ip, "bad bytecode global name")
+                    else
+                      value = vm_global_get(globals, function.names[index])
+                      vm_run_loop(program, function, ip + 3, VmStackNode(value, stack), locals, globals, process_args, allow_halt)
+                  else
+                    if op == VM_OP_SET_GLOBAL
+                      index = vm_read_u16(function.code, ip)
+                      if index >= len(function.names)
+                        vm_source_failure(function, ip, "bad bytecode global name")
+                      else
+                        match stack
+                          EmptyVmStack()
+                            vm_source_failure(function, ip, "bytecode stack underflow during set global")
+                          VmStackNode(value, rest)
+                            next_globals = vm_global_put(globals, function.names[index], value)
+                            vm_run_loop(program, function, ip + 3, rest, locals, next_globals, process_args, allow_halt)
+                    else
+                      if op == VM_OP_CALL
+                        argc = byte_at(function.code, ip + 1)
+                        vm_call_from_stack(program, function, ip, stack, locals, globals, argc, false, process_args, allow_halt)
+                      else
+                        if op == VM_OP_TAIL_CALL
+                          argc = byte_at(function.code, ip + 1)
+                          vm_call_from_stack(program, function, ip, stack, locals, globals, argc, true, process_args, allow_halt)
+                        else
+                          if op == VM_OP_MAKE_LIST
+                            count = byte_at(function.code, ip + 1)
+                            values = vm_arguments(stack, count, [])
+                            rest = vm_drop(stack, count, "list construction")
+                            vm_run_loop(program, function, ip + 2, VmStackNode(VmList(values), rest), locals, globals, process_args, allow_halt)
+                          else
+                            vm_run_remaining(program, function, ip, stack, locals, globals, process_args, allow_halt, op)
+
+vm_run_remaining(program: TbcProgram, function: TbcFunction, ip: Int, stack: VmStack, locals: VmSlots, globals: VmGlobals, process_args: List[String], allow_halt: Bool, op: Int) -> VmExecution
+  if op == VM_OP_RETURN
+    match stack
+      EmptyVmStack()
+        vm_source_failure(function, ip, "bytecode stack underflow during return")
+      VmStackNode(value, rest)
+        VmReturned(value, globals)
+  else
+    if op == VM_OP_HALT
+      if allow_halt
+        VmHalted(globals)
+      else
+        vm_source_failure(function, ip, "bytecode function halted without returning")
+    else
+      if op == VM_OP_CALL or op == VM_OP_TAIL_CALL
+        vm_source_failure(function, ip, "internal call dispatch failure")
+      else
+        if op == VM_OP_PRINT_LEGACY
+          match stack
+            EmptyVmStack()
+              vm_source_failure(function, ip, "bytecode stack underflow during legacy print")
+            VmStackNode(value, rest)
+              printed = print(vm_value_text(value))
+              vm_run_loop(program, function, ip + 1, rest, locals, globals, process_args, allow_halt)
+        else
+          if op == VM_OP_NOT_BOOL
+            match stack
+              EmptyVmStack()
+                vm_source_failure(function, ip, "bytecode stack underflow during not")
+              VmStackNode(value, rest)
+                result = VmBool(vm_bool(value, program.format_version) == false)
+                vm_run_loop(program, function, ip + 1, VmStackNode(result, rest), locals, globals, process_args, allow_halt)
+          else
+            if op == VM_OP_BIT_NOT
+              match stack
+                EmptyVmStack()
+                  vm_source_failure(function, ip, "bytecode stack underflow during bitwise not")
+                VmStackNode(value, rest)
+                  vm_run_loop(program, function, ip + 1, VmStackNode(vm_bit_not(value), rest), locals, globals, process_args, allow_halt)
+            else
+              if op == VM_OP_JUMP
+                offset = vm_read_i16(function.code, ip)
+                vm_run_loop(program, function, ip + 3 + offset, stack, locals, globals, process_args, allow_halt)
+              else
+                if op == VM_OP_JUMP_IF_FALSE
+                  offset = vm_read_i16(function.code, ip)
+                  match stack
+                    EmptyVmStack()
+                      vm_source_failure(function, ip, "bytecode stack underflow during condition")
+                    VmStackNode(value, rest)
+                      if vm_bool(value, program.format_version)
+                        vm_run_loop(program, function, ip + 3, rest, locals, globals, process_args, allow_halt)
+                      else
+                        vm_run_loop(program, function, ip + 3 + offset, rest, locals, globals, process_args, allow_halt)
+                else
+                  if op == VM_OP_INDEX_STRING or op == VM_OP_INDEX_LIST or op == VM_OP_INDEX_ARRAY
+                    match stack
+                      EmptyVmStack()
+                        vm_source_failure(function, ip, "bytecode stack underflow during index")
+                      VmStackNode(index, after_index)
+                        match after_index
+                          EmptyVmStack()
+                            vm_source_failure(function, ip, "bytecode stack underflow during index")
+                          VmStackNode(target, rest)
+                            result = vm_index_value(target, index, op)
+                            vm_run_loop(program, function, ip + 1, VmStackNode(result, rest), locals, globals, process_args, allow_halt)
+                  else
+                    if op == VM_OP_SLICE_STRING or op == VM_OP_SLICE_LIST
+                      flags = byte_at(function.code, ip + 1)
+                      has_start = flags - (flags / 2) * 2 == 1
+                      has_end = flags / 2 == 1
+                      parts = vm_slice_parts(stack, has_start, has_end)
+                      rest = vm_drop(stack, vm_slice_pop_count(has_start, has_end), "slice")
+                      target = parts[0]
+                      start_value = parts[1]
+                      end_value = parts[2]
+                      result = vm_slice_value(target, start_value, end_value, has_start, has_end, op == VM_OP_SLICE_LIST)
+                      vm_run_loop(program, function, ip + 2, VmStackNode(result, rest), locals, globals, process_args, allow_halt)
+                    else
+                      if op == VM_OP_IS_VARIANT
+                        index = vm_read_u16(function.code, ip)
+                        match stack
+                          EmptyVmStack()
+                            vm_source_failure(function, ip, "bytecode stack underflow during variant test")
+                          VmStackNode(value, rest)
+                            result = VmBool(vm_variant_matches(value, function.constants[index]))
+                            vm_run_loop(program, function, ip + 3, VmStackNode(result, rest), locals, globals, process_args, allow_halt)
+                      else
+                        if op == VM_OP_GET_VARIANT_FIELD
+                          index = byte_at(function.code, ip + 1)
+                          match stack
+                            EmptyVmStack()
+                              vm_source_failure(function, ip, "variant field stack underflow")
+                            VmStackNode(target, rest)
+                              value = vm_variant_field(target, index)
+                              vm_run_loop(program, function, ip + 2, VmStackNode(value, stack), locals, globals, process_args, allow_halt)
+                        else
+                          if op == VM_OP_MATCH_FAIL
+                            vm_source_failure(function, ip, "bytecode match failed")
+                          else
+                            match stack
+                              EmptyVmStack()
+                                vm_source_failure(function, ip, "bytecode stack underflow during binary operation")
+                              VmStackNode(right, after_right)
+                                match after_right
+                                  EmptyVmStack()
+                                    vm_source_failure(function, ip, "bytecode stack underflow during binary operation")
+                                  VmStackNode(left, rest)
+                                    guard = vm_binary_source_guard(function, ip, op, right)
+                                    result = vm_binary(op, left, right, program.format_version)
+                                    vm_run_loop(program, function, ip + 1, VmStackNode(result, rest), locals, globals, process_args, allow_halt)
+
+vm_slice_pop_count(has_start, has_end)
+  if has_start
+    if has_end
+      3
+    else
+      2
+  else
+    if has_end
+      2
+    else
+      1
+
+vm_slice_parts(stack: VmStack, has_start: Bool, has_end: Bool) -> List[VmValue]
+  if has_end
+    match stack
+      EmptyVmStack()
+        abort("bytecode stack underflow during slice end")
+      VmStackNode(end_value, rest)
+        vm_slice_parts_after_end(rest, has_start, end_value)
+  else
+    vm_slice_parts_after_end(stack, has_start, VmInt(0))
+
+vm_slice_parts_after_end(stack: VmStack, has_start: Bool, end_value: VmValue) -> List[VmValue]
+  if has_start
+    match stack
+      EmptyVmStack()
+        abort("bytecode stack underflow during slice start")
+      VmStackNode(start_value, after_start)
+        match after_start
+          EmptyVmStack()
+            abort("bytecode stack underflow during slice start")
+          VmStackNode(target, rest)
+            [target, start_value, end_value]
+  else
+    match stack
+      EmptyVmStack()
+        abort("bytecode stack underflow during slice target")
+      VmStackNode(target, rest)
+        [target, VmInt(0), end_value]
+
+vm_run_function(program: TbcProgram, id: Int, args: List[VmValue], globals: VmGlobals, process_args: List[String], allow_halt: Bool) -> VmExecution
+  function = vm_function(program, id)
+  if len(args) != function.arity
+    abort(function.name + "() has the wrong arity")
+  else
+    locals = vm_argument_slots(args)
+    vm_run_loop(program, function, 0, VM_EMPTY_STACK, locals, globals, process_args, allow_halt)
+
+// Bytecode arguments already occupy immutable stack nodes in source order
+// (last argument on top). Reuse that segment as the callee's argument slots
+// instead of retaining a second List node for every argument.
+vm_run_function_from_stack(program: TbcProgram, id: Int, stack: VmStack, argc: Int, globals: VmGlobals, process_args: List[String], allow_halt: Bool) -> VmExecution
+  function = vm_function(program, id)
+  if argc != function.arity
+    abort(function.name + "() has the wrong arity")
+  else
+    locals = vm_stack_argument_slots(stack, argc)
+    vm_run_loop(program, function, 0, VM_EMPTY_STACK, locals, globals, process_args, allow_halt)
+
+run_tbc2(program: TbcProgram, process_args: List[String]) -> Int
+  match vm_run_function(program, 0, [], VM_NO_GLOBALS, process_args, true)
+    VmHalted(globals)
+      0
+    VmReturned(value, globals)
+      abort("TBC2 script returned instead of halting")
+
+vm_source_line(lines: List[TbcLineRun], ip: Int) -> Int
+  if len(lines) == 0
+    1
+  else
+    run = head(lines)
+    if ip < run.end
+      run.line
+    else
+      vm_source_line(tail(lines), ip)
+
+vm_source_failure(function: TbcFunction, ip: Int, message: String) -> VmExecution
+  abort("TBC2 " + function.name + ":" + number_text(vm_source_line(function.lines, ip)) + ": " + message)
+
+vm_binary_source_guard(function: TbcFunction, ip: Int, op: Int, right: VmValue) -> Int
+  match right
+    VmInt(number)
+      if number == 0 and (op == VM_OP_DIV_INT or op == VM_OP_REMAINDER_INT)
+        if op == VM_OP_DIV_INT
+          abort("TBC2 " + function.name + ":" + number_text(vm_source_line(function.lines, ip)) + ": division by zero")
+        else
+          abort("TBC2 " + function.name + ":" + number_text(vm_source_line(function.lines, ip)) + ": remainder by zero")
+      else
+        if number < 0 and op == VM_OP_POWER_INT
+          abort("TBC2 " + function.name + ":" + number_text(vm_source_line(function.lines, ip)) + ": negative Int exponent")
+        else
+          0
+    VmFixedInt(kind, number)
+      0
+    VmFloat(number)
+      0
+    VmBool(flag)
+      0
+    VmString(text)
+      0
+    VmList(values)
+      0
+    VmArray(kind, values)
+      0
+    VmFunction(id)
+      0
+    VmNative(name)
+      0
+    VmConstructor(type_name, name, field_names)
+      0
+    VmVariant(type_name, name, field_names, fields)
+      0
+
+vm_file_text(target: VmValue) -> String
+  match target
+    VmString(text)
+      text
+    VmInt(value)
+      abort("file operation needs a String")
+    VmFixedInt(kind, bits)
+      abort("file operation needs a String")
+    VmFloat(value)
+      abort("file operation needs a String")
+    VmBool(value)
+      abort("file operation needs a String")
+    VmList(values)
+      abort("file operation needs a String")
+    VmArray(kind, values)
+      abort("file operation needs a String")
+    VmFunction(id)
+      abort("file operation needs a String")
+    VmNative(name)
+      abort("file operation needs a String")
+    VmConstructor(type_name, name, field_names)
+      abort("file operation needs a String")
+    VmVariant(type_name, name, field_names, fields)
+      abort("file operation needs a String")
+
+vm_file_int(target: VmValue, name: String) -> Int
+  match target
+    VmInt(value)
+      value
+    VmFixedInt(kind, bits)
+      abort(name + " needs an Int byte limit")
+    VmFloat(value)
+      abort(name + " needs an Int byte limit")
+    VmBool(value)
+      abort(name + " needs an Int byte limit")
+    VmString(text)
+      abort(name + " needs an Int byte limit")
+    VmList(values)
+      abort(name + " needs an Int byte limit")
+    VmArray(kind, values)
+      abort(name + " needs an Int byte limit")
+    VmFunction(id)
+      abort(name + " needs an Int byte limit")
+    VmNative(native_name)
+      abort(name + " needs an Int byte limit")
+    VmConstructor(type_name, constructor, field_names)
+      abort(name + " needs an Int byte limit")
+    VmVariant(type_name, constructor, field_names, fields)
+      abort(name + " needs an Int byte limit")
+
+vm_file_strings(values: List[String], output: List[VmValue]) -> List[VmValue]
+  if len(values) == 0 then output else vm_file_strings(tail(values), output + [VmString(head(values))])
+
+vm_file_list(target: VmValue, name: String) -> List[VmValue]
+  match target
+    VmList(values)
+      values
+    VmInt(value)
+      abort(name + " needs a List")
+    VmFixedInt(kind, bits)
+      abort(name + " needs a List")
+    VmFloat(value)
+      abort(name + " needs a List")
+    VmBool(value)
+      abort(name + " needs a List")
+    VmString(text)
+      abort(name + " needs a List")
+    VmArray(kind, values)
+      abort(name + " needs a List")
+    VmFunction(id)
+      abort(name + " needs a List")
+    VmNative(native_name)
+      abort(name + " needs a List")
+    VmConstructor(type_name, constructor_name, field_names)
+      abort(name + " needs a List")
+    VmVariant(type_name, variant_name, field_names, fields)
+      abort(name + " needs a List")
+
+vm_closure_sequence(globals: VmGlobals) -> Int
+  match globals
+    NoVmGlobals()
+      0
+    VmGlobal(name, value, rest)
+      if name == "<closure identity>" then vm_expect_int("closure identity", value) else vm_closure_sequence(rest)
+
+vm_construct_call(type_name: String, name: String, field_names: List[String], args: List[VmValue], globals: VmGlobals) -> VmExecution
+  if type_name != "<closure>"
+    VmReturned(vm_construct(type_name, name, field_names, args), globals)
+  else
+    identity = vm_closure_sequence(globals) + 1
+    next = vm_global_put(globals, "<closure identity>", VmInt(identity))
+    VmReturned(vm_construct(type_name, name + "#" + number_text(identity), field_names, args), next)
+
+vm_closure_entry(value: VmValue) -> Int
+  match value
+    VmFunction(id)
+      id
+    VmInt(raw)
+      abort("invalid closure entry")
+    VmFixedInt(kind, raw)
+      abort("invalid closure entry")
+    VmFloat(raw)
+      abort("invalid closure entry")
+    VmBool(raw)
+      abort("invalid closure entry")
+    VmString(raw)
+      abort("invalid closure entry")
+    VmList(raw)
+      abort("invalid closure entry")
+    VmArray(kind, raw)
+      abort("invalid closure entry")
+    VmNative(raw)
+      abort("invalid closure entry")
+    VmConstructor(type_name, raw, fields)
+      abort("invalid closure entry")
+    VmVariant(type_name, raw, fields, values)
+      abort("invalid closure entry")
+
+vm_call_closure_from_stack(program: TbcProgram, closure: VmValue, captures: List[VmValue], stack: VmStack, argc: Int, globals: VmGlobals, process_args: List[String]) -> VmExecution
+  if len(captures) == 0
+    abort("invalid empty closure")
+  else
+    entry = vm_closure_entry(head(captures))
+    vm_run_function_from_stack(program, entry, VmStackNode(closure, stack), argc + 1, globals, process_args, false)
+
+// VmList storage is itself a precisely traced List[VmValue] in the VM host.
+// Private operations never reach an ordinary immutable language List.
+vm_call_typed_storage(name: String, args: List[VmValue]) -> VmValue
+  if name == "typed_storage_new"
+    checked = vm_expect_arity(name, args, 2)
+    count = vm_array_int(args[0], name)
+    VmList(typed_storage_new(count, args[1]))
+  elif name == "typed_storage_copy"
+    checked = vm_expect_arity(name, args, 1)
+    VmList(typed_storage_copy(vm_file_list(args[0], name)))
+  elif name == "typed_storage_write"
+    checked = vm_expect_arity(name, args, 3)
+    values = vm_file_list(args[0], name)
+    index = vm_array_int(args[1], name)
+    written = typed_storage_write(values, index, args[2])
+    VmInt(0)
+  else
+    checked = vm_expect_arity(name, args, 1)
+    cleared = typed_storage_clear(vm_file_list(args[0], name))
+    VmInt(0)

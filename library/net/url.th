@@ -1,0 +1,154 @@
+// Absolute HTTP(S) URLs for network requests. Keep path and query escaped.
+// ASCII DNS names and bracketed IPv6 are supported. Userinfo, IDNA conversion,
+// zone identifiers and relative reference resolution are outside this API.
+import strings
+public from http_router import percent_encode, percent_decode, percent_decode_query
+
+public
+class ParsedUrl
+  is_tls: Bool
+  host: String
+  port: Int
+  target: String
+  fragment: String
+
+  authority(self) -> String
+    name = if strings.contains(self.host, ":") then "[" + self.host + "]" else self.host
+    standard = if self.is_tls then 443 else 80
+    if self.port == standard then name else name + ":" + number_text(self.port)
+
+  origin(self) -> String
+    (if self.is_tls then "https://" else "http://") + self.authority()
+
+private
+digit(b: Int) -> Bool = b >= 48 and b <= 57
+hex_digit(b: Int) -> Bool = digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+
+valid_name(host: String) -> Bool
+  if len(host) == 0 or len(host) > 254
+    return false
+  mut label = 0
+  for i in 0..len(host)
+    b = byte_at(host, i)
+    if b == 46
+      if label == 0 or byte_at(host, i - 1) == 45
+        return false
+      label = 0
+    else
+      if not (digit(b) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b == 45 and label > 0))
+        return false
+      label += 1
+      if label > 63
+        return false
+  byte_at(host, len(host) - 1) != 45 and (len(host) <= 253 or label == 0)
+
+valid_v4_tail(part: String) -> Bool
+  octets = strings.split(part, ".")
+  if len(octets) != 4
+    return false
+  for octet in octets
+    if len(octet) == 0 or len(octet) > 3 or (len(octet) > 1 and byte_at(octet, 0) == 48)
+      return false
+    mut value = 0
+    for i in 0..len(octet)
+      b = byte_at(octet, i)
+      if not digit(b)
+        return false
+      value = 10 * value + b - 48
+    if value > 255
+      return false
+  true
+
+// Count 16-bit groups on one side of a possible double colon.
+groups(side: String, allow_v4: Bool) -> Int
+  if side == ""
+    return 0
+  fields = strings.split(side, ":")
+  mut count = 0
+  for field in fields
+    if allow_v4 and count == len(fields) - 1 and strings.contains(field, ".")
+      return if valid_v4_tail(field) then count + 2 else -1
+    if len(field) == 0 or len(field) > 4
+      return -1
+    for i in 0..len(field)
+      if not hex_digit(byte_at(field, i))
+        return -1
+    count += 1
+  count
+
+valid_v6(host: String) -> Bool
+  if len(host) > 45
+    return false
+  cut = strings.find(host, "::")
+  if cut < 0
+    return groups(host, true) == 8
+  left = groups(host[:cut], false)
+  right = groups(host[cut + 2:], true)
+  left >= 0 and right >= 0 and left + right < 8
+
+public
+parse(text: String) -> Result[ParsedUrl, String]
+  sep = strings.find(text, "://")
+  if sep != 4 and sep != 5
+    return Err("expected an absolute HTTP or HTTPS URL")
+  for i in 0..sep
+    if byte_at(text, i) >= 128
+      return Err("invalid URL scheme")
+  scheme = strings.to_lower_unicode(text[:sep])
+  if scheme != "http" and scheme != "https"
+    return Err("unsupported URL scheme")
+  tls = scheme == "https"
+  start = sep + 3
+  mut end = start
+  while end < len(text) and byte_at(text, end) != 47 and byte_at(text, end) != 63 and byte_at(text, end) != 35
+    end += 1
+  if end == start
+    return Err("missing URL host")
+  authority = text[start:end]
+  mut host = ""
+  mut pos = 0
+  if byte_at(authority, 0) == 91
+    close = strings.find(authority, "]")
+    if close < 2 or not valid_v6(authority[1:close])
+      return Err("invalid IPv6 address")
+    host = authority[1:close]
+    pos = close + 1
+  else
+    colon = strings.find(authority, ":")
+    pos = if colon < 0 then len(authority) else colon
+    host = authority[:pos]
+    if not valid_name(host)
+      return Err("invalid URL host")
+  mut port = if tls then 443 else 80
+  if pos < len(authority)
+    if byte_at(authority, pos) != 58
+      return Err("invalid URL authority")
+    port = 0
+    for i in (pos + 1)..len(authority)
+      b = byte_at(authority, i)
+      if not digit(b)
+        return Err("invalid URL port")
+      port = port * 10 + b - 48
+      if port > 65535
+        return Err("URL port exceeds 65535")
+    if port == 0
+      return Err("empty or zero URL port")
+  mut hash = len(text)
+  mut i = end
+  while i < len(text)
+    b = byte_at(text, i)
+    if b == 35
+      if hash < len(text)
+        return Err("multiple fragment delimiters")
+      hash = i
+    elif b == 37
+      if i + 2 >= len(text) or not hex_digit(byte_at(text, i + 1)) or not hex_digit(byte_at(text, i + 2))
+        return Err("invalid percent escape in URL")
+      i += 2
+    elif b <= 32 or b >= 127 or b == 92 or b == 34 or b == 60 or b == 62 or b == 96 or b == 123 or b == 124 or b == 125
+      return Err("illegal byte in URL")
+    i += 1
+  raw = text[end:hash]
+  target = if raw == "" or byte_at(raw, 0) == 63 then "/" + raw else raw
+  fragment = if hash < len(text) then text[hash + 1:] else ""
+  Ok(ParsedUrl(tls, strings.to_lower_unicode(host), port, target, fragment))

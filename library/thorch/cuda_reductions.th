@@ -1,0 +1,230 @@
+// Axis reductions over contiguous, row-major FP32 tensors. Interpret any
+// rank as [outer, width, inner]. No transposition or host readback.
+import cuda
+from thorch.cuda_ops import CudaContext, CudaTensor
+from option import Result, Ok, Err
+
+public
+opaque class CudaReductions
+  ctx: CudaContext
+  lanes: cuda.Kernel
+  blocks: cuda.Kernel
+
+private
+class AxisLayout
+  shape: List[Int]
+  width: Int
+  inner: Int
+  outputs: Int
+
+axis_layout(shape: List[Int], axis: Int, keepdim: Bool) -> Result[AxisLayout, String]
+  rank = len(shape)
+  ax = if axis < 0 then axis + rank else axis
+  if ax < 0 or ax >= rank
+    return Err("CUDA reduction axis outside tensor rank")
+  mut size = 1
+  mut inner = 1
+  mut output: List[Int] = []
+  for i in 0..rank
+    d = shape[i]
+    if d <= 0 or size > 2305843009213693951 / d
+      return Err("CUDA reductions require nonempty dimensions within the FP32 byte limit")
+    size = size * d
+    if i != ax
+      output = output + [d]
+    elif keepdim or rank == 1
+      output = output + [1]
+    if i > ax
+      inner = inner * d
+  Ok(AxisLayout(output, shape[ax], inner, size / shape[ax]))
+
+public
+cuda_reduction_shape(shape: List[Int], axis: Int, keepdim: Bool = false) -> Result[List[Int], String]
+  layout = axis_layout(shape, axis, keepdim)?
+  Ok(layout.shape)
+
+private
+// Operation codes are sum 0, mean 1, min 2, max 3 and population variance 4.
+// For short axes or many adjacent slices one lane walks each slice. Seed
+// extrema from the actual data so negative maxima and infinities work.
+reduce_lanes(t: cuda.Thread) -> Unit
+  width = cuda.int_arg(0)
+  inner = cuda.int_arg(1)
+  count = cuda.int_arg(2)
+  op = cuda.int_arg(3)
+  step = cuda.int_arg(4)
+  mut out = t.x
+  while out < count
+    base = out + (out / inner) * (width - 1) * inner
+    mut value = cuda.load_f32(0, base)
+    mut j = 1
+    while j < width
+      v = cuda.load_f32(0, base + j * inner)
+      if op == 2
+        if v < value or v != v
+          value = v
+      elif op == 3
+        if v > value or v != v
+          value = v
+      else
+        value = value + v
+      j = j + 1
+    if op == 1 or op == 4
+      value = value / Float(width)
+    if op == 4
+      mut squares = 0.0
+      mut k = 0
+      while k < width
+        delta = cuda.load_f32(0, base + k * inner) - value
+        squares = squares + delta * delta
+        k = k + 1
+      value = squares / Float(width)
+    cuda.store_f32(1, out, value)
+    out = out + step
+  unit
+
+// Long slices use one power-of-two block each. The launcher never creates
+// more lanes than elements. Every lane participates in every barrier.
+reduce_blocks(t: cuda.Thread) -> Unit
+  width = cuda.int_arg(0)
+  inner = cuda.int_arg(1)
+  count = cuda.int_arg(2)
+  op = cuda.int_arg(3)
+  step = cuda.int_arg(4)
+  lane = t.local_x
+  mut out = t.group_x
+  while out < count
+    base = out + (out / inner) * (width - 1) * inner
+    mut phase = 0
+    phases = if op == 4 then 2 else 1
+    mut result = 0.0
+    while phase < phases
+      mut value = 0.0
+      mut j = lane
+      while j < width
+        x = cuda.load_f32(0, base + j * inner)
+        if phase == 1
+          delta = x - result
+          value = value + delta * delta
+        elif op == 2
+          if j == lane or x < value or x != x
+            value = x
+        elif op == 3
+          if j == lane or x > value or x != x
+            value = x
+        else
+          value = value + x
+        j = j + t.threads_x
+      cuda.shared_store_f64(256, lane, value)
+      cuda.barrier()
+      mut stride = t.threads_x / 2
+      while stride > 0
+        if lane < stride
+          left = cuda.shared_load_f64(256, lane)
+          right = cuda.shared_load_f64(256, lane + stride)
+          mut merged = left + right
+          if op == 2
+            merged = if right < left or right != right then right else left
+          elif op == 3
+            merged = if right > left or right != right then right else left
+          cuda.shared_store_f64(256, lane, merged)
+        cuda.barrier()
+        stride = stride / 2
+      result = cuda.shared_load_f64(256, 0)
+      // All lanes must finish reading before the next phase or slice.
+      cuda.barrier()
+      if op == 1 or op == 4
+        result = result / Float(width)
+      phase = phase + 1
+    if lane == 0
+      cuda.store_f32(1, out, result)
+    out = out + step
+  unit
+
+public
+cuda_reductions_ptx() -> List[String]
+  [cuda.ptx(reduce_lanes), cuda.ptx(reduce_blocks)]
+
+cuda_reductions_open(ctx: CudaContext) -> Result[CudaReductions, String]
+  lanes = cuda.load_kernel(ctx.dev, cuda.kernel(reduce_lanes))?
+  match cuda.load_kernel(ctx.dev, cuda.kernel(reduce_blocks))
+    Err(e)
+      cuda.close_kernel(ctx.dev, lanes)
+      Err(e)
+    Ok(blocks)
+      Ok(CudaReductions(ctx, lanes, blocks))
+
+cuda_reductions_close(plan: CudaReductions) -> Unit
+  cuda.close_kernel(plan.ctx.dev, plan.blocks)
+  cuda.close_kernel(plan.ctx.dev, plan.lanes)
+
+private
+input_layout(x: CudaTensor, axis: Int, keepdim: Bool) -> Result[AxisLayout, String]
+  layout = axis_layout(x.shape, axis, keepdim)?
+  if layout.outputs * layout.width != x.numel or cuda.buffer_length(x.buf) != x.numel * 4
+    return Err("CUDA reduction shape does not match input storage")
+  Ok(layout)
+
+// No device allocation or synchronization. The stream and any graph
+// recorded on it borrow the plan, input and output until completion.
+enqueue(plan: CudaReductions, stream: cuda.Stream, x: CudaTensor, out: CudaTensor, layout: AxisLayout, op: Int) -> Result[Unit, String]
+  n = layout.outputs
+  width = layout.width
+  if cuda.same_buffer(out.buf, x.buf)
+    return Err("CUDA reduction requires a separate output buffer")
+  if out.shape != layout.shape or out.numel != n or cuda.buffer_length(out.buf) != n * 4
+    return Err("CUDA reduction output shape or storage mismatch")
+  parallel = width >= 32 and (layout.inner < 32 or n < 256 or width >= 2048)
+  kernel = if parallel then plan.blocks else plan.lanes
+  mut lanes = 256
+  while parallel and lanes > width
+    lanes = lanes / 2
+  needed = if parallel then n else (n + lanes - 1) / lanes
+  // A grid-stride loop also handles outputs beyond the bridge grid limit.
+  groups = if needed > 65535 then 65535 else needed
+  step = if parallel then groups else groups * lanes
+  args = [width, layout.inner, n, op, step]
+  cuda.launch_on_stream(stream, kernel, cuda.dim3(groups, 1, 1), cuda.dim3(lanes, 1, 1), [x.buf, out.buf], args)
+
+reduce_axis(plan: CudaReductions, x: CudaTensor, axis: Int, keepdim: Bool, op: Int) -> Result[CudaTensor, String]
+  layout = input_layout(x, axis, keepdim)?
+  dev = plan.ctx.dev
+  buf = cuda.alloc(dev, layout.outputs, "f32")?
+  out = CudaTensor(buf, layout.shape, layout.outputs)
+  match enqueue(plan, cuda.default_stream(dev), x, out, layout, op)
+    Err(e)
+      cuda.close_buffer(dev, buf)
+      Err(e)
+    Ok(_)
+      Ok(out)
+
+public
+cuda_sum_axis(plan: CudaReductions, x: CudaTensor, axis: Int, keepdim: Bool = false) -> Result[CudaTensor, String]
+  reduce_axis(plan, x, axis, keepdim, 0)
+
+cuda_mean_axis(plan: CudaReductions, x: CudaTensor, axis: Int, keepdim: Bool = false) -> Result[CudaTensor, String]
+  reduce_axis(plan, x, axis, keepdim, 1)
+
+cuda_min_axis(plan: CudaReductions, x: CudaTensor, axis: Int, keepdim: Bool = false) -> Result[CudaTensor, String]
+  reduce_axis(plan, x, axis, keepdim, 2)
+
+cuda_max_axis(plan: CudaReductions, x: CudaTensor, axis: Int, keepdim: Bool = false) -> Result[CudaTensor, String]
+  reduce_axis(plan, x, axis, keepdim, 3)
+
+cuda_var_axis(plan: CudaReductions, x: CudaTensor, axis: Int, keepdim: Bool = false) -> Result[CudaTensor, String]
+  reduce_axis(plan, x, axis, keepdim, 4)
+
+cuda_sum_axis_into(plan: CudaReductions, stream: cuda.Stream, x: CudaTensor, axis: Int, out: CudaTensor, keepdim: Bool = false) -> Result[Unit, String]
+  enqueue(plan, stream, x, out, input_layout(x, axis, keepdim)?, 0)
+
+cuda_mean_axis_into(plan: CudaReductions, stream: cuda.Stream, x: CudaTensor, axis: Int, out: CudaTensor, keepdim: Bool = false) -> Result[Unit, String]
+  enqueue(plan, stream, x, out, input_layout(x, axis, keepdim)?, 1)
+
+cuda_min_axis_into(plan: CudaReductions, stream: cuda.Stream, x: CudaTensor, axis: Int, out: CudaTensor, keepdim: Bool = false) -> Result[Unit, String]
+  enqueue(plan, stream, x, out, input_layout(x, axis, keepdim)?, 2)
+
+cuda_max_axis_into(plan: CudaReductions, stream: cuda.Stream, x: CudaTensor, axis: Int, out: CudaTensor, keepdim: Bool = false) -> Result[Unit, String]
+  enqueue(plan, stream, x, out, input_layout(x, axis, keepdim)?, 3)
+
+cuda_var_axis_into(plan: CudaReductions, stream: cuda.Stream, x: CudaTensor, axis: Int, out: CudaTensor, keepdim: Bool = false) -> Result[Unit, String]
+  enqueue(plan, stream, x, out, input_layout(x, axis, keepdim)?, 4)

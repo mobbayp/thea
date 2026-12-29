@@ -1,0 +1,133 @@
+// Standalone MiniGPT. Public tensor names, orientation, initialization,
+// RMSNorm decay policy and generation convention match thorch.backend_metal.
+// The underlying CUDA transformer is also used for tied dense checkpoints.
+from option import Result, Ok, Err
+from thorch.tensor import Tensor, ones, randn_seeded, xavier_seeded, t_scale, t_transpose
+from thorch.safetensors import get_named_tensor
+from thorch.cuda_ops import CudaContext, cuda_download, cuda_free
+from thorch.cuda_transformer import CudaBrain, CudaBrainConfig, cuda_transformer_layout, cuda_transformer_upload
+from thorch.cuda_transformer import cuda_brain_weights, cuda_brain_logits, cuda_brain_generate, cuda_brain_close
+from thorch.cuda_train import CudaTrainer, cuda_train_open, cuda_train_step, cuda_train_close
+
+public
+opaque class CudaMiniGPT
+  ctx: CudaContext
+  config: CudaBrainConfig
+  network: CudaBrain
+  trainer: CudaTrainer
+  step: Int
+
+class CudaGptStepResult
+  model: CudaMiniGPT
+  loss: Float
+
+cuda_gpt_step(model: CudaMiniGPT) -> Int = model.step
+
+private
+// Keep the schema in device order. Only projection matrices transpose.
+class Parameter
+  name: String
+  shape: List[Int]
+  seed_offset: Int
+  project: Bool
+
+schema(c: CudaBrainConfig, prefix: String) -> Result[List[Parameter], String]
+  layout = cuda_transformer_layout(c, true)?
+  names = ["norm1.gamma", "attn.wq", "attn.wk", "attn.wv", "attn.wo", "norm2.gamma", "ffn.w_gate", "ffn.w_up", "ffn.w_down"]
+  offsets = [0, 1, 2, 3, 4, 0, 5, 6, 7]
+  mut params = [Parameter(prefix + ".tok_emb.weight", [c.vocab, c.hidden], 1, false),
+    Parameter(prefix + ".final_norm.gamma", [c.hidden], 0, false)]
+  for layer in 0..c.layers
+    path = prefix + ".blocks." + number_text(layer) + "."
+    for i in 0..9
+      dims = layout[2 + 9 * layer + i].1
+      shape = if len(dims) == 2 then [dims[1], dims[0]] else dims
+      params = params + [Parameter(path + names[i], shape, 100 + 37 * layer + offsets[i], len(dims) == 2)]
+  Ok(params + [Parameter(prefix + ".lm_head.weight", [c.hidden, c.vocab], 2, true)])
+
+// Metal emits final_norm immediately before lm_head.
+checkpoint_order(items: List[(String, Tensor)]) -> List[(String, Tensor)]
+  [items[0]] + items[2:len(items)-1] + [items[1], items[len(items)-1]]
+
+public
+cuda_gpt_initial_state(c: CudaBrainConfig, seed: Int = 1337, prefix: String = "gpt") -> Result[List[(String, Tensor)], String]
+  params = schema(c, prefix)?
+  mut items: List[(String, Tensor)] = []
+  for spec in params
+    shape = spec.shape
+    value = if len(shape) == 1
+      ones(shape)
+    elif spec.project
+      xavier_seeded(shape, shape[0], shape[1], seed + spec.seed_offset)
+    else
+      t_scale(randn_seeded(shape, seed + 1), 1.0 / sqrt(Float(c.hidden)))
+    items = items + [(spec.name, value)]
+  Ok(checkpoint_order(items))
+
+// Validate the entire named set before device allocation, including
+// duplicates. Same-size matrices still need the orientation conversion.
+cuda_gpt_validate(c: CudaBrainConfig, items: List[(String, Tensor)], prefix: String = "gpt") -> Result[List[Tensor], String]
+  params = schema(c, prefix)?
+  if len(items) != len(params)
+    return Err("unexpected MiniGPT state dictionary size")
+  mut result: List[Tensor] = []
+  for spec in params
+    t = get_named_tensor(items, spec.name)?
+    if t.shape != spec.shape
+      return Err("MiniGPT shape mismatch for " + spec.name)
+    result = result + [if spec.project then t_transpose(t) else t]
+  Ok(result)
+
+private
+from_state(ctx: CudaContext, c: CudaBrainConfig, items: List[(String, Tensor)], prefix: String) -> Result[CudaMiniGPT, String]
+  host = cuda_gpt_validate(c, items, prefix)?
+  b = cuda_transformer_upload(ctx, c, host, true)?
+  match cuda_train_open(b)
+    Err(e)
+      cuda_brain_close(b)
+      Err(e)
+    Ok(trainer)
+      Ok(CudaMiniGPT(ctx, c, b, trainer, 0))
+
+public
+cuda_gpt_init(ctx: CudaContext, vocab: Int, dim: Int, num_heads: Int, num_kv_heads: Int, ffn_dim: Int, num_layers: Int, max_seq: Int, seed: Int = 1337, rope_theta: Float = 10000.0, eps: Float = 0.000001) -> Result[CudaMiniGPT, String]
+  config = CudaBrainConfig(num_layers, dim, ffn_dim, num_heads, num_kv_heads, vocab, max_seq, rope_theta, eps)
+  items = cuda_gpt_initial_state(config, seed)?
+  from_state(ctx, config, items, "gpt")
+
+cuda_gpt_forward(model: CudaMiniGPT, input_tokens: List[Int]) -> Result[Tensor, String]
+  out = cuda_brain_logits(model.network, input_tokens)?
+  host = cuda_download(model.ctx, out)
+  cuda_free(model.ctx, out)
+  host
+
+cuda_gpt_train_step(model: CudaMiniGPT, input_tokens: List[Int], target_tokens: List[Int], lr: Float, weight_decay: Float = 0.01, max_grad_norm: Float = 1.0) -> Result[CudaGptStepResult, String]
+  step = cuda_train_step(model.trainer, input_tokens, target_tokens, lr, max_grad_norm, weight_decay)?
+  Ok(CudaGptStepResult(model.with(trainer = step.0, step = model.step + 1), step.1))
+
+cuda_gpt_generate(model: CudaMiniGPT, prompt_tokens: List[Int], max_new_tokens: Int, temperature: Float = 0.0, seed: Int = 42) -> Result[List[Int], String]
+  capacity = model.config.max_seq - len(prompt_tokens)
+  count = if max_new_tokens > capacity then capacity else max_new_tokens
+  tokens = cuda_brain_generate(model.network, prompt_tokens, count, temperature, seed)?
+  Ok(list_compact(prompt_tokens + tokens))
+
+cuda_gpt_state_dict(model: CudaMiniGPT, prefix: String = "gpt") -> Result[List[(String, Tensor)], String]
+  params = schema(model.config, prefix)?
+  weights = cuda_brain_weights(model.network)
+  mut items: List[(String, Tensor)] = []
+  for i in 0..len(params)
+    t = cuda_download(model.ctx, weights[i])?
+    out = if params[i].project then t_transpose(t) else t
+    items = items + [(params[i].name, out)]
+  Ok(checkpoint_order(items))
+
+// Replace the handle on success. The new model starts with clean moments.
+// A bad checkpoint or failed upload leaves the original available.
+cuda_gpt_load_state_dict(model: CudaMiniGPT, items: List[(String, Tensor)], prefix: String = "gpt") -> Result[CudaMiniGPT, String]
+  fresh = from_state(model.ctx, model.config, items, prefix)?
+  cuda_gpt_close(model)
+  Ok(fresh)
+
+cuda_gpt_close(model: CudaMiniGPT) -> Unit
+  cuda_train_close(model.trainer)
+  cuda_brain_close(model.network)

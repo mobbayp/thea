@@ -1,0 +1,113 @@
+from syntax import Range
+from nfa import Nfa, State, EPS, CHAR, CLASS, DOT, BOL, EOL, BOUND, NBOUND, MATCH
+
+export search_line, matching_lines
+
+has_id(ids: List[Int], n: Int) -> Bool
+  if len(ids) == 0
+    false
+  elif head(ids) == n
+    true
+  elif head(ids) > n
+    false
+  else
+    has_id(tail(ids), n)
+
+insert_id(ids: List[Int], n: Int) -> List[Int]
+  if len(ids) == 0
+    [n]
+  elif head(ids) == n
+    ids
+  elif head(ids) > n
+    [n] + ids
+  else
+    [head(ids)] + insert_id(tail(ids), n)
+
+absorb(ids: List[Int], extra: List[Int]) -> List[Int]
+  if len(extra) == 0 then ids else absorb(insert_id(ids, head(extra)), tail(extra))
+
+word_byte(code: Int) -> Bool
+  (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95
+
+word_at(text: String, pos: Int) -> Bool
+  pos >= 0 and pos < len(text) and word_byte(byte_at(text, pos))
+
+is_bound(text: String, pos: Int) -> Bool
+  word_at(text, pos - 1) != word_at(text, pos)
+
+in_range(ranges: List[Range], code: Int) -> Bool
+  len(ranges) > 0 and ((head(ranges).lo <= code and code <= head(ranges).hi) or in_range(tail(ranges), code))
+
+class_hit(state: State, code: Int) -> Bool
+  if state.negated then not in_range(state.ranges, code) else in_range(state.ranges, code)
+
+has_match(nfa: Nfa, ids: List[Int]) -> Bool
+  len(ids) > 0 and (nfa.states[head(ids)].kind == MATCH or has_match(nfa, tail(ids)))
+
+close_many(nfa: Nfa, text: String, pos: Int, ids: List[Int], seen: List[Int]) -> List[Int]
+  if len(ids) == 0 then seen else close_many(nfa, text, pos, tail(ids), close_one(nfa, text, pos, head(ids), seen))
+
+close_one(nfa: Nfa, text: String, pos: Int, id: Int, seen: List[Int]) -> List[Int]
+  if has_id(seen, id)
+    seen
+  else
+    walk(nfa, text, pos, nfa.states[id], insert_id(seen, id))
+
+walk(nfa: Nfa, text: String, pos: Int, state: State, seen: List[Int]) -> List[Int]
+  if state.kind == EPS
+    close_many(nfa, text, pos, state.outs, seen)
+  elif state.kind == BOL
+    if pos == 0 then close_many(nfa, text, pos, state.outs, seen) else seen
+  elif state.kind == EOL
+    if pos == len(text) then close_many(nfa, text, pos, state.outs, seen) else seen
+  elif state.kind == BOUND
+    if is_bound(text, pos) then close_many(nfa, text, pos, state.outs, seen) else seen
+  elif state.kind == NBOUND
+    if not is_bound(text, pos) then close_many(nfa, text, pos, state.outs, seen) else seen
+  else
+    seen
+
+advance_one(nfa: Nfa, text: String, pos: Int, id: Int, nxt: List[Int]) -> List[Int]
+  state = nfa.states[id]
+  code = byte_at(text, pos)
+  if state.kind == CHAR and state.byte == code
+    absorb(nxt, state.outs)
+  elif state.kind == CLASS and class_hit(state, code)
+    absorb(nxt, state.outs)
+  elif state.kind == DOT and code != 10
+    absorb(nxt, state.outs)
+  else
+    nxt
+
+advance_many(nfa: Nfa, text: String, pos: Int, ids: List[Int], nxt: List[Int]) -> List[Int]
+  if len(ids) == 0 then nxt else advance_many(nfa, text, pos, tail(ids), advance_one(nfa, text, pos, head(ids), nxt))
+
+step(nfa: Nfa, text: String, pos: Int, active: List[Int]) -> Bool
+  closed = close_many(nfa, text, pos, active, [])
+  if has_match(nfa, closed)
+    true
+  elif pos == len(text)
+    false
+  else
+    nxt = advance_many(nfa, text, pos, closed, [])
+    if len(nxt) == 0 then false else step(nfa, text, pos + 1, nxt)
+
+search_from(nfa: Nfa, text: String, pos: Int) -> Bool
+  if pos > len(text)
+    false
+  elif step(nfa, text, pos, [nfa.start])
+    true
+  else
+    search_from(nfa, text, pos + 1)
+
+search_line(nfa: Nfa, text: String) -> Bool = search_from(nfa, text, 0)
+
+take_matches(nfa: Nfa, lines: List[String], output: List[String]) -> List[String]
+  if len(lines) == 0
+    list_reverse(output)
+  elif search_line(nfa, head(lines))
+    take_matches(nfa, tail(lines), [head(lines)] + output)
+  else
+    take_matches(nfa, tail(lines), output)
+
+matching_lines(nfa: Nfa, lines: List[String]) -> List[String] = take_matches(nfa, lines, [])

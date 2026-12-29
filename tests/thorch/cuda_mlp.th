@@ -1,0 +1,223 @@
+// Independent CPU GradTape and AdamW reference for the Metal MLP layout.
+import thorch.backend_cuda as tc
+from thorch.tensor import Tensor, TapeStep, grad_tape, tensor_1d, tensor_from_array
+from thorch.tensor import xavier_seeded, randn_seeded, t_sub, t_scale, zeros
+from thorch.optim import adamw_init, adamw_step
+from thorch.safetensors import save_safetensors, load_safetensors, get_named_tensor, decode_f32_le_bytes
+from bytes import encode_u32_le
+from option import Result, Ok, Err
+from io import exists, remove
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(value)
+      value
+    Err(e)
+      abort(e)
+
+reject[T](result: Result[T, String]) -> Unit
+  match result
+    Err(_)
+      unit
+    Ok(_)
+      abort("CUDA MLP accepted invalid input")
+
+fixture() -> List[Tensor]
+  [
+    xavier_seeded([4, 6], 4, 6, 203),
+    tensor_1d([0.05, -0.05, 0.1, -0.1, 0.02, -0.02]),
+    tensor_1d([1.05, 0.95, 0.0, 0.9, 1.0, 1.02]),
+    tensor_1d([0.01, -0.01, 0.02, -0.02, 0.0, 0.03]),
+    xavier_seeded([6, 3], 6, 3, 204),
+    tensor_1d([0.0, 0.05, -0.05])
+  ]
+
+reference(w: List[Tensor], x: Tensor, y: Tensor, labels: List[Int], relu: Bool, ce: Bool) -> (Tensor, TapeStep)
+  mut t = grad_tape()
+  for p in w
+    t = t.param(p).tape
+  inputs = t.const(x)
+  targets = inputs.tape.const(y)
+  a = targets.tape.matmul(inputs.id, 0)
+  b = a.tape.add(a.id, 1)
+  h = if relu then b.tape.relu(b.id) else b.tape.gelu(b.id)
+  n = h.tape.layer_norm(h.id, 2, 3, 0.00003)
+  c = n.tape.matmul(n.id, 4)
+  out = c.tape.add(c.id, 5)
+  loss = if ce then out.tape.cross_entropy_loss(out.id, labels) else out.tape.mse_loss(out.id, targets.id)
+  (out.tape.value_of(out.id), loss)
+
+perturb(w: List[Tensor], i: Int, j: Int, delta: Float) -> List[Tensor]
+  p = w[i]
+  mut data: List[Float] = buffer()
+  for k in 0..p.numel
+    data = buffer_push(data, if k == j then p.data[k] + delta else p.data[k])
+  w[:i] + [tensor_from_array(p.shape, Array(freeze(data)))] + w[i + 1:]
+
+check_cpu(w: List[Tensor], x: Tensor, y: Tensor, labels: List[Int]) -> Unit
+  // Check both training objectives against central differences, including
+  // the zero-gain channel where dividing by gamma would be invalid.
+  for ce in [false, true]
+    loss = reference(w, x, y, labels, ce, ce).1
+    back = loss.tape.backward(loss.id)
+    for i in 0..6
+      for j in 0..w[i].numel
+        plus = reference(perturb(w, i, j, 0.000001), x, y, labels, ce, ce).1
+        minus = reference(perturb(w, i, j, -0.000001), x, y, labels, ce, ce).1
+        diff = (plus.tape.value_of(plus.id).data[0] - minus.tape.value_of(minus.id).data[0]) / 0.000002
+        if not (abs_float(back.grad_of(i).data[j] - diff) < 0.000001)
+          abort("CPU MLP finite difference failed at parameter " + number_text(i))
+  print("PASS CPU MLP finite differences for six tensors, GELU/MSE and ReLU/CE")
+
+compare(a: Tensor, b: Tensor, tol: Float, what: String) -> Unit
+  if a.shape != b.shape
+    abort(what + " shape mismatch")
+  for i in 0..a.numel
+    if not (abs_float(a.data[i] - b.data[i]) <= tol)
+      abort(what + " mismatch at " + number_text(i) + " got " + float_text(a.data[i]) + " expected " + float_text(b.data[i]))
+  unit
+
+check_case(ctx: tc.CudaContext, initial: List[Tensor], x: Tensor, y: Tensor, labels: List[Int], relu: Bool, path: String) -> Unit
+  mut w = initial
+  mut model = must(tc.cuda_mlp_from_tensors(ctx, w[0], w[1], w[2], w[3], w[4], w[5], relu, true, 0.00003))
+  xg = must(tc.cuda_upload(ctx, x))
+  yg = must(tc.cuda_upload(ctx, y))
+  reject(tc.cuda_mlp_train_step_ce(model, xg, [0, 1, 2, 3], 0.001))
+  reject(tc.cuda_mlp_train_step_ce(model, xg, labels[1:], 0.001))
+  reject(tc.cuda_mlp_train_step_mse(model, xg, xg, 0.001))
+  reject(tc.cuda_mlp_train_step_mse(model, xg, yg, 0.001, 0.0, -1.0))
+  reject(tc.cuda_mlp_forward(model, y))
+  // A nonfinite loss must leave both parameters and optimizer history intact.
+  infinity = decode_f32_le_bytes(encode_u32_le(2139095040))[0]
+  bad = must(tc.cuda_upload(ctx, t_scale(y, infinity)))
+  reject(tc.cuda_mlp_train_step_mse(model, xg, bad, 0.001))
+  tc.cuda_free(ctx, bad)
+  lr = 0.01
+  wd = 0.07
+  clip = if relu then 0.13 else 0.0
+  mut opt = adamw_init(w, lr, 0.9, 0.999, 0.00000001, 0.0, clip)
+  names = ["net.w1", "net.b1", "net.ln.gamma", "net.ln.beta", "net.w2", "net.b2"]
+  for pass in 0..3
+    ce = if pass == 1 then not relu else relu
+    ref = reference(w, x, y, labels, relu, ce)
+    compare(must(tc.cuda_mlp_forward(model, x)), ref.0, 0.00003, "MLP forward")
+    step = if ce
+      must(tc.cuda_mlp_train_step_ce(model, xg, labels, lr, wd, clip))
+    else
+      must(tc.cuda_mlp_train_step_mse(model, xg, yg, lr, wd, clip))
+    model = step.mlp
+    loss = ref.1
+    if model.step != pass + 1 or not (abs_float(step.loss - loss.tape.value_of(loss.id).data[0]) < 0.00003)
+      abort("MLP training step or loss mismatch")
+    back = loss.tape.backward(loss.id)
+    mut grads: List[Tensor] = []
+    for i in 0..6
+      grads = grads + [back.grad_of(i)]
+    update = adamw_step(opt, w, grads)
+    opt = update.state
+    moments = [model.m_w1, model.m_b1, model.m_lg, model.m_lb, model.m_w2, model.m_b2]
+    state = must(tc.cuda_mlp_state_dict(model, "net"))
+    mut next: List[Tensor] = []
+    for i in 0..6
+      if state[i].0 != names[i]
+        abort("MLP checkpoint key mismatch")
+      // Metal decays the two matrices only. Bias and LayerNorm are exempt.
+      p = if i == 0 or i == 4 then t_sub(update.params[i], t_scale(w[i], lr * wd)) else update.params[i]
+      compare(state[i].1, p, 0.00001, names[i])
+      compare(must(tc.cuda_download(ctx, moments[i])), opt.m[i], 0.000005, names[i] + " moment")
+      next = next + [p]
+    w = next
+  state = must(tc.cuda_mlp_state_dict(model, "net"))
+  reject(tc.cuda_mlp_from_state_dict(ctx, state[1:], "net"))
+  reject(tc.cuda_mlp_from_state_dict(ctx, [state[0]] + state, "net"))
+  must(save_safetensors(path, list_reverse(state)))
+  loaded = must(load_safetensors(path))
+  must(remove(path))
+  restored = must(tc.cuda_mlp_from_state_dict(ctx, loaded, "net", relu, true, 0.00003))
+  if restored.step != 0
+    abort("parameter reload did not reset optimizer")
+  compare(must(tc.cuda_mlp_forward(restored, x)), must(tc.cuda_mlp_forward(model, x)), 0.0, "checkpoint round trip")
+  tc.cuda_mlp_close(restored)
+  tc.cuda_mlp_close(model)
+  tc.cuda_free(ctx, yg)
+  tc.cuda_free(ctx, xg)
+
+// Width 257 exercises the second iteration in lane zero of each row.
+check_wide(ctx: tc.CudaContext, x: Tensor, y: Tensor, labels: List[Int]) -> Unit
+  model = must(tc.cuda_mlp_init(ctx, 4, 257, 3, 83, false, true, 0.00003))
+  state = must(tc.cuda_mlp_state_dict(model))
+  mut w: List[Tensor] = []
+  for item in state
+    w = w + [item.1]
+  ref = reference(w, x, y, labels, false, false)
+  compare(must(tc.cuda_mlp_forward(model, x)), ref.0, 0.00003, "wide LayerNorm")
+  xg = must(tc.cuda_upload(ctx, x))
+  yg = must(tc.cuda_upload(ctx, y))
+  step = must(tc.cuda_mlp_train_step_mse(model, xg, yg, 0.001))
+  back = ref.1.tape.backward(ref.1.id)
+  compare(must(tc.cuda_download(ctx, step.mlp.m_w1)), t_scale(back.grad_of(0), 0.1), 0.000005, "wide input gradient")
+  compare(must(tc.cuda_download(ctx, step.mlp.m_lg)), t_scale(back.grad_of(2), 0.1), 0.000005, "wide gain gradient")
+  tc.cuda_mlp_close(step.mlp)
+  tc.cuda_free(ctx, xg)
+  tc.cuda_free(ctx, yg)
+
+// Six real Metal parameters and the input, targets and outputs for one
+// clipped update. Compare every parameter as well as the forward result.
+check_metal(ctx: tc.CudaContext, path: String) -> Unit
+  ref = must(load_safetensors(path))
+  value(name: String) -> Tensor = must(get_named_tensor(ref, name))
+  m = must(tc.cuda_mlp_from_state_dict(ctx, ref, "mlp", false, true))
+  x = value("input")
+  compare(must(tc.cuda_mlp_forward(m, x)), value("before"), 0.00005, "Metal MLP forward")
+  xg = must(tc.cuda_upload(ctx, x))
+  yg = must(tc.cuda_upload(ctx, value("target")))
+  step = must(tc.cuda_mlp_train_step_mse(m, xg, yg, 0.003, 0.01, 0.2))
+  if not (abs_float(step.loss - value("loss").data[0]) < 0.00005)
+    abort("Metal MLP loss mismatch")
+  for item in must(tc.cuda_mlp_state_dict(step.mlp, "updated"))
+    compare(item.1, value(item.0), 0.00005, item.0)
+  compare(must(tc.cuda_mlp_forward(step.mlp, x)), value("after"), 0.0001, "Metal MLP update")
+  tc.cuda_free(ctx, yg)
+  tc.cuda_free(ctx, xg)
+  tc.cuda_mlp_close(step.mlp)
+  print("PASS Metal -> CUDA MLP, six tensors, LayerNorm, MSE and clipped AdamW")
+
+main() -> Unit
+  args = arguments()
+  if len(args) < 1 or len(args) > 2
+    abort("usage: cuda-mlp NEW_TEMP_FILE [METAL_FIXTURE] | --ptx | --cpu")
+  if args[0] == "--ptx"
+    for module in tc.cuda_mlp_ptx()
+      print(module)
+    return unit
+  w = fixture()
+  x = randn_seeded([4, 4], 201)
+  y = randn_seeded([4, 3], 202)
+  labels = [0, 1, 2, 1]
+  if args[0] == "--cpu"
+    check_cpu(w, x, y, labels)
+    return unit
+  if exists(args[0])
+    abort("expected fresh temporary checkpoint path")
+  ctx = must(tc.cuda_open())
+  reject(tc.cuda_mlp_init(ctx, 4, 0, 3))
+  reject(tc.cuda_mlp_init(ctx, 4, 6, 3, 42, false, true, 0.0))
+  reject(tc.cuda_mlp_from_tensors(ctx, w[0], zeros([2, 3]), w[2], w[3], w[4], w[5]))
+  plain = must(tc.cuda_mlp_init(ctx, 4, 6, 3))
+  if plain.use_layernorm
+    abort("legacy CUDA MLP changed its default")
+  reloaded = must(tc.cuda_mlp_from_state_dict(ctx, must(tc.cuda_mlp_state_dict(plain))))
+  if reloaded.use_layernorm or reloaded.use_relu
+    abort("CUDA MLP reload changed the default architecture")
+  compare(must(tc.cuda_mlp_forward(plain, x)), must(tc.cuda_mlp_forward(reloaded, x)), 0.0, "plain reload")
+  tc.cuda_mlp_close(reloaded)
+  tc.cuda_mlp_close(plain)
+  if len(args) == 2
+    check_metal(ctx, args[1])
+  check_wide(ctx, x, y, labels)
+  check_case(ctx, w, x, y, labels, false, args[0])
+  check_case(ctx, w, x, y, labels, true, args[0])
+  tc.cuda_close(ctx)
+  print("PASS CUDA MLP Metal layout, LayerNorm, clipping, AdamW and checkpoint reload")
+
+main()

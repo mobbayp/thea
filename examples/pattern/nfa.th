@@ -1,0 +1,101 @@
+from syntax import Range, Regex, Empty, Lit, Dot, Cls, Concat, Alt, Star, Plus, Quest, Bol, Eol, WordBound, NotWordBound
+
+export Nfa, State, compile_nfa, EPS, CHAR, CLASS, DOT, BOL, EOL, BOUND, NBOUND, MATCH
+
+EPS = 0
+CHAR = 1
+CLASS = 2
+DOT = 3
+BOL = 4
+EOL = 5
+BOUND = 6
+NBOUND = 7
+MATCH = 8
+
+class State
+  kind: Int
+  byte: Int
+  negated: Bool
+  ranges: List[Range]
+  outs: List[Int]
+
+class Nfa
+  start: Int
+  states: List[State]
+
+class Frag
+  start: Int
+  states: List[State]
+
+count_states(regex: Regex) -> Int
+  match regex
+    Empty()
+      0
+    Lit(byte)
+      1
+    Dot()
+      1
+    Cls(negated, ranges)
+      1
+    Concat(left, right)
+      count_states(left) + count_states(right)
+    Alt(left, right)
+      1 + count_states(left) + count_states(right)
+    Star(inner)
+      1 + count_states(inner)
+    Plus(inner)
+      1 + count_states(inner)
+    Quest(inner)
+      1 + count_states(inner)
+    Bol()
+      1
+    Eol()
+      1
+    WordBound()
+      1
+    NotWordBound()
+      1
+
+one(kind: Int, byte: Int, next_id: Int, base: Int) -> Frag
+  Frag(base, [State(kind, byte, false, [], [next_id])])
+
+compile_from(regex: Regex, next_id: Int, base: Int) -> Frag
+  match regex
+    Empty()
+      Frag(next_id, [])
+    Lit(byte)
+      one(CHAR, byte, next_id, base)
+    Dot()
+      one(DOT, 0, next_id, base)
+    Cls(negated, ranges)
+      Frag(base, [State(CLASS, 0, negated, ranges, [next_id])])
+    Concat(left, right)
+      right_f = compile_from(right, next_id, base + count_states(left))
+      left_f = compile_from(left, right_f.start, base)
+      Frag(left_f.start, left_f.states + right_f.states)
+    Alt(left, right)
+      left_f = compile_from(left, next_id, base + 1)
+      right_f = compile_from(right, next_id, base + 1 + count_states(left))
+      Frag(base, [State(EPS, 0, false, [], [left_f.start, right_f.start])] + left_f.states + right_f.states)
+    Star(inner)
+      body = compile_from(inner, base, base + 1)
+      Frag(base, [State(EPS, 0, false, [], [body.start, next_id])] + body.states)
+    Plus(inner)
+      body = compile_from(inner, base, base + 1)
+      Frag(body.start, [State(EPS, 0, false, [], [body.start, next_id])] + body.states)
+    Quest(inner)
+      body = compile_from(inner, next_id, base + 1)
+      Frag(base, [State(EPS, 0, false, [], [body.start, next_id])] + body.states)
+    Bol()
+      one(BOL, 0, next_id, base)
+    Eol()
+      one(EOL, 0, next_id, base)
+    WordBound()
+      one(BOUND, 0, next_id, base)
+    NotWordBound()
+      one(NBOUND, 0, next_id, base)
+
+compile_nfa(regex: Regex) -> Nfa
+  count = count_states(regex)
+  body = compile_from(regex, count, 0)
+  Nfa(body.start, list_compact(body.states + [State(MATCH, 0, false, [], [])]))

@@ -1,0 +1,237 @@
+// Pure-Thea High-Performance Systems Region/Bump Arena & Scratch Pool (`import arena`).
+// 100% pure Thea Language v2 — zero C FFI, packed 1-byte-per-element `Array[U8]` storage,
+// overflow-safe power-of-two alignment math, checkpointing (`mark`/`rewind`), and
+// bounds-checked little-endian typed reads/writes (`U8`, `U32`, `U64`, `Int`).
+from option import Result, Ok, Err
+
+public
+
+// Maximum safe single-arena byte capacity (256 MiB) and mark-stack depth
+// (`MAX_ARENA_BYTES / 8`, 8 bytes per `Int` mark) enforced before allocating
+// backing arrays so impossible requests return `Err(...)` cleanly.
+MAX_ARENA_BYTES = 268435456
+MAX_SCRATCH_DEPTH = 33554432
+
+class ByteArena
+  private buf: Array[U8]
+  private cap: Int
+  private pos: Int
+
+  // Overflow-safe aligned bump allocation returning byte offset within the arena.
+  @inline
+  alloc(mut self, size: Int, align: Int = 8) -> Result[Int, String]
+    if size < 0
+      return Err("ByteArena.alloc: negative size")
+    if align <= 0 or (align & (align - 1)) != 0
+      return Err("ByteArena.alloc: alignment must be a positive power of two")
+    rem = self.pos & (align - 1)
+    pad = if rem == 0 then 0 else align - rem
+    avail = self.cap - self.pos
+    if pad > avail
+      return Err("ByteArena.alloc: out of memory (alignment exceeds capacity)")
+    aligned = self.pos + pad
+    if size > self.cap - aligned
+      return Err("ByteArena.alloc: out of memory")
+    self.pos = aligned + size
+    Ok(aligned)
+
+  alloc_zeroed(mut self, size: Int, align: Int = 8) -> Result[Int, String]
+    off = self.alloc(size, align)?
+    mut i = 0
+    while i < size
+      array_write(self.buf, off + i, U8(0))
+      i = i + 1
+    Ok(off)
+
+  @inline
+  reset(mut self) -> Unit
+    self.pos = 0
+    unit
+
+  @inline
+  mark(self) -> Int
+    self.pos
+
+  @inline
+  rewind(mut self, saved_mark: Int) -> Result[Unit, String]
+    if saved_mark < 0 or saved_mark > self.pos
+      return Err("ByteArena.rewind: invalid mark")
+    self.pos = saved_mark
+    Ok(unit)
+
+  @inline
+  used(self) -> Int
+    self.pos
+
+  @inline
+  capacity(self) -> Int
+    self.cap
+
+  @inline
+  remaining(self) -> Int
+    self.cap - self.pos
+
+  // --- Bounds-Checked Typed Little-Endian Reads & Writes ---
+
+  read_u8(self, offset: Int) -> Result[U8, String]
+    if offset < 0 or offset >= self.cap
+      return Err("ByteArena.read_u8: offset out of bounds")
+    Ok(self.buf[offset])
+
+  write_u8(mut self, offset: Int, val: U8) -> Result[Unit, String]
+    if offset < 0 or offset >= self.cap
+      return Err("ByteArena.write_u8: offset out of bounds")
+    array_write(self.buf, offset, val)
+    Ok(unit)
+
+  read_u32_le(self, offset: Int) -> Result[U32, String]
+    if offset < 0 or self.cap < 4 or offset > self.cap - 4
+      return Err("ByteArena.read_u32_le: offset out of bounds")
+    b0 = U32(Int(self.buf[offset]))
+    b1 = U32(Int(self.buf[offset + 1])) << 8
+    b2 = U32(Int(self.buf[offset + 2])) << 16
+    b3 = U32(Int(self.buf[offset + 3])) << 24
+    Ok(b0 | b1 | b2 | b3)
+
+  write_u32_le(mut self, offset: Int, val: U32) -> Result[Unit, String]
+    if offset < 0 or self.cap < 4 or offset > self.cap - 4
+      return Err("ByteArena.write_u32_le: offset out of bounds")
+    array_write(self.buf, offset, U8(Int(val & U32(255))))
+    array_write(self.buf, offset + 1, U8(Int((val >> 8) & U32(255))))
+    array_write(self.buf, offset + 2, U8(Int((val >> 16) & U32(255))))
+    array_write(self.buf, offset + 3, U8(Int((val >> 24) & U32(255))))
+    Ok(unit)
+
+  read_u64_le(self, offset: Int) -> Result[U64, String]
+    if offset < 0 or self.cap < 8 or offset > self.cap - 8
+      return Err("ByteArena.read_u64_le: offset out of bounds")
+    b0 = U64(Int(self.buf[offset]))
+    b1 = U64(Int(self.buf[offset + 1])) << 8
+    b2 = U64(Int(self.buf[offset + 2])) << 16
+    b3 = U64(Int(self.buf[offset + 3])) << 24
+    b4 = U64(Int(self.buf[offset + 4])) << 32
+    b5 = U64(Int(self.buf[offset + 5])) << 40
+    b6 = U64(Int(self.buf[offset + 6])) << 48
+    b7 = U64(Int(self.buf[offset + 7])) << 56
+    Ok(b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7)
+
+  write_u64_le(mut self, offset: Int, val: U64) -> Result[Unit, String]
+    if offset < 0 or self.cap < 8 or offset > self.cap - 8
+      return Err("ByteArena.write_u64_le: offset out of bounds")
+    array_write(self.buf, offset, U8(Int(val & U64(255))))
+    array_write(self.buf, offset + 1, U8(Int((val >> 8) & U64(255))))
+    array_write(self.buf, offset + 2, U8(Int((val >> 16) & U64(255))))
+    array_write(self.buf, offset + 3, U8(Int((val >> 24) & U64(255))))
+    array_write(self.buf, offset + 4, U8(Int((val >> 32) & U64(255))))
+    array_write(self.buf, offset + 5, U8(Int((val >> 40) & U64(255))))
+    array_write(self.buf, offset + 6, U8(Int((val >> 48) & U64(255))))
+    array_write(self.buf, offset + 7, U8(Int((val >> 56) & U64(255))))
+    Ok(unit)
+
+  read_i64_le(self, offset: Int) -> Result[Int, String]
+    u = self.read_u64_le(offset)?
+    Ok(i64_bits(u))
+
+  write_i64_le(mut self, offset: Int, val: Int) -> Result[Unit, String]
+    self.write_u64_le(offset, u64_bits(val))
+
+  write_bytes(mut self, offset: Int, src: Array[Int]) -> Result[Unit, String]
+    n = len(src)
+    if offset < 0 or offset > self.cap or n > self.cap - offset
+      return Err("ByteArena.write_bytes: range out of bounds")
+    mut i = 0
+    while i < n
+      array_write(self.buf, offset + i, U8(src[i] & 255))
+      i = i + 1
+    Ok(unit)
+
+  read_bytes(self, offset: Int, length: Int) -> Result[Array[Int], String]
+    if offset < 0 or length < 0 or offset > self.cap or length > self.cap - offset
+      return Err("ByteArena.read_bytes: range out of bounds")
+    mut out = array_filled(length, 0)
+    mut i = 0
+    while i < length
+      array_write(out, i, Int(self.buf[offset + i]))
+      i = i + 1
+    Ok(out)
+
+// Constructors for `ByteArena`
+new(cap: Int) -> Result[ByteArena, String]
+  if cap < 0
+    return Err("arena.new: negative capacity")
+  if cap > MAX_ARENA_BYTES
+    return Err("arena.new: capacity exceeds safe maximum (256 MiB)")
+  Ok(ByteArena(array_filled(cap, U8(0)), cap, 0))
+
+byte_arena(cap: Int) -> Result[ByteArena, String]
+  new(cap)
+
+// High-throughput reusable scratch pool backed by `ByteArena` with nested mark stack.
+class ScratchPool
+  arena: ByteArena
+  private marks: Array[Int]
+  private depth: Int
+  private max_depth: Int
+
+  push_scope(mut self) -> Result[Int, String]
+    if self.depth >= self.max_depth
+      return Err("ScratchPool.push_scope: max nesting depth exceeded")
+    m = self.arena.mark()
+    array_write(self.marks, self.depth, m)
+    self.depth = self.depth + 1
+    Ok(self.depth)
+
+  pop_scope(mut self) -> Result[Int, String]
+    if self.depth <= 0
+      return Err("ScratchPool.pop_scope: no active scope")
+    self.depth = self.depth - 1
+    saved = self.marks[self.depth]
+    self.arena.rewind(saved)?
+    Ok(self.depth)
+
+  alloc(mut self, size: Int, align: Int = 8) -> Result[Int, String]
+    self.arena.alloc(size, align)
+
+  reset(mut self) -> Unit
+    self.depth = 0
+    self.arena.reset()
+    unit
+
+  used(self) -> Int
+    self.arena.used()
+
+  remaining(self) -> Int
+    self.arena.remaining()
+
+  scope_depth(self) -> Int
+    self.depth
+
+scratch_pool(cap: Int, max_depth: Int = 64) -> Result[ScratchPool, String]
+  if max_depth <= 0
+    return Err("arena.scratch_pool: max_depth must be positive")
+  if max_depth > MAX_SCRATCH_DEPTH
+    return Err("arena.scratch_pool: max_depth exceeds safe maximum (MAX_ARENA_BYTES / 8)")
+  a = new(cap)?
+  Ok(ScratchPool(a, array_filled(max_depth, 0), 0, max_depth))
+
+// ============================================================================
+// Scoped Thread-Local Heap Reclamation (TLAB Mark / Rewind)
+// ============================================================================
+// Reclaims all TLAB bump allocations, OS slabs (`mmap`/`VirtualAlloc`), and
+// tracked large (> 64 KiB) allocations made on the current thread since
+// `tlab_mark()`. Nested scopes (up to 64 deep) unwind strictly LIFO; stale,
+// cross-thread, or out-of-order marks abort fail-closed.
+//
+// SAFETY: Do NOT retain or return heap-allocated values (Strings, Lists,
+// Arrays, or heap class instances) created inside a rewound scope. Copy any
+// results that must outlive the scope into pre-allocated buffers/arrays/KV
+// stores or return scalar/unboxed value types.
+extern "C" tlab_mark() -> U64 = "thea_ll_tlab_mark"
+extern "C" tlab_rewind(mark: U64) -> Unit = "thea_ll_tlab_rewind"
+extern "C" tlab_live_bytes() -> Int = "thea_ll_tlab_stats_bytes"
+extern "C" tlab_slab_count() -> Int = "thea_ll_tlab_slab_count"
+
+with_tlab_scope[T](body: () -> T) -> T
+  m = tlab_mark()
+  defer tlab_rewind(m)
+  body()

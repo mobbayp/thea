@@ -1,0 +1,613 @@
+// Pure-Thea Apple Silicon Metal Quantized GEMV (Q4_0 + 2-Bit Ternary) & Fused Transformer Ops (`import metal.metal_quant`).
+// Built explicitly on top of `import metal` (explicit vendor GPU boundary).
+// Mirrors `library/cuda/cuda_quant.th` with an identical Language v2 ergonomic API (`mut self`, `defer`, `Result`)
+// and batches multi-kernel transformer decode blocks into a single Metal command buffer!
+import metal
+from option import Result, Ok, Err
+
+private
+
+MAX_QUANT_ELEMS = 1073741824
+
+checked_mul_elems(a: Int, b: Int, ctx: String) -> Result[Int, String]
+  if a <= 0 or b <= 0
+    return Err(ctx + ": dimensions must be positive")
+  if a > MAX_QUANT_ELEMS / b
+    return Err(ctx + ": shape product overflows safe element limit")
+  Ok(a * b)
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else (a + b - 1) / b
+
+is_finite_f(x: Float) -> Bool
+  x == x and (x - x) == 0.0
+
+free_u32_if(cond: Bool, b: metal.MetalU32) -> Unit
+  if cond
+    b.free()
+  unit
+
+free_f32_if(cond: Bool, b: metal.MetalF32) -> Unit
+  if cond
+    b.free()
+  unit
+
+free_kernel_if(cond: Bool, k: metal.Kernel) -> Unit
+  if cond
+    k.free()
+  unit
+
+end_batch_if(cond: Bool, dev: metal.Device) -> Unit
+  if cond
+    match metal.end_batch(dev)
+      Ok(_)
+        unit
+      Err(_)
+        unit
+  unit
+
+// --- Fused Apple Silicon MSL Kernels (simd_sum hardware reduction, 128-bit uint4 coalesced loads, precise:: math!) ---
+
+MSL_HDR = "#include <metal_stdlib>\nusing namespace metal;\nstruct TheaMetalParams { long ints[32]; float floats[32]; ulong int_count; ulong float_count; ulong buf_lens[16]; };\n"
+
+MSL_QUANTIZE_Q4_0 = MSL_HDR + "kernel void thea_mtl_q4_quantize(device const float *w [[buffer(0)]], device uint *qwords [[buffer(1)]], device half *scales_h [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long groups_per_row = cols >> 5;\n  long total_groups = rows * groups_per_row;\n  long g_idx = (long)gid;\n  if (g_idx >= total_groups) return;\n  long base = g_idx << 5;\n  device const float *wg = w + base;\n  float amax = 0.0f;\n  for (int i = 0; i < 32; ++i) {\n    float v = wg[i];\n    if (!isfinite(v)) v = 0.0f;\n    float a = fabs(v);\n    if (a > amax) amax = a;\n  }\n  float sc_raw = (amax > 1e-12f) ? precise::divide(amax, 7.0f) : 0.0f;\n  if (sc_raw > 65504.0f) sc_raw = 65504.0f;\n  half sc_h = half(sc_raw);\n  scales_h[g_idx] = sc_h;\n  float sc = float(sc_h);\n  float inv_s = (sc > 0.0f) ? precise::divide(1.0f, sc) : 0.0f;\n  device uint *dst = qwords + (g_idx << 2);\n  for (int word_i = 0; word_i < 4; ++word_i) {\n    uint packed = 0u;\n    for (int k = 0; k < 8; ++k) {\n      float v = wg[word_i * 8 + k];\n      if (!isfinite(v)) v = 0.0f;\n      float val = v * inv_s;\n      int qi = (int)floor(val + 0.5f);\n      if (qi < -8) qi = -8;\n      if (qi > 7) qi = 7;\n      packed |= ((uint)(qi + 8) & 0xFu) << (k * 4);\n    }\n    dst[word_i] = packed;\n  }\n}\n"
+
+MSL_INIT_Q4_DET = MSL_HDR + "kernel void thea_mtl_q4_init_det(device uint *qwords [[buffer(0)]], device half *scales_h [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long total_groups = p.ints[0]; long seed = p.ints[1];\n  long g = (long)gid;\n  if (g >= total_groups) return;\n  uint h = ((uint)g * 2654435761u) ^ ((uint)seed * 2246822519u);\n  h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  float sc = 0.01f + (float)(h & 255u) * 0.0002f;\n  scales_h[g] = half(sc);\n  device uint *dst = qwords + (g << 2);\n  dst[0] = h ^ 0x13579BDFu;\n  dst[1] = (h * 1664525u + 1013904223u) ^ 0x2468ACE0u;\n  dst[2] = (h * 22695477u + 1u) ^ 0x9E3779B9u;\n  dst[3] = (h * 69069u + 5u) ^ 0x5A5A5A5Au;\n}\n"
+
+MSL_GEMV_Q4_F32 = MSL_HDR + "static inline float unpack_dot8(uint w, float4 x0, float4 x1) {\n  float s = fma((float)((int)((w >> 0u) & 0xFu) - 8), x0.x, 0.0f);\n  s = fma((float)((int)((w >> 4u) & 0xFu) - 8), x0.y, s);\n  s = fma((float)((int)((w >> 8u) & 0xFu) - 8), x0.z, s);\n  s = fma((float)((int)((w >> 12u) & 0xFu) - 8), x0.w, s);\n  s = fma((float)((int)((w >> 16u) & 0xFu) - 8), x1.x, s);\n  s = fma((float)((int)((w >> 20u) & 0xFu) - 8), x1.y, s);\n  s = fma((float)((int)((w >> 24u) & 0xFu) - 8), x1.z, s);\n  s = fma((float)((int)((w >> 28u) & 0xFu) - 8), x1.w, s);\n  return s;\n}\nstatic inline float q4_group_dot(uint4 qw, float4 x0, float4 x1, float4 x2, float4 x3, float4 x4v, float4 x5, float4 x6, float4 x7) {\n  float gdot = unpack_dot8(qw.x, x0, x1);\n  gdot += unpack_dot8(qw.y, x2, x3);\n  gdot += unpack_dot8(qw.z, x4v, x5);\n  gdot += unpack_dot8(qw.w, x6, x7);\n  return gdot;\n}\nkernel void thea_mtl_gemv_q4_f32(device const uint4 *q4_groups [[buffer(0)]], device const half *scales_h [[buffer(1)]], device const float4 *x4 [[buffer(2)]], device float *y [[buffer(3)]], device const float *unused_b4 [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row0 = ((long)tgid * 4L + (long)sg) * 4L;\n  if (row0 >= rows) return;\n  long gpr = cols >> 5;\n  if (row0 + 3L < rows) {\n    device const uint4 *q0 = q4_groups + (row0 + 0L) * gpr;\n    device const uint4 *q1 = q4_groups + (row0 + 1L) * gpr;\n    device const uint4 *q2 = q4_groups + (row0 + 2L) * gpr;\n    device const uint4 *q3 = q4_groups + (row0 + 3L) * gpr;\n    device const half *s0 = scales_h + (row0 + 0L) * gpr;\n    device const half *s1 = scales_h + (row0 + 1L) * gpr;\n    device const half *s2 = scales_h + (row0 + 2L) * gpr;\n    device const half *s3 = scales_h + (row0 + 3L) * gpr;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    for (long g = (long)lane; g < gpr; g += 32L) {\n      long xb = g << 3;\n      float4 x0 = x4[xb + 0], x1 = x4[xb + 1], x2 = x4[xb + 2], x3 = x4[xb + 3];\n      float4 x4v = x4[xb + 4], x5 = x4[xb + 5], x6 = x4[xb + 6], x7 = x4[xb + 7];\n      a0 = fma(float(s0[g]), q4_group_dot(q0[g], x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n      a1 = fma(float(s1[g]), q4_group_dot(q1[g], x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n      a2 = fma(float(s2[g]), q4_group_dot(q2[g], x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n      a3 = fma(float(s3[g]), q4_group_dot(q3[g], x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n    }\n    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);\n    if (lane == 0u) { y[row0 + 0L] = a0; y[row0 + 1L] = a1; y[row0 + 2L] = a2; y[row0 + 3L] = a3; }\n  } else {\n    for (long r = row0; r < rows; ++r) {\n      device const uint4 *rq = q4_groups + r * gpr;\n      device const half *rs = scales_h + r * gpr;\n      float acc = 0.0f;\n      for (long g = (long)lane; g < gpr; g += 32L) {\n        long xb = g << 3;\n        acc = fma(float(rs[g]), q4_group_dot(rq[g], x4[xb + 0], x4[xb + 1], x4[xb + 2], x4[xb + 3], x4[xb + 4], x4[xb + 5], x4[xb + 6], x4[xb + 7]), acc);\n      }\n      float sum_val = simd_sum(acc);\n      if (lane == 0u) y[r] = sum_val;\n    }\n  }\n}\n"
+
+MSL_PACK_T2 = MSL_HDR + "kernel void thea_mtl_t2_pack(device const float *w [[buffer(0)]], device uint *packed [[buffer(1)]], device float *row_scales [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg_sz [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row = (long)tgid;\n  if (row >= rows) return;\n  threadgroup float wsum1[32];\n  threadgroup float wsum2[32];\n  threadgroup int wcnt[32];\n  device const float *wr = w + row * cols;\n  float abs_sum = 0.0f;\n  for (long c = (long)tid; c < cols; c += (long)tg_sz) {\n    float v = wr[c];\n    if (isfinite(v)) abs_sum += fabs(v);\n  }\n  float s1 = simd_sum(abs_sum);\n  if (lane == 0u) wsum1[sg] = s1;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0u) {\n    float tot1 = simd_sum((lane < n_sg) ? wsum1[lane] : 0.0f);\n    if (lane == 0u) wsum1[0] = (p.floats[0] > 0.0f) ? p.floats[0] : precise::divide(0.5f * tot1, (float)cols);\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float tau = wsum1[0];\n  float act_sum = 0.0f;\n  int act_cnt = 0;\n  long words = cols >> 4;\n  device uint *dst = packed + row * words;\n  for (long wi = (long)tid; wi < words; wi += (long)tg_sz) {\n    uint word = 0u;\n    long base = wi << 4;\n    for (int k = 0; k < 16; ++k) {\n      float v = wr[base + k];\n      if (!isfinite(v)) v = 0.0f;\n      uint code = 0u;\n      if (v > tau) { code = 1u; act_sum += v; act_cnt += 1; }\n      else if (v < -tau) { code = 2u; act_sum -= v; act_cnt += 1; }\n      word |= code << (k * 2);\n    }\n    dst[wi] = word;\n  }\n  float s2 = simd_sum(act_sum);\n  int c2 = simd_sum(act_cnt);\n  if (lane == 0u) { wsum2[sg] = s2; wcnt[sg] = c2; }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (sg == 0u) {\n    float tot2 = simd_sum((lane < n_sg) ? wsum2[lane] : 0.0f);\n    int totc = simd_sum((lane < n_sg) ? wcnt[lane] : 0);\n    if (lane == 0u) row_scales[row] = (totc > 0) ? precise::divide(tot2, (float)totc) : 0.0f;\n  }\n}\n"
+
+MSL_INIT_T2_DET = MSL_HDR + "kernel void thea_mtl_t2_init_det(device uint *packed [[buffer(0)]], device float *row_scales [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long rows = p.ints[0]; long words_per_row = p.ints[1]; long seed = p.ints[2];\n  long total = rows * words_per_row;\n  long idx = (long)gid;\n  if (idx >= total) return;\n  uint h = ((uint)idx * 2654435761u) ^ ((uint)seed * 2246822519u);\n  h ^= h >> 16; h *= 2246822519u; h ^= h >> 13;\n  uint mask3 = h & (h >> 1) & 0x55555555u;\n  packed[idx] = h & ~(mask3 | (mask3 << 1));\n  if ((idx % words_per_row) == 0L) {\n    long r = idx / words_per_row;\n    row_scales[r] = 0.02f + (float)(r & 63L) * 0.0005f;\n  }\n}\n"
+
+MSL_GEMV_T2_F32 = MSL_HDR + "static inline float t2_bit_term(uint xb, uint c) {\n  uint active = (c ^ (c >> 1u)) & 1u;\n  uint sign = (c & 2u) << 30u;\n  return as_type<float>((xb ^ sign) & (0u - active));\n}\nstatic inline float t2_add4_bits(float acc, uint4 xb, uint byte8) {\n  acc += t2_bit_term(xb.x, (byte8 >> 0u) & 3u);\n  acc += t2_bit_term(xb.y, (byte8 >> 2u) & 3u);\n  acc += t2_bit_term(xb.z, (byte8 >> 4u) & 3u);\n  acc += t2_bit_term(xb.w, (byte8 >> 6u) & 3u);\n  return acc;\n}\nstatic inline float t2_word_acc(float acc, uint word, uint4 x0, uint4 x1, uint4 x2, uint4 x3) {\n  acc = t2_add4_bits(acc, x0, word & 0xFFu);\n  acc = t2_add4_bits(acc, x1, (word >> 8u) & 0xFFu);\n  acc = t2_add4_bits(acc, x2, (word >> 16u) & 0xFFu);\n  acc = t2_add4_bits(acc, x3, (word >> 24u) & 0xFFu);\n  return acc;\n}\nkernel void thea_mtl_gemv_t2_f32(device const uint *packed [[buffer(0)]], device const float *row_scales [[buffer(1)]], device const uint4 *x4_bits [[buffer(2)]], device float *y [[buffer(3)]], device const float *unused_b4 [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row0 = ((long)tgid * 4L + (long)sg) * 4L;\n  if (row0 >= rows) return;\n  long words = cols >> 4;\n  if (row0 + 3L < rows) {\n    device const uint *p0 = packed + (row0 + 0L) * words;\n    device const uint *p1 = packed + (row0 + 1L) * words;\n    device const uint *p2 = packed + (row0 + 2L) * words;\n    device const uint *p3 = packed + (row0 + 3L) * words;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    if ((words & 3L) == 0L) {\n      long w4 = words >> 2;\n      device const uint4 *q0 = (device const uint4 *)p0;\n      device const uint4 *q1 = (device const uint4 *)p1;\n      device const uint4 *q2 = (device const uint4 *)p2;\n      device const uint4 *q3 = (device const uint4 *)p3;\n      for (long wi4 = (long)lane; wi4 < w4; wi4 += 32L) {\n        uint4 v0 = q0[wi4], v1 = q1[wi4], v2 = q2[wi4], v3 = q3[wi4];\n        long xb = wi4 << 4;\n        uint4 x0 = x4_bits[xb + 0], x1 = x4_bits[xb + 1], x2 = x4_bits[xb + 2], x3 = x4_bits[xb + 3];\n        a0 = t2_word_acc(a0, v0.x, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.x, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.x, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.x, x0, x1, x2, x3);\n        x0 = x4_bits[xb + 4]; x1 = x4_bits[xb + 5]; x2 = x4_bits[xb + 6]; x3 = x4_bits[xb + 7];\n        a0 = t2_word_acc(a0, v0.y, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.y, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.y, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.y, x0, x1, x2, x3);\n        x0 = x4_bits[xb + 8]; x1 = x4_bits[xb + 9]; x2 = x4_bits[xb + 10]; x3 = x4_bits[xb + 11];\n        a0 = t2_word_acc(a0, v0.z, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.z, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.z, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.z, x0, x1, x2, x3);\n        x0 = x4_bits[xb + 12]; x1 = x4_bits[xb + 13]; x2 = x4_bits[xb + 14]; x3 = x4_bits[xb + 15];\n        a0 = t2_word_acc(a0, v0.w, x0, x1, x2, x3); a1 = t2_word_acc(a1, v1.w, x0, x1, x2, x3); a2 = t2_word_acc(a2, v2.w, x0, x1, x2, x3); a3 = t2_word_acc(a3, v3.w, x0, x1, x2, x3);\n      }\n    } else {\n      for (long wi = (long)lane; wi < words; wi += 32L) {\n        long xb = wi << 2;\n        uint4 x0 = x4_bits[xb + 0], x1 = x4_bits[xb + 1], x2 = x4_bits[xb + 2], x3 = x4_bits[xb + 3];\n        a0 = t2_word_acc(a0, p0[wi], x0, x1, x2, x3);\n        a1 = t2_word_acc(a1, p1[wi], x0, x1, x2, x3);\n        a2 = t2_word_acc(a2, p2[wi], x0, x1, x2, x3);\n        a3 = t2_word_acc(a3, p3[wi], x0, x1, x2, x3);\n      }\n    }\n    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);\n    if (lane == 0u) {\n      y[row0 + 0L] = a0 * row_scales[row0 + 0L];\n      y[row0 + 1L] = a1 * row_scales[row0 + 1L];\n      y[row0 + 2L] = a2 * row_scales[row0 + 2L];\n      y[row0 + 3L] = a3 * row_scales[row0 + 3L];\n    }\n  } else {\n    for (long r = row0; r < rows; ++r) {\n      device const uint *rp = packed + r * words;\n      float acc = 0.0f;\n      for (long wi = (long)lane; wi < words; wi += 32L) {\n        long xb = wi << 2;\n        acc = t2_word_acc(acc, rp[wi], x4_bits[xb + 0], x4_bits[xb + 1], x4_bits[xb + 2], x4_bits[xb + 3]);\n      }\n      float sum_val = simd_sum(acc);\n      if (lane == 0u) y[r] = sum_val * row_scales[r];\n    }\n  }\n}\n"
+
+MSL_FUSED_RMSNORM_RES = MSL_HDR + "kernel void thea_mtl_fused_rmsnorm_res(device const float *x [[buffer(0)]], device const float *residual [[buffer(1)]], device const float *gamma [[buffer(2)]], device float *res_out [[buffer(3)]], device float *norm_out [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg_sz [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row = (long)tgid;\n  if (row >= rows) return;\n  threadgroup float wsum[32];\n  long base = row * cols;\n  device const float *xr = x + base;\n  device const float *rr = residual + base;\n  device float *ro = res_out + base;\n  device float *no = norm_out + base;\n  float ss = 0.0f;\n  if ((cols & 3L) == 0L) {\n    long cols4 = cols >> 2;\n    device const float4 *xr4 = (device const float4 *)xr;\n    device const float4 *rr4 = (device const float4 *)rr;\n    device float4 *ro4 = (device float4 *)ro;\n    for (long c4 = (long)tid; c4 < cols4; c4 += (long)tg_sz) {\n      float4 v = xr4[c4] + rr4[c4];\n      ro4[c4] = v;\n      ss = fma(v.x, v.x, ss); ss = fma(v.y, v.y, ss); ss = fma(v.z, v.z, ss); ss = fma(v.w, v.w, ss);\n    }\n  } else {\n    for (long c = (long)tid; c < cols; c += (long)tg_sz) {\n      float v = xr[c] + rr[c];\n      ro[c] = v;\n      ss = fma(v, v, ss);\n    }\n  }\n  ss = simd_sum(ss);\n  if (lane == 0u) wsum[sg] = ss;\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  uint n_sg = (tg_sz + 31u) / 32u;\n  if (sg == 0u) {\n    float tot = simd_sum((lane < n_sg) ? wsum[lane] : 0.0f);\n    if (lane == 0u) wsum[0] = precise::divide(1.0f, precise::sqrt(precise::divide(tot, (float)cols) + p.floats[0]));\n  }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float inv_rms = wsum[0];\n  if ((cols & 3L) == 0L) {\n    long cols4 = cols >> 2;\n    device const float4 *ro4 = (device const float4 *)ro;\n    device const float4 *g4 = (device const float4 *)gamma;\n    device float4 *no4 = (device float4 *)no;\n    for (long c4 = (long)tid; c4 < cols4; c4 += (long)tg_sz) {\n      no4[c4] = ro4[c4] * inv_rms * g4[c4];\n    }\n  } else {\n    for (long c = (long)tid; c < cols; c += (long)tg_sz) no[c] = ro[c] * inv_rms * gamma[c];\n  }\n}\n"
+
+MSL_FUSED_SWIGLU = MSL_HDR + "static inline float silu_stable(float g) {\n  float e = precise::exp(-fabs(g));\n  float s = precise::divide((g >= 0.0f) ? 1.0f : e, 1.0f + e);\n  return g * s;\n}\nkernel void thea_mtl_fused_swiglu(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device float *out [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n = p.ints[0];\n  long idx4 = (long)gid;\n  long base = idx4 << 2;\n  if (base + 3L < n) {\n    float4 g = ((device const float4 *)gate)[idx4];\n    float4 u = ((device const float4 *)up)[idx4];\n    ((device float4 *)out)[idx4] = float4(silu_stable(g.x) * u.x, silu_stable(g.y) * u.y, silu_stable(g.z) * u.z, silu_stable(g.w) * u.w);\n  } else {\n    for (long i = base; i < n; ++i) out[i] = silu_stable(gate[i]) * up[i];\n  }\n}\n"
+
+// --- 5. Zero-LUT Algebraic 2-Bit Lloyd-Max (Q2LM, group=32, FP16 scale -> 10 B/32 weights = 2.5 bpw = 12.8x!) ---
+// Levels: c in {0, 1, 2, 3} -> pure ALU float((int)c * 2 - 3) * scale = {-3, -1, +1, +3} * scale (ZERO LUT!)
+MSL_Q2LM_PACK = MSL_HDR + "kernel void thea_mtl_q2lm_pack(device const float *w [[buffer(0)]], device uint *qwords [[buffer(1)]], device half *scales_h [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long gpr = cols >> 5;\n  long total_groups = rows * gpr;\n  long g_idx = (long)gid;\n  if (g_idx >= total_groups) return;\n  device const float *wg = w + (g_idx << 5);\n  float buf[32];\n  float amax = 0.0f;\n  float sum_abs = 0.0f;\n  for (int i = 0; i < 32; ++i) {\n    float v = wg[i];\n    if (!isfinite(v)) v = 0.0f;\n    buf[i] = v;\n    float av = fabs(v);\n    if (av > amax) amax = av;\n    sum_abs += av;\n  }\n  float s = 0.0f;\n  if (amax > 1e-12f) {\n    s = 0.624f * (sum_abs * 0.03125f);\n    if (s <= 1e-12f) s = precise::divide(amax, 3.0f);\n    for (int it = 0; it < 3; ++it) {\n      float t2 = 2.0f * s;\n      float num = 0.0f;\n      float den = 0.0f;\n      for (int i = 0; i < 32; ++i) {\n        float v = buf[i];\n        int c = (v >= 0.0f) ? ((v >= t2) ? 3 : 2) : ((v <= -t2) ? 0 : 1);\n        float q = (float)(c * 2 - 3);\n        num = fma(v, q, num);\n        den = fma(q, q, den);\n      }\n      s = (den > 0.0f) ? precise::divide(num, den) : 0.0f;\n      if (s < 0.0f) s = 0.0f;\n      if (s > 65504.0f) s = 65504.0f;\n    }\n  }\n  half sc_h = half(s);\n  scales_h[g_idx] = sc_h;\n  float sc = float(sc_h);\n  float t2 = 2.0f * sc;\n  device uint *dst = qwords + (g_idx << 1);\n  if (sc > 0.0f) {\n    uint w0 = 0u, w1 = 0u;\n    for (int k = 0; k < 16; ++k) {\n      float v0 = buf[k];\n      uint c0 = (v0 >= 0.0f) ? ((v0 >= t2) ? 3u : 2u) : ((v0 <= -t2) ? 0u : 1u);\n      w0 |= c0 << (k * 2);\n      float v1 = buf[16 + k];\n      uint c1 = (v1 >= 0.0f) ? ((v1 >= t2) ? 3u : 2u) : ((v1 <= -t2) ? 0u : 1u);\n      w1 |= c1 << (k * 2);\n    }\n    dst[0] = w0;\n    dst[1] = w1;\n  } else {\n    dst[0] = 0u;\n    dst[1] = 0u;\n  }\n}\n"
+
+MSL_Q2LM_INIT_DET = MSL_HDR + "kernel void thea_mtl_q2lm_init_det(device uint *qwords [[buffer(0)]], device half *scales_h [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long total_groups = p.ints[0]; long seed = p.ints[1];\n  long g = (long)gid;\n  if (g >= total_groups) return;\n  uint h = ((uint)g * 2654435761u) ^ ((uint)seed * 2246822519u);\n  h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  float sc = 0.01f + (float)(h & 255u) * 0.0002f;\n  scales_h[g] = half(sc);\n  device uint *dst = qwords + (g << 1);\n  dst[0] = h ^ 0x13579BDFu;\n  dst[1] = (h * 1664525u + 1013904223u) ^ 0x2468ACE0u;\n}\n"
+
+MSL_Q2LM_UNPACK = MSL_HDR + "kernel void thea_mtl_q2lm_unpack(device const uint2 *q2_groups [[buffer(0)]], device const half *scales_h [[buffer(1)]], device float *out_f32 [[buffer(2)]], device const uint *unused_b3 [[buffer(3)]], device const half *unused_b4 [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long total_groups = p.ints[2];\n  long g_idx = (long)gid;\n  if (g_idx >= total_groups) return;\n  uint2 qw = q2_groups[g_idx];\n  float sc = float(scales_h[g_idx]);\n  device float *dst = out_f32 + (g_idx << 5);\n  for (int k = 0; k < 16; ++k) {\n    dst[k] = (float)((int)((qw.x >> (uint)(k * 2)) & 3u) * 2 - 3) * sc;\n    dst[16 + k] = (float)((int)((qw.y >> (uint)(k * 2)) & 3u) * 2 - 3) * sc;\n  }\n}\n"
+
+MSL_Q2LM_GEMV = MSL_HDR + "static inline float q2lm_dot4(uint b8, float4 xv) {\n  float s = fma((float)((int)((b8 >> 0u) & 3u) * 2 - 3), xv.x, 0.0f);\n  s = fma((float)((int)((b8 >> 2u) & 3u) * 2 - 3), xv.y, s);\n  s = fma((float)((int)((b8 >> 4u) & 3u) * 2 - 3), xv.z, s);\n  s = fma((float)((int)((b8 >> 6u) & 3u) * 2 - 3), xv.w, s);\n  return s;\n}\nstatic inline float q2lm_group_dot(uint2 qw, float4 x0, float4 x1, float4 x2, float4 x3, float4 x4v, float4 x5, float4 x6, float4 x7) {\n  float s = q2lm_dot4(qw.x & 0xFFu, x0);\n  s += q2lm_dot4((qw.x >> 8u) & 0xFFu, x1);\n  s += q2lm_dot4((qw.x >> 16u) & 0xFFu, x2);\n  s += q2lm_dot4((qw.x >> 24u) & 0xFFu, x3);\n  s += q2lm_dot4(qw.y & 0xFFu, x4v);\n  s += q2lm_dot4((qw.y >> 8u) & 0xFFu, x5);\n  s += q2lm_dot4((qw.y >> 16u) & 0xFFu, x6);\n  s += q2lm_dot4((qw.y >> 24u) & 0xFFu, x7);\n  return s;\n}\nkernel void thea_mtl_gemv_q2lm_f32(device const uint2 *q2_groups [[buffer(0)]], device const half *scales_h [[buffer(1)]], device const float4 *x4 [[buffer(2)]], device float *y [[buffer(3)]], device const float *unused_b4 [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row0 = ((long)tgid * 4L + (long)sg) * 4L;\n  if (row0 >= rows) return;\n  long gpr = cols >> 5;\n  if (row0 + 3L < rows) {\n    device const uint2 *q0 = q2_groups + (row0 + 0L) * gpr;\n    device const uint2 *q1 = q2_groups + (row0 + 1L) * gpr;\n    device const uint2 *q2 = q2_groups + (row0 + 2L) * gpr;\n    device const uint2 *q3 = q2_groups + (row0 + 3L) * gpr;\n    device const half *s0 = scales_h + (row0 + 0L) * gpr;\n    device const half *s1 = scales_h + (row0 + 1L) * gpr;\n    device const half *s2 = scales_h + (row0 + 2L) * gpr;\n    device const half *s3 = scales_h + (row0 + 3L) * gpr;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    if ((gpr & 1L) == 0L) {\n      long gpr2 = gpr >> 1;\n      device const uint4 *p0 = (device const uint4 *)q0;\n      device const uint4 *p1 = (device const uint4 *)q1;\n      device const uint4 *p2 = (device const uint4 *)q2;\n      device const uint4 *p3 = (device const uint4 *)q3;\n      for (long g2 = (long)lane; g2 < gpr2; g2 += 32L) {\n        long g = g2 << 1;\n        long xb = g << 3;\n        uint4 v0 = p0[g2], v1 = p1[g2], v2 = p2[g2], v3 = p3[g2];\n        float4 x0 = x4[xb + 0], x1 = x4[xb + 1], x2 = x4[xb + 2], x3 = x4[xb + 3];\n        float4 x4v = x4[xb + 4], x5 = x4[xb + 5], x6 = x4[xb + 6], x7 = x4[xb + 7];\n        a0 = fma(float(s0[g]), q2lm_group_dot(uint2(v0.x, v0.y), x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n        a1 = fma(float(s1[g]), q2lm_group_dot(uint2(v1.x, v1.y), x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n        a2 = fma(float(s2[g]), q2lm_group_dot(uint2(v2.x, v2.y), x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n        a3 = fma(float(s3[g]), q2lm_group_dot(uint2(v3.x, v3.y), x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n        x0 = x4[xb + 8]; x1 = x4[xb + 9]; x2 = x4[xb + 10]; x3 = x4[xb + 11];\n        x4v = x4[xb + 12]; x5 = x4[xb + 13]; x6 = x4[xb + 14]; x7 = x4[xb + 15];\n        a0 = fma(float(s0[g + 1L]), q2lm_group_dot(uint2(v0.z, v0.w), x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n        a1 = fma(float(s1[g + 1L]), q2lm_group_dot(uint2(v1.z, v1.w), x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n        a2 = fma(float(s2[g + 1L]), q2lm_group_dot(uint2(v2.z, v2.w), x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n        a3 = fma(float(s3[g + 1L]), q2lm_group_dot(uint2(v3.z, v3.w), x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n      }\n    } else {\n      for (long g = (long)lane; g < gpr; g += 32L) {\n        long xb = g << 3;\n        float4 x0 = x4[xb + 0], x1 = x4[xb + 1], x2 = x4[xb + 2], x3 = x4[xb + 3];\n        float4 x4v = x4[xb + 4], x5 = x4[xb + 5], x6 = x4[xb + 6], x7 = x4[xb + 7];\n        a0 = fma(float(s0[g]), q2lm_group_dot(q0[g], x0, x1, x2, x3, x4v, x5, x6, x7), a0);\n        a1 = fma(float(s1[g]), q2lm_group_dot(q1[g], x0, x1, x2, x3, x4v, x5, x6, x7), a1);\n        a2 = fma(float(s2[g]), q2lm_group_dot(q2[g], x0, x1, x2, x3, x4v, x5, x6, x7), a2);\n        a3 = fma(float(s3[g]), q2lm_group_dot(q3[g], x0, x1, x2, x3, x4v, x5, x6, x7), a3);\n      }\n    }\n    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);\n    if (lane == 0u) { y[row0 + 0L] = a0; y[row0 + 1L] = a1; y[row0 + 2L] = a2; y[row0 + 3L] = a3; }\n  } else {\n    for (long r = row0; r < rows; ++r) {\n      device const uint2 *rq = q2_groups + r * gpr;\n      device const half *rs = scales_h + r * gpr;\n      float acc = 0.0f;\n      for (long g = (long)lane; g < gpr; g += 32L) {\n        long xb = g << 3;\n        acc = fma(float(rs[g]), q2lm_group_dot(rq[g], x4[xb + 0], x4[xb + 1], x4[xb + 2], x4[xb + 3], x4[xb + 4], x4[xb + 5], x4[xb + 6], x4[xb + 7]), acc);\n      }\n      float sum_val = simd_sum(acc);\n      if (lane == 0u) y[r] = sum_val;\n    }\n  }\n}\n"
+
+// --- 6. FWHT-4 + Conway-Sloane D4 Lattice 4D Vector Quantization (18 B/32 weights = 4.5 bpw = 7.11x, matched with Q4_0!) ---
+// Exact orthogonal H4/2 rotation + exact 2-step Conway-Sloane D4 rounding (even coordinate sum) +
+// free D4 parity bit reclaimed as per-4D-block half-scale bit (h=1 -> 0.5x step, ZERO LUT!)
+MSL_D4_FWHT_PACK = MSL_HDR + "static inline float4 fwht4_f4(float4 v) {\n  float s0 = v.x + v.y;\n  float d0 = v.x - v.y;\n  float s1 = v.z + v.w;\n  float d1 = v.z - v.w;\n  return float4(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));\n}\nstatic inline void cs_d4_nearest(float4 u, float inv_s, thread int &z0, thread int &z1, thread int &z2, thread int &z3) {\n  float fx[4];\n  int zi[4];\n  fx[0] = clamp(u.x * inv_s, -8.0f, 7.0f);\n  fx[1] = clamp(u.y * inv_s, -8.0f, 7.0f);\n  fx[2] = clamp(u.z * inv_s, -8.0f, 7.0f);\n  fx[3] = clamp(u.w * inv_s, -8.0f, 7.0f);\n  for (int i = 0; i < 4; ++i) {\n    int q = (int)floor(fx[i] + 0.5f);\n    if (q < -8) q = -8;\n    if (q > 7) q = 7;\n    zi[i] = q;\n  }\n  if (((zi[0] + zi[1] + zi[2] + zi[3]) & 1) != 0) {\n    int best_i = 0;\n    int best_alt = zi[0];\n    float best_cost = 1e30f;\n    for (int i = 0; i < 4; ++i) {\n      int alt = (fx[i] >= (float)zi[i]) ? (zi[i] + 1) : (zi[i] - 1);\n      if (alt > 7) alt = zi[i] - 1;\n      if (alt < -8) alt = zi[i] + 1;\n      float da = fx[i] - (float)alt;\n      float dc = fx[i] - (float)zi[i];\n      float cost = fma(da, da, -(dc * dc));\n      if (cost < best_cost) { best_cost = cost; best_i = i; best_alt = alt; }\n    }\n    zi[best_i] = best_alt;\n  }\n  z0 = zi[0]; z1 = zi[1]; z2 = zi[2]; z3 = zi[3];\n}\nstatic inline uint d4_encode_16(float4 u, float sc) {\n  if (sc <= 0.0f) return 0x8888u;\n  float inv0 = precise::divide(1.0f, sc);\n  float sc1 = 0.5f * sc;\n  float inv1 = precise::divide(1.0f, sc1);\n  int a0, a1, a2, a3;\n  cs_d4_nearest(u, inv0, a0, a1, a2, a3);\n  float d0 = u.x - (float)a0 * sc, d1 = u.y - (float)a1 * sc, d2 = u.z - (float)a2 * sc, d3 = u.w - (float)a3 * sc;\n  float e0 = fma(d0, d0, fma(d1, d1, fma(d2, d2, d3 * d3)));\n  int b0, b1, b2, b3;\n  cs_d4_nearest(u, inv1, b0, b1, b2, b3);\n  float r0 = u.x - (float)b0 * sc1, r1 = u.y - (float)b1 * sc1, r2 = u.z - (float)b2 * sc1, r3 = u.w - (float)b3 * sc1;\n  float e1 = fma(r0, r0, fma(r1, r1, fma(r2, r2, r3 * r3)));\n  uint h = (e1 < e0) ? 1u : 0u;\n  int z0 = (h != 0u) ? b0 : a0;\n  int z1 = (h != 0u) ? b1 : a1;\n  int z2 = (h != 0u) ? b2 : a2;\n  int z3 = (h != 0u) ? b3 : a3;\n  uint n0 = (uint)(z0 + 8) & 0xFu;\n  uint n1 = (uint)(z1 + 8) & 0xFu;\n  uint n2 = (uint)(z2 + 8) & 0xFu;\n  uint n3_hi = (uint)(z3 + 8) & 0xEu;\n  return n0 | (n1 << 4u) | (n2 << 8u) | ((n3_hi | h) << 12u);\n}\nkernel void thea_mtl_d4_fwht_pack(device const float *w [[buffer(0)]], device uint *qwords [[buffer(1)]], device half *scales_h [[buffer(2)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long gpr = cols >> 5;\n  long total_groups = rows * gpr;\n  long g_idx = (long)gid;\n  if (g_idx >= total_groups) return;\n  device const float *wg = w + (g_idx << 5);\n  float4 U[8];\n  float umax = 0.0f;\n  for (int k = 0; k < 8; ++k) {\n    float v0 = wg[k * 4 + 0]; if (!isfinite(v0)) v0 = 0.0f;\n    float v1 = wg[k * 4 + 1]; if (!isfinite(v1)) v1 = 0.0f;\n    float v2 = wg[k * 4 + 2]; if (!isfinite(v2)) v2 = 0.0f;\n    float v3 = wg[k * 4 + 3]; if (!isfinite(v3)) v3 = 0.0f;\n    float4 u = fwht4_f4(float4(v0, v1, v2, v3));\n    U[k] = u;\n    float m0 = max(fabs(u.x), fabs(u.y));\n    float m1 = max(fabs(u.z), fabs(u.w));\n    float mk = max(m0, m1);\n    if (mk > umax) umax = mk;\n  }\n  float sc_raw = (umax > 1e-12f) ? precise::divide(umax, 7.0f) : 0.0f;\n  if (sc_raw > 65504.0f) sc_raw = 65504.0f;\n  half sc_h = half(sc_raw);\n  scales_h[g_idx] = sc_h;\n  float sc = float(sc_h);\n  device uint *dst = qwords + (g_idx << 2);\n  for (int wi = 0; wi < 4; ++wi) {\n    uint lo = d4_encode_16(U[wi * 2 + 0], sc);\n    uint hi = d4_encode_16(U[wi * 2 + 1], sc);\n    dst[wi] = lo | (hi << 16u);\n  }\n}\n"
+
+MSL_D4_FWHT_INIT_DET = MSL_HDR + "kernel void thea_mtl_d4_fwht_init_det(device uint *qwords [[buffer(0)]], device half *scales_h [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long total_groups = p.ints[0]; long seed = p.ints[1];\n  long g = (long)gid;\n  if (g >= total_groups) return;\n  uint h = ((uint)g * 2654435761u) ^ ((uint)seed * 2246822519u);\n  h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;\n  float sc = 0.01f + (float)(h & 255u) * 0.0002f;\n  scales_h[g] = half(sc);\n  device uint *dst = qwords + (g << 2);\n  dst[0] = h ^ 0x13579BDFu;\n  dst[1] = (h * 1664525u + 1013904223u) ^ 0x2468ACE0u;\n  dst[2] = (h * 22695477u + 1u) ^ 0x9E3779B9u;\n  dst[3] = (h * 69069u + 5u) ^ 0x5A5A5A5Au;\n}\n"
+
+MSL_D4_FWHT_UNPACK = MSL_HDR + "static inline float4 fwht4_f4(float4 v) {\n  float s0 = v.x + v.y;\n  float d0 = v.x - v.y;\n  float s1 = v.z + v.w;\n  float d1 = v.z - v.w;\n  return float4(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));\n}\nstatic inline float4 d4_decode_fwht(uint u16, float sc) {\n  uint n0 = (u16 >> 0u) & 0xFu;\n  uint n1 = (u16 >> 4u) & 0xFu;\n  uint n2 = (u16 >> 8u) & 0xFu;\n  uint n3_raw = (u16 >> 12u) & 0xFu;\n  uint n3 = (n3_raw & 0xEu) | ((n0 ^ n1 ^ n2) & 1u);\n  float sub_s = ((n3_raw & 1u) != 0u) ? (0.5f * sc) : sc;\n  float4 u = float4((float)((int)n0 - 8), (float)((int)n1 - 8), (float)((int)n2 - 8), (float)((int)n3 - 8)) * sub_s;\n  return fwht4_f4(u);\n}\nkernel void thea_mtl_d4_fwht_unpack(device const uint4 *q4_groups [[buffer(0)]], device const half *scales_h [[buffer(1)]], device float4 *out4 [[buffer(2)]], device const uint *unused_b3 [[buffer(3)]], device const half *unused_b4 [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long total_groups = p.ints[2];\n  long g_idx = (long)gid;\n  if (g_idx >= total_groups) return;\n  uint4 qw = q4_groups[g_idx];\n  float sc = float(scales_h[g_idx]);\n  long ob = g_idx << 3;\n  out4[ob + 0] = d4_decode_fwht(qw.x & 0xFFFFu, sc);\n  out4[ob + 1] = d4_decode_fwht(qw.x >> 16u, sc);\n  out4[ob + 2] = d4_decode_fwht(qw.y & 0xFFFFu, sc);\n  out4[ob + 3] = d4_decode_fwht(qw.y >> 16u, sc);\n  out4[ob + 4] = d4_decode_fwht(qw.z & 0xFFFFu, sc);\n  out4[ob + 5] = d4_decode_fwht(qw.z >> 16u, sc);\n  out4[ob + 6] = d4_decode_fwht(qw.w & 0xFFFFu, sc);\n  out4[ob + 7] = d4_decode_fwht(qw.w >> 16u, sc);\n}\n"
+
+MSL_D4_FWHT_GEMV = MSL_HDR + "static inline float4 fwht4_f4(float4 v) {\n  float s0 = v.x + v.y;\n  float d0 = v.x - v.y;\n  float s1 = v.z + v.w;\n  float d1 = v.z - v.w;\n  return float4(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));\n}\nstatic inline float d4_dot4(uint u16, float4 hx) {\n  uint n0 = (u16 >> 0u) & 0xFu;\n  uint n1 = (u16 >> 4u) & 0xFu;\n  uint n2 = (u16 >> 8u) & 0xFu;\n  uint n3_raw = (u16 >> 12u) & 0xFu;\n  uint n3 = (n3_raw & 0xEu) | ((n0 ^ n1 ^ n2) & 1u);\n  float s = fma((float)((int)n0 - 8), hx.x, 0.0f);\n  s = fma((float)((int)n1 - 8), hx.y, s);\n  s = fma((float)((int)n2 - 8), hx.z, s);\n  s = fma((float)((int)n3 - 8), hx.w, s);\n  return ((n3_raw & 1u) != 0u) ? (0.5f * s) : s;\n}\nstatic inline float d4_group_dot(uint4 qw, float4 h0, float4 h1, float4 h2, float4 h3, float4 h4v, float4 h5, float4 h6, float4 h7) {\n  float s = d4_dot4(qw.x & 0xFFFFu, h0) + d4_dot4(qw.x >> 16u, h1);\n  s += d4_dot4(qw.y & 0xFFFFu, h2) + d4_dot4(qw.y >> 16u, h3);\n  s += d4_dot4(qw.z & 0xFFFFu, h4v) + d4_dot4(qw.z >> 16u, h5);\n  s += d4_dot4(qw.w & 0xFFFFu, h6) + d4_dot4(qw.w >> 16u, h7);\n  return s;\n}\nkernel void thea_mtl_gemv_d4_fwht_f32(device const uint4 *q4_groups [[buffer(0)]], device const half *scales_h [[buffer(1)]], device const float4 *x4 [[buffer(2)]], device float *y [[buffer(3)]], device const float *unused_b4 [[buffer(4)]], constant TheaMetalParams &p [[buffer(16)]], uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n  long rows = p.ints[0]; long cols = p.ints[1];\n  long row0 = ((long)tgid * 4L + (long)sg) * 4L;\n  if (row0 >= rows) return;\n  long gpr = cols >> 5;\n  if (row0 + 3L < rows) {\n    device const uint4 *q0 = q4_groups + (row0 + 0L) * gpr;\n    device const uint4 *q1 = q4_groups + (row0 + 1L) * gpr;\n    device const uint4 *q2 = q4_groups + (row0 + 2L) * gpr;\n    device const uint4 *q3 = q4_groups + (row0 + 3L) * gpr;\n    device const half *s0 = scales_h + (row0 + 0L) * gpr;\n    device const half *s1 = scales_h + (row0 + 1L) * gpr;\n    device const half *s2 = scales_h + (row0 + 2L) * gpr;\n    device const half *s3 = scales_h + (row0 + 3L) * gpr;\n    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n    for (long g = (long)lane; g < gpr; g += 32L) {\n      long xb = g << 3;\n      float4 h0 = fwht4_f4(x4[xb + 0]), h1 = fwht4_f4(x4[xb + 1]), h2 = fwht4_f4(x4[xb + 2]), h3 = fwht4_f4(x4[xb + 3]);\n      float4 h4v = fwht4_f4(x4[xb + 4]), h5 = fwht4_f4(x4[xb + 5]), h6 = fwht4_f4(x4[xb + 6]), h7 = fwht4_f4(x4[xb + 7]);\n      a0 = fma(float(s0[g]), d4_group_dot(q0[g], h0, h1, h2, h3, h4v, h5, h6, h7), a0);\n      a1 = fma(float(s1[g]), d4_group_dot(q1[g], h0, h1, h2, h3, h4v, h5, h6, h7), a1);\n      a2 = fma(float(s2[g]), d4_group_dot(q2[g], h0, h1, h2, h3, h4v, h5, h6, h7), a2);\n      a3 = fma(float(s3[g]), d4_group_dot(q3[g], h0, h1, h2, h3, h4v, h5, h6, h7), a3);\n    }\n    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);\n    if (lane == 0u) { y[row0 + 0L] = a0; y[row0 + 1L] = a1; y[row0 + 2L] = a2; y[row0 + 3L] = a3; }\n  } else {\n    for (long r = row0; r < rows; ++r) {\n      device const uint4 *rq = q4_groups + r * gpr;\n      device const half *rs = scales_h + r * gpr;\n      float acc = 0.0f;\n      for (long g = (long)lane; g < gpr; g += 32L) {\n        long xb = g << 3;\n        float4 h0 = fwht4_f4(x4[xb + 0]), h1 = fwht4_f4(x4[xb + 1]), h2 = fwht4_f4(x4[xb + 2]), h3 = fwht4_f4(x4[xb + 3]);\n        float4 h4v = fwht4_f4(x4[xb + 4]), h5 = fwht4_f4(x4[xb + 5]), h6 = fwht4_f4(x4[xb + 6]), h7 = fwht4_f4(x4[xb + 7]);\n        acc = fma(float(rs[g]), d4_group_dot(rq[g], h0, h1, h2, h3, h4v, h5, h6, h7), acc);\n      }\n      float sum_val = simd_sum(acc);\n      if (lane == 0u) y[r] = sum_val;\n    }\n  }\n}\n"
+
+public
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+// Live Apple Silicon Metal heap query delegated to metal.vram_info(dev).
+vram_info(dev: metal.Device) -> Result[VramInfo, String]
+  info = metal.vram_info(dev)?
+  Ok(VramInfo(info.free_bytes, info.total_bytes, info.used_bytes))
+
+batch_begin(dev: metal.Device) -> Result[Int, String]
+  metal.begin_batch(dev)
+
+batch_end(dev: metal.Device) -> Result[Int, String]
+  metal.end_batch(dev)
+
+batch_depth(dev: metal.Device) -> Int
+  metal.batch_depth(dev)
+
+// --- 1. Group-Wise Symmetric INT4 (Q4_0, group=32, FP16 scale -> 18 B / 32 weights = 7.11x compression!) ---
+
+class Q4Matrix
+  dev: metal.Device
+  rows: Int
+  cols: Int
+  qwords: metal.MetalU32
+  scales_h: metal.MetalU32
+  k_gemv: metal.Kernel
+
+  num_groups(self) -> Int = self.rows * (self.cols / 32)
+  storage_bytes(self) -> Int = self.rows * (self.cols / 2) + self.num_groups() * 2
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.qwords.free()
+    self.scales_h.free()
+    self.k_gemv.free()
+
+quantize_q4_0(dev: metal.Device, weights: metal.MetalF32, rows: Int, cols: Int) -> Result[Q4Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("metal_quant.quantize_q4_0 requires positive rows and cols divisible by 32")
+  n = checked_mul_elems(rows, cols, "metal_quant.quantize_q4_0")?
+  if weights.length() != n
+    return Err("metal_quant.quantize_q4_0 weights length mismatch")
+  kq = metal.compile_kernel(dev, "thea_mtl_q4_quantize", MSL_QUANTIZE_Q4_0)?
+  defer kq.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_q4_f32", MSL_GEMV_Q4_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  qw = match metal.u32_zeros(dev, n_qwords)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, qw)
+  sh = match metal.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match metal.launch_1d(dev, kq, n_groups, [weights.raw(), qw.raw(), sh.raw()], [rows, cols])
+    Ok(_)
+      keep = true
+      Ok(Q4Matrix(dev, rows, cols, qw, sh, kg))
+    Err(e)
+      return Err(e)
+
+q4_init_deterministic(dev: metal.Device, rows: Int, cols: Int, seed: Int = 42) -> Result[Q4Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("metal_quant.q4_init_deterministic requires positive rows and cols divisible by 32")
+  _ = checked_mul_elems(rows, cols, "metal_quant.q4_init_deterministic")?
+  ki = metal.compile_kernel(dev, "thea_mtl_q4_init_det", MSL_INIT_Q4_DET)?
+  defer ki.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_q4_f32", MSL_GEMV_Q4_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  qw = match metal.u32_zeros(dev, n_qwords)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, qw)
+  sh = match metal.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match metal.launch_1d(dev, ki, n_groups, [qw.raw(), sh.raw()], [n_groups, seed])
+    Ok(_)
+      keep = true
+      Ok(Q4Matrix(dev, rows, cols, qw, sh, kg))
+    Err(e)
+      return Err(e)
+
+gemv_q4_f32(dev: metal.Device, w: Q4Matrix, x: metal.MetalF32, y_out: metal.MetalF32) -> Result[Unit, String]
+  if x.length() != w.cols or y_out.length() != w.rows
+    return Err("metal_quant.gemv_q4_f32 shape mismatch")
+  blocks = ceil_div(w.rows, 16)
+  metal.launch_groups_5buf_4i(dev, w.k_gemv, blocks, 1, 1, 128, 1, 1, w.qwords.raw(), w.scales_h.raw(), x.raw(), y_out.raw(), x.raw(), w.rows, w.cols, 0, 0, 0)
+
+// --- 2. 2-Bit Packed Ternary {-1, 0, +1} (4 weights/byte = 16x compression!) Zero-Multiply GEMV ---
+
+class Ternary2Matrix
+  dev: metal.Device
+  rows: Int
+  cols: Int
+  packed: metal.MetalU32
+  row_scales: metal.MetalF32
+  k_gemv: metal.Kernel
+
+  storage_bytes(self) -> Int = self.rows * (self.cols / 4) + self.rows * 4
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.packed.free()
+    self.row_scales.free()
+    self.k_gemv.free()
+
+pack_ternary_2bit(dev: metal.Device, weights: metal.MetalF32, rows: Int, cols: Int, threshold: Float = 0.0) -> Result[Ternary2Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 16) != 0
+    return Err("metal_quant.pack_ternary_2bit requires positive rows and cols divisible by 16")
+  n = checked_mul_elems(rows, cols, "metal_quant.pack_ternary_2bit")?
+  if weights.length() != n or not is_finite_f(threshold) or threshold < 0.0
+    return Err("metal_quant.pack_ternary_2bit weights length mismatch or invalid threshold")
+  kp = metal.compile_kernel(dev, "thea_mtl_t2_pack", MSL_PACK_T2)?
+  defer kp.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_t2_f32", MSL_GEMV_T2_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  n_words = rows * (cols / 16)
+  pk = match metal.u32_zeros(dev, n_words)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, pk)
+  sc = match metal.f32_zeros(dev, rows)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, sc)
+  match metal.launch_groups(dev, kp, rows, 1, 1, 256, 1, 1, [weights.raw(), pk.raw(), sc.raw()], [rows, cols], [threshold], 0)
+    Ok(_)
+      keep = true
+      Ok(Ternary2Matrix(dev, rows, cols, pk, sc, kg))
+    Err(e)
+      return Err(e)
+
+t2_init_deterministic(dev: metal.Device, rows: Int, cols: Int, seed: Int = 77) -> Result[Ternary2Matrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 16) != 0
+    return Err("metal_quant.t2_init_deterministic requires positive rows and cols divisible by 16")
+  _ = checked_mul_elems(rows, cols, "metal_quant.t2_init_deterministic")?
+  ki = metal.compile_kernel(dev, "thea_mtl_t2_init_det", MSL_INIT_T2_DET)?
+  defer ki.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_t2_f32", MSL_GEMV_T2_F32)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  words_per_row = cols / 16
+  total_words = rows * words_per_row
+  pk = match metal.u32_zeros(dev, total_words)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, pk)
+  sc = match metal.f32_zeros(dev, rows)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, sc)
+  match metal.launch_1d(dev, ki, total_words, [pk.raw(), sc.raw()], [rows, words_per_row, seed])
+    Ok(_)
+      keep = true
+      Ok(Ternary2Matrix(dev, rows, cols, pk, sc, kg))
+    Err(e)
+      return Err(e)
+
+gemv_t2_f32(dev: metal.Device, w: Ternary2Matrix, x: metal.MetalF32, y_out: metal.MetalF32) -> Result[Unit, String]
+  if x.length() != w.cols or y_out.length() != w.rows
+    return Err("metal_quant.gemv_t2_f32 shape mismatch")
+  blocks = ceil_div(w.rows, 16)
+  metal.launch_groups_5buf_4i(dev, w.k_gemv, blocks, 1, 1, 128, 1, 1, w.packed.raw(), w.row_scales.raw(), x.raw(), y_out.raw(), x.raw(), w.rows, w.cols, 0, 0, 0)
+
+// --- 3. Fused RMSNorm + Residual Add & Fused SwiGLU ---
+
+fused_rmsnorm_residual(dev: metal.Device, x: metal.MetalF32, residual: metal.MetalF32, weight: metal.MetalF32, res_out: metal.MetalF32, norm_out: metal.MetalF32, rows: Int, cols: Int, eps: Float = 0.000001) -> Result[Unit, String]
+  if rows <= 0 or cols <= 0 or not is_finite_f(eps) or eps <= 0.0
+    return Err("metal_quant.fused_rmsnorm_residual requires positive rows, cols, and finite eps > 0")
+  n = checked_mul_elems(rows, cols, "metal_quant.fused_rmsnorm_residual")?
+  if x.length() != n or residual.length() != n or res_out.length() != n or norm_out.length() != n or weight.length() != cols
+    return Err("metal_quant.fused_rmsnorm_residual buffer length mismatch")
+  k = metal.compile_kernel(dev, "thea_mtl_fused_rmsnorm_res", MSL_FUSED_RMSNORM_RES)?
+  defer k.free()
+  match metal.launch_groups_5buf_4i_2f(dev, k, rows, 1, 1, 256, 1, 1, x.raw(), residual.raw(), weight.raw(), res_out.raw(), norm_out.raw(), rows, cols, 0, 0, eps, 0.0, 0)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)
+
+fused_swiglu(dev: metal.Device, gate: metal.MetalF32, up: metal.MetalF32, out: metal.MetalF32) -> Result[Unit, String]
+  n = gate.length()
+  if n <= 0 or up.length() != n or out.length() != n
+    return Err("metal_quant.fused_swiglu buffer length mismatch")
+  metal.launch_1d_msl_3buf_1i(dev, "thea_mtl_fused_swiglu", MSL_FUSED_SWIGLU, ceil_div(n, 4), gate.raw(), up.raw(), out.raw(), n)
+
+// --- 4. Complete 1-Line Q4_0 SwiGLU Transformer Decode FFN Block (5 Kernels in 1 Single Metal CB!) ---
+
+q4_swiglu_block_into(dev: metal.Device, x: metal.MetalF32, residual: metal.MetalF32, weight: metal.MetalF32, w_gate: Q4Matrix, w_up: Q4Matrix, w_down: Q4Matrix, res_out: metal.MetalF32, norm_buf: metal.MetalF32, gate_buf: metal.MetalF32, up_buf: metal.MetalF32, act_buf: metal.MetalF32, out_buf: metal.MetalF32, eps: Float = 0.000001) -> Result[Unit, String]
+  d_model = w_gate.cols
+  d_ff = w_gate.rows
+  if w_up.rows != d_ff or w_up.cols != d_model or w_down.rows != d_model or w_down.cols != d_ff
+    return Err("metal_quant.q4_swiglu_block_into weight shape mismatch")
+  if x.length() != d_model or residual.length() != d_model or weight.length() != d_model or res_out.length() != d_model or norm_buf.length() != d_model or gate_buf.length() != d_ff or up_buf.length() != d_ff or act_buf.length() != d_ff or out_buf.length() != d_model
+    return Err("metal_quant.q4_swiglu_block_into activation buffer mismatch")
+  if not is_finite_f(eps) or eps <= 0.0
+    return Err("metal_quant.q4_swiglu_block_into requires finite eps > 0")
+  mut batch_closed = false
+  _ = metal.begin_batch(dev)?
+  defer end_batch_if(not batch_closed, dev)
+  match fused_rmsnorm_residual(dev, x, residual, weight, res_out, norm_buf, 1, d_model, eps)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match gemv_q4_f32(dev, w_gate, norm_buf, gate_buf)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match gemv_q4_f32(dev, w_up, norm_buf, up_buf)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match fused_swiglu(dev, gate_buf, up_buf, act_buf)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match gemv_q4_f32(dev, w_down, act_buf, out_buf)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  batch_closed = true
+  match metal.end_batch(dev)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)
+
+// --- 5. Zero-LUT Algebraic 2-Bit Lloyd-Max (Q2LM, group=32, 10 B/32 weights = 2.50 bpw = 12.8x compression!) ---
+
+class Q2LMMatrix
+  dev: metal.Device
+  rows: Int
+  cols: Int
+  qwords: metal.MetalU32
+  scales_h: metal.MetalU32
+  k_gemv: metal.Kernel
+  k_unpack: metal.Kernel
+
+  num_groups(self) -> Int = self.rows * (self.cols / 32)
+  storage_bytes(self) -> Int = self.rows * (self.cols / 4) + self.num_groups() * 2
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.qwords.free()
+    self.scales_h.free()
+    self.k_gemv.free()
+    self.k_unpack.free()
+
+q2lm_free(qw: Q2LMMatrix) -> Unit
+  qw.free()
+
+q2lm_pack_weights(dev: metal.Device, w_f32: metal.MetalF32, rows: Int, cols: Int) -> Result[Q2LMMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("metal_quant.q2lm_pack_weights requires positive rows and cols divisible by 32")
+  n = checked_mul_elems(rows, cols, "metal_quant.q2lm_pack_weights")?
+  if w_f32.length() != n
+    return Err("metal_quant.q2lm_pack_weights weights length mismatch")
+  kp = metal.compile_kernel(dev, "thea_mtl_q2lm_pack", MSL_Q2LM_PACK)?
+  defer kp.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_q2lm_f32", MSL_Q2LM_GEMV)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  ku = match metal.compile_kernel(dev, "thea_mtl_q2lm_unpack", MSL_Q2LM_UNPACK)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, ku)
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 16)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  qw = match metal.u32_zeros(dev, n_qwords)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, qw)
+  sh = match metal.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match metal.launch_1d(dev, kp, n_groups, [w_f32.raw(), qw.raw(), sh.raw()], [rows, cols])
+    Ok(_)
+      keep = true
+      Ok(Q2LMMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+q2lm_init_deterministic(dev: metal.Device, rows: Int, cols: Int, seed: Int = 42) -> Result[Q2LMMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("metal_quant.q2lm_init_deterministic requires positive rows and cols divisible by 32")
+  _ = checked_mul_elems(rows, cols, "metal_quant.q2lm_init_deterministic")?
+  ki = metal.compile_kernel(dev, "thea_mtl_q2lm_init_det", MSL_Q2LM_INIT_DET)?
+  defer ki.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_q2lm_f32", MSL_Q2LM_GEMV)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  ku = match metal.compile_kernel(dev, "thea_mtl_q2lm_unpack", MSL_Q2LM_UNPACK)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, ku)
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 16)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  qw = match metal.u32_zeros(dev, n_qwords)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, qw)
+  sh = match metal.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match metal.launch_1d(dev, ki, n_groups, [qw.raw(), sh.raw()], [n_groups, seed])
+    Ok(_)
+      keep = true
+      Ok(Q2LMMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+q2lm_unpack_weights(dev: metal.Device, qw: Q2LMMatrix, out_f32: metal.MetalF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != qw.rows or cols != qw.cols or out_f32.length() != rows * cols
+    return Err("metal_quant.q2lm_unpack_weights shape mismatch")
+  n_groups = rows * (cols / 32)
+  blocks = ceil_div(n_groups, 256)
+  metal.launch_groups_5buf_4i(dev, qw.k_unpack, blocks, 1, 1, 256, 1, 1, qw.qwords.raw(), qw.scales_h.raw(), out_f32.raw(), qw.qwords.raw(), qw.scales_h.raw(), rows, cols, n_groups, 0, 0)
+
+q2lm_gemv(dev: metal.Device, qw: Q2LMMatrix, x: metal.MetalF32, y: metal.MetalF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != qw.rows or cols != qw.cols or x.length() != cols or y.length() != rows
+    return Err("metal_quant.q2lm_gemv shape mismatch")
+  blocks = ceil_div(rows, 16)
+  metal.launch_groups_5buf_4i(dev, qw.k_gemv, blocks, 1, 1, 128, 1, 1, qw.qwords.raw(), qw.scales_h.raw(), x.raw(), y.raw(), x.raw(), rows, cols, 0, 0, 0)
+
+// --- 6. FWHT-4 + Conway-Sloane D4 Lattice 4D Vector Quantization (18 B/32 weights = 4.50 bpw = 7.11x!) ---
+
+class D4FwhtMatrix
+  dev: metal.Device
+  rows: Int
+  cols: Int
+  qwords: metal.MetalU32
+  scales_h: metal.MetalU32
+  k_gemv: metal.Kernel
+  k_unpack: metal.Kernel
+
+  num_groups(self) -> Int = self.rows * (self.cols / 32)
+  storage_bytes(self) -> Int = self.rows * (self.cols / 2) + self.num_groups() * 2
+  fp32_bytes(self) -> Int = self.rows * self.cols * 4
+  compression_ratio(self) -> Float = Float(self.fp32_bytes()) / Float(self.storage_bytes())
+
+  free(self) -> Unit
+    self.qwords.free()
+    self.scales_h.free()
+    self.k_gemv.free()
+    self.k_unpack.free()
+
+d4_fwht_free(dw: D4FwhtMatrix) -> Unit
+  dw.free()
+
+d4_fwht_pack_weights(dev: metal.Device, w_f32: metal.MetalF32, rows: Int, cols: Int) -> Result[D4FwhtMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("metal_quant.d4_fwht_pack_weights requires positive rows and cols divisible by 32")
+  n = checked_mul_elems(rows, cols, "metal_quant.d4_fwht_pack_weights")?
+  if w_f32.length() != n
+    return Err("metal_quant.d4_fwht_pack_weights weights length mismatch")
+  kp = metal.compile_kernel(dev, "thea_mtl_d4_fwht_pack", MSL_D4_FWHT_PACK)?
+  defer kp.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_d4_fwht_f32", MSL_D4_FWHT_GEMV)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  ku = match metal.compile_kernel(dev, "thea_mtl_d4_fwht_unpack", MSL_D4_FWHT_UNPACK)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, ku)
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  qw = match metal.u32_zeros(dev, n_qwords)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, qw)
+  sh = match metal.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match metal.launch_1d(dev, kp, n_groups, [w_f32.raw(), qw.raw(), sh.raw()], [rows, cols])
+    Ok(_)
+      keep = true
+      Ok(D4FwhtMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+d4_fwht_init_deterministic(dev: metal.Device, rows: Int, cols: Int, seed: Int = 42) -> Result[D4FwhtMatrix, String]
+  if rows <= 0 or cols <= 0 or (cols % 32) != 0
+    return Err("metal_quant.d4_fwht_init_deterministic requires positive rows and cols divisible by 32")
+  _ = checked_mul_elems(rows, cols, "metal_quant.d4_fwht_init_deterministic")?
+  ki = metal.compile_kernel(dev, "thea_mtl_d4_fwht_init_det", MSL_D4_FWHT_INIT_DET)?
+  defer ki.free()
+  mut keep = false
+  kg = match metal.compile_kernel(dev, "thea_mtl_gemv_d4_fwht_f32", MSL_D4_FWHT_GEMV)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kg)
+  ku = match metal.compile_kernel(dev, "thea_mtl_d4_fwht_unpack", MSL_D4_FWHT_UNPACK)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, ku)
+  n_groups = rows * (cols / 32)
+  n_qwords = rows * (cols / 8)
+  n_scale_u32 = ceil_div(n_groups, 2)
+  qw = match metal.u32_zeros(dev, n_qwords)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, qw)
+  sh = match metal.u32_zeros(dev, n_scale_u32)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_u32_if(not keep, sh)
+  match metal.launch_1d(dev, ki, n_groups, [qw.raw(), sh.raw()], [n_groups, seed])
+    Ok(_)
+      keep = true
+      Ok(D4FwhtMatrix(dev, rows, cols, qw, sh, kg, ku))
+    Err(e)
+      return Err(e)
+
+d4_fwht_unpack_weights(dev: metal.Device, dw: D4FwhtMatrix, out_f32: metal.MetalF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != dw.rows or cols != dw.cols or out_f32.length() != rows * cols
+    return Err("metal_quant.d4_fwht_unpack_weights shape mismatch")
+  n_groups = rows * (cols / 32)
+  blocks = ceil_div(n_groups, 256)
+  metal.launch_groups_5buf_4i(dev, dw.k_unpack, blocks, 1, 1, 256, 1, 1, dw.qwords.raw(), dw.scales_h.raw(), out_f32.raw(), dw.qwords.raw(), dw.scales_h.raw(), rows, cols, n_groups, 0, 0)
+
+d4_fwht_gemv(dev: metal.Device, dw: D4FwhtMatrix, x: metal.MetalF32, y: metal.MetalF32, rows: Int, cols: Int) -> Result[Unit, String]
+  if rows != dw.rows or cols != dw.cols or x.length() != cols or y.length() != rows
+    return Err("metal_quant.d4_fwht_gemv shape mismatch")
+  blocks = ceil_div(rows, 16)
+  metal.launch_groups_5buf_4i(dev, dw.k_gemv, blocks, 1, 1, 128, 1, 1, dw.qwords.raw(), dw.scales_h.raw(), x.raw(), y.raw(), x.raw(), rows, cols, 0, 0, 0)

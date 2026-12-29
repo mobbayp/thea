@@ -1,0 +1,222 @@
+from syntax import MicaExpr, MicaIntExpr, MicaBoolExpr, MicaStringExpr, MicaNameExpr, MicaUnaryExpr, MicaBinaryExpr, MicaCallExpr
+from syntax import MicaStmt, MicaLetStmt, MicaSetStmt, MicaPrintStmt, MicaIfStmt, MicaWhileStmt, MicaReturnStmt, MicaExprStmt
+from syntax import MicaFunction, MicaProgram, reverse_exprs, reverse_functions
+
+export optimize_mica
+
+type FoldValue
+  NoFoldValue()
+  FoldInt(value: Int)
+  FoldBool(value: Bool)
+  FoldString(value: String)
+
+constant_value(expr: MicaExpr) -> FoldValue
+  match expr
+    MicaIntExpr(value, line)
+      FoldInt(value)
+    MicaBoolExpr(value, line)
+      FoldBool(value)
+    MicaStringExpr(value, line)
+      FoldString(value)
+    MicaNameExpr(name, line)
+      NoFoldValue()
+    MicaUnaryExpr(operator, operand, line)
+      NoFoldValue()
+    MicaBinaryExpr(operator, left, right, line)
+      NoFoldValue()
+    MicaCallExpr(name, args, line)
+      NoFoldValue()
+
+original_binary(operator: String, left: MicaExpr, right: MicaExpr, line: Int) -> MicaExpr
+  MicaBinaryExpr(operator, left, right, line)
+
+fold_int_binary(operator: String, left: Int, right: FoldValue, left_expr: MicaExpr, right_expr: MicaExpr, line: Int) -> MicaExpr
+  match right
+    NoFoldValue()
+      original_binary(operator, left_expr, right_expr, line)
+    FoldInt(value)
+      if operator == "=="
+        MicaBoolExpr(left == value, line)
+      elif operator == "!="
+        MicaBoolExpr(left != value, line)
+      elif operator == "<"
+        MicaBoolExpr(left < value, line)
+      elif operator == "<="
+        MicaBoolExpr(left <= value, line)
+      elif operator == ">"
+        MicaBoolExpr(left > value, line)
+      elif operator == ">="
+        MicaBoolExpr(left >= value, line)
+      else
+        original_binary(operator, left_expr, right_expr, line)
+    FoldBool(value)
+      original_binary(operator, left_expr, right_expr, line)
+    FoldString(value)
+      original_binary(operator, left_expr, right_expr, line)
+
+fold_bool_binary(operator: String, left: Bool, right: FoldValue, left_expr: MicaExpr, right_expr: MicaExpr, line: Int) -> MicaExpr
+  match right
+    NoFoldValue()
+      if operator == "&&" and not left then MicaBoolExpr(false, line) else if operator == "||" and left then MicaBoolExpr(true, line) else original_binary(operator, left_expr, right_expr, line)
+    FoldInt(value)
+      original_binary(operator, left_expr, right_expr, line)
+    FoldBool(value)
+      if operator == "=="
+        MicaBoolExpr(left == value, line)
+      elif operator == "!="
+        MicaBoolExpr(left != value, line)
+      elif operator == "&&"
+        MicaBoolExpr(left and value, line)
+      elif operator == "||"
+        MicaBoolExpr(left or value, line)
+      else
+        original_binary(operator, left_expr, right_expr, line)
+    FoldString(value)
+      original_binary(operator, left_expr, right_expr, line)
+
+fold_string_binary(operator: String, left: String, right: FoldValue, left_expr: MicaExpr, right_expr: MicaExpr, line: Int) -> MicaExpr
+  match right
+    NoFoldValue()
+      original_binary(operator, left_expr, right_expr, line)
+    FoldInt(value)
+      original_binary(operator, left_expr, right_expr, line)
+    FoldBool(value)
+      original_binary(operator, left_expr, right_expr, line)
+    FoldString(value)
+      if operator == "+"
+        MicaStringExpr(left + value, line)
+      elif operator == "=="
+        MicaBoolExpr(left == value, line)
+      elif operator == "!="
+        MicaBoolExpr(left != value, line)
+      elif operator == "<"
+        MicaBoolExpr(left < value, line)
+      elif operator == "<="
+        MicaBoolExpr(left <= value, line)
+      elif operator == ">"
+        MicaBoolExpr(left > value, line)
+      elif operator == ">="
+        MicaBoolExpr(left >= value, line)
+      else
+        original_binary(operator, left_expr, right_expr, line)
+
+fold_binary(operator: String, left: MicaExpr, right: MicaExpr, line: Int) -> MicaExpr
+  left_value = constant_value(left)
+  right_value = constant_value(right)
+  match left_value
+    NoFoldValue()
+      original_binary(operator, left, right, line)
+    FoldInt(value)
+      fold_int_binary(operator, value, right_value, left, right, line)
+    FoldBool(value)
+      fold_bool_binary(operator, value, right_value, left, right, line)
+    FoldString(value)
+      fold_string_binary(operator, value, right_value, left, right, line)
+
+optimize_arguments(values: List[MicaExpr], reversed: List[MicaExpr]) -> List[MicaExpr]
+  if len(values) == 0
+    reverse_exprs(reversed)
+  else
+    optimize_arguments(tail(values), [optimize_expr(head(values))] + reversed)
+
+optimize_expr(expr: MicaExpr) -> MicaExpr
+  match expr
+    MicaIntExpr(value, line)
+      expr
+    MicaBoolExpr(value, line)
+      expr
+    MicaStringExpr(value, line)
+      expr
+    MicaNameExpr(name, line)
+      expr
+    MicaUnaryExpr(operator, operand, line)
+      optimized = optimize_expr(operand)
+      value = constant_value(optimized)
+      match value
+        NoFoldValue()
+          MicaUnaryExpr(operator, optimized, line)
+        FoldInt(number)
+          if operator == "-" then MicaIntExpr(-number, line) else MicaUnaryExpr(operator, optimized, line)
+        FoldBool(flag)
+          if operator == "!" then MicaBoolExpr(not flag, line) else MicaUnaryExpr(operator, optimized, line)
+        FoldString(text)
+          MicaUnaryExpr(operator, optimized, line)
+    MicaBinaryExpr(operator, left, right, line)
+      optimized_left = optimize_expr(left)
+      if operator == "&&"
+        match constant_value(optimized_left)
+          FoldBool(flag)
+            if flag then optimize_expr(right) else MicaBoolExpr(false, line)
+          NoFoldValue()
+            fold_binary(operator, optimized_left, optimize_expr(right), line)
+          FoldInt(value)
+            fold_binary(operator, optimized_left, optimize_expr(right), line)
+          FoldString(value)
+            fold_binary(operator, optimized_left, optimize_expr(right), line)
+      elif operator == "||"
+        match constant_value(optimized_left)
+          FoldBool(flag)
+            if flag then MicaBoolExpr(true, line) else optimize_expr(right)
+          NoFoldValue()
+            fold_binary(operator, optimized_left, optimize_expr(right), line)
+          FoldInt(value)
+            fold_binary(operator, optimized_left, optimize_expr(right), line)
+          FoldString(value)
+            fold_binary(operator, optimized_left, optimize_expr(right), line)
+      else
+        fold_binary(operator, optimized_left, optimize_expr(right), line)
+    MicaCallExpr(name, args, line)
+      MicaCallExpr(name, optimize_arguments(args, []), line)
+
+optimize_statement(statement: MicaStmt) -> List[MicaStmt]
+  match statement
+    MicaLetStmt(name, declared, value, line)
+      [MicaLetStmt(name, declared, optimize_expr(value), line)]
+    MicaSetStmt(name, value, line)
+      [MicaSetStmt(name, optimize_expr(value), line)]
+    MicaPrintStmt(value, line)
+      [MicaPrintStmt(optimize_expr(value), line)]
+    MicaIfStmt(condition, consequent, alternative, line)
+      optimized_condition = optimize_expr(condition)
+      match constant_value(optimized_condition)
+        FoldBool(flag)
+          if flag then optimize_statements(consequent, []) else optimize_statements(alternative, [])
+        NoFoldValue()
+          [MicaIfStmt(optimized_condition, optimize_statements(consequent, []), optimize_statements(alternative, []), line)]
+        FoldInt(value)
+          [MicaIfStmt(optimized_condition, optimize_statements(consequent, []), optimize_statements(alternative, []), line)]
+        FoldString(value)
+          [MicaIfStmt(optimized_condition, optimize_statements(consequent, []), optimize_statements(alternative, []), line)]
+    MicaWhileStmt(condition, body, line)
+      optimized_condition = optimize_expr(condition)
+      match constant_value(optimized_condition)
+        FoldBool(flag)
+          if flag then [MicaWhileStmt(optimized_condition, optimize_statements(body, []), line)] else []
+        NoFoldValue()
+          [MicaWhileStmt(optimized_condition, optimize_statements(body, []), line)]
+        FoldInt(value)
+          [MicaWhileStmt(optimized_condition, optimize_statements(body, []), line)]
+        FoldString(value)
+          [MicaWhileStmt(optimized_condition, optimize_statements(body, []), line)]
+    MicaReturnStmt(value, line)
+      [MicaReturnStmt(optimize_expr(value), line)]
+    MicaExprStmt(value, line)
+      [MicaExprStmt(optimize_expr(value), line)]
+
+optimize_statements(values: List[MicaStmt], reversed: List[MicaStmt]) -> List[MicaStmt]
+  if len(values) == 0
+    list_reverse(reversed)
+  else
+    optimized = optimize_statement(head(values))
+    optimize_statements(tail(values), list_reverse(optimized) + reversed)
+
+optimize_functions(values: List[MicaFunction], reversed: List[MicaFunction]) -> List[MicaFunction]
+  if len(values) == 0
+    reverse_functions(reversed)
+  else
+    function = head(values)
+    optimized = function.with(body = optimize_statements(function.body, []))
+    optimize_functions(tail(values), [optimized] + reversed)
+
+optimize_mica(program: MicaProgram) -> MicaProgram
+  MicaProgram(optimize_functions(program.functions, []), program.errors)

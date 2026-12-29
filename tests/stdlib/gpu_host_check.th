@@ -1,0 +1,90 @@
+// Host-side tests. The nested source root avoids shadowing the installed
+// thorch.cuda_reductions module with the fixture in tests/thorch/.
+import metal
+import thorch
+import cuda
+import numthea.backend_cuda as nc
+import numthea.cuda_fft as cf
+import numthea.cuda_scan as cs
+import numerics.cuda_ode as co
+import thorch.cuda_train_ops as ct
+import thorch.cuda_growth as cg
+import thorch.cuda_transformer as transformer
+import thorch.cuda_reductions as cr
+from testing import assert_eq, assert_contains, assert_near
+from option import result_is_ok
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(v)
+      v
+    Err(msg)
+      abort(msg)
+
+check_ptx(modules: List[String], expected: Int) -> Unit
+  assert_eq(len(modules), expected)
+  for text in modules
+    assert_contains(text, ".version")
+    assert_contains(text, ".entry")
+  unit
+
+cpu_tape() -> Unit
+  a = thorch.tensor([2, 2], [1.0, 2.0, 3.0, 4.0])
+  x = thorch.grad_tape().var(a)
+  unused = x.tape.var(a)
+  c = unused.tape.const(a)
+  xx = c.tape.mul(x.id, x.id)
+  y = xx.tape.add(xx.id, c.id)
+  later = y.tape.sum(y.id)
+  g = later.tape.backward_from(y.id, a)
+  assert_near(g.grad_of(x.id).data[2], 18.0, 0.0)
+  assert_eq(g.has_grad(c.id) or g.has_grad(unused.id) or g.has_grad(later.id), false)
+  assert_near(later.tape.backward(later.id).grad_of(x.id).data[2], 6.0, 0.0)
+  assert_near(a.data[2], 3.0, 0.0)
+  q = thorch.zeros([1, 1, 2, 2])
+  v = thorch.tensor([1, 1, 2, 2], [1.0, 2.0, 3.0, 4.0])
+  out = thorch.t_flash_attention(q, q, v, true, 1)
+  assert_near(out.data[0], 1.0, 1e-10)
+  assert_near(out.data[2], 2.0, 1e-10)
+  loader = thorch.dataloader_classification(a, [0, 1], 1, true, false)
+  order = loader.epoch_order(7)
+  assert_eq(order == loader.epoch_order(7), true)
+  assert_eq(order[0] + order[1], 1)
+  assert_eq(thorch.top_k_sample(thorch.tensor_1d([0.5, 1.0, 0.0]), 1), 1)
+
+host_tests() -> Unit
+  assert_eq(metal.trunc_int(-3.9), -3)
+  assert_eq(cuda.same_buffer(cuda.null_buffer(), cuda.null_buffer()), true)
+  assert_eq(cf.valid_length(268435456), true)
+  assert_eq(cf.valid_length(268435457), false)
+  assert_eq(cf.valid_length(0), false)
+  assert_eq(cf.valid_length(511), false)
+  assert_eq(must(cs.workspace_size(0)), 0)
+  assert_eq(must(cs.workspace_size(512)), 1)
+  assert_eq(must(cs.workspace_size(513)), 3)
+  assert_eq(result_is_ok(cs.workspace_size(9223372036854775807)), false)
+  assert_eq(must(cr.cuda_reduction_shape([3, 5, 6], -2, true)) == [3, 1, 6], true)
+  assert_eq(result_is_ok(cr.cuda_reduction_shape([2, 0], 1)), false)
+  assert_eq(result_is_ok(cr.cuda_reduction_shape([8, 4], 2)), false)
+  c = transformer.CudaBrainConfig(1, 16, 32, 4, 2, 8, 128, 10000.0, 0.00001)
+  assert_eq(len(must(transformer.cuda_brain_layout(c))), 11)
+  assert_eq(result_is_ok(transformer.cuda_brain_layout(c.with(heads = 3))), false)
+  x = Array([0.25, 0.5])
+  base = Array([1.0, 2.0, 0.0])
+  g = must(cg.growth_new(2, 3, 2))
+  trained = must(cg.growth_observe(g, x, base, 2))
+  scores = must(cg.growth_scores(trained, x, base))
+  assert_near(scores[2], 4.0, 0.0)
+  assert_near(base[2], 0.0, 0.0)
+  assert_eq(result_is_ok(cg.growth_observe(trained, x, base, 0)), false)
+  check_ptx(nc.modules(), 3)
+  check_ptx(cf.modules(), 2)
+  check_ptx(cs.modules(), 2)
+  check_ptx(co.cuda_rk4_ptx(), 2)
+  check_ptx(ct.cuda_train_ops_ptx(), 4)
+  check_ptx(cr.cuda_reductions_ptx(), 2)
+  check_ptx([cg.cuda_growth_ptx(), transformer.cuda_brain_init_ptx()], 2)
+  print("GPU_HOST_OK kernels=17")
+
+cpu_tape()
+host_tests()

@@ -1,0 +1,684 @@
+// Pure-Thea Apple Silicon Metal Ray/Path Tracing & Multiresolution Spatial Hash-Grid Library (`import metal.metal_raytrace`).
+// Built explicitly on top of `import metal` (explicit vendor GPU boundary).
+// Mirrors `library/cuda/cuda_raytrace.th` with an identical Language v2 ergonomic API (`mut self`, `defer`, `Result`)
+// and batches multi-kernel frame rendering into a single Metal command buffer via `metal.begin_batch` / `metal.end_batch`!
+import metal
+import io
+from option import Result, Ok, Err
+
+private
+
+PI = 3.14159265358979323846
+MAX_RT_ELEMS = 1073741824
+MAX_HASH_TABLE_SIZE = 16777216
+MAX_BVH_DEPTH = 58
+
+checked_mul_elems(a: Int, b: Int, ctx: String) -> Result[Int, String]
+  if a <= 0 or b <= 0
+    return Err(ctx + ": dimensions must be positive")
+  if a > MAX_RT_ELEMS / b
+    return Err(ctx + ": shape product overflows safe buffer element limit")
+  Ok(a * b)
+
+is_finite_f(x: Float) -> Bool
+  x == x and (x - x) == 0.0
+
+ceil_div(a: Int, b: Int) -> Int
+  if a <= 0 then 0 else (a + b - 1) / b
+
+free_f32_if(cond: Bool, b: metal.MetalF32) -> Unit
+  if cond
+    b.free()
+  unit
+
+free_kernel_if(cond: Bool, k: metal.Kernel) -> Unit
+  if cond
+    k.free()
+  unit
+
+end_batch_if(cond: Bool, dev: metal.Device) -> Unit
+  if cond
+    match metal.end_batch(dev)
+      Ok(_)
+        unit
+      Err(_)
+        unit
+  unit
+
+fmin_f(a: Float, b: Float) -> Float
+  if a < b then a else b
+
+fmax_f(a: Float, b: Float) -> Float
+  if a > b then a else b
+
+// Deterministic flat BVH builder in pure Thea (identical to cuda_raytrace.th, depth-capped to guarantee stack[64] safety!)
+bvh_build_rec(spheres: List[Sphere], order: Array[Int], start: Int, count: Int, nodes_data: Array[Float], node_cursor: Array[Int], depth: Int) -> Int
+  node_idx = node_cursor[0]
+  array_write(node_cursor, 0, node_idx + 1)
+
+  mut bmin_x = 1.0e30
+  mut bmin_y = 1.0e30
+  mut bmin_z = 1.0e30
+  mut bmax_x = -1.0e30
+  mut bmax_y = -1.0e30
+  mut bmax_z = -1.0e30
+  mut cmin_x = 1.0e30
+  mut cmin_y = 1.0e30
+  mut cmin_z = 1.0e30
+  mut cmax_x = -1.0e30
+  mut cmax_y = -1.0e30
+  mut cmax_z = -1.0e30
+  mut i = 0
+  while i < count
+    sp = spheres[order[start + i]]
+    bmin_x = fmin_f(bmin_x, sp.cx - sp.radius)
+    bmin_y = fmin_f(bmin_y, sp.cy - sp.radius)
+    bmin_z = fmin_f(bmin_z, sp.cz - sp.radius)
+    bmax_x = fmax_f(bmax_x, sp.cx + sp.radius)
+    bmax_y = fmax_f(bmax_y, sp.cy + sp.radius)
+    bmax_z = fmax_f(bmax_z, sp.cz + sp.radius)
+    cmin_x = fmin_f(cmin_x, sp.cx)
+    cmin_y = fmin_f(cmin_y, sp.cy)
+    cmin_z = fmin_f(cmin_z, sp.cz)
+    cmax_x = fmax_f(cmax_x, sp.cx)
+    cmax_y = fmax_f(cmax_y, sp.cy)
+    cmax_z = fmax_f(cmax_z, sp.cz)
+    i = i + 1
+
+  base = node_idx * 12
+  array_write(nodes_data, base + 0, bmin_x)
+  array_write(nodes_data, base + 1, bmin_y)
+  array_write(nodes_data, base + 2, bmin_z)
+  array_write(nodes_data, base + 3, bmax_x)
+  array_write(nodes_data, base + 4, bmax_y)
+  array_write(nodes_data, base + 5, bmax_z)
+
+  if count <= 2 or depth >= MAX_BVH_DEPTH
+    array_write(nodes_data, base + 6, Float(start))
+    array_write(nodes_data, base + 7, Float(count))
+    array_write(nodes_data, base + 8, 1.0)
+    return node_idx
+
+  ex = cmax_x - cmin_x
+  ey = cmax_y - cmin_y
+  ez = cmax_z - cmin_z
+  axis = if ex >= ey and ex >= ez then 0 else if ey >= ez then 1 else 2
+  split_v = if axis == 0 then 0.5 * (cmin_x + cmax_x) else if axis == 1 then 0.5 * (cmin_y + cmax_y) else 0.5 * (cmin_z + cmax_z)
+
+  mut left_cnt = 0
+  mut k = 0
+  while k < count
+    sp = spheres[order[start + k]]
+    cv = if axis == 0 then sp.cx else if axis == 1 then sp.cy else sp.cz
+    if cv < split_v
+      tmp = order[start + left_cnt]
+      array_write(order, start + left_cnt, order[start + k])
+      array_write(order, start + k, tmp)
+      left_cnt = left_cnt + 1
+    k = k + 1
+  if left_cnt == 0 or left_cnt == count
+    left_cnt = count / 2
+
+  left_node = bvh_build_rec(spheres, order, start, left_cnt, nodes_data, node_cursor, depth + 1)
+  right_node = bvh_build_rec(spheres, order, start + left_cnt, count - left_cnt, nodes_data, node_cursor, depth + 1)
+  array_write(nodes_data, base + 6, Float(left_node))
+  array_write(nodes_data, base + 7, Float(right_node))
+  array_write(nodes_data, base + 8, 0.0)
+  node_idx
+
+// --- Shared Apple Silicon MSL Device Primitives (Exact IEEE-754 precise:: math, PCG32 RNG, Slab AABB, Flat BVH) ---
+
+MSL_HDR = "#include <metal_stdlib>\nusing namespace metal;\nstruct TheaMetalParams { long ints[32]; float floats[32]; ulong int_count; ulong float_count; ulong buf_lens[16]; };\n"
+
+MSL_RT_COMMON = MSL_HDR + "static inline uint pcg32_next(thread uint *state) {\n  uint old = *state;\n  *state = old * 747796405u + 2891336453u;\n  uint word = ((old >> ((old >> 28u) + 4u)) ^ old) * 277803737u;\n  return (word >> 22u) ^ word;\n}\nstatic inline float rng_f01(thread uint *state) {\n  return (float)(pcg32_next(state) >> 8u) * (1.0f / 16777216.0f);\n}\nstatic inline float clampf_rt(float x, float lo, float hi) {\n  return (x < lo) ? lo : ((x > hi) ? hi : x);\n}\nstatic inline int hit_aabb(device const float *node, float ox, float oy, float oz, float ix, float iy, float iz, float tmin, float tmax) {\n  float tx1 = (node[0] - ox) * ix, tx2 = (node[3] - ox) * ix;\n  float t0 = fmax(tmin, fmin(tx1, tx2));\n  float t1 = fmin(tmax, fmax(tx1, tx2));\n  float ty1 = (node[1] - oy) * iy, ty2 = (node[4] - oy) * iy;\n  t0 = fmax(t0, fmin(ty1, ty2));\n  t1 = fmin(t1, fmax(ty1, ty2));\n  float tz1 = (node[2] - oz) * iz, tz2 = (node[5] - oz) * iz;\n  t0 = fmax(t0, fmin(tz1, tz2));\n  t1 = fmin(t1, fmax(tz1, tz2));\n  return (t1 >= t0) ? 1 : 0;\n}\nstatic inline void bvh_intersect(device const float *nodes, device const float *spheres, int n_nodes, float ox, float oy, float oz, float dx, float dy, float dz, float t_min, float t_max, thread float *out_t, thread int *out_idx) {\n  float ix = (fabs(dx) > 1e-20f) ? precise::divide(1.0f, dx) : ((dx >= 0.0f) ? 1e20f : -1e20f);\n  float iy = (fabs(dy) > 1e-20f) ? precise::divide(1.0f, dy) : ((dy >= 0.0f) ? 1e20f : -1e20f);\n  float iz = (fabs(dz) > 1e-20f) ? precise::divide(1.0f, dz) : ((dz >= 0.0f) ? 1e20f : -1e20f);\n  float best_t = t_max;\n  int best_i = -1;\n  int stack[64];\n  int sp = 0;\n  if (n_nodes > 0) stack[sp++] = 0;\n  while (sp > 0) {\n    int ni = stack[--sp];\n    device const float *nd = nodes + (long)ni * 12L;\n    if (!hit_aabb(nd, ox, oy, oz, ix, iy, iz, t_min, best_t)) continue;\n    if (nd[8] > 0.5f) {\n      int first = (int)nd[6];\n      int cnt = (int)nd[7];\n      for (int k = 0; k < cnt; ++k) {\n        int si = first + k;\n        device const float *s = spheres + (long)si * 16L;\n        float ocx = ox - s[0], ocy = oy - s[1], ocz = oz - s[2];\n        float rad = s[3];\n        float b = fma(ocx, dx, fma(ocy, dy, ocz * dz));\n        float mx = fma(-b, dx, ocx), my = fma(-b, dy, ocy), mz = fma(-b, dz, ocz);\n        float disc = rad * rad - fma(mx, mx, fma(my, my, mz * mz));\n        if (disc > 0.0f) {\n          float sd = precise::sqrt(disc);\n          float th = -b - sd;\n          if (th > t_min && th < best_t) { best_t = th; best_i = si; }\n          else {\n            th = -b + sd;\n            if (th > t_min && th < best_t) { best_t = th; best_i = si; }\n          }\n        }\n      }\n    } else {\n      int lch = (int)nd[6];\n      int rch = (int)nd[7];\n      if (sp < 62) { stack[sp++] = rch; stack[sp++] = lch; }\n    }\n  }\n  *out_t = best_t;\n  *out_idx = best_i;\n}\nstatic inline void make_onb(float nx, float ny, float nz, thread float *b1x, thread float *b1y, thread float *b1z, thread float *b2x, thread float *b2y, thread float *b2z) {\n  float sign = (nz >= 0.0f) ? 1.0f : -1.0f;\n  float a = precise::divide(-1.0f, sign + nz);\n  float b = nx * ny * a;\n  *b1x = 1.0f + sign * nx * nx * a; *b1y = sign * b; *b1z = -sign * nx;\n  *b2x = b; *b2y = sign + ny * ny * a; *b2z = -ny;\n}\nstatic inline float ggx_g1(float ndx, float a2) {\n  float nd2 = ndx * ndx;\n  return precise::divide(2.0f * ndx, ndx + precise::sqrt(a2 + (1.0f - a2) * nd2) + 1e-6f);\n}\n"
+
+MSL_TRACE_SCENE = MSL_RT_COMMON + "kernel void thea_mtl_rt_trace(device const float *nodes [[buffer(0)]], device const float *spheres [[buffer(1)]], device const float *rays [[buffer(2)]], device float *hits [[buffer(3)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n_rays = p.ints[0]; long n_nodes = p.ints[1];\n  long i = (long)gid;\n  if (i >= n_rays) return;\n  device const float *r = rays + i * 6L;\n  device float *ho = hits + i * 9L;\n  float ox = r[0], oy = r[1], oz = r[2];\n  float dx = r[3], dy = r[4], dz = r[5];\n  float d2 = fma(dx, dx, fma(dy, dy, dz * dz));\n  if (!isfinite(ox) || !isfinite(oy) || !isfinite(oz) || !isfinite(d2) || d2 <= 1e-24f) {\n    ho[0] = -1.0f; ho[1] = -1.0f; ho[2] = 0.0f; ho[3] = 0.0f; ho[4] = 0.0f; ho[5] = 0.0f; ho[6] = 0.0f; ho[7] = 0.0f; ho[8] = 0.0f;\n    return;\n  }\n  float inv_l = precise::divide(1.0f, precise::sqrt(d2));\n  dx *= inv_l; dy *= inv_l; dz *= inv_l;\n  float ht = 1e30f;\n  int hi = -1;\n  bvh_intersect(nodes, spheres, (int)n_nodes, ox, oy, oz, dx, dy, dz, 1e-4f, 1e30f, &ht, &hi);\n  if (hi >= 0) {\n    device const float *s = spheres + (long)hi * 16L;\n    float px = fma(dx, ht, ox), py = fma(dy, ht, oy), pz = fma(dz, ht, oz);\n    float inv_r = precise::divide(1.0f, s[3]);\n    float nx = (px - s[0]) * inv_r, ny = (py - s[1]) * inv_r, nz = (pz - s[2]) * inv_r;\n    ho[0] = ht; ho[1] = s[13]; ho[2] = px; ho[3] = py; ho[4] = pz; ho[5] = nx; ho[6] = ny; ho[7] = nz; ho[8] = 1.0f;\n  } else {\n    ho[0] = -1.0f; ho[1] = -1.0f; ho[2] = 0.0f; ho[3] = 0.0f; ho[4] = 0.0f; ho[5] = 0.0f; ho[6] = 0.0f; ho[7] = 0.0f; ho[8] = 0.0f;\n  }\n}\n"
+
+MSL_PATHTRACE = MSL_RT_COMMON + "kernel void thea_mtl_rt_pathtrace(\n    device const float *nodes [[buffer(0)]], device const float *spheres [[buffer(1)]],\n    device const float *lights [[buffer(2)]], device const float *cam [[buffer(3)]],\n    device float *hdr_rgb [[buffer(4)]], device float *ray_counts [[buffer(5)]],\n    constant TheaMetalParams &p [[buffer(16)]], uint2 gid [[thread_position_in_grid]]) {\n  long width = p.ints[0]; long height = p.ints[1]; long spp = p.ints[2]; long max_bounces = p.ints[3];\n  long n_nodes = p.ints[4]; long n_lights = p.ints[5]; long frame_seed = p.ints[6];\n  long px = (long)gid.x; long py = (long)gid.y;\n  if (px >= width || py >= height) return;\n  long pid = py * width + px;\n  float cam_ox = cam[0], cam_oy = cam[1], cam_oz = cam[2];\n  float cam_cx = cam[3], cam_cy = cam[4], cam_cz = cam[5];\n  float cam_hx = cam[6], cam_hy = cam[7], cam_hz = cam[8];\n  float cam_vx = cam[9], cam_vy = cam[10], cam_vz = cam[11];\n\n  float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f;\n  uint traced = 0u;\n  const float INV_PI = 0.31830988618379067f;\n  const float TWO_PI = 6.28318530717958648f;\n\n  for (long samp = 0; samp < spp; ++samp) {\n    uint rng = (uint)(pid * 1973L + samp * 9277L + frame_seed * 26699L + 1L);\n    (void)pcg32_next(&rng);\n    float jx = rng_f01(&rng);\n    float jy = rng_f01(&rng);\n    float u = precise::divide((float)px + jx, (float)width);\n    float v = 1.0f - precise::divide((float)py + jy, (float)height);\n    float rox = cam_ox, roy = cam_oy, roz = cam_oz;\n    float rdx = cam_cx + u * cam_hx + v * cam_vx - cam_ox;\n    float rdy = cam_cy + u * cam_hy + v * cam_vy - cam_oy;\n    float rdz = cam_cz + u * cam_hz + v * cam_vz - cam_oz;\n    float inv_l = precise::divide(1.0f, precise::sqrt(fma(rdx, rdx, fma(rdy, rdy, rdz * rdz)) + 1e-20f));\n    rdx *= inv_l; rdy *= inv_l; rdz *= inv_l;\n\n    float tr = 1.0f, tg = 1.0f, tb = 1.0f;\n    float sr = 0.0f, sg = 0.0f, sb = 0.0f;\n    int prev_spec = 1;\n\n    for (long bounce = 0; bounce < max_bounces; ++bounce) {\n      float ht = 1e30f;\n      int hi = -1;\n      bvh_intersect(nodes, spheres, (int)n_nodes, rox, roy, roz, rdx, rdy, rdz, 1e-4f, 1e30f, &ht, &hi);\n      traced += 1u;\n      if (hi < 0) {\n        float sky_t = 0.5f * (rdy + 1.0f);\n        sr += tr * (0.04f + 0.06f * sky_t);\n        sg += tg * (0.04f + 0.07f * sky_t);\n        sb += tb * (0.05f + 0.10f * sky_t);\n        break;\n      }\n      device const float *s = spheres + (long)hi * 16L;\n      float pxh = fma(rdx, ht, rox), pyh = fma(rdy, ht, roy), pzh = fma(rdz, ht, roz);\n      float inv_r = precise::divide(1.0f, s[3]);\n      float onx = (pxh - s[0]) * inv_r, ony = (pyh - s[1]) * inv_r, onz = (pzh - s[2]) * inv_r;\n      float d_dot_n = fma(rdx, onx, fma(rdy, ony, rdz * onz));\n      int front = (d_dot_n < 0.0f) ? 1 : 0;\n      float nx = front ? onx : -onx;\n      float ny = front ? ony : -ony;\n      float nz = front ? onz : -onz;\n      int mat = (int)(s[12] + 0.5f);\n      float ar = s[4], ag = s[5], ab = s[6];\n\n      if (mat == 3) {\n        if (bounce == 0 || prev_spec != 0 || n_lights == 0) {\n          sr += tr * s[8]; sg += tg * s[9]; sb += tb * s[10];\n        }\n        break;\n      }\n\n      if (mat == 0) {\n        if (n_lights > 0) {\n          int l_pick = (int)(pcg32_next(&rng) % (uint)n_lights);\n          int l_sph = (int)(lights[l_pick] + 0.5f);\n          device const float *ls = spheres + (long)l_sph * 16L;\n          float tlx = ls[0] - pxh, tly = ls[1] - pyh, tlz = ls[2] - pzh;\n          float dist2 = fma(tlx, tlx, fma(tly, tly, tlz * tlz));\n          float dist = precise::sqrt(dist2 + 1e-12f);\n          float ldx = precise::divide(tlx, dist), ldy = precise::divide(tly, dist), ldz = precise::divide(tlz, dist);\n          float sin2_m = clampf_rt(precise::divide(ls[3] * ls[3], fmax(dist2, 1e-6f)), 0.0f, 0.9999f);\n          float cos_m = precise::sqrt(fmax(1.0f - sin2_m, 0.0f));\n          float lu1 = rng_f01(&rng), lu2 = rng_f01(&rng);\n          float cos_a = 1.0f - lu1 + lu1 * cos_m;\n          float sin_a = precise::sqrt(fmax(1.0f - cos_a * cos_a, 0.0f));\n          float lphi = TWO_PI * lu2;\n          float lb1x, lb1y, lb1z, lb2x, lb2y, lb2z;\n          make_onb(ldx, ldy, ldz, &lb1x, &lb1y, &lb1z, &lb2x, &lb2y, &lb2z);\n          float cp = precise::cos(lphi), sp_v = precise::sin(lphi);\n          float sdx = lb1x * (sin_a * cp) + lb2x * (sin_a * sp_v) + ldx * cos_a;\n          float sdy = lb1y * (sin_a * cp) + lb2y * (sin_a * sp_v) + ldy * cos_a;\n          float sdz = lb1z * (sin_a * cp) + lb2z * (sin_a * sp_v) + ldz * cos_a;\n          float sl_inv = precise::divide(1.0f, precise::sqrt(fma(sdx, sdx, fma(sdy, sdy, sdz * sdz)) + 1e-20f));\n          sdx *= sl_inv; sdy *= sl_inv; sdz *= sl_inv;\n          float ndl = fma(nx, sdx, fma(ny, sdy, nz * sdz));\n          if (ndl > 0.0f) {\n            float st = 1e30f; int shi = -1;\n            bvh_intersect(nodes, spheres, (int)n_nodes, pxh + nx * 1e-4f, pyh + ny * 1e-4f, pzh + nz * 1e-4f, sdx, sdy, sdz, 1e-4f, 1e30f, &st, &shi);\n            traced += 1u;\n            if (shi == l_sph) {\n              float omega = TWO_PI * (1.0f - cos_m) * (float)n_lights;\n              float w = ndl * omega * INV_PI;\n              sr += tr * ar * ls[8] * w;\n              sg += tg * ag * ls[9] * w;\n              sb += tb * ab * ls[10] * w;\n            }\n          }\n        }\n        float u1 = rng_f01(&rng), u2 = rng_f01(&rng);\n        float r_d = precise::sqrt(u1);\n        float phi = TWO_PI * u2;\n        float lx = r_d * precise::cos(phi), ly = r_d * precise::sin(phi), lz = precise::sqrt(fmax(1.0f - u1, 0.0f));\n        float b1x, b1y, b1z, b2x, b2y, b2z;\n        make_onb(nx, ny, nz, &b1x, &b1y, &b1z, &b2x, &b2y, &b2z);\n        rdx = b1x * lx + b2x * ly + nx * lz;\n        rdy = b1y * lx + b2y * ly + ny * lz;\n        rdz = b1z * lx + b2z * ly + nz * lz;\n        float rl = precise::divide(1.0f, precise::sqrt(fma(rdx, rdx, fma(rdy, rdy, rdz * rdz)) + 1e-20f));\n        rdx *= rl; rdy *= rl; rdz *= rl;\n        rox = pxh + nx * 1e-4f; roy = pyh + ny * 1e-4f; roz = pzh + nz * 1e-4f;\n        tr *= ar; tg *= ag; tb *= ab;\n        prev_spec = 0;\n      } else if (mat == 1) {\n        float rough = clampf_rt(s[7], 0.02f, 1.0f);\n        float a = rough * rough;\n        float a2 = a * a;\n        float u1 = rng_f01(&rng), u2 = rng_f01(&rng);\n        float cos2_t = precise::divide(1.0f - u1, fmax(1.0f + (a2 - 1.0f) * u1, 1e-6f));\n        float cos_t = precise::sqrt(clampf_rt(cos2_t, 0.0f, 1.0f));\n        float sin_t = precise::sqrt(fmax(1.0f - cos2_t, 0.0f));\n        float phi = TWO_PI * u2;\n        float b1x, b1y, b1z, b2x, b2y, b2z;\n        make_onb(nx, ny, nz, &b1x, &b1y, &b1z, &b2x, &b2y, &b2z);\n        float cp = precise::cos(phi), sp_v = precise::sin(phi);\n        float hx = b1x * (sin_t * cp) + b2x * (sin_t * sp_v) + nx * cos_t;\n        float hy = b1y * (sin_t * cp) + b2y * (sin_t * sp_v) + ny * cos_t;\n        float hz = b1z * (sin_t * cp) + b2z * (sin_t * sp_v) + nz * cos_t;\n        float hl = precise::divide(1.0f, precise::sqrt(fma(hx, hx, fma(hy, hy, hz * hz)) + 1e-20f));\n        hx *= hl; hy *= hl; hz *= hl;\n        float vx = -rdx, vy = -rdy, vz = -rdz;\n        float vdh = fma(vx, hx, fma(vy, hy, vz * hz));\n        float ldx = 2.0f * vdh * hx - vx;\n        float ldy = 2.0f * vdh * hy - vy;\n        float ldz = 2.0f * vdh * hz - vz;\n        float ndl = fma(nx, ldx, fma(ny, ldy, nz * ldz));\n        if (ndl <= 1e-5f) {\n          float ddn = fma(rdx, nx, fma(rdy, ny, rdz * nz));\n          ldx = rdx - 2.0f * ddn * nx; ldy = rdy - 2.0f * ddn * ny; ldz = rdz - 2.0f * ddn * nz;\n          ndl = fmax(fma(nx, ldx, fma(ny, ldy, nz * ldz)), 1e-5f);\n          vdh = fmax(fma(vx, nx, fma(vy, ny, vz * nz)), 1e-5f);\n        }\n        float ndv = fmax(fma(vx, nx, fma(vy, ny, vz * nz)), 1e-5f);\n        float ndh = fmax(fma(hx, nx, fma(hy, ny, hz * nz)), 1e-5f);\n        float f_om = 1.0f - clampf_rt(vdh, 0.0f, 1.0f);\n        float f5 = f_om * f_om; f5 = f5 * f5 * f_om;\n        float fr = ar + (1.0f - ar) * f5;\n        float fg = ag + (1.0f - ag) * f5;\n        float fb = ab + (1.0f - ab) * f5;\n        float g2 = ggx_g1(ndv, a2) * ggx_g1(ndl, a2);\n        float gw = clampf_rt(precise::divide(g2 * fmax(vdh, 0.0f), fmax(ndv * ndh, 1e-5f)), 0.0f, 2.0f);\n        float ll = precise::divide(1.0f, precise::sqrt(fma(ldx, ldx, fma(ldy, ldy, ldz * ldz)) + 1e-20f));\n        rdx = ldx * ll; rdy = ldy * ll; rdz = ldz * ll;\n        rox = pxh + nx * 1e-4f; roy = pyh + ny * 1e-4f; roz = pzh + nz * 1e-4f;\n        tr *= fr * gw; tg *= fg * gw; tb *= fb * gw;\n        prev_spec = 1;\n      } else {\n        float ior = fmax(s[11], 1.01f);\n        float eta = front ? precise::divide(1.0f, ior) : ior;\n        float cos_t = fmin(fma(-rdx, nx, fma(-rdy, ny, -rdz * nz)), 1.0f);\n        float sin_t = precise::sqrt(fmax(1.0f - cos_t * cos_t, 0.0f));\n        float r0 = precise::divide(1.0f - ior, 1.0f + ior); r0 = r0 * r0;\n        float omc = 1.0f - cos_t; float omc5 = omc * omc; omc5 = omc5 * omc5 * omc;\n        float fres = r0 + (1.0f - r0) * omc5;\n        if (eta * sin_t > 1.0f || rng_f01(&rng) < fres) {\n          float ddn = fma(rdx, nx, fma(rdy, ny, rdz * nz));\n          rdx = rdx - 2.0f * ddn * nx; rdy = rdy - 2.0f * ddn * ny; rdz = rdz - 2.0f * ddn * nz;\n          rox = pxh + nx * 1e-4f; roy = pyh + ny * 1e-4f; roz = pzh + nz * 1e-4f;\n        } else {\n          float rpx = eta * (rdx + cos_t * nx);\n          float rpy = eta * (rdy + cos_t * ny);\n          float rpz = eta * (rdz + cos_t * nz);\n          float rpar_mag = -precise::sqrt(fmax(1.0f - fma(rpx, rpx, fma(rpy, rpy, rpz * rpz)), 0.0f));\n          rdx = rpx + rpar_mag * nx; rdy = rpy + rpar_mag * ny; rdz = rpz + rpar_mag * nz;\n          rox = pxh - nx * 1e-4f; roy = pyh - ny * 1e-4f; roz = pzh - nz * 1e-4f;\n        }\n        float rl = precise::divide(1.0f, precise::sqrt(fma(rdx, rdx, fma(rdy, rdy, rdz * rdz)) + 1e-20f));\n        rdx *= rl; rdy *= rl; rdz *= rl;\n        tr *= ar; tg *= ag; tb *= ab;\n        prev_spec = 1;\n      }\n\n      if (bounce >= 3) {\n        float p_surv = clampf_rt(fmax(tr, fmax(tg, tb)), 0.05f, 0.95f);\n        if (rng_f01(&rng) > p_surv) break;\n        float inv_p = precise::divide(1.0f, p_surv);\n        tr *= inv_p; tg *= inv_p; tb *= inv_p;\n      }\n    }\n    acc_r += fmin(sr, 20.0f);\n    acc_g += fmin(sg, 20.0f);\n    acc_b += fmin(sb, 20.0f);\n  }\n  float inv_spp = precise::divide(1.0f, (float)spp);\n  hdr_rgb[pid * 3L + 0L] = acc_r * inv_spp;\n  hdr_rgb[pid * 3L + 1L] = acc_g * inv_spp;\n  hdr_rgb[pid * 3L + 2L] = acc_b * inv_spp;\n  ray_counts[pid] = (float)traced;\n}\n"
+
+MSL_TONEMAP = MSL_HDR + "static inline float tm_curve(float x, long mode) {\n  if (!isfinite(x) || x < 0.0f) x = 0.0f;\n  if (mode == 1L) return precise::divide(x, 1.0f + x);\n  float num = x * (2.51f * x + 0.03f);\n  float den = x * (2.43f * x + 0.59f) + 0.14f;\n  float v = precise::divide(num, den);\n  if (!isfinite(v) || v < 0.0f) return 0.0f;\n  return (v > 1.0f) ? 1.0f : v;\n}\nkernel void thea_mtl_rt_tonemap(device const float *hdr_rgb [[buffer(0)]], device float *ldr_rgb [[buffer(1)]], constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n_elems = p.ints[0]; long mode = p.ints[1];\n  long i = (long)gid;\n  if (i >= n_elems) return;\n  float v = tm_curve(hdr_rgb[i] * p.floats[0], mode);\n  ldr_rgb[i] = precise::pow(v, precise::divide(1.0f, 2.2f));\n}\n"
+
+// Multiresolution 3D Spatial Hash-Grid Encoding (Instant-NGP L=8 x F=2 = 16-D trilinear hash features)
+MSL_HASH_GRID_FWD = MSL_HDR + "static inline uint spatial_hash3(uint x, uint y, uint z, uint tsize) {\n  uint h = (x * 1u) ^ (y * 2654435761u) ^ (z * 805459861u);\n  return h % tsize;\n}\nkernel void thea_mtl_rt_hash_grid_fwd(\n    device const float *points [[buffer(0)]], device const float *table [[buffer(1)]],\n    device const float *level_res [[buffer(2)]], device float *out_feats [[buffer(3)]],\n    constant TheaMetalParams &p [[buffer(16)]], uint gid [[thread_position_in_grid]]) {\n  long n_pts = p.ints[0]; long n_levels = p.ints[1]; long feat_dim = p.ints[2];\n  long table_size = p.ints[3]; long point_stride = p.ints[4]; long point_offset = p.ints[5];\n  long i = (long)gid;\n  if (i >= n_pts) return;\n  device const float *pt = points + i * point_stride + point_offset;\n  float px = pt[0]; if (!isfinite(px) || px < 0.0f) px = 0.0f; else if (px > 1.0f) px = 1.0f;\n  float py = pt[1]; if (!isfinite(py) || py < 0.0f) py = 0.0f; else if (py > 1.0f) py = 1.0f;\n  float pz = pt[2]; if (!isfinite(pz) || pz < 0.0f) pz = 0.0f; else if (pz > 1.0f) pz = 1.0f;\n  uint tsize = (uint)table_size;\n  long out_stride = n_levels * feat_dim;\n  device float *dst = out_feats + i * out_stride;\n  for (long l = 0; l < n_levels; ++l) {\n    float res = level_res[l];\n    float gx = px * (res - 1.0f);\n    float gy = py * (res - 1.0f);\n    float gz = pz * (res - 1.0f);\n    uint x0 = (uint)floor(gx);\n    uint y0 = (uint)floor(gy);\n    uint z0 = (uint)floor(gz);\n    float fx = gx - (float)x0;\n    float fy = gy - (float)y0;\n    float fz = gz - (float)z0;\n    uint x1 = x0 + 1u, y1 = y0 + 1u, z1 = z0 + 1u;\n    float ox = 1.0f - fx, oy = 1.0f - fy, oz = 1.0f - fz;\n    float w000 = ox * oy * oz, w100 = fx * oy * oz, w010 = ox * fy * oz, w110 = fx * fy * oz;\n    float w001 = ox * oy * fz, w101 = fx * oy * fz, w011 = ox * fy * fz, w111 = fx * fy * fz;\n    long l_off = l * table_size;\n    uint h000 = spatial_hash3(x0, y0, z0, tsize);\n    uint h100 = spatial_hash3(x1, y0, z0, tsize);\n    uint h010 = spatial_hash3(x0, y1, z0, tsize);\n    uint h110 = spatial_hash3(x1, y1, z0, tsize);\n    uint h001 = spatial_hash3(x0, y0, z1, tsize);\n    uint h101 = spatial_hash3(x1, y0, z1, tsize);\n    uint h011 = spatial_hash3(x0, y1, z1, tsize);\n    uint h111 = spatial_hash3(x1, y1, z1, tsize);\n    for (long f = 0; f < feat_dim; ++f) {\n      float acc = w000 * table[(l_off + (long)h000) * feat_dim + f];\n      acc = fma(w100, table[(l_off + (long)h100) * feat_dim + f], acc);\n      acc = fma(w010, table[(l_off + (long)h010) * feat_dim + f], acc);\n      acc = fma(w110, table[(l_off + (long)h110) * feat_dim + f], acc);\n      acc = fma(w001, table[(l_off + (long)h001) * feat_dim + f], acc);\n      acc = fma(w101, table[(l_off + (long)h101) * feat_dim + f], acc);\n      acc = fma(w011, table[(l_off + (long)h011) * feat_dim + f], acc);\n      acc = fma(w111, table[(l_off + (long)h111) * feat_dim + f], acc);\n      dst[l * feat_dim + f] = acc;\n    }\n  }\n}\n"
+
+public
+
+MAT_DIFFUSE = 0
+MAT_METAL = 1
+MAT_DIELECTRIC = 2
+MAT_EMISSIVE = 3
+
+TONEMAP_ACES = 0
+TONEMAP_REINHARD = 1
+
+class VramInfo
+  free_bytes: Int
+  total_bytes: Int
+  used_bytes: Int
+
+// Live Apple Silicon Metal heap query delegated to metal.vram_info(dev).
+vram_info(dev: metal.Device) -> Result[VramInfo, String]
+  info = metal.vram_info(dev)?
+  Ok(VramInfo(info.free_bytes, info.total_bytes, info.used_bytes))
+
+batch_begin(dev: metal.Device) -> Result[Int, String]
+  metal.begin_batch(dev)
+
+batch_end(dev: metal.Device) -> Result[Int, String]
+  metal.end_batch(dev)
+
+batch_depth(dev: metal.Device) -> Int
+  metal.batch_depth(dev)
+
+// --- Scene & Geometry Primitives (100% Symmetric with cuda_raytrace.th!) ---
+
+class Vec3
+  x: Float
+  y: Float
+  z: Float
+
+vec3(x: Float, y: Float, z: Float) -> Vec3 = Vec3(x, y, z)
+v_sub(a: Vec3, b: Vec3) -> Vec3 = Vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+v_add(a: Vec3, b: Vec3) -> Vec3 = Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+v_scale(a: Vec3, s: Float) -> Vec3 = Vec3(a.x * s, a.y * s, a.z * s)
+v_dot(a: Vec3, b: Vec3) -> Float = a.x * b.x + a.y * b.y + a.z * b.z
+v_cross(a: Vec3, b: Vec3) -> Vec3 = Vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+v_norm(a: Vec3) -> Vec3
+  l = sqrt(v_dot(a, a))
+  if l > 1.0e-12 then v_scale(a, 1.0 / l) else Vec3(0.0, 0.0, 0.0)
+
+class Ray3
+  ox: Float
+  oy: Float
+  oz: Float
+  dx: Float
+  dy: Float
+  dz: Float
+
+ray3(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float) -> Ray3 = Ray3(ox, oy, oz, dx, dy, dz)
+
+class AABB
+  min_x: Float
+  min_y: Float
+  min_z: Float
+  max_x: Float
+  max_y: Float
+  max_z: Float
+
+aabb(min_x: Float, min_y: Float, min_z: Float, max_x: Float, max_y: Float, max_z: Float) -> AABB
+  AABB(min_x, min_y, min_z, max_x, max_y, max_z)
+
+class HitRecord
+  hit: Bool
+  t: Float
+  prim_idx: Int
+  px: Float
+  py: Float
+  pz: Float
+  nx: Float
+  ny: Float
+  nz: Float
+
+class Sphere
+  cx: Float
+  cy: Float
+  cz: Float
+  radius: Float
+  mat_type: Int
+  r: Float
+  g: Float
+  b: Float
+  roughness: Float
+  ior: Float
+  er: Float
+  eg: Float
+  eb: Float
+
+diffuse_sphere(cx: Float, cy: Float, cz: Float, radius: Float, r: Float, g: Float, b: Float) -> Sphere
+  Sphere(cx, cy, cz, radius, MAT_DIFFUSE, r, g, b, 1.0, 1.5, 0.0, 0.0, 0.0)
+
+metal_sphere(cx: Float, cy: Float, cz: Float, radius: Float, r: Float, g: Float, b: Float, roughness: Float = 0.15) -> Sphere
+  Sphere(cx, cy, cz, radius, MAT_METAL, r, g, b, roughness, 1.5, 0.0, 0.0, 0.0)
+
+glass_sphere(cx: Float, cy: Float, cz: Float, radius: Float, r: Float = 0.98, g: Float = 0.99, b: Float = 1.0, ior: Float = 1.5) -> Sphere
+  Sphere(cx, cy, cz, radius, MAT_DIELECTRIC, r, g, b, 0.0, ior, 0.0, 0.0, 0.0)
+
+light_sphere(cx: Float, cy: Float, cz: Float, radius: Float, er: Float, eg: Float, eb: Float) -> Sphere
+  Sphere(cx, cy, cz, radius, MAT_EMISSIVE, 1.0, 1.0, 1.0, 0.0, 1.5, er, eg, eb)
+
+cornell_spheres() -> List[Sphere]
+  [
+    diffuse_sphere(-102.0, 0.0, 0.0, 100.0, 0.75, 0.15, 0.12),
+    diffuse_sphere(102.0, 0.0, 0.0, 100.0, 0.14, 0.68, 0.18),
+    diffuse_sphere(0.0, -101.2, 0.0, 100.0, 0.74, 0.73, 0.70),
+    diffuse_sphere(0.0, 102.4, 0.0, 100.0, 0.74, 0.73, 0.70),
+    diffuse_sphere(0.0, 0.0, -103.2, 100.0, 0.72, 0.72, 0.74),
+    light_sphere(0.0, 2.25, -1.35, 0.65, 14.0, 13.0, 11.5),
+    metal_sphere(-0.85, -0.55, -1.65, 0.65, 0.94, 0.78, 0.36, 0.12),
+    glass_sphere(0.75, -0.62, -1.15, 0.58, 0.97, 0.99, 1.0, 1.5),
+    diffuse_sphere(0.05, -0.78, -2.15, 0.42, 0.22, 0.45, 0.85),
+    metal_sphere(1.15, -0.82, -2.05, 0.38, 0.88, 0.52, 0.38, 0.32)
+  ]
+
+class Camera
+  ox: Float
+  oy: Float
+  oz: Float
+  cx: Float
+  cy: Float
+  cz: Float
+  hx: Float
+  hy: Float
+  hz: Float
+  vx: Float
+  vy: Float
+  vz: Float
+
+camera(origin: Vec3, look_at: Vec3, vup: Vec3, vfov_deg: Float, aspect: Float) -> Result[Camera, String]
+  if not is_finite_f(origin.x) or not is_finite_f(origin.y) or not is_finite_f(origin.z) or not is_finite_f(look_at.x) or not is_finite_f(look_at.y) or not is_finite_f(look_at.z) or not is_finite_f(vup.x) or not is_finite_f(vup.y) or not is_finite_f(vup.z)
+    return Err("metal_raytrace.camera requires finite camera vectors")
+  if not is_finite_f(vfov_deg) or not (vfov_deg > 1.0 and vfov_deg < 179.0) or not is_finite_f(aspect) or not (aspect > 0.0)
+    return Err("metal_raytrace.camera requires finite vfov_deg in (1, 179) and aspect > 0")
+  diff = v_sub(origin, look_at)
+  if v_dot(diff, diff) <= 1.0e-12
+    return Err("metal_raytrace.camera requires distinct origin and look_at")
+  w = v_norm(diff)
+  side = v_cross(vup, w)
+  if v_dot(side, side) <= 1.0e-12
+    return Err("metal_raytrace.camera requires vup not collinear with view direction")
+  theta = vfov_deg * PI / 180.0
+  h = tan(theta * 0.5)
+  vp_h = 2.0 * h
+  vp_w = aspect * vp_h
+  u = v_norm(side)
+  v = v_cross(w, u)
+  horiz = v_scale(u, vp_w)
+  vert = v_scale(v, vp_h)
+  llc = v_sub(v_sub(v_sub(origin, v_scale(horiz, 0.5)), v_scale(vert, 0.5)), w)
+  Ok(Camera(origin.x, origin.y, origin.z, llc.x, llc.y, llc.z, horiz.x, horiz.y, horiz.z, vert.x, vert.y, vert.z))
+
+// --- GPU Scene (Flat Binary BVH + Spheres + Emissive Light List) ---
+
+class GpuScene
+  dev: metal.Device
+  n_spheres: Int
+  n_nodes: Int
+  n_lights: Int
+  bvh_nodes: metal.MetalF32
+  spheres_buf: metal.MetalF32
+  lights_buf: metal.MetalF32
+  k_trace: metal.Kernel
+  k_pathtrace: metal.Kernel
+  k_tonemap: metal.Kernel
+
+  free(self) -> Unit
+    self.bvh_nodes.free()
+    self.spheres_buf.free()
+    self.lights_buf.free()
+    self.k_trace.free()
+    self.k_pathtrace.free()
+    self.k_tonemap.free()
+
+build_scene(dev: metal.Device, spheres_list: List[Sphere]) -> Result[GpuScene, String]
+  n = len(spheres_list)
+  if n <= 0 or n > 1048576
+    return Err("metal_raytrace.build_scene requires between 1 and 1048576 spheres")
+  spheres = spheres_list
+  mut vi = 0
+  while vi < n
+    s = spheres[vi]
+    if not is_finite_f(s.cx) or not is_finite_f(s.cy) or not is_finite_f(s.cz) or not is_finite_f(s.radius) or not (s.radius > 0.0) or not is_finite_f(s.ior) or not (s.ior > 0.0) or not is_finite_f(s.roughness) or s.roughness < 0.0 or s.roughness > 1.0 or s.mat_type < 0 or s.mat_type > 3 or not is_finite_f(s.r) or not is_finite_f(s.g) or not is_finite_f(s.b) or s.r < 0.0 or s.g < 0.0 or s.b < 0.0 or not is_finite_f(s.er) or not is_finite_f(s.eg) or not is_finite_f(s.eb) or s.er < 0.0 or s.eg < 0.0 or s.eb < 0.0
+      return Err("metal_raytrace.build_scene invalid sphere parameters at index " + number_text(vi))
+    vi = vi + 1
+
+  mut order = array_filled(n, 0)
+  mut oi = 0
+  while oi < n
+    array_write(order, oi, oi)
+    oi = oi + 1
+  max_nodes = 2 * n
+  mut nodes_data = array_filled(max_nodes * 12, 0.0)
+  mut node_cursor = array_filled(1, 0)
+  _ = bvh_build_rec(spheres, order, 0, n, nodes_data, node_cursor, 0)
+  n_nodes = node_cursor[0]
+
+  mut packed_nodes = array_filled(n_nodes * 12, 0.0)
+  mut ni = 0
+  while ni < n_nodes * 12
+    array_write(packed_nodes, ni, nodes_data[ni])
+    ni = ni + 1
+
+  mut sph_data = array_filled(n * 16, 0.0)
+  mut light_tmp = array_filled(n, 0.0)
+  mut n_lights = 0
+  mut si = 0
+  while si < n
+    orig = order[si]
+    s = spheres[orig]
+    b = si * 16
+    array_write(sph_data, b + 0, s.cx)
+    array_write(sph_data, b + 1, s.cy)
+    array_write(sph_data, b + 2, s.cz)
+    array_write(sph_data, b + 3, s.radius)
+    array_write(sph_data, b + 4, s.r)
+    array_write(sph_data, b + 5, s.g)
+    array_write(sph_data, b + 6, s.b)
+    array_write(sph_data, b + 7, s.roughness)
+    array_write(sph_data, b + 8, s.er)
+    array_write(sph_data, b + 9, s.eg)
+    array_write(sph_data, b + 10, s.eb)
+    array_write(sph_data, b + 11, s.ior)
+    array_write(sph_data, b + 12, Float(s.mat_type))
+    array_write(sph_data, b + 13, Float(orig))
+    if s.mat_type == MAT_EMISSIVE
+      array_write(light_tmp, n_lights, Float(si))
+      n_lights = n_lights + 1
+    si = si + 1
+
+  mut lights_arr = array_filled(if n_lights > 0 then n_lights else 1, 0.0)
+  mut li = 0
+  while li < n_lights
+    array_write(lights_arr, li, light_tmp[li])
+    li = li + 1
+
+  mut keep = false
+  kt = metal.compile_kernel(dev, "thea_mtl_rt_trace", MSL_TRACE_SCENE)?
+  defer free_kernel_if(not keep, kt)
+  kp = match metal.compile_kernel(dev, "thea_mtl_rt_pathtrace", MSL_PATHTRACE)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, kp)
+  km = match metal.compile_kernel(dev, "thea_mtl_rt_tonemap", MSL_TONEMAP)
+    Ok(k)
+      k
+    Err(e)
+      return Err(e)
+  defer free_kernel_if(not keep, km)
+  b_nodes = match metal.f32_from_array(dev, packed_nodes)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, b_nodes)
+  b_sph = match metal.f32_from_array(dev, sph_data)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, b_sph)
+  b_lgt = match metal.f32_from_array(dev, lights_arr)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, b_lgt)
+  keep = true
+  Ok(GpuScene(dev, n, n_nodes, n_lights, b_nodes, b_sph, b_lgt, kt, kp, km))
+
+// --- Batched Closest-Hit Ray Query (`trace_scene`) ---
+
+trace_scene_into(dev: metal.Device, scene: GpuScene, rays_buf: metal.MetalF32, n_rays: Int, out_hits: metal.MetalF32) -> Result[Unit, String]
+  nr6 = checked_mul_elems(n_rays, 6, "metal_raytrace.trace_scene_into")?
+  nr9 = checked_mul_elems(n_rays, 9, "metal_raytrace.trace_scene_into")?
+  if rays_buf.length() != nr6 or out_hits.length() != nr9
+    return Err("metal_raytrace.trace_scene_into invalid ray/hit buffer lengths")
+  metal.launch_1d(dev, scene.k_trace, n_rays, [scene.bvh_nodes.raw(), scene.spheres_buf.raw(), rays_buf.raw(), out_hits.raw()], [n_rays, scene.n_nodes])
+
+trace_scene(dev: metal.Device, scene: GpuScene, rays_list: List[Ray3]) -> Result[List[HitRecord], String]
+  n = len(rays_list)
+  if n <= 0
+    return Err("metal_raytrace.trace_scene requires at least one ray")
+  nr6 = checked_mul_elems(n, 6, "metal_raytrace.trace_scene")?
+  nr9 = checked_mul_elems(n, 9, "metal_raytrace.trace_scene")?
+  mut r_flat = array_filled(nr6, 0.0)
+  mut i = 0
+  while i < n
+    r = rays_list[i]
+    array_write(r_flat, i * 6 + 0, r.ox)
+    array_write(r_flat, i * 6 + 1, r.oy)
+    array_write(r_flat, i * 6 + 2, r.oz)
+    array_write(r_flat, i * 6 + 3, r.dx)
+    array_write(r_flat, i * 6 + 4, r.dy)
+    array_write(r_flat, i * 6 + 5, r.dz)
+    i = i + 1
+  rb = metal.f32_from_array(dev, r_flat)?
+  defer rb.free()
+  hb = match metal.f32_zeros(dev, nr9)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer hb.free()
+  match trace_scene_into(dev, scene, rb, n, hb)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  raw_h = hb.to_array()
+  mut out_buf = buffer()
+  mut j = 0
+  while j < n
+    b = j * 9
+    is_hit = raw_h[b + 8] > 0.5
+    out_buf = buffer_push(out_buf, HitRecord(is_hit, raw_h[b + 0], round_to_int(raw_h[b + 1]), raw_h[b + 2], raw_h[b + 3], raw_h[b + 4], raw_h[b + 5], raw_h[b + 6], raw_h[b + 7]))
+    j = j + 1
+  Ok(freeze(out_buf))
+
+// --- FrameBuffer & Physically-Based Multi-Bounce Path Tracer + ACES/Reinhard Tonemapper ---
+
+class FrameBuffer
+  dev: metal.Device
+  width: Int
+  height: Int
+  hdr_rgb: metal.MetalF32
+  ldr_rgb: metal.MetalF32
+  ray_counts: metal.MetalF32
+  cam_buf: metal.MetalF32
+
+  to_hdr_array(self) -> Result[Array[Float], String]
+    Ok(self.hdr_rgb.to_array())
+
+  to_ldr_array(self) -> Result[Array[Float], String]
+    Ok(self.ldr_rgb.to_array())
+
+  total_rays(self) -> Result[Float, String]
+    metal.reduce_sum(self.dev, self.ray_counts)
+
+  free(self) -> Unit
+    self.hdr_rgb.free()
+    self.ldr_rgb.free()
+    self.ray_counts.free()
+    self.cam_buf.free()
+
+framebuffer(dev: metal.Device, width: Int, height: Int) -> Result[FrameBuffer, String]
+  npix = checked_mul_elems(width, height, "metal_raytrace.framebuffer")?
+  nrgb = checked_mul_elems(npix, 3, "metal_raytrace.framebuffer")?
+  mut keep = false
+  hdr = metal.f32_zeros(dev, nrgb)?
+  defer free_f32_if(not keep, hdr)
+  ldr = match metal.f32_zeros(dev, nrgb)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, ldr)
+  rc = match metal.f32_zeros(dev, npix)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, rc)
+  cb = match metal.f32_zeros(dev, 12)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, cb)
+  keep = true
+  Ok(FrameBuffer(dev, width, height, hdr, ldr, rc, cb))
+
+upload_camera(dev: metal.Device, fb: FrameBuffer, cam: Camera) -> Result[Unit, String]
+  _ = dev
+  if fb.cam_buf.length() < 12
+    return Err("metal_raytrace.upload_camera invalid camera buffer")
+  fb.cam_buf.set_host(0, cam.ox)
+  fb.cam_buf.set_host(1, cam.oy)
+  fb.cam_buf.set_host(2, cam.oz)
+  fb.cam_buf.set_host(3, cam.cx)
+  fb.cam_buf.set_host(4, cam.cy)
+  fb.cam_buf.set_host(5, cam.cz)
+  fb.cam_buf.set_host(6, cam.hx)
+  fb.cam_buf.set_host(7, cam.hy)
+  fb.cam_buf.set_host(8, cam.hz)
+  fb.cam_buf.set_host(9, cam.vx)
+  fb.cam_buf.set_host(10, cam.vy)
+  fb.cam_buf.set_host(11, cam.vz)
+  Ok(unit)
+
+// Renders path-traced HDR + tone-mapped sRGB LDR inside ONE single Metal command buffer (ZERO per-frame allocs!)
+render_frame_into(dev: metal.Device, scene: GpuScene, fb: FrameBuffer, spp: Int = 16, max_bounces: Int = 6, frame_seed: Int = 0, tonemap_mode: Int = 0, exposure: Float = 1.0) -> Result[Unit, String]
+  if spp <= 0 or max_bounces <= 0 or max_bounces > 32
+    return Err("metal_raytrace.render_frame_into requires spp > 0 and 1 <= max_bounces <= 32")
+  if tonemap_mode != TONEMAP_ACES and tonemap_mode != TONEMAP_REINHARD
+    return Err("metal_raytrace.render_frame_into invalid tonemap_mode")
+  if not is_finite_f(exposure) or not (exposure > 0.0)
+    return Err("metal_raytrace.render_frame_into requires finite exposure > 0")
+  gx = ceil_div(fb.width, 16)
+  gy = ceil_div(fb.height, 16)
+  n_elems = fb.width * fb.height * 3
+  mut batch_closed = false
+  _ = metal.begin_batch(dev)?
+  defer end_batch_if(not batch_closed, dev)
+  match metal.launch_groups(dev, scene.k_pathtrace, gx, gy, 1, 16, 16, 1, [scene.bvh_nodes.raw(), scene.spheres_buf.raw(), scene.lights_buf.raw(), fb.cam_buf.raw(), fb.hdr_rgb.raw(), fb.ray_counts.raw()], [fb.width, fb.height, spp, max_bounces, scene.n_nodes, scene.n_lights, frame_seed], [], 0)
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  match metal.launch_1d(dev, scene.k_tonemap, n_elems, [fb.hdr_rgb.raw(), fb.ldr_rgb.raw()], [n_elems, tonemap_mode], [exposure])
+    Ok(_)
+      unit
+    Err(e)
+      return Err(e)
+  batch_closed = true
+  match metal.end_batch(dev)
+    Ok(_)
+      Ok(unit)
+    Err(e)
+      return Err(e)
+
+// Quantized sRGB checksum & binary PPM P6 export
+rgb_checksum(ldr_rgb: Array[Float]) -> Int
+  n = len(ldr_rgb)
+  mut h = 18652614
+  mut i = 0
+  while i < n
+    mut v = ldr_rgb[i]
+    if not is_finite_f(v) or v < 0.0
+      v = 0.0
+    elif v > 1.0
+      v = 1.0
+    q = round_to_int(v * 255.0)
+    h = (h * 16777619 + q + 1) % 2147483647
+    i = i + 1
+  h
+
+write_ppm(path: String, width: Int, height: Int, ldr_rgb: Array[Float]) -> Result[Int, String]
+  npix = checked_mul_elems(width, height, "metal_raytrace.write_ppm")?
+  n = checked_mul_elems(npix, 3, "metal_raytrace.write_ppm")?
+  if len(ldr_rgb) != n
+    return Err("metal_raytrace.write_ppm invalid dimensions or buffer length")
+  mut pix = array_filled(n, U8(0))
+  mut i = 0
+  while i < n
+    mut v = ldr_rgb[i]
+    if not is_finite_f(v) or v < 0.0
+      v = 0.0
+    elif v > 1.0
+      v = 1.0
+    array_write(pix, i, U8(round_to_int(v * 255.0)))
+    i = i + 1
+  header = "P6\n" + number_text(width) + " " + number_text(height) + "\n255\n"
+  match io.write(path, header + byte_string(pix))
+    io.FileWritten(b)
+      Ok(b)
+    io.WriteError(_, msg)
+      Err("metal_raytrace.write_ppm failed: " + msg)
+
+// --- Multiresolution 3D Spatial Hash-Grid Encoder (Instant-NGP L=8 x F=2 = 16-D features) ---
+
+class SpatialHashGrid
+  dev: metal.Device
+  n_levels: Int
+  feat_dim: Int
+  table_size: Int
+  table: metal.MetalF32
+  level_res: metal.MetalF32
+  k_fwd: metal.Kernel
+
+  out_dim(self) -> Int = self.n_levels * self.feat_dim
+
+  encode_into(self, points: metal.MetalF32, n_pts: Int, out_feats: metal.MetalF32, point_stride: Int = 3, point_offset: Int = 0) -> Result[Unit, String]
+    if n_pts <= 0 or point_stride < 3 or point_offset < 0 or point_offset + 3 > point_stride
+      return Err("metal_raytrace.SpatialHashGrid.encode_into invalid point layout")
+    pts_elems = checked_mul_elems(n_pts, point_stride, "metal_raytrace.SpatialHashGrid.encode_into")?
+    out_elems = checked_mul_elems(n_pts, self.out_dim(), "metal_raytrace.SpatialHashGrid.encode_into")?
+    if points.length() != pts_elems or out_feats.length() != out_elems
+      return Err("metal_raytrace.SpatialHashGrid.encode_into buffer length mismatch")
+    metal.launch_1d(self.dev, self.k_fwd, n_pts, [points.raw(), self.table.raw(), self.level_res.raw(), out_feats.raw()], [n_pts, self.n_levels, self.feat_dim, self.table_size, point_stride, point_offset])
+
+  free(self) -> Unit
+    self.table.free()
+    self.level_res.free()
+    self.k_fwd.free()
+
+spatial_hash_grid(dev: metal.Device, n_levels: Int = 8, feat_dim: Int = 2, table_size: Int = 4096, base_res: Float = 16.0, per_level_scale: Float = 1.5, seed: Int = 1337) -> Result[SpatialHashGrid, String]
+  if n_levels <= 0 or n_levels > 16 or feat_dim <= 0 or feat_dim > 4 or table_size < 16 or table_size > MAX_HASH_TABLE_SIZE
+    return Err("metal_raytrace.spatial_hash_grid requires 1<=n_levels<=16, 1<=feat_dim<=4, 16<=table_size<=16777216")
+  if not is_finite_f(base_res) or base_res < 2.0 or base_res > 1048576.0 or not is_finite_f(per_level_scale) or per_level_scale < 1.0 or per_level_scale > 64.0
+    return Err("metal_raytrace.spatial_hash_grid requires finite base_res in [2, 1048576] and per_level_scale in [1, 64]")
+  lt = checked_mul_elems(n_levels, table_size, "metal_raytrace.spatial_hash_grid")?
+  total_w = checked_mul_elems(lt, feat_dim, "metal_raytrace.spatial_hash_grid")?
+
+  mut lres = array_filled(n_levels, 16.0)
+  mut cur_r = base_res
+  mut l = 0
+  while l < n_levels
+    if not is_finite_f(cur_r) or cur_r > 16777216.0
+      return Err("metal_raytrace.spatial_hash_grid level resolution overflows safe range")
+    array_write(lres, l, floor(cur_r + 0.0001))
+    cur_r = cur_r * per_level_scale
+    l = l + 1
+
+  mut tbl = array_filled(total_w, 0.0)
+  mut st = (seed * 16807 + 12345) % 2147483647
+  if st < 0
+    st = -st
+  mut wi = 0
+  while wi < total_w
+    st = (st * 1103515245 + 12345) % 2147483647
+    u = Float(st) / 2147483647.0
+    array_write(tbl, wi, (u * 2.0 - 1.0) * 0.5)
+    wi = wi + 1
+
+  mut keep = false
+  kf = metal.compile_kernel(dev, "thea_mtl_rt_hash_grid_fwd", MSL_HASH_GRID_FWD)?
+  defer free_kernel_if(not keep, kf)
+  b_tbl = match metal.f32_from_array(dev, tbl)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, b_tbl)
+  b_res = match metal.f32_from_array(dev, lres)
+    Ok(v)
+      v
+    Err(e)
+      return Err(e)
+  defer free_f32_if(not keep, b_res)
+  keep = true
+  Ok(SpatialHashGrid(dev, n_levels, feat_dim, table_size, b_tbl, b_res, kf))
+
+hash_grid_encode_fwd(dev: metal.Device, grid: SpatialHashGrid, points: metal.MetalF32, n_pts: Int, out_feats: metal.MetalF32) -> Result[Unit, String]
+  grid.encode_into(points, n_pts, out_feats, 3, 0)

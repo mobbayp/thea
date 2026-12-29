@@ -1,0 +1,68 @@
+// An ordinary attention-shaped program, not a language feature. This tiny
+// block keeps every operation visible: Q/K/V projections, transpose, scaled
+// dot-product softmax attention, output projection, residual, layer norm,
+// exact GELU, and reverse-mode gradients for all inputs and weights.
+import numerics
+from numerics import autodiff
+from numerics import tensor as tensors
+from autodiff import reverse_variable, reverse_constant, reverse_value, reverse_float_value
+from autodiff import reverse_add, reverse_multiply, reverse_matmul, reverse_transpose_last_two
+from autodiff import reverse_softmax, reverse_layer_norm_last, reverse_gelu, reverse_mean
+from autodiff import reverse_gradients, reverse_gradient
+from tensors import Tensor, tensor
+
+print_matrix(value: Tensor, rows: Int, columns: Int, index: Int) -> Int
+  if index == rows * columns
+    0
+  else
+    print(value.at([index / columns, index % columns]))
+    print_matrix(value, rows, columns, index + 1)
+
+input_value = tensor([0.2, -0.4, 0.7, 0.1, 1.1, 0.3, -0.5, 0.8, -0.6, 0.9, 0.4, -0.2], [3, 4])
+
+query_weight_value = tensor([0.3, -0.2, 0.5, -0.4, 0.7, 0.1, 0.6, -0.3, 0.2, 0.1, 0.4, -0.5], [4, 3])
+
+key_weight_value = tensor([-0.2, 0.6, 0.3, 0.5, -0.1, 0.4, -0.3, 0.2, 0.7, 0.8, -0.4, 0.1], [4, 3])
+
+value_weight_value = tensor([0.4, 0.1, -0.3, -0.2, 0.5, 0.6, 0.7, -0.4, 0.2, -0.1, 0.3, 0.8], [4, 3])
+
+output_weight_value = tensor([0.5, -0.2, 0.3, 0.1, -0.4, 0.7, 0.2, -0.5, 0.6, 0.1, -0.3, 0.4], [3, 4])
+
+target = reverse_constant(tensor([0.2, -0.1, 0.3, -0.4, -0.3, 0.5, -0.2, 0.1, 0.4, -0.5, 0.6, -0.1], [3, 4]))
+
+input = reverse_variable(0, input_value)
+query_weight = reverse_variable(1, query_weight_value)
+key_weight = reverse_variable(2, key_weight_value)
+value_weight = reverse_variable(3, value_weight_value)
+output_weight = reverse_variable(4, output_weight_value)
+
+query = reverse_matmul(input, query_weight)
+key = reverse_matmul(input, key_weight)
+value = reverse_matmul(input, value_weight)
+scores = reverse_matmul(query, reverse_transpose_last_two(key))
+scale = reverse_constant(tensor([1.0 / sqrt(3.0)], [1]))
+probabilities = reverse_softmax(reverse_multiply(scores, scale))
+context = reverse_matmul(probabilities, value)
+projected = reverse_matmul(context, output_weight)
+residual = reverse_add(input, projected)
+normalized = reverse_layer_norm_last(residual, 0.00001)
+activated = reverse_gelu(normalized)
+loss = reverse_mean(reverse_multiply(activated, target))
+
+gradients = reverse_gradients(loss)
+input_gradient = reverse_gradient(gradients, 0, input_value.dimensions())
+query_weight_gradient = reverse_gradient(gradients, 1, query_weight_value.dimensions())
+key_weight_gradient = reverse_gradient(gradients, 2, key_weight_value.dimensions())
+value_weight_gradient = reverse_gradient(gradients, 3, value_weight_value.dimensions())
+output_weight_gradient = reverse_gradient(gradients, 4, output_weight_value.dimensions())
+
+// The first three values pin the forward path. The remaining sixty values are
+// the full gradients in row-major order.
+print(reverse_float_value(loss))
+print(reverse_value(probabilities).at([0, 0]))
+print(reverse_value(activated).at([2, 3]))
+print_matrix(input_gradient, 3, 4, 0)
+print_matrix(query_weight_gradient, 4, 3, 0)
+print_matrix(key_weight_gradient, 4, 3, 0)
+print_matrix(value_weight_gradient, 4, 3, 0)
+print_matrix(output_weight_gradient, 3, 4, 0)

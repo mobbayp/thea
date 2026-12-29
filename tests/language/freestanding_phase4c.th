@@ -1,0 +1,195 @@
+// End-to-end Fable-style freestanding language upgrade test:
+// 1. u64_bits / i64_bits inside tight loops, extreme Int/U64 values, and multiple top-level bindings
+// 2. StaticBytes arbitrary-length text slices, UTF-8/DEL/empty, tail return, equality, HashMap, print
+// 3. Stack-allocated concrete & generic layout class value records (early return, match, FixedArray[U8; 24], loops)
+// 4. Verified top-level no_block no_alloc function values (paint vs hit walk, 1-field returns, conditional host args, wrapping_*)
+
+from collections.maps import hash_map
+
+layout class Color
+  rgba: U32
+
+layout class Pair[A, B]
+  first: A
+  second: B
+
+layout class Rect
+  x: Int
+  y: Int
+  w: Int
+  h: Int
+
+  no_alloc inflate(self, dx: Int, dy: Int) -> Rect
+    Rect(self.x - dx, self.y - dy, self.w + 2 * dx, self.h + 2 * dy)
+
+layout class Insets
+  top: Int
+  right: Int
+  bottom: Int
+  left: Int
+
+layout class PacketHdr
+  tag: Int
+  payload: FixedArray[U8; 24]
+
+no_block no_alloc apply_insets(r: Rect, ins: Insets) -> Rect
+  Rect(r.x + ins.left, r.y + ins.top, r.w - ins.left - ins.right, r.h - ins.top - ins.bottom)
+
+no_block no_alloc paint_row(box: Rect, label: StaticBytes, cursor_x: Int) -> Int
+  box.w + box.h + len(label) * 8 + Int(label[0]) + cursor_x * 0
+
+no_block no_alloc hit_row(box: Rect, label: StaticBytes, cursor_x: Int) -> Int
+  if cursor_x >= box.x and cursor_x < box.x + box.w and len(label) > 0 then Int(label[-1]) else -1
+
+no_block no_alloc walk_settings_pane(op: (Rect, StaticBytes, Int) -> Int, outer: Rect, cursor_x: Int) -> Int
+  padded = apply_insets(outer, Insets(8, 12, 8, 12))
+  row0 = padded.with(h = 28)
+  row1 = row0.with(y = row0.y + 34).inflate(2, 0)
+  s0 = op(row0, static_bytes("Wi-Fi & VPN Kill Switch"), cursor_x)
+  s1 = op(row1, static_bytes("Night Shift & True Tone"), cursor_x)
+  s0 + s1
+
+no_block no_alloc rolling_bitcast_acc(n: Int) -> Int
+  mut acc = u64_bits(-1)
+  mut i = 0
+  while i < n
+    signed_delta = wrapping_sub(0, i * 17 + 3)
+    acc = acc ^ u64_bits(signed_delta)
+    i = i + 1
+  i64_bits(acc)
+
+no_block no_alloc generic_pair_probe(tag: StaticBytes, delta: Int) -> Int
+  mut p = Pair(u64_bits(delta), tag)
+  if p.second == static_bytes("Fable Shell v2")
+    p = p.with(first = u64_bits(i64_bits(p.first) - 9))
+  i64_bits(p.first) + len(p.second) + byte_at(p.second, 0)
+
+// Early return in 1-field layout class (if + while)
+no_block no_alloc clamp_color(v: Int) -> Color
+  if v <= 0
+    return Color(U32(0))
+  mut cur = 0
+  while cur < v
+    if cur >= 255
+      return Color(U32(255))
+    cur = cur + 1
+  Color(U32(cur))
+
+// Indirect callbacks returning 1-field layout class
+no_block no_alloc color_from_int(x: Int) -> Color = Color(U32(x + 7))
+no_block no_alloc color_from_rect(r: Rect) -> Color = Color(U32(r.w + r.h))
+no_block no_alloc pick_color_op(alt: Bool) -> (Int) -> Color = if alt then clamp_color else color_from_int
+no_block no_alloc apply_color_cb(cb: (Int) -> Color, x: Int) -> Int = Int(cb(x).rgba)
+no_block no_alloc apply_rect_color_cb(cb: (Rect) -> Color, r: Rect) -> Int = Int(cb(r).rgba)
+no_block no_alloc color_cb_probe(r: Rect) -> Int
+  apply_color_cb(pick_color_op(false), 10) + apply_color_cb(pick_color_op(true), 20) + apply_rect_color_cb(color_from_rect, r)
+
+// Scalar match inside multi-field layout class function (both with and without early return)
+no_block no_alloc rect_for_mode(mode: Int, base: Rect) -> Rect
+  match mode
+    0
+      base.with(x = base.x + 5)
+    1
+      return base.with(w = base.w + 10)
+    _
+      base.with(h = base.h + 20)
+
+no_block no_alloc rect_for_mode_no_early(mode: Int, base: Rect) -> Rect
+  match mode
+    0
+      base.with(x = 1)
+    _
+      base.with(y = 2)
+
+// Tail-position static_bytes inside scalar match in no_block no_alloc
+no_block no_alloc label_for_code(k: Int) -> StaticBytes
+  match k
+    0
+      static_bytes("a")
+    1
+      static_bytes("ab")
+    2
+      static_bytes("abc")
+    _
+      static_bytes("fallback")
+
+no_block no_alloc tail_empty_sb() -> StaticBytes = static_bytes("")
+
+// Mut-record loop updates with break & continue + .with(...) evaluation order
+no_block no_alloc loop_mut_rect(n: Int) -> Int
+  mut r = Rect(1, 2, 10, 20)
+  mut i = 0
+  while i < n
+    i = i + 1
+    if i == 2
+      continue
+    r = r.with(x = r.x + r.y, y = r.x + 1)
+    if i == 5
+      break
+  r.x * 100 + r.y
+
+// FixedArray[U8; 24] equality inside layout class (>8 elements loop path)
+no_block no_alloc packet_eq_probe(flip: Bool) -> Int
+  a_bytes = FixedArray([U8(1), U8(2), U8(3), U8(4), U8(5), U8(6), U8(7), U8(8), U8(9), U8(10), U8(11), U8(12), U8(13), U8(14), U8(15), U8(16), U8(17), U8(18), U8(19), U8(20), U8(21), U8(22), U8(23), U8(24)])
+  b_bytes = FixedArray([U8(1), U8(2), U8(3), U8(4), U8(5), U8(6), U8(7), U8(8), U8(9), U8(10), U8(11), U8(12), U8(13), U8(14), U8(15), U8(16), U8(17), U8(18), U8(19), U8(20), U8(21), U8(22), U8(23), if flip then U8(99) else U8(24)])
+  p1 = PacketHdr(7, a_bytes)
+  p2 = PacketHdr(7, b_bytes)
+  if p1 == p2 then 1 else 0
+
+// First-class wrapping_* in no_block no_alloc
+no_block no_alloc apply_bin(f: (Int, Int) -> Int, a: Int, b: Int) -> Int = f(a, b)
+
+// Multi-hop alias for conditional hosted callback arg
+ALIAS_PAINT_1 = paint_row
+ALIAS_PAINT_2 = ALIAS_PAINT_1
+
+// Multiple top-level u64_bits / i64_bits bindings (TBC2 script temp scope regression)
+top_b1 = u64_bits(-2)
+top_b2 = u64_bits(-3)
+top_i1 = i64_bits(top_b1)
+top_i2 = i64_bits(top_b2)
+
+outer_window = Rect(20, 40, 320, 240)
+paint_total = walk_settings_pane(paint_row, outer_window, 0)
+hit_yes = walk_settings_pane(hit_row, outer_window, 50)
+hit_no = walk_settings_pane(hit_row, outer_window, 999)
+cond_cb_res = walk_settings_pane(if top_i1 < 0 then ALIAS_PAINT_2 else hit_row, outer_window, 0)
+bits_ok = i64_bits(u64_bits(0 - 9223372036854775807 - 1)) == (0 - 9223372036854775807 - 1) and u64_bits(-1) == ~U64(0) and top_i1 == -2 and top_i2 == -3
+roll = rolling_bitcast_acc(16)
+gpair = generic_pair_probe(static_bytes("Fable Shell v2"), -31)
+
+// Exercise 1-field returns, match on multi-field records, tail StaticBytes, FixedArray[U8; 24], wrapping_*, UTF-8, HashMap
+c_sum = Int(clamp_color(-5).rgba) + Int(clamp_color(42).rgba) + Int(clamp_color(500).rgba)
+cb_col = color_cb_probe(Rect(1, 2, 30, 40)) + apply_rect_color_cb(color_from_rect, Rect(1, 2, 30, 40))
+m0 = rect_for_mode(0, Rect(10, 20, 30, 40))
+m1 = rect_for_mode(1, Rect(10, 20, 30, 40))
+m2 = rect_for_mode(9, Rect(10, 20, 30, 40))
+m3 = rect_for_mode_no_early(0, Rect(10, 20, 30, 40))
+match_sum = m0.x + m1.w + m2.h + m3.x
+sb_lbl = label_for_code(2)
+sb_utf8 = static_bytes("hé!")
+sb_empty = tail_empty_sb()
+sb_ok = sb_lbl == static_bytes("abc") and sb_lbl == sb_lbl and len(sb_empty) == 0 and len(sb_utf8) == 4 and Int(sb_utf8[1]) == 195 and Int(sb_utf8[2]) == 169
+loop_res = loop_mut_rect(10)
+pkt_res = packet_eq_probe(false) * 10 + packet_eq_probe(true)
+wrap_res = apply_bin(wrapping_add, 100, -37) + apply_bin(wrapping_sub, 10, 4) + apply_bin(wrapping_mul, 3, 7)
+
+mut sb_map = hash_map()
+sb_map = sb_map.set(static_bytes("alpha"), 111)
+sb_map = sb_map.set(static_bytes("beta"), 222)
+hm_res = sb_map.get_or(static_bytes("alpha"), -1) + sb_map.get_or(static_bytes("beta"), -1) + sb_map.get_or(static_bytes("missing"), 0)
+
+print(if bits_ok and sb_ok and cond_cb_res == paint_total then "BITS_OK" else "BITS_BAD")
+print(static_bytes("SB_PRINT_OK"))
+print(paint_total)
+print(hit_yes)
+print(hit_no)
+print(roll)
+print(gpair)
+print(c_sum)
+print(cb_col)
+print(match_sum)
+print(loop_res)
+print(pkt_res)
+print(wrap_res)
+print(hm_res)

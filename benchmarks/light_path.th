@@ -1,0 +1,128 @@
+from math import is_finite
+
+// Geometrical optics in a nondispersive graded-index slab:
+// n(y)^2 = n_axis^2 * (1 - gradient^2 * y^2).
+// Fermat's equation, with x as independent variable, is
+// y' = slope; slope' = -g^2*y*(1+slope^2)/(1-g^2*y^2).
+// Integrate the path and optical length with coupled fourth-order RK4.
+// All evolving state is scalar; only the configuration and output allocate.
+
+class RayConfig
+  steps: Int
+  distance: Float
+  initial_y: Float
+  initial_slope: Float
+  gradient: Float
+  axis_index: Float
+
+profile_denominator(y: Float, gradient_squared: Float) -> Float
+  value = 1.0 - gradient_squared * y * y
+  if not is_finite(value) or value <= 0.0
+    abort("light ray left the positive-index profile; reduce the step size or initial displacement")
+  else
+    value
+
+ray_acceleration(y: Float, slope: Float, gradient_squared: Float) -> Float
+  denominator = profile_denominator(y, gradient_squared)
+  -gradient_squared * y * (1.0 + slope * slope) / denominator
+
+emit_sample(step: Int, x: Float, y: Float, slope: Float, geometric: Float, optical: Float, max_drift: Float) -> Int
+  // Numeric CSV only: step,x_m,y_m,dy_dx,path_m,optical_path_m,time_s,max_relative_q_drift.
+  print(number_text(step) + "," + float_text(x) + "," + float_text(y) + "," + float_text(slope) + "," + float_text(geometric) + "," + float_text(optical) + "," + float_text(optical / 299792458.0) + "," + float_text(max_drift))
+  0
+
+validate_config(config: RayConfig) -> RayConfig
+  if config.steps < 1 or config.steps > 2000000
+    abort("light-path steps must be between 1 and 2000000")
+  else
+    if not is_finite(config.distance) or config.distance < 0.0
+      abort("light-path distance must be finite and nonnegative")
+    else
+      if not is_finite(config.initial_y) or not is_finite(config.initial_slope) or not is_finite(config.initial_slope * config.initial_slope)
+        abort("light-path initial state must be finite with a representable squared slope")
+      else
+        if not is_finite(config.gradient) or config.gradient < 0.0 or not is_finite(config.gradient * config.gradient)
+          abort("light-path gradient must be finite and nonnegative with a representable square")
+        else
+          if not is_finite(config.axis_index) or config.axis_index <= 0.0
+            abort("light-path axis index must be finite and positive")
+          else
+            denominator = profile_denominator(config.initial_y, config.gradient * config.gradient)
+            initial_q = config.axis_index * sqrt(denominator / (1.0 + config.initial_slope * config.initial_slope))
+            if not is_finite(initial_q) or initial_q <= 0.0
+              abort("light-path conserved ray momentum must be finite and positive")
+            else
+              config
+
+trace_light(config: RayConfig) -> Int
+  gradient_squared = config.gradient * config.gradient
+  step_size = config.distance / Float(config.steps)
+  half_step = step_size * 0.5
+  stride = if config.steps < 10 then 1 else config.steps / 10
+  initial_denominator = profile_denominator(config.initial_y, gradient_squared)
+  initial_q = config.axis_index * sqrt(initial_denominator / (1.0 + config.initial_slope * config.initial_slope))
+  mut step = 0
+  mut y = config.initial_y
+  mut slope = config.initial_slope
+  mut geometric = 0.0
+  mut optical = 0.0
+  mut max_drift = 0.0
+  emit_sample(0, 0.0, y, slope, geometric, optical, max_drift)
+
+  while step < config.steps
+    k1_y = slope
+    k1_slope = ray_acceleration(y, slope, gradient_squared)
+    k1_length = sqrt(1.0 + slope * slope)
+    k1_optical = config.axis_index * sqrt(profile_denominator(y, gradient_squared)) * k1_length
+
+    y2 = y + half_step * k1_y
+    slope2 = slope + half_step * k1_slope
+    k2_y = slope2
+    k2_slope = ray_acceleration(y2, slope2, gradient_squared)
+    k2_length = sqrt(1.0 + slope2 * slope2)
+    k2_optical = config.axis_index * sqrt(profile_denominator(y2, gradient_squared)) * k2_length
+
+    y3 = y + half_step * k2_y
+    slope3 = slope + half_step * k2_slope
+    k3_y = slope3
+    k3_slope = ray_acceleration(y3, slope3, gradient_squared)
+    k3_length = sqrt(1.0 + slope3 * slope3)
+    k3_optical = config.axis_index * sqrt(profile_denominator(y3, gradient_squared)) * k3_length
+
+    y4 = y + step_size * k3_y
+    slope4 = slope + step_size * k3_slope
+    k4_y = slope4
+    k4_slope = ray_acceleration(y4, slope4, gradient_squared)
+    k4_length = sqrt(1.0 + slope4 * slope4)
+    k4_optical = config.axis_index * sqrt(profile_denominator(y4, gradient_squared)) * k4_length
+
+    next_y = y + step_size * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y) / 6.0
+    next_slope = slope + step_size * (k1_slope + 2.0 * k2_slope + 2.0 * k3_slope + k4_slope) / 6.0
+    next_geometric = geometric + step_size * (k1_length + 2.0 * k2_length + 2.0 * k3_length + k4_length) / 6.0
+    next_optical = optical + step_size * (k1_optical + 2.0 * k2_optical + 2.0 * k3_optical + k4_optical) / 6.0
+    if not is_finite(next_y) or not is_finite(next_slope) or not is_finite(next_geometric) or not is_finite(next_optical)
+      abort("light-path integration produced a non-finite state")
+
+    next_denominator = profile_denominator(next_y, gradient_squared)
+    next_q = config.axis_index * sqrt(next_denominator / (1.0 + next_slope * next_slope))
+    drift = abs_float(next_q / initial_q - 1.0)
+    max_drift = if drift > max_drift then drift else max_drift
+    y = next_y
+    slope = next_slope
+    geometric = next_geometric
+    optical = next_optical
+    step = step + 1
+    if step % stride == 0 or step == config.steps
+      emit_sample(step, Float(step) * step_size, y, slope, geometric, optical, max_drift)
+  0
+
+requested_config(args: List[String]) -> RayConfig
+  if len(args) == 0
+    RayConfig(20000, 0.2, 0.002, 0.1, 100.0, 1.5)
+  else
+    if len(args) != 6
+      abort("usage: light-path [steps distance_m initial_y_m initial_slope gradient_per_m axis_index]")
+    else
+      RayConfig(parse_number(args[0]), parse_float(args[1]), parse_float(args[2]), parse_float(args[3]), parse_float(args[4]), parse_float(args[5]))
+
+trace_light(validate_config(requested_config(arguments())))

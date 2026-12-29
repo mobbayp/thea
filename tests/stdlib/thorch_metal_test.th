@@ -1,0 +1,221 @@
+// Run with: thea run --release tests/stdlib/thorch_metal_test.th
+// Append --require-metal on a hardware runner to fail if the device is missing.
+import metal
+import thorch.backend_metal as tm
+import thorch.tensor as cpu
+from testing import assert_eq, assert_near, assert_contains
+from option import Result, Ok, Err, result_is_ok
+
+must[T](r: Result[T, String]) -> T
+  match r
+    Ok(value)
+      value
+    Err(message)
+      abort(message)
+
+compare(actual: cpu.Tensor, expected: cpu.Tensor, label: String) -> Unit
+  assert_eq(actual.shape == expected.shape, true, label + " shape")
+  assert_eq(actual.numel, expected.numel, label + " size")
+  for i in 0..expected.numel
+    assert_near(actual.data[i], expected.data[i], 0.0001, label)
+
+check_output(result: Result[tm.MetalTensor, String], expected: cpu.Tensor, label: String) -> Unit
+  value = must(result)
+  defer tm.metal_close(value)
+  compare(must(tm.to_cpu(value)), expected, label)
+
+host_checks() -> Unit
+  assert_eq(must(tm.metal_tensor_layout([])) == (1, 1), true)
+  assert_eq(must(tm.metal_tensor_layout([2, 3, 4])) == (6, 4), true)
+  for bad in [[0], [2, -3], [9223372036854775807, 2]]
+    assert_eq(result_is_ok(tm.metal_tensor_layout(bad)), false)
+  pipelines = tm.metal_pipelines()
+  assert_eq(len(pipelines), 7)
+  for p in pipelines
+    msl = p.msl()
+    assert_contains(msl, "kernel void " + p.kernel_name() + "(")
+    assert_contains(msl, "[[buffer(16)]]")
+    if p.kernel_name() == "thorch_sample"
+      assert_contains(msl, "(v_t.x) == 0L")
+    else
+      assert_contains(msl, "(v_t.x) < ")
+  config = tm.MetalGptConfig(7, 8, 2, 1, 12, 1, 6, 10000.0, 0.000001)
+  state = must(tm.metal_gpt_initial_state(config))
+  assert_eq(len(state), 12)
+  assert_eq(state[3].0, "gpt.blocks.0.attn.wk")
+  assert_eq(state[3].1.shape == [8, 4], true)
+  assert_eq(state[11].1.shape == [8, 7], true)
+  assert_eq(result_is_ok(tm.metal_gpt_initial_state(config.with(num_heads = 3))), false)
+  print("PASS Thorch Metal host layouts, checkpoint and 7 generated kernels")
+
+tensor_checks(dev: metal.Device) -> Unit
+  x = cpu.tensor([2, 3], [-1.0, 0.0, 2.0, 3.0, 0.5, -2.0])
+  y = cpu.tensor([2, 3], [4.0, 3.0, 1.0, 0.0, -0.5, -1.0])
+  w = cpu.tensor([3, 2], [2.0, -1.0, 1.0, 3.0, 0.5, 1.0])
+  gain = cpu.tensor_1d([1.5, 0.0, -0.5])
+  bias = cpu.tensor_1d([0.5, -1.0, 2.0])
+  a = must(tm.to_metal(dev, x))
+  defer a.free()
+  b = must(tm.to_metal(dev, y))
+  defer b.free()
+  weights = must(tm.to_metal(dev, w))
+  defer weights.free()
+  g = must(tm.to_metal(dev, gain))
+  defer g.free()
+  offset = must(tm.to_metal(dev, bias))
+  defer offset.free()
+  rank3 = must(tm.to_metal(dev, x.reshape([1, 2, 3])))
+  defer rank3.free()
+  assert_near(must(a.buf.gpu_buf().read_f32(4)), 0.5, 0.0)
+  check_output(tm.metal_matmul(dev, a, weights), cpu.t_matmul(x, w), "matmul")
+  check_output(tm.metal_add(dev, a, b), cpu.t_add(x, y), "add")
+  check_output(tm.metal_add(dev, a, offset), cpu.t_add(x, bias), "row bias")
+  check_output(tm.metal_sub(dev, a, b), cpu.t_sub(x, y), "sub")
+  check_output(tm.metal_mul(dev, a, b), cpu.t_mul(x, y), "mul")
+  check_output(tm.metal_scale(dev, a, -0.5), cpu.t_scale(x, -0.5), "scale")
+  check_output(tm.metal_relu(dev, a), cpu.t_relu(x), "relu")
+  check_output(tm.metal_gelu(dev, a), cpu.t_gelu(x), "gelu")
+  check_output(tm.metal_silu(dev, a), cpu.t_silu(x), "silu")
+  check_output(tm.metal_layernorm(dev, a, g, offset), cpu.t_layer_norm(x, gain, bias), "layernorm")
+  check_output(tm.metal_rmsnorm(dev, a, g), cpu.t_rms_norm(x, gain), "rmsnorm")
+  check_output(tm.metal_softmax(dev, rank3), cpu.t_softmax(x.reshape([1, 2, 3])), "softmax")
+  assert_eq(result_is_ok(tm.to_metal(dev, x.with(numel = 5))), false)
+  assert_eq(result_is_ok(tm.metal_matmul(dev, a, b)), false)
+  assert_eq(result_is_ok(tm.metal_add(dev, a, rank3)), false)
+  assert_eq(result_is_ok(tm.metal_mul(dev, a, weights)), false)
+  assert_eq(result_is_ok(tm.metal_layernorm(dev, a, g, weights)), false)
+  assert_eq(result_is_ok(tm.metal_rmsnorm(dev, a, g, 0.0)), false)
+  // Shape/storage disagreement must be rejected by compute ops, not only to_cpu.
+  corrupt = a.with(shape = [3, 2])
+  assert_eq(result_is_ok(tm.metal_add(dev, corrupt, b.with(shape = [3, 2]))), false)
+  assert_eq(result_is_ok(tm.metal_softmax(dev, corrupt)), false)
+  assert_eq(result_is_ok(tm.metal_scale(dev, corrupt, 2.0)), false)
+  // Large-magnitude LayerNorm rows must rescale without FP32 variance overflow or NaN.
+  huge_x = must(tm.to_metal(dev, cpu.tensor([2, 3], [1.0e20, -1.0e20, 0.0, 3.0e38, 3.0e38, 3.0e38])))
+  defer huge_x.free()
+  ln_huge = must(tm.metal_layernorm(dev, huge_x, g, offset))
+  defer ln_huge.free()
+  ln_huge_cpu = must(tm.to_cpu(ln_huge))
+  inv_s = sqrt(1.5)
+  compare(ln_huge_cpu, cpu.tensor([2, 3], [1.5 * inv_s + 0.5, -1.0, 2.0, 0.5, -1.0, 2.0]), "layernorm huge magnitude")
+  compare(must(tm.to_cpu(a)), x, "borrowed input")
+
+mlp_checks(dev: metal.Device) -> Unit
+  x = cpu.tensor([2, 3], [0.5, -1.0, 0.25, 0.0, 1.0, 2.0])
+  y = cpu.tensor([2, 2], [0.0, 1.0, 1.0, 0.0])
+  a = must(tm.to_metal(dev, x))
+  defer a.free()
+  b = must(tm.to_metal(dev, y))
+  defer b.free()
+  m = must(tm.metal_mlp_init(dev, 3, 4, 2))
+  state = must(tm.metal_mlp_state_dict(m))
+  assert_eq(len(state), 6)
+  pre = cpu.t_add(cpu.t_matmul(x, state[0].1), state[1].1)
+  hidden = cpu.t_layer_norm(cpu.t_gelu(pre), state[2].1, state[3].1)
+  expected = cpu.t_add(cpu.t_matmul(hidden, state[4].1), state[5].1)
+  before = must(tm.metal_mlp_forward(m, x))
+  compare(before, expected, "MLP forward")
+  // Invalid labels and overflowing lr * weight_decay must fail cleanly before mutating weights.
+  assert_eq(result_is_ok(tm.metal_mlp_train_step_ce(m, a, [0, 2], 0.001)), false)
+  assert_eq(result_is_ok(tm.metal_mlp_train_step_mse(m, a, b, 1.0e20, 1.0e20, 0.0)), false)
+  assert_eq(result_is_ok(tm.metal_mlp_train_step_mse(m, a, b.with(shape = [1, 4]), 0.001)), false)
+  assert_eq(dev.batch_depth(), 0)
+  first = must(tm.metal_mlp_train_step_mse(m, a, b, 0.003, 0.01, 0.2))
+  assert_near(first.loss, cpu.t_mse_loss(before, y).item(), 0.0001)
+  after = must(tm.metal_mlp_forward(first.mlp, x))
+  assert_eq(cpu.t_mse_loss(after, before).item() > 0.0, true, "MLP weights updated")
+  second = must(tm.metal_mlp_train_step_ce(first.mlp, a, [1, 0], 0.001))
+  mut cur_mlp = second.mlp
+  mut last_ce = second.loss
+  for _ in 0..10
+    nxt = must(tm.metal_mlp_train_step_ce(cur_mlp, a, [1, 0], 0.05, 0.01, 1.0))
+    cur_mlp = nxt.mlp
+    last_ce = nxt.loss
+  defer tm.metal_mlp_close(cur_mlp)
+  assert_eq(cur_mlp.step_count(), 12)
+  assert_near(second.loss, cpu.t_cross_entropy_loss(after, [1, 0]).item(), 0.0001)
+  assert_eq(last_ce < second.loss, true, "MLP CE loss decreased")
+
+// One block, two query heads sharing a single KV head. Use Thorch's CPU
+// operators to check the device layout, rotary convention and causal mask.
+reference_logits(state: List[(String, cpu.Tensor)], ids: List[Int]) -> cpu.Tensor
+  count = len(ids)
+  x = cpu.t_embedding(state[0].1, ids)
+  n1 = cpu.t_rms_norm(x, state[1].1)
+  q = cpu.t_rope(cpu.t_matmul(n1, state[2].1).reshape([count, 2, 4]))
+  k = cpu.t_rope(cpu.t_matmul(n1, state[3].1))
+  v = cpu.t_matmul(n1, state[4].1)
+  keys = cpu.t_broadcast_to(k, [2, count, 4])
+  values = cpu.t_broadcast_to(v, [2, count, 4])
+  attn = cpu.t_flash_attention(q.transpose_dims(0, 1), keys, values, true)
+  merged = attn.transpose_dims(0, 1).reshape([count, 8])
+  residual = cpu.t_add(x, cpu.t_matmul(merged, state[5].1))
+  n2 = cpu.t_rms_norm(residual, state[6].1)
+  ff = cpu.t_swiglu(cpu.t_matmul(n2, state[7].1), cpu.t_matmul(n2, state[8].1))
+  out = cpu.t_add(residual, cpu.t_matmul(ff, state[9].1))
+  cpu.t_matmul(cpu.t_rms_norm(out, state[10].1), state[11].1)
+
+gpt_checks(dev: metal.Device) -> Unit
+  m = must(tm.metal_gpt_init(dev, 7, 8, 2, 1, 12, 1, 6))
+  state = must(tm.metal_gpt_state_dict(m))
+  assert_eq(len(state), 12)
+  assert_eq(result_is_ok(tm.metal_gpt_load_state_dict(m, state[1:])), false)
+  assert_eq(result_is_ok(tm.metal_gpt_forward(m, [7])), false)
+  assert_eq(result_is_ok(tm.metal_gpt_train_step(m, [1, 2], [2, 1], 1.0e20, 1.0e20)), false)
+  ids = [1, 2, 1]
+  targets = [2, 1, 3]
+  before = must(tm.metal_gpt_forward(m, ids))
+  compare(before, reference_logits(state, ids), "MiniGPT forward")
+  greedy = must(tm.metal_gpt_generate(m, ids, 1))
+  assert_eq(greedy == ids + [cpu.t_argmax_last(before)[2]], true)
+  sampled = must(tm.metal_gpt_generate(m, ids, 4, 0.8, 71))
+  assert_eq(len(sampled), 6)
+  assert_eq(must(tm.metal_gpt_generate(m, ids, 4, 0.8, 71)) == sampled, true)
+  step = must(tm.metal_gpt_train_step(m, ids, targets, 0.002, 0.01, 0.2))
+  assert_near(step.loss, cpu.t_cross_entropy_loss(before, targets).item(), 0.0001)
+  assert_eq(tm.metal_gpt_step(step.model), 1)
+  after = must(tm.metal_gpt_forward(step.model, ids))
+  assert_eq(cpu.t_mse_loss(after, before).item() > 0.0, true, "MiniGPT weights updated")
+  mut trained = step.model
+  mut final_loss = step.loss
+  for _ in 0..8
+    nxt = must(tm.metal_gpt_train_step(trained, ids, targets, 0.02, 0.01, 1.0))
+    trained = nxt.model
+    final_loss = nxt.loss
+  assert_eq(final_loss < step.loss, true, "MiniGPT FlashAttn loss decreased")
+  restored = must(tm.metal_gpt_load_state_dict(trained, state))
+  defer tm.metal_gpt_close(restored)
+  assert_eq(tm.metal_gpt_step(restored), 0)
+  compare(must(tm.metal_gpt_forward(restored, ids)), before, "restored MiniGPT")
+  // Wide head_dim > 64 exercises the SDPA fallback path (forward + backward + cleanup).
+  wide = must(tm.metal_gpt_init(dev, 7, 144, 2, 1, 32, 1, 6, 909))
+  w_step = must(tm.metal_gpt_train_step(wide, ids, targets, 0.005, 0.01, 1.0))
+  w_step2 = must(tm.metal_gpt_train_step(w_step.model, ids, targets, 0.005, 0.01, 1.0))
+  defer tm.metal_gpt_close(w_step2.model)
+  assert_eq(w_step2.loss < w_step.loss, true, "MiniGPT SDPA wide-head loss decreased")
+
+run_suite(dev: metal.Device) -> Unit
+  tensor_checks(dev)
+  mlp_checks(dev)
+  gpt_checks(dev)
+  must(dev.sync())
+  assert_eq(dev.batch_depth(), 0)
+
+device_checks() -> Unit
+  dev = must(metal.open())
+  defer dev.close()
+  print(metal.device_info(dev))
+  run_suite(dev) // Warm the per-device pipeline cache before measuring storage.
+  before = metal.vram_used_bytes(dev)
+  for _ in 0..20
+    run_suite(dev)
+  assert_eq(metal.vram_used_bytes(dev), before, "live Metal allocation delta over 20 cycles")
+  print("PASS Thorch Metal tensor ops, MLP, MiniGPT and 20-cycle zero-leak cleanup")
+
+host_checks()
+if metal.available()
+  device_checks()
+elif arguments() == ["--require-metal"]
+  abort("Thorch Metal device checks required but Metal is unavailable")
+else
+  print("SKIP Thorch Metal device checks (Metal unavailable)")

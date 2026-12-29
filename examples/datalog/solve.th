@@ -1,0 +1,221 @@
+from syntax import Term, Var, Sym, Num, Fun, Atom, Rule, Query, Program, Binding, reverse_atoms, reverse_rules
+from unify import Unify, UnifyOk, UnifyFail, unify_atom, apply_term, apply_atom, ground_atom, visible_vars, atom_depth
+from parse import builtin_name
+
+
+export Relation, QueryAnswer, Engine, run_program, MAX_ROUNDS, MAX_FACTS, MAX_DEPTH
+
+MAX_ROUNDS = 10000
+MAX_FACTS = 20000
+MAX_DEPTH = 32
+
+class Relation
+  name: String
+  arity: Int
+  rows: List[Atom]
+
+class QueryAnswer
+  line: Int
+  goals: List[Atom]
+  substs: List[List[Binding]]
+  names: List[String]
+
+class Engine
+  errors: List[String]
+  relations: List[Relation]
+  answers: List[QueryAnswer]
+  rounds: Int
+  facts: Int
+  warning: String
+
+type OptionalRelation
+  NoRelation()
+  SomeRelation(value: Relation)
+
+reverse_rels(values: List[Relation]) -> List[Relation] = list_reverse(values)
+
+lookup_rel(relations: List[Relation], name: String, arity: Int) -> OptionalRelation
+  if len(relations) == 0
+    NoRelation()
+  else
+    rel = head(relations)
+    if rel.name == name and rel.arity == arity then SomeRelation(rel) else lookup_rel(tail(relations), name, arity)
+
+lookup_rows(relations: List[Relation], name: String, arity: Int) -> List[Atom]
+  match lookup_rel(relations, name, arity)
+    NoRelation()
+      []
+    SomeRelation(rel)
+      rel.rows
+
+atom_in(atoms: List[Atom], atom: Atom) -> Bool
+  len(atoms) > 0 and (head(atoms) == atom or atom_in(tail(atoms), atom))
+
+has_atom(relations: List[Relation], atom: Atom) -> Bool
+  atom_in(lookup_rows(relations, atom.name, len(atom.args)), atom)
+
+insert_scan(atom: Atom, relations: List[Relation], passed: List[Relation]) -> List[Relation]
+  if len(relations) == 0
+    reverse_rels(passed) + [Relation(atom.name, len(atom.args), [atom])]
+  else
+    rel = head(relations)
+    if rel.name == atom.name and rel.arity == len(atom.args)
+      reverse_rels(passed) + [rel.with(rows = [atom] + rel.rows)] + tail(relations)
+    else
+      insert_scan(atom, tail(relations), [rel] + passed)
+
+insert_all(atoms: List[Atom], relations: List[Relation]) -> List[Relation]
+  if len(atoms) == 0 then relations else insert_all(tail(atoms), insert_scan(head(atoms), relations, []))
+
+compact_scan(relations: List[Relation], output: List[Relation]) -> List[Relation]
+  if len(relations) == 0
+    reverse_rels(output)
+  else
+    rel = head(relations)
+    compact_scan(tail(relations), [rel.with(rows = list_compact(rel.rows))] + output)
+
+count_facts(relations: List[Relation], total: Int) -> Int
+  if len(relations) == 0 then total else count_facts(tail(relations), total + len(head(relations).rows))
+
+eval_builtin(atom: Atom, subst: List[Binding]) -> Unify
+  if len(atom.args) != 2
+    UnifyFail()
+  else
+    left = apply_term(atom.args[0], subst)
+    right = apply_term(atom.args[1], subst)
+    if atom.name == "lt"
+      match left
+        Num(left_value)
+          match right
+            Num(right_value)
+              if left_value < right_value then UnifyOk(subst) else UnifyFail()
+            Var(name)
+              UnifyFail()
+            Sym(symbol)
+              UnifyFail()
+            Fun(fun, args)
+              UnifyFail()
+        Sym(left_symbol)
+          match right
+            Sym(right_symbol)
+              if left_symbol < right_symbol then UnifyOk(subst) else UnifyFail()
+            Var(name)
+              UnifyFail()
+            Num(value)
+              UnifyFail()
+            Fun(fun, args)
+              UnifyFail()
+        Var(name)
+          UnifyFail()
+        Fun(fun, args)
+          UnifyFail()
+    else
+      if not ground_atom(Atom("neq", [left, right]))
+        UnifyFail()
+      else
+        if left == right then UnifyFail() else UnifyOk(subst)
+
+eval_body(body: List[Atom], subst: List[Binding], relations: List[Relation], output: List[List[Binding]]) -> List[List[Binding]]
+  if len(body) == 0
+    [subst] + output
+  else
+    atom = head(body)
+    if builtin_name(atom.name)
+      match eval_builtin(atom, subst)
+        UnifyFail()
+          output
+        UnifyOk(next)
+          eval_body(tail(body), next, relations, output)
+    else
+      scan_rows(lookup_rows(relations, atom.name, len(atom.args)), atom, tail(body), subst, relations, output)
+
+scan_rows(rows: List[Atom], atom: Atom, rest: List[Atom], subst: List[Binding], relations: List[Relation], output: List[List[Binding]]) -> List[List[Binding]]
+  if len(rows) == 0
+    output
+  else
+    match unify_atom(atom, head(rows), subst)
+      UnifyFail()
+        scan_rows(tail(rows), atom, rest, subst, relations, output)
+      UnifyOk(next)
+        scan_rows(tail(rows), atom, rest, subst, relations, eval_body(rest, next, relations, output))
+
+instantiate(head_atom: Atom, substs: List[List[Binding]], output: List[Atom]) -> List[Atom]
+  if len(substs) == 0
+    output
+  else
+    derived = apply_atom(head_atom, head(substs))
+    next = if ground_atom(derived) and atom_depth(derived) <= MAX_DEPTH then [derived] + output else output
+    instantiate(head_atom, tail(substs), next)
+
+fire_all(rules: List[Rule], relations: List[Relation], output: List[Atom]) -> List[Atom]
+  if len(rules) == 0
+    output
+  else
+    rule = head(rules)
+    produced = instantiate(rule.head, eval_body(rule.body, [], relations, []), [])
+    fire_all(tail(rules), relations, produced + output)
+
+new_only(atoms: List[Atom], relations: List[Relation], added: List[Atom]) -> List[Atom]
+  if len(atoms) == 0
+    added
+  else
+    atom = head(atoms)
+    if has_atom(relations, atom) or atom_in(added, atom)
+      new_only(tail(atoms), relations, added)
+    else
+      new_only(tail(atoms), relations, [atom] + added)
+
+type Saturate
+  Saturated(relations: List[Relation], rounds: Int, facts: Int)
+  SaturateLimit(relations: List[Relation], rounds: Int, facts: Int, warning: String)
+
+saturate(rules: List[Rule], relations: List[Relation], rounds: Int, facts: Int, max_rounds: Int, max_facts: Int) -> Saturate
+  if rounds >= max_rounds
+    SaturateLimit(relations, rounds, facts, "did not converge in " + number_text(max_rounds) + " rounds")
+  else
+    added = new_only(fire_all(rules, relations, []), relations, [])
+    if len(added) == 0
+      Saturated(compact_scan(relations, []), rounds, facts)
+    else
+      next_facts = facts + len(added)
+      if next_facts > max_facts
+        SaturateLimit(compact_scan(insert_all(added, relations), []), rounds + 1, facts, "derived fact limit " + number_text(max_facts) + " exceeded")
+      else
+        saturate(rules, compact_scan(insert_all(added, relations), []), rounds + 1, next_facts, max_rounds, max_facts)
+
+class ProgramParts
+  facts: List[Atom]
+  rules: List[Rule]
+
+split_rules(rules: List[Rule], facts: List[Atom], bodies: List[Rule]) -> ProgramParts
+  if len(rules) == 0
+    ProgramParts(reverse_atoms(facts), reverse_rules(bodies))
+  else
+    rule = head(rules)
+    if len(rule.body) == 0
+      split_rules(tail(rules), [rule.head] + facts, bodies)
+    else
+      split_rules(tail(rules), facts, [rule] + bodies)
+
+seed_relations(facts: List[Atom]) -> List[Relation] = compact_scan(insert_all(new_only(facts, [], []), []), [])
+
+run_queries(queries: List[Query], relations: List[Relation], output: List[QueryAnswer]) -> List[QueryAnswer]
+  if len(queries) == 0
+    list_reverse(output)
+  else
+    query = head(queries)
+    substs = eval_body(query.goals, [], relations, [])
+    answer = QueryAnswer(query.line, query.goals, list_reverse(substs), visible_vars(query.goals))
+    run_queries(tail(queries), relations, [answer] + output)
+
+run_program(program: Program, max_rounds: Int, max_facts: Int) -> Engine
+  if len(program.errors) > 0
+    Engine(program.errors, [], [], 0, 0, "")
+  else
+    parts = split_rules(program.rules, [], [])
+    seeded = seed_relations(parts.facts)
+    match saturate(parts.rules, seeded, 0, count_facts(seeded, 0), max_rounds, max_facts)
+      Saturated(relations, rounds, facts)
+        Engine([], relations, run_queries(program.queries, relations, []), rounds, facts, "")
+      SaturateLimit(relations, rounds, facts, warning)
+        Engine([], relations, run_queries(program.queries, relations, []), rounds, facts, warning)

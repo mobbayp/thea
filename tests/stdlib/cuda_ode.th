@@ -1,0 +1,155 @@
+// One independent, nonautonomous oscillator per CUDA thread. The forcing
+// rate varies across the batch. Stage time must advance across graph replays.
+import cuda
+from numerics.cuda_ode import cuda_rk4_open, cuda_rk4_close, cuda_rk4_advance, cuda_rk4_reset_time, cuda_rk4_ptx
+from numerics.solvers import rk4_step_vec
+from option import Result, Ok, Err
+
+must[T](result: Result[T, String]) -> T
+  match result
+    Ok(v)
+      v
+    Err(e)
+      abort(e)
+
+reject[T](result: Result[T, String]) -> Unit
+  match result
+    Ok(_)
+      abort("invalid RK4 request succeeded")
+    Err(_)
+      unit
+
+forced_oscillator(t: cuda.Thread) -> Unit
+  width = cuda.int_arg(0)
+  batch = cuda.int_arg(1)
+  scale = cuda.float_arg(0)
+  if t.x < batch
+    base = t.x * width
+    x = cuda.load_f64(0, base)
+    v = cuda.load_f64(0, base + 1)
+    now = cuda.load_f64(2, 0)
+    rate = scale * cuda.load_f64(3, t.x)
+    cuda.store_f64(1, base, v + rate)
+    cuda.store_f64(1, base + 1, now * rate - x)
+  unit
+
+exact(index: Int, time: Float, rate: Float) -> List[Float]
+  a = Float(index % 19 - 9) / 8.0
+  b = Float(index % 13 - 6) / 4.0
+  [a * cos(time) + b * sin(time) + rate * time, b * cos(time) - a * sin(time)]
+
+reference(index: Int, rate: Float, start: Float, h: Float, steps: Int) -> List[Float]
+  rhs(time: Float, y: List[Float]) -> List[Float]
+    [y[1] + rate, rate * time - y[0]]
+  mut y = exact(index, start, rate)
+  for j in 0..steps
+    y = rk4_step_vec(rhs, start + Float(j) * h, y, h)
+  y
+
+compare(values: Array[Float], expected: Array[Float], tolerance: Float, label: String) -> Unit
+  if len(values) != len(expected)
+    abort("RK4 result length mismatch")
+  mut worst = 0.0
+  for i in 0..len(values)
+    err = abs_float(values[i] - expected[i])
+    if not (err <= tolerance)
+      abort(label + " error at " + number_text(i) + " = " + float_text(err))
+    if err > worst
+      worst = err
+  print("PASS " + label + " max error " + float_text(worst))
+
+run(cpu_only: Bool) -> Unit
+  batch = 513
+  start = 0.25
+  h = 0.015625
+  steps = 32
+  scale = 0.5
+  mut initial: List[Float] = buffer()
+  mut coeffs: List[Float] = buffer()
+  mut analytic: List[Float] = buffer()
+  mut cpu: List[Float] = buffer()
+  for i in 0..batch
+    raw = Float(i % 27 - 13) / 4.0
+    coeffs = buffer_push(coeffs, raw)
+    rate = raw * scale
+    y0 = exact(i, start, rate)
+    y1 = exact(i, start + Float(steps) * h, rate)
+    host = reference(i, rate, start, h, steps)
+    for j in 0..2
+      initial = buffer_push(initial, y0[j])
+      analytic = buffer_push(analytic, y1[j])
+      cpu = buffer_push(cpu, host[j])
+  expected = Array(freeze(cpu))
+  truth = Array(freeze(analytic))
+  compare(expected, truth, 0.000000001, "CPU RK4 vs analytic solution")
+  if cpu_only
+    return unit
+
+  dev = must(cuda.open(0))
+  stream = must(cuda.open_stream(dev))
+  kernel = cuda.kernel(forced_oscillator)
+  reject(cuda_rk4_open(dev, kernel, 0, 2))
+  reject(cuda_rk4_open(dev, kernel, batch, 9223372036854775807))
+  plan = must(cuda_rk4_open(dev, kernel, batch, 2, start))
+  state = must(cuda.alloc(dev, batch * 2, "f64"))
+  params = must(cuda.alloc(dev, batch, "f64"))
+  y0 = Array(freeze(initial))
+  must(cuda.upload_f64(dev, state, y0))
+  must(cuda.upload_f64(dev, params, Array(freeze(coeffs))))
+  must(cuda.sync(dev))
+  wrong = must(cuda.alloc(dev, batch * 4, "f32"))
+  reject(cuda_rk4_advance(plan, stream, wrong, h, 1, [params], [scale]))
+  cuda.close_buffer(dev, wrong)
+  reject(cuda_rk4_advance(plan, stream, params, h))
+  reject(cuda_rk4_advance(plan, stream, state, 0.0))
+  reject(cuda_rk4_advance(plan, stream, state, h, 0))
+  reject(cuda_rk4_advance(plan, stream, state, h, 1, [state], [scale]))
+  reject(cuda_rk4_advance(plan, stream, state, h, 1, [params], []))
+
+  // Capture four steps once, then replay eight times. Recording itself
+  // must leave the initial conditions unchanged.
+  record(s: cuda.Stream) -> Result[Unit, String]
+    cuda_rk4_advance(plan, s, state, h, 4, [params], [scale])
+  graph = must(cuda.capture(stream, record))
+  compare(must(cuda.download_f64(dev, state)), y0, 0.0, "RK4 capture leaves state unchanged")
+  for i in 0..(steps / 4)
+    must(cuda.launch_graph(stream, graph))
+  must(cuda.stream_sync(stream))
+  result = must(cuda.download_f64(dev, state))
+  compare(result, expected, 0.000000000001, "CUDA graph RK4 vs CPU on 513 systems")
+  compare(result, truth, 0.000000001, "CUDA graph RK4 vs analytic solution")
+  must(cuda.close_graph(graph))
+
+  // The clock is now at t=0.75. Reverse the integration without resetting it.
+  must(cuda_rk4_advance(plan, stream, state, 0.0 - h, steps, [params], [scale]))
+  must(cuda.stream_sync(stream))
+  compare(must(cuda.download_f64(dev, state)), y0, 0.000000001, "CUDA RK4 reverse time")
+
+  // Reset to a nonzero time and integrate the same interval without a graph.
+  must(cuda.upload_f64(dev, state, y0))
+  must(cuda.sync(dev))
+  must(cuda_rk4_reset_time(plan, stream, start))
+  must(cuda_rk4_advance(plan, stream, state, h, steps, [params], [scale]))
+  must(cuda.stream_sync(stream))
+  compare(must(cuda.download_f64(dev, state)), result, 0.0, "CUDA RK4 eager and graph parity")
+  cuda.close_buffer(dev, params)
+  cuda.close_buffer(dev, state)
+  cuda_rk4_close(plan)
+  must(cuda.close_stream(stream))
+  cuda.close(dev)
+
+main() -> Unit
+  args = arguments()
+  if args == ["--ptx"]
+    for module in cuda_rk4_ptx()
+      print(module)
+    print(cuda.ptx(forced_oscillator))
+  elif args == ["--cpu"]
+    run(true)
+  elif len(args) == 0
+    run(false)
+  else
+    abort("usage: cuda-ode [--cpu | --ptx]")
+  unit
+
+main()

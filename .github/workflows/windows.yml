@@ -1,0 +1,184 @@
+name: Windows x86-64 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # LLVM 23.1.8 ships only ARM64 (woa64) Windows binaries; 23.1.7 is the latest
+  # official LLVM 23 release publishing x86_64-pc-windows-msvc prebuilt binaries.
+  LLVM_VERSION: "23.1.7"
+  LLVM_WIN64_ASSET: "clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0"
+  LLVM_WIN64_DIR: 'C:\llvm-23'
+
+jobs:
+  build-and-verify:
+    name: Windows x86-64 (LLVM 23 + 3-Stage Self-Host + Tests)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Cache LLVM 23.1.7 Windows x86-64 toolchain
+        id: cache-llvm
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\llvm-23
+          key: llvm-23.1.7-windows-x64-v1
+
+      - name: Install LLVM 23.1.7 Windows x86-64 (SHA-256 verified)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ASSET
+          # Stage on the same drive as LLVM_WIN64_DIR so Move-Item never fails across volumes (D: -> C:).
+          $stage = "$($env:LLVM_WIN64_DIR).stage"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ASSET)"
+          curl.exe -fSL --retry 3 $url -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM archive from $url" }
+
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($actual -ne $env:LLVM_WIN64_SHA256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for $($env:LLVM_WIN64_ASSET): expected $($env:LLVM_WIN64_SHA256), got $actual"
+          }
+
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $env:LLVM_WIN64_DIR) { Remove-Item -Recurse -Force $env:LLVM_WIN64_DIR }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          tar.exe -xf $archive --strip-components=1 -C $stage
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe extraction failed for $archive" }
+          Move-Item -Path $stage -Destination $env:LLVM_WIN64_DIR
+          Remove-Item -Force $archive
+
+      - name: Configure and verify LLVM 23.1.7 Clang, LLD, and LLVM-C.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $llvmBin = Join-Path $env:LLVM_WIN64_DIR 'bin'
+          $clang = Join-Path $llvmBin 'clang.exe'
+          $lld = Join-Path $llvmBin 'lld-link.exe'
+          $llvmDll = Join-Path $llvmBin 'LLVM-C.dll'
+          if (-not (Test-Path $clang)) { throw "Missing clang.exe at $clang" }
+          if (-not (Test-Path $lld)) { throw "Missing lld-link.exe at $lld" }
+          if (-not (Test-Path $llvmDll)) { throw "Missing LLVM-C.dll at $llvmDll" }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -Path $env:GITHUB_ENV -Value "THEA_WIN_CC=$clang"
+          $clangVer = & $clang --version
+          if ($LASTEXITCODE -ne 0) { throw "clang.exe --version failed (rc=$LASTEXITCODE)" }
+          $clangVer | Out-Host
+          if (-not ($clangVer -join "`n" | Select-String -SimpleMatch $env:LLVM_VERSION)) {
+            throw "Unexpected clang version (expected $($env:LLVM_VERSION))"
+          }
+          & $lld --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link.exe --version failed (rc=$LASTEXITCODE)" }
+
+      - name: Python build & packager syntax check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m py_compile `
+            tools\build_common.py `
+            tools\build_windows.py `
+            tools\package_release.py `
+            tests\packaging\release.py
+          if ($LASTEXITCODE -ne 0) { throw "py_compile failed (rc=$LASTEXITCODE)" }
+
+      - name: Bootstrap & 3-stage self-host fixed-point verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools\build_windows.py --self-host
+          if ($LASTEXITCODE -ne 0) { throw "build_windows.py --self-host failed (rc=$LASTEXITCODE)" }
+
+      - name: Verify Windows CLI (--help, --version, doctor --json)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\bin\thea.cmd --help
+          if ($LASTEXITCODE -ne 0) { throw "thea.cmd --help failed (rc=$LASTEXITCODE)" }
+          & .\bin\thea.cmd --version
+          if ($LASTEXITCODE -ne 0) { throw "thea.cmd --version failed (rc=$LASTEXITCODE)" }
+          & .\bin\thea.cmd doctor --json
+          if ($LASTEXITCODE -ne 0) { throw "thea.cmd doctor --json failed (rc=$LASTEXITCODE)" }
+
+      - name: Run cross-platform stdlib suite (core_stdlib.py)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests\stdlib\layout.py
+          if ($LASTEXITCODE -ne 0) { throw "layout.py failed (rc=$LASTEXITCODE)" }
+          python tests\stdlib\core_stdlib.py
+          if ($LASTEXITCODE -ne 0) { throw "core_stdlib.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Check execution modes, invalid programs and cache invalidation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/compiler/release_matrix.py
+          if ($LASTEXITCODE -ne 0) { throw "tests/compiler/release_matrix.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Verify the tokenizer and telemetry against independent answers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python benchmarks/check_workloads.py
+          if ($LASTEXITCODE -ne 0) { throw "benchmarks/check_workloads.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Test upstream SQLite and LZ4 integration
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/interop/upstream.py --download
+          if ($LASTEXITCODE -ne 0) { throw "tests/interop/upstream.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Run stdlib differential suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests\stdlib\deep_differential.py
+          if ($LASTEXITCODE -ne 0) { throw "deep_differential.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Run Windows x86-64 Direct-IR JIT & fallback suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests\compiler\direct_ir_x64_win.py --runs 5
+          if ($LASTEXITCODE -ne 0) { throw "direct_ir_x64_win.py failed (rc=$LASTEXITCODE)" }
+
+      - name: Package & verify standalone Windows release zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools\package_release.py --verify
+          if ($LASTEXITCODE -ne 0) { throw "package_release.py --verify failed (rc=$LASTEXITCODE)" }

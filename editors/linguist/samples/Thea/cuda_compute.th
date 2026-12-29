@@ -1,0 +1,28 @@
+// Explicit NVIDIA CUDA GPU compute sample in Thea Language v2.
+// Demonstrates explicit `import cuda`, runtime availability gating,
+// typed opaque GPU buffers (`GpuF32`), and high-level SAXPY dispatch.
+import cuda
+from option import Result, Ok, Err
+
+public
+run_cuda_saxpy(alpha: Float, xs: Array[Float], ys: Array[Float]) -> Result[Array[Float], String]
+  if not cuda.available()
+    return Err("CUDA backend unavailable on this host")
+  dev = cuda.open(0)?
+  gx = cuda.f32_from_array(dev, xs)?
+  gy = cuda.f32_from_array(dev, ys)?
+  gout = cuda.f32_zeros(dev, len(xs))?
+  step_res = cuda.saxpy(dev, alpha, gx, gy, gout)
+  out_res = match step_res
+    Ok(_) => gout.to_array()
+    Err(msg) => Err(msg)
+  cuda.close_buffer(dev, gout.raw())
+  cuda.close_buffer(dev, gy.raw())
+  cuda.close_buffer(dev, gx.raw())
+  cuda.close(dev)
+  out_res
+
+if cuda.available()
+  print(f"CUDA devices: {cuda.device_count()} ({cuda.device_name(0)})")
+else
+  print("CUDA unavailable")

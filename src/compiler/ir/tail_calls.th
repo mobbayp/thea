@@ -1,0 +1,429 @@
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.ir.scalar_inlining import general_has_prefix, general_is_compiler_intrinsic_symbol
+from thea.compiler.analysis.checker_context import string_member
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import thea_bare_metal_name, thea_c_foreign_name
+from thea.language.program.tokens import TOKEN_NOT
+from thea.language.source_location import Span
+
+// Only host IR reaches this pass. Device extraction, nominal specialization,
+// closure conversion and short-circuit lowering have already run.
+class TailFunction
+  name: String
+  params: List[String]
+  types: List[TypeNode]
+  result: TypeNode
+
+class TailCallResult
+  program: IrProgram
+  functions: Int
+
+// Accept ordinary functions and imported free functions. Specializations
+// encode the length of the owner before the owner itself. In particular a
+// specialized @class: or @impl: entry is still a method.
+tail_free_owner(name: String) -> Bool
+  if len(name) == 0 or (byte_at(name, 0) == 64 and not general_has_prefix(name, "@module:"))
+    return false
+  not general_is_compiler_intrinsic_symbol(name) and not thea_bare_metal_name(name) and not thea_c_foreign_name(name)
+
+tail_free_function(name: String) -> Bool
+  if not general_has_prefix(name, "@specialized:")
+    return tail_free_owner(name)
+  mut i = len("@specialized:")
+  mut size = 0
+  while i < len(name) and byte_at(name, i) != 58
+    digit = byte_at(name, i) - 48
+    if digit < 0 or digit > 9 or size > len(name)
+      return false
+    size = size * 10 + digit
+    i = i + 1
+  start = i + 1
+  end = start + size
+  end < len(name) and byte_at(name, end) == 58 and tail_free_owner(name[start:end])
+
+// Large fixed arrays can point into the current frame. They cannot be
+// carried to an iteration which will reuse that storage.
+tail_value_safe(vt: TypeNode) -> Bool
+  match vt
+    VariableType(_)
+      false
+    AppliedNominalType(_, _)
+      false
+    FixedArrayType(element, length)
+      length <= 16 and tail_value_safe(element)
+    ArrayType(element)
+      tail_value_safe(element)
+    ListType(element)
+      tail_value_safe(element)
+    FunctionType(params, result)
+      for param in params
+        if not tail_value_safe(param)
+          return false
+      tail_value_safe(result)
+    _
+      true
+
+// A name alone is insufficient: local functions, local variables and match
+// bindings can hide the top-level symbol. Check the whole candidate before
+// changing it, including code that is not itself in tail position.
+tail_binding_safe(name: String, fn: TailFunction) -> Bool
+  // defer saves the pending value before running cleanup. Postfix ? lowers
+  // to a block with synthetic success/error bindings and an early return.
+  if general_has_prefix(name, "@defer_") or general_has_prefix(name, "@try:") or general_has_prefix(name, "@tco:")
+    return false
+  name != fn.name and not string_member(name, fn.params)
+
+tail_optional_safe(value: IrOptionalExpr, fn: TailFunction, locals: Int) -> Bool
+  match value
+    NoIrExpr()
+      true
+    SomeIrExpr(expr)
+      tail_expr_safe(expr, fn, locals)
+
+tail_expr_safe(expr: IrExpr, fn: TailFunction, locals: Int) -> Bool
+  match expr
+    IrList(items, _, _)
+      for item in items
+        if not tail_expr_safe(item, fn, locals)
+          return false
+      true
+    IrUnary(_, right, _, _)
+      tail_expr_safe(right, fn, locals)
+    IrBinary(_, left, right, _, _)
+      tail_expr_safe(left, fn, locals) and tail_expr_safe(right, fn, locals)
+    IrCall(callee, args, _, _)
+      for arg in args
+        if not tail_expr_safe(arg, fn, locals)
+          return false
+      tail_expr_safe(callee, fn, locals)
+    IrRecordBuild(base, owner, _, _, fields, _, _, _)
+      // Includes lambda captures, bound receivers and async CPS environments.
+      // Plain record .with(...) updates have no scope-exit semantics.
+      if owner == "<closure>" or owner == "<bound method>"
+        return false
+      for field in fields
+        if not tail_expr_safe(field.value, fn, locals)
+          return false
+      tail_optional_safe(base, fn, locals)
+    IrFieldAccess(target, _, _, _, _, _)
+      tail_expr_safe(target, fn, locals)
+    IrIndex(_, target, index, _, _)
+      tail_expr_safe(target, fn, locals) and tail_expr_safe(index, fn, locals)
+    IrSlice(_, target, start, end, _, _)
+      tail_expr_safe(target, fn, locals) and tail_optional_safe(start, fn, locals) and tail_optional_safe(end, fn, locals)
+    IrConditional(test, yes, no, _, _)
+      tail_expr_safe(test, fn, locals) and tail_expr_safe(yes, fn, locals) and tail_expr_safe(no, fn, locals)
+    IrBlockExpr(body, _, _)
+      tail_body_safe(body, fn, locals)
+    IrName(name, _, _)
+      not general_has_prefix(name, "@tco:")
+    IrConstructor(_, _, _, _, _, _)
+      true
+    IrNumber(_, _, _)
+      true
+    IrBool(_, _, _)
+      true
+    IrString(_, _, _)
+      true
+    IrFloat(_, _, _)
+      true
+
+tail_body_safe(body: List[IrStmt], fn: TailFunction, locals: Int) -> Bool
+  // Reserve space for every argument snapshot and a nested-loop exit flag
+  // in TBC2's byte-sized local namespace.
+  mut count = locals
+  for st in body
+    if count + len(fn.params) + 1 > 255
+      return false
+    match st
+      IrBind(name, expr, _, _)
+        if not tail_binding_safe(name, fn) or not tail_expr_safe(expr, fn, count)
+          return false
+        count = count + 1
+      IrAssign(name, expr, _, _)
+        if string_member(name, fn.params) or not tail_expr_safe(expr, fn, count)
+          return false
+      IrExprStmt(expr, _, _)
+        if not tail_expr_safe(expr, fn, count)
+          return false
+      IrReturn(expr, _, _)
+        if not tail_expr_safe(expr, fn, count)
+          return false
+      IrIf(test, yes, no, _, _)
+        if not tail_expr_safe(test, fn, count) or not tail_body_safe(yes, fn, count) or not tail_body_safe(no, fn, count)
+          return false
+      IrMatch(target, arms, _, _)
+        if not tail_expr_safe(target, fn, count)
+          return false
+        for arm in arms
+          for binding in arm.bindings
+            if not tail_binding_safe(binding, fn)
+              return false
+          if not tail_body_safe(arm.body, fn, count + len(arm.bindings))
+            return false
+      IrWhile(test, inner, _, _)
+        if not tail_expr_safe(test, fn, count) or not tail_body_safe(inner, fn, count)
+          return false
+      IrBreak(_, _)
+        unit
+      IrContinue(_, _)
+        unit
+      _
+        return false
+  true
+
+tail_direct(callee: IrExpr, args: List[IrExpr], result: TypeNode, fn: TailFunction) -> Bool
+  match callee
+    IrName(name, signature, _)
+      if name != fn.name or len(args) != len(fn.params) or result != fn.result or signature != FunctionType(fn.types, fn.result)
+        return false
+      mut i = 0
+      for arg in args
+        if ir_expr_type(arg) != fn.types[i]
+          return false
+        i = i + 1
+      true
+    _
+      false
+
+// Walk only result positions. Source and/or already lower to IrConditional.
+// Also accept equivalent Boolean short circuits built directly by IR helpers.
+// A return inside a source loop also needs a restart flag, shared by
+// sibling loops and reset at the beginning of each function iteration.
+tail_no_sites() = 0
+tail_direct_site() = 1
+tail_nested_site() = 2
+
+tail_short_circuit(op: Int, left: IrExpr, right: IrExpr, vt: TypeNode) -> Bool
+  (op == IR_AND or op == IR_OR) and vt == BoolType() and ir_expr_type(left) == vt and ir_expr_type(right) == vt
+
+tail_expr_sites(expr: IrExpr, fn: TailFunction) -> Int
+  match expr
+    IrCall(callee, args, vt, _)
+      if tail_direct(callee, args, vt, fn) then tail_direct_site() else tail_no_sites()
+    IrConditional(_, yes, no, _, _)
+      tail_expr_sites(yes, fn) | tail_expr_sites(no, fn)
+    IrBinary(op, left, right, vt, _)
+      if tail_short_circuit(op, left, right, vt) then tail_expr_sites(right, fn) else tail_no_sites()
+    IrBlockExpr(body, _, _)
+      tail_body_sites(body, fn, true)
+    _
+      tail_no_sites()
+
+// A block used as a statement RHS can contain an explicit function return.
+// Its ordinary value is consumed by the binding/assignment. Do not descend
+// through other operands: the VM may have pending values on its stack.
+tail_rhs_sites(expr: IrExpr, fn: TailFunction) -> Int
+  match expr
+    IrBlockExpr(body, _, _)
+      tail_body_sites(body, fn, false)
+    _
+      tail_no_sites()
+
+tail_body_sites(body: List[IrStmt], fn: TailFunction, terminal: Bool) -> Int
+  mut remaining = len(body)
+  mut sites = tail_no_sites()
+  for st in body
+    remaining = remaining - 1
+    last = terminal and remaining == 0
+    match st
+      IrReturn(expr, _, _)
+        sites = sites | tail_expr_sites(expr, fn)
+        break
+      IrExprStmt(expr, _, _)
+        sites = sites | (if last then tail_expr_sites(expr, fn) else tail_rhs_sites(expr, fn))
+      IrBind(_, expr, _, _)
+        sites = sites | tail_rhs_sites(expr, fn)
+      IrAssign(_, expr, _, _)
+        sites = sites | tail_rhs_sites(expr, fn)
+      IrIf(_, yes, no, _, _)
+        sites = sites | tail_body_sites(yes, fn, last) | tail_body_sites(no, fn, last)
+      IrMatch(_, arms, _, _)
+        for arm in arms
+          sites = sites | tail_body_sites(arm.body, fn, last)
+      IrWhile(_, inner, _, _)
+        if tail_body_sites(inner, fn, false) != tail_no_sites()
+          sites = sites | tail_nested_site()
+      _
+        unit
+  sites
+
+// Each transition ends its own lexical block. The reserved @ namespace is
+// unspellable in source. Snapshot even simple names: a later argument can
+// change a global, allocate, trap or make a non-tail recursive call.
+tail_transition(args: List[IrExpr], fn: TailFunction, sp: Span, fallthrough: Bool, nested: Bool) -> List[IrStmt]
+  mut binds: List[IrStmt] = []
+  mut writes: List[IrStmt] = []
+  mut i = 0
+  for arg in args
+    // An immutable parameter passed back to its own slot is already
+    // snapshotted. Other arguments cannot change that slot.
+    match arg
+      IrName(name, _, _)
+        if name == fn.params[i]
+          i = i + 1
+          continue
+      _
+        unit
+    tmp = "@tco:arg:" + number_text(i)
+    vt = fn.types[i]
+    binds = [IrBind(tmp, arg, vt, sp)] + binds
+    writes = [IrAssign(fn.params[i], IrName(tmp, vt, sp), vt, sp)] + writes
+    i = i + 1
+  next = list_reverse(binds) + list_reverse(writes)
+  if nested
+    next + [IrAssign("@tco:again", IrBool(1, BoolType(), sp), BoolType(), sp), IrBreak(never_type(), sp)]
+  elif fallthrough and len(next) > 0
+    next
+  else
+    next + [IrContinue(never_type(), sp)]
+
+tail_result(expr: IrExpr, fn: TailFunction, sp: Span, fallthrough: Bool, nested: Bool) -> List[IrStmt]
+  match expr
+    IrCall(callee, args, vt, call_span)
+      if tail_direct(callee, args, vt, fn)
+        return tail_transition(args, fn, call_span, fallthrough, nested)
+    IrConditional(test, yes, no, _, branch_span)
+      if tail_expr_sites(expr, fn) != tail_no_sites()
+        a = tail_result(yes, fn, branch_span, fallthrough, nested)
+        b = tail_result(no, fn, branch_span, fallthrough, nested)
+        return [IrIf(test, a, b, unit_type(), branch_span)]
+    IrBinary(op, left, right, vt, branch_span)
+      if tail_short_circuit(op, left, right, vt) and tail_expr_sites(right, fn) != tail_no_sites()
+        rhs = tail_result(right, fn, branch_span, fallthrough, nested)
+        skip = [IrReturn(IrBool(if op == IR_OR then 1 else 0, vt, branch_span), never_type(), branch_span)]
+        if op == IR_AND
+          return [IrIf(left, rhs, skip, unit_type(), branch_span)]
+        return [IrIf(left, skip, rhs, unit_type(), branch_span)]
+    IrBlockExpr(body, _, _)
+      if tail_body_sites(body, fn, true) != tail_no_sites()
+        return tail_rewrite_body(body, fn, true, fallthrough, nested)
+    _
+      unit
+  [IrReturn(expr, never_type(), sp)]
+
+tail_rewrite_rhs(expr: IrExpr, fn: TailFunction, nested: Bool) -> IrExpr
+  match expr
+    IrBlockExpr(body, vt, sp)
+      if tail_body_sites(body, fn, false) != tail_no_sites()
+        return IrBlockExpr(tail_rewrite_body(body, fn, false, false, nested), vt, sp)
+    _
+      unit
+  expr
+
+tail_zero(vt: TypeNode, sp: Span) -> IrStmt
+  IrReturn(IrNumber(0, vt, sp), never_type(), sp)
+
+// "terminal" means the block provides the function result. "fallthrough"
+// means its end already reaches the new loop latch. An explicit early return
+// provides a result even in a non-terminal block, but must jump past siblings.
+tail_rewrite_body(body: List[IrStmt], fn: TailFunction, terminal: Bool, fallthrough: Bool, nested: Bool) -> List[IrStmt]
+  mut out: List[IrStmt] = []
+  mut remaining = len(body)
+  for st in body
+    remaining = remaining - 1
+    last = terminal and remaining == 0
+    latch = fallthrough and remaining == 0
+    match st
+      IrReturn(expr, _, sp)
+        return out + tail_result(expr, fn, sp, latch, nested)
+      IrExprStmt(expr, vt, sp)
+        if last
+          return out + tail_result(expr, fn, sp, latch, nested)
+        out = out + [IrExprStmt(tail_rewrite_rhs(expr, fn, nested), vt, sp)]
+      IrBind(name, expr, vt, sp)
+        out = out + [IrBind(name, tail_rewrite_rhs(expr, fn, nested), vt, sp)]
+      IrIf(test, yes, no, vt, sp)
+        a = tail_rewrite_body(yes, fn, last, latch, nested)
+        b = if last and len(no) == 0 then [tail_zero(vt, sp)] else tail_rewrite_body(no, fn, last, latch, nested)
+        out = out + [IrIf(test, a, b, if last then unit_type() else vt, sp)]
+      IrMatch(target, arms, vt, sp)
+        mut rewritten: List[IrMatchArm] = []
+        for arm in arms
+          branch = tail_rewrite_body(arm.body, fn, last, latch, nested)
+          rewritten = [arm.with(body = branch)] + rewritten
+        out = out + [IrMatch(target, list_reverse(rewritten), if last then unit_type() else vt, sp)]
+      IrWhile(test, inner, vt, sp)
+        if tail_body_sites(inner, fn, false) != tail_no_sites()
+          // A continue here would restart the wrong loop. Break out one
+          // lexical loop at a time, propagating only our own restart signal.
+          loop = IrWhile(test, tail_rewrite_body(inner, fn, false, false, true), vt, sp)
+          jump = if nested then IrBreak(never_type(), sp) else IrContinue(never_type(), sp)
+          out = out + [loop, IrIf(IrName("@tco:again", BoolType(), sp), [jump], [], unit_type(), sp)]
+        else
+          out = out + [st]
+        if last
+          out = out + [tail_zero(unit_type(), sp)]
+      IrAssign(name, expr, vt, sp)
+        out = out + [IrAssign(name, tail_rewrite_rhs(expr, fn, nested), vt, sp)]
+        if last
+          ret_stmt = if fn.result == unit_type() then tail_zero(unit_type(), sp) else IrReturn(IrName(name, vt, sp), never_type(), sp)
+          out = out + [ret_stmt]
+      _
+        out = out + [st]
+  out
+
+// Keep the common base-test/recursive-step shape a plain conditional loop.
+// This lets both native scalar allocators promote the parameters, with no
+// in-loop return, continue or extra predicate evaluation.
+tail_loop(body: List[IrStmt], sp: Span) -> List[IrStmt]
+  match head(body)
+    IrIf(test, yes, no, _, test_span)
+      if len(body) == 1 or len(no) == 0
+        other = if len(body) == 1 then no else tail(body)
+        if len(yes) == 1 and len(other) > 0
+          match head(yes)
+            IrReturn(_, _, _)
+              cond = IrUnary(TOKEN_NOT, test, BoolType(), test_span)
+              return [IrWhile(cond, other, unit_type(), test_span)] + yes
+            _
+              unit
+        if len(other) == 1 and len(yes) > 0 and len(body) == 1
+          match head(other)
+            IrReturn(_, _, _)
+              return [IrWhile(test, yes, unit_type(), test_span)] + other
+            _
+              unit
+    _
+      unit
+  [IrWhile(IrBool(1, BoolType(), sp), body, unit_type(), sp)]
+
+tail_candidate(fn: TailFunction, body: List[IrStmt]) -> Int
+  if len(fn.types) != len(fn.params) or not tail_free_function(fn.name) or string_member(fn.name, fn.params)
+    return tail_no_sites()
+  sites = tail_body_sites(body, fn, true)
+  if sites == tail_no_sites() or not tail_value_safe(fn.result)
+    return tail_no_sites()
+  mut i = 0
+  for vt in fn.types
+    if general_has_prefix(fn.params[i], "@tco:") or not tail_value_safe(vt)
+      return tail_no_sites()
+    i = i + 1
+  if tail_body_safe(body, fn, len(fn.params)) then sites else tail_no_sites()
+
+eliminate_self_tail_calls(program: IrProgram) -> TailCallResult
+  mut out: List[IrStmt] = []
+  mut count = 0
+  for st in program.statements
+    match st
+      IrFunction(name, params, body, signature, no_alloc, sp)
+        match signature
+          FunctionType(types, result)
+            fn = TailFunction(name, params, types, result)
+            sites = tail_candidate(fn, body)
+            if sites != tail_no_sites()
+              steps = tail_rewrite_body(body, fn, true, true, false)
+              loop = if (sites & tail_nested_site()) != 0
+                reset = IrBind("@tco:again", IrBool(0, BoolType(), sp), BoolType(), sp)
+                [IrWhile(IrBool(1, BoolType(), sp), [reset] + steps, unit_type(), sp)]
+              else
+                tail_loop(steps, sp)
+              out = [IrFunction(name, params, loop, signature, no_alloc, sp)] + out
+              count = count + 1
+              continue
+          _
+            unit
+      _
+        unit
+    out = [st] + out
+  TailCallResult(IrProgram(list_reverse(out), program.state), count)

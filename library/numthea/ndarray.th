@@ -1,0 +1,3069 @@
+// NumThea core N-dimensional floating-point array (NDArray).
+// Packed Array[Float] storage with shape, strides, and offset for zero-copy
+// views (reshape, transpose, swapaxes, slice_axis, squeeze, unsqueeze, broadcast_to).
+// Materializing operations use unboxed Array[Float] construction (`array_write`)
+// and native NEON `array_matmul`.
+
+from memory.scalar_buffer import Buffer, with_ints, with_floats
+from bytes import byte_buffer
+
+private
+// ============================================================================
+// Shape & Stride Helpers
+// ============================================================================
+
+INT_MAX_VALUE = 9223372036854775807
+
+nd_checked_mul(a: Int, b: Int) -> Int
+  if a < 0 or b < 0
+    abort("NDArray dimension or stride cannot be negative")
+  elif a != 0 and b > INT_MAX_VALUE / a
+    abort("NDArray size overflows Int range")
+  else
+    a * b
+
+nd_validate_shape(shape: List[Int]) -> List[Int]
+  compact = list_compact(shape)
+  n = len(compact)
+  mut i = 0
+  while i < n
+    if compact[i] < 0
+      abort("NDArray shape dimensions cannot be negative")
+    i += 1
+  compact
+
+nd_shape_size(shape: List[Int]) -> Int
+  n = len(shape)
+  mut total = 1
+  mut i = 0
+  while i < n
+    total = nd_checked_mul(total, shape[i])
+    i += 1
+  total
+
+nd_c_strides(shape: List[Int]) -> List[Int]
+  n = len(shape)
+  if n == 0
+    []
+  else
+    mut rev: List[Int] = []
+    mut stride = 1
+    mut i = n - 1
+    while i >= 0
+      rev = [stride] + rev
+      stride = nd_checked_mul(stride, shape[i])
+      i -= 1
+    list_compact(rev)
+
+nd_normalize_axis(axis: Int, rank: Int) -> Int
+  a = if axis < 0 then axis + rank else axis
+  if a < 0 or a >= rank
+    abort("NDArray axis " + number_text(axis) + " is out of bounds for rank " + number_text(rank))
+  a
+
+nd_normalize_insert_axis(axis: Int, rank: Int) -> Int
+  a = if axis < 0 then axis + rank + 1 else axis
+  if a < 0 or a > rank
+    abort("NDArray insert axis " + number_text(axis) + " is out of bounds for rank " + number_text(rank))
+  a
+
+nd_is_c_contiguous(shape: List[Int], strides: List[Int], offset: Int, data_len: Int) -> Bool
+  sz = nd_shape_size(shape)
+  if offset != 0 or data_len != sz
+    return false
+  if sz == 0
+    return true
+  n = len(shape)
+  mut expected = 1
+  mut i = n - 1
+  while i >= 0
+    d = shape[i]
+    if d > 1
+      if strides[i] != expected
+        return false
+      expected = expected * d
+    i -= 1
+  true
+
+nd_shapes_equal(a: List[Int], b: List[Int]) -> Bool
+  na = len(a)
+  if na != len(b)
+    return false
+  mut i = 0
+  while i < na
+    if a[i] != b[i]
+      return false
+    i += 1
+  true
+
+nd_resolve_reshape(old_size: Int, raw_shape: List[Int]) -> List[Int]
+  compact = list_compact(raw_shape)
+  n = len(compact)
+  mut neg_idx = -1
+  mut known = 1
+  mut i = 0
+  while i < n
+    d = compact[i]
+    if d < -1
+      abort("NDArray reshape dimension cannot be less than -1")
+    elif d == -1
+      if neg_idx >= 0
+        abort("NDArray reshape can only specify one unknown dimension (-1)")
+      neg_idx = i
+      ()
+    else
+      known = nd_checked_mul(known, d)
+      ()
+    i += 1
+  if neg_idx < 0
+    if known != old_size
+      abort("NDArray reshape changes element count from " + number_text(old_size) + " to " + number_text(known))
+    compact
+  else
+    if known == 0
+      abort("NDArray reshape cannot infer dimension when other product is 0")
+    if old_size % known != 0
+      abort("NDArray reshape cannot evenly infer -1 dimension")
+    inferred = old_size / known
+    mut out: List[Int] = []
+    mut j = 0
+    while j < n
+      v = if j == neg_idx then inferred else compact[j]
+      out = [v] + out
+      j += 1
+    list_compact(list_reverse(out))
+
+nd_swap_list_ints(vals: List[Int], a: Int, b: Int) -> List[Int]
+  n = len(vals)
+  mut out: List[Int] = []
+  mut i = 0
+  while i < n
+    v = if i == a then vals[b] elif i == b then vals[a] else vals[i]
+    out = [v] + out
+    i += 1
+  list_compact(list_reverse(out))
+
+nd_replace_list_int(vals: List[Int], idx: Int, replacement: Int) -> List[Int]
+  n = len(vals)
+  mut out: List[Int] = []
+  mut i = 0
+  while i < n
+    v = if i == idx then replacement else vals[i]
+    out = [v] + out
+    i += 1
+  list_compact(list_reverse(out))
+
+nd_remove_list_int(vals: List[Int], idx: Int) -> List[Int]
+  n = len(vals)
+  mut out: List[Int] = []
+  mut i = 0
+  while i < n
+    if i != idx
+      out = [vals[i]] + out
+    i += 1
+  list_compact(list_reverse(out))
+
+nd_insert_list_int(vals: List[Int], idx: Int, item: Int) -> List[Int]
+  n = len(vals)
+  mut out: List[Int] = []
+  mut i = 0
+  while i <= n
+    if i == idx
+      out = [item] + out
+    if i < n
+      out = [vals[i]] + out
+    i += 1
+  list_compact(list_reverse(out))
+
+public
+// ============================================================================
+// Core NDArray Class
+// ============================================================================
+
+class NDArray
+  data: Array[Float]
+  shape: List[Int]
+  strides: List[Int]
+  offset: Int
+
+  rank(self) -> Int = len(self.shape)
+  ndim(self) -> Int = len(self.shape)
+  dimensions(self) -> List[Int] = self.shape
+  size(self) -> Int = nd_shape_size(self.shape)
+
+  is_contiguous(self) -> Bool
+    nd_is_c_contiguous(self.shape, self.strides, self.offset, len(self.data))
+
+  at(self, indices: List[Int]) -> Float
+    r = len(self.shape)
+    if len(indices) != r
+      abort("NDArray.at: expected " + number_text(r) + " indices, got " + number_text(len(indices)))
+    mut pos = self.offset
+    mut i = 0
+    while i < r
+      d = self.shape[i]
+      raw = indices[i]
+      idx = if raw < 0 then raw + d else raw
+      if idx < 0 or idx >= d
+        abort("NDArray.at: index out of bounds at axis " + number_text(i))
+      pos = pos + idx * self.strides[i]
+      i += 1
+    self.data[pos]
+
+  at1(self, i: Int) -> Float
+    if len(self.shape) != 1
+      abort("NDArray.at1 requires a 1D array")
+    d = self.shape[0]
+    idx = if i < 0 then i + d else i
+    if idx < 0 or idx >= d
+      abort("NDArray.at1: index out of bounds")
+    self.data[self.offset + idx * self.strides[0]]
+
+  at2(self, r: Int, c: Int) -> Float
+    if len(self.shape) != 2
+      abort("NDArray.at2 requires a 2D array")
+    dr = self.shape[0]
+    dc = self.shape[1]
+    ri = if r < 0 then r + dr else r
+    ci = if c < 0 then c + dc else c
+    if ri < 0 or ri >= dr or ci < 0 or ci >= dc
+      abort("NDArray.at2: index out of bounds")
+    self.data[self.offset + ri * self.strides[0] + ci * self.strides[1]]
+
+  reshape(self, new_shape: List[Int]) -> NDArray = reshape(self, new_shape)
+  transpose(self, axis0: Int, axis1: Int) -> NDArray = transpose(self, axis0, axis1)
+  swapaxes(self, axis0: Int, axis1: Int) -> NDArray = swapaxes(self, axis0, axis1)
+
+  t(self) -> NDArray
+    r = len(self.shape)
+    if r < 2
+      self
+    else
+      transpose(self, r - 2, r - 1)
+
+  slice(self, axis: Int, start: Int, end: Int) -> NDArray = slice_axis(self, axis, start, end)
+  flatten(self) -> NDArray = flatten(self)
+  squeeze(self) -> NDArray = squeeze(self)
+  unsqueeze(self, axis: Int) -> NDArray = unsqueeze(self, axis)
+  to_contiguous(self) -> NDArray = contiguous_copy(self)
+
+  sum(self) -> Float = sum(self)
+  mean(self) -> Float = mean(self)
+  prod(self) -> Float = prod(self)
+  min(self) -> Float = min(self)
+  max(self) -> Float = max(self)
+  argmin(self) -> Int = argmin(self)
+  argmax(self) -> Int = argmax(self)
+  var(self, ddof: Int = 0) -> Float = var(self, ddof)
+  std(self, ddof: Int = 0) -> Float = std(self, ddof)
+  norm(self) -> Float = norm(self)
+
+  neg(self) -> NDArray = neg(self)
+  abs(self) -> NDArray = abs(self)
+  sqrt(self) -> NDArray = nd_sqrt(self)
+  exp(self) -> NDArray = nd_exp(self)
+  log(self) -> NDArray = log(self)
+  log2(self) -> NDArray = nd_log2(self)
+  log10(self) -> NDArray = nd_log10(self)
+  sin(self) -> NDArray = nd_sin(self)
+  cos(self) -> NDArray = nd_cos(self)
+  tan(self) -> NDArray = nd_tan(self)
+  tanh(self) -> NDArray = nd_tanh(self)
+  sigmoid(self) -> NDArray = sigmoid(self)
+  floor(self) -> NDArray = nd_floor(self)
+  ceil(self) -> NDArray = nd_ceil(self)
+  round(self) -> NDArray = nd_round(self)
+  clip(self, lo: Float, hi: Float) -> NDArray = clip(self, lo, hi)
+  sign(self) -> NDArray = sign(self)
+  square(self) -> NDArray = square(self)
+  pow(self, other: NDArray) -> NDArray = power(self, other)
+
+  to_list(self) -> List[Float] = to_list(self)
+  to_array(self) -> Array[Float] = to_array(self)
+  pretty(self) -> String = pretty(self)
+
+// ============================================================================
+// Constructors (O(N) packed allocation via array_filled / scalar_buffer)
+// ============================================================================
+
+ndarray(shape: List[Int], data: Array[Float]) -> NDArray
+  s = nd_validate_shape(shape)
+  expected = nd_shape_size(s)
+  if len(data) != expected
+    abort("ndarray: data length " + number_text(len(data)) + " does not match shape size " + number_text(expected))
+  NDArray(data, s, nd_c_strides(s), 0)
+
+from_array(shape: List[Int], arr: Array[Float]) -> NDArray = ndarray(shape, arr)
+
+from_list(shape: List[Int], vals: List[Float]) -> NDArray
+  ndarray(shape, Array(vals))
+
+from_1d(vals: List[Float]) -> NDArray
+  arr = Array(vals)
+  NDArray(arr, [len(arr)], [1], 0)
+
+from_2d(rows: List[List[Float]]) -> NDArray
+  compact_rows = list_compact(rows)
+  r = len(compact_rows)
+  if r == 0
+    return NDArray(array_filled(0, 0.0), [0, 0], [0, 1], 0)
+  first = list_compact(compact_rows[0])
+  c = len(first)
+  total = nd_checked_mul(r, c)
+  mut out = array_filled(total, 0.0)
+  mut ri = 0
+  mut pos = 0
+  while ri < r
+    row = list_compact(compact_rows[ri])
+    if len(row) != c
+      abort("from_2d: ragged row length at row " + number_text(ri))
+    mut ci = 0
+    while ci < c
+      array_write(out, pos, row[ci])
+      pos += 1
+      ci += 1
+    ri += 1
+  NDArray(out, [r, c], [c, 1], 0)
+
+full(shape: List[Int], val: Float) -> NDArray
+  s = nd_validate_shape(shape)
+  sz = nd_shape_size(s)
+  NDArray(array_filled(sz, val), s, nd_c_strides(s), 0)
+
+zeros(shape: List[Int]) -> NDArray = full(shape, 0.0)
+ones(shape: List[Int]) -> NDArray = full(shape, 1.0)
+zeros_like(a: NDArray) -> NDArray = zeros(a.shape)
+ones_like(a: NDArray) -> NDArray = ones(a.shape)
+
+arange(start: Float, stop: Float, step: Float = 1.0) -> NDArray
+  if step == 0.0
+    abort("arange: step cannot be zero")
+  if (step > 0.0 and start >= stop) or (step < 0.0 and start <= stop)
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  raw_count = ceil((stop - start) / step)
+  n = if raw_count <= 0.0 then 0 else ceil_to_int(raw_count)
+  mut out = array_filled(n, 0.0)
+  mut i = 0
+  while i < n
+    array_write(out, i, start + Float(i) * step)
+    i += 1
+  NDArray(out, [n], [1], 0)
+
+linspace(start: Float, stop: Float, num: Int = 50) -> NDArray
+  if num < 0
+    abort("linspace: num cannot be negative")
+  if num == 0
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  if num == 1
+    return NDArray(Array([start]), [1], [1], 0)
+  denom = Float(num - 1)
+  span = stop - start
+  mut out = array_filled(num, 0.0)
+  mut i = 0
+  while i < num
+    v = if i == num - 1 then stop else start + span * (Float(i) / denom)
+    array_write(out, i, v)
+    i += 1
+  NDArray(out, [num], [1], 0)
+
+logspace(start: Float, stop: Float, num: Int = 50, base: Float = 10.0) -> NDArray
+  if num < 0
+    abort("logspace: num cannot be negative")
+  if num == 0
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  if num == 1
+    return NDArray(Array([pow(base, start)]), [1], [1], 0)
+  denom = Float(num - 1)
+  span = stop - start
+  mut out = array_filled(num, 0.0)
+  mut i = 0
+  while i < num
+    e = if i == num - 1 then stop else start + span * (Float(i) / denom)
+    array_write(out, i, pow(base, e))
+    i += 1
+  NDArray(out, [num], [1], 0)
+
+eye(n: Int) -> NDArray
+  if n < 0
+    abort("eye: dimension cannot be negative")
+  total = nd_checked_mul(n, n)
+  mut out = array_filled(total, 0.0)
+  mut i = 0
+  while i < n
+    array_write(out, i * n + i, 1.0)
+    i += 1
+  NDArray(out, [n, n], [n, 1], 0)
+
+diag(vals: NDArray) -> NDArray
+  r = len(vals.shape)
+  if r == 1
+    n = vals.shape[0]
+    total = nd_checked_mul(n, n)
+    s0 = vals.strides[0]
+    off = vals.offset
+    d = vals.data
+    mut out = array_filled(total, 0.0)
+    mut i = 0
+    while i < n
+      array_write(out, i * n + i, d[off + i * s0])
+      i += 1
+    NDArray(out, [n, n], [n, 1], 0)
+  elif r == 2
+    rows = vals.shape[0]
+    cols = vals.shape[1]
+    k = if rows < cols then rows else cols
+    s0 = vals.strides[0]
+    s1 = vals.strides[1]
+    off = vals.offset
+    d = vals.data
+    mut out = array_filled(k, 0.0)
+    mut i = 0
+    while i < k
+      array_write(out, i, d[off + i * s0 + i * s1])
+      i += 1
+    NDArray(out, [k], [1], 0)
+  else
+    abort("diag requires a 1D or 2D NDArray")
+
+// ============================================================================
+// Zero-Copy Views & Contiguous Materialization
+// ============================================================================
+
+contiguous_copy(a: NDArray) -> NDArray
+  if a.is_contiguous()
+    return a
+  sz = a.size()
+  s = a.shape
+  st = a.strides
+  r = len(s)
+  d = a.data
+  off = a.offset
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), s, nd_c_strides(s), 0)
+  if r == 0
+    return NDArray(Array([d[off]]), [], [], 0)
+  if r == 1
+    n0 = s[0]
+    st0 = st[0]
+    mut out = array_filled(sz, 0.0)
+    mut i = 0
+    mut p = off
+    while i < n0
+      array_write(out, i, d[p])
+      p += st0
+      i += 1
+    return NDArray(out, s, [1], 0)
+  if r == 2
+    n0 = s[0]
+    n1 = s[1]
+    st0 = st[0]
+    st1 = st[1]
+    mut out = array_filled(sz, 0.0)
+    mut out_i = 0
+    mut r0 = 0
+    while r0 < n0
+      mut p = off + r0 * st0
+      mut c0 = 0
+      while c0 < n1
+        array_write(out, out_i, d[p])
+        p += st1
+        out_i += 1
+        c0 += 1
+      r0 += 1
+    return NDArray(out, s, [n1, 1], 0)
+  if r == 3
+    n0 = s[0]
+    n1 = s[1]
+    n2 = s[2]
+    st0 = st[0]
+    st1 = st[1]
+    st2 = st[2]
+    mut out = array_filled(sz, 0.0)
+    mut out_i = 0
+    mut i0 = 0
+    while i0 < n0
+      p0 = off + i0 * st0
+      mut i1 = 0
+      while i1 < n1
+        mut p = p0 + i1 * st1
+        mut i2 = 0
+        while i2 < n2
+          array_write(out, out_i, d[p])
+          p += st2
+          out_i += 1
+          i2 += 1
+        i1 += 1
+      i0 += 1
+    return NDArray(out, s, nd_c_strides(s), 0)
+  // General N-D odometer copy (zero division/modulo inside loop)
+  shape_arr = Array(s)
+  stride_arr = Array(st)
+  copy_nd(buf: Buffer[Float]) -> Array[Float]
+    run_odom(coords: Buffer[Int]) -> Array[Float]
+      mut pos = off
+      mut out_i = 0
+      while out_i < sz
+        buf.set(out_i, d[pos])
+        out_i += 1
+        if out_i < sz
+          mut ax = r - 1
+          mut carry = true
+          while ax >= 0 and carry
+            nxt = coords.at(ax) + 1
+            pos = pos + stride_arr[ax]
+            if nxt < shape_arr[ax]
+              coords.set(ax, nxt)
+              carry = false
+              ()
+            else
+              pos = pos - shape_arr[ax] * stride_arr[ax]
+              coords.set(ax, 0)
+              ax -= 1
+              ()
+      Array(buf.snapshot())
+    with_ints(r, 0, run_odom)
+  NDArray(with_floats(sz, 0.0, copy_nd), s, nd_c_strides(s), 0)
+
+reshape(a: NDArray, new_shape: List[Int]) -> NDArray
+  resolved = nd_resolve_reshape(a.size(), new_shape)
+  if a.is_contiguous()
+    NDArray(a.data, resolved, nd_c_strides(resolved), 0)
+  else
+    c = contiguous_copy(a)
+    NDArray(c.data, resolved, nd_c_strides(resolved), 0)
+
+transpose(a: NDArray, axis0: Int, axis1: Int) -> NDArray
+  r = len(a.shape)
+  a0 = nd_normalize_axis(axis0, r)
+  a1 = nd_normalize_axis(axis1, r)
+  if a0 == a1
+    a
+  else
+    NDArray(a.data, nd_swap_list_ints(a.shape, a0, a1), nd_swap_list_ints(a.strides, a0, a1), a.offset)
+
+swapaxes(a: NDArray, axis0: Int, axis1: Int) -> NDArray = transpose(a, axis0, axis1)
+
+slice_axis(a: NDArray, axis: Int, start: Int, end: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  dim = a.shape[ax]
+  s0 = if start < 0 then start + dim else start
+  e0 = if end < 0 then end + dim else end
+  s = if s0 < 0 then 0 elif s0 > dim then dim else s0
+  e = if e0 < s then s elif e0 > dim then dim else e0
+  new_shape = nd_replace_list_int(a.shape, ax, e - s)
+  new_offset = a.offset + s * a.strides[ax]
+  NDArray(a.data, new_shape, a.strides, new_offset)
+
+flatten(a: NDArray) -> NDArray
+  c = contiguous_copy(a)
+  sz = c.size()
+  NDArray(c.data, [sz], [1], 0)
+
+squeeze(a: NDArray) -> NDArray
+  r = len(a.shape)
+  mut ns: List[Int] = []
+  mut nst: List[Int] = []
+  mut i = 0
+  while i < r
+    if a.shape[i] != 1
+      ns = [a.shape[i]] + ns
+      nst = [a.strides[i]] + nst
+    i += 1
+  NDArray(a.data, list_compact(list_reverse(ns)), list_compact(list_reverse(nst)), a.offset)
+
+unsqueeze(a: NDArray, axis: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_insert_axis(axis, r)
+  ins_stride = if ax < r then a.shape[ax] * a.strides[ax] else 1
+  NDArray(a.data, nd_insert_list_int(a.shape, ax, 1), nd_insert_list_int(a.strides, ax, ins_stride), a.offset)
+
+// ============================================================================
+// NumPy-Style Broadcasting (Zero-Copy broadcast_to via stride=0)
+// ============================================================================
+
+broadcast_shape(s1: List[Int], s2: List[Int]) -> List[Int]
+  n1 = len(s1)
+  n2 = len(s2)
+  r = if n1 > n2 then n1 else n2
+  mut rev: List[Int] = []
+  mut i = 0
+  while i < r
+    d1 = if i < n1 then s1[n1 - 1 - i] else 1
+    d2 = if i < n2 then s2[n2 - 1 - i] else 1
+    if d1 == d2
+      rev = [d1] + rev
+    elif d1 == 1
+      rev = [d2] + rev
+    elif d2 == 1
+      rev = [d1] + rev
+    else
+      abort("NDArray shapes cannot broadcast together")
+    i += 1
+  list_compact(rev)
+
+broadcast_to(a: NDArray, target_shape: List[Int]) -> NDArray
+  ts = nd_validate_shape(target_shape)
+  tr = len(ts)
+  sr = len(a.shape)
+  if sr > tr
+    abort("broadcast_to: source rank exceeds target rank")
+  pad = tr - sr
+  mut nst: List[Int] = []
+  mut i = 0
+  while i < tr
+    td = ts[i]
+    if i < pad
+      nst = [0] + nst
+    else
+      sd = a.shape[i - pad]
+      if sd == td
+        nst = [a.strides[i - pad]] + nst
+      elif sd == 1
+        nst = [0] + nst
+      else
+        abort("broadcast_to: incompatible dimension at axis " + number_text(i))
+    i += 1
+  NDArray(a.data, ts, list_compact(list_reverse(nst)), a.offset)
+
+private
+// ============================================================================
+// Elementwise Binary, Scalar, and Unary Operations
+// ============================================================================
+
+BIN_ADD = 0
+BIN_SUB = 1
+BIN_MUL = 2
+BIN_DIV = 3
+BIN_POW = 4
+BIN_MAX = 5
+BIN_MIN = 6
+BIN_EQ = 7
+BIN_NE = 8
+BIN_LT = 9
+BIN_LE = 10
+BIN_GT = 11
+BIN_GE = 12
+
+nd_eval_bin(op: Int, x: Float, y: Float) -> Float
+  if op == BIN_ADD
+    x + y
+  elif op == BIN_SUB
+    x - y
+  elif op == BIN_MUL
+    x * y
+  elif op == BIN_DIV
+    x / y
+  elif op == BIN_POW
+    pow(x, y)
+  elif op == BIN_MAX
+    if x >= y then x else y
+  elif op == BIN_MIN
+    if x <= y then x else y
+  elif op == BIN_EQ
+    if x == y then 1.0 else 0.0
+  elif op == BIN_NE
+    if x != y then 1.0 else 0.0
+  elif op == BIN_LT
+    if x < y then 1.0 else 0.0
+  elif op == BIN_LE
+    if x <= y then 1.0 else 0.0
+  elif op == BIN_GT
+    if x > y then 1.0 else 0.0
+  else
+    if x >= y then 1.0 else 0.0
+
+nd_binary_op(a: NDArray, b: NDArray, op: Int) -> NDArray
+  // Ultra-fast path: both contiguous and identical shape (unboxed array_write)
+  if a.is_contiguous() and b.is_contiguous() and nd_shapes_equal(a.shape, b.shape)
+    sz = a.size()
+    if sz == 0
+      return NDArray(array_filled(0, 0.0), a.shape, nd_c_strides(a.shape), 0)
+    da = a.data
+    db = b.data
+    mut out = array_filled(sz, 0.0)
+    mut i = 0
+    if op == BIN_ADD
+      while i < sz
+        array_write(out, i, da[i] + db[i])
+        i += 1
+    elif op == BIN_SUB
+      while i < sz
+        array_write(out, i, da[i] - db[i])
+        i += 1
+    elif op == BIN_MUL
+      while i < sz
+        array_write(out, i, da[i] * db[i])
+        i += 1
+    elif op == BIN_DIV
+      while i < sz
+        array_write(out, i, da[i] / db[i])
+        i += 1
+    else
+      while i < sz
+        array_write(out, i, nd_eval_bin(op, da[i], db[i]))
+        i += 1
+    return NDArray(out, a.shape, nd_c_strides(a.shape), 0)
+
+  out_shape = broadcast_shape(a.shape, b.shape)
+  sz = nd_shape_size(out_shape)
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), out_shape, nd_c_strides(out_shape), 0)
+  ba = broadcast_to(a, out_shape)
+  bb = broadcast_to(b, out_shape)
+  r = len(out_shape)
+  da = ba.data
+  db = bb.data
+  oa = ba.offset
+  ob = bb.offset
+  if r == 0
+    return NDArray(Array([nd_eval_bin(op, da[oa], db[ob])]), [], [], 0)
+  if r == 1
+    n0 = out_shape[0]
+    sa0 = ba.strides[0]
+    sb0 = bb.strides[0]
+    mut out = array_filled(sz, 0.0)
+    mut i = 0
+    mut pa = oa
+    mut pb = ob
+    while i < n0
+      array_write(out, i, nd_eval_bin(op, da[pa], db[pb]))
+      pa += sa0
+      pb += sb0
+      i += 1
+    return NDArray(out, out_shape, [1], 0)
+  if r == 2
+    n0 = out_shape[0]
+    n1 = out_shape[1]
+    sa0 = ba.strides[0]
+    sa1 = ba.strides[1]
+    sb0 = bb.strides[0]
+    sb1 = bb.strides[1]
+    mut out = array_filled(sz, 0.0)
+    mut out_i = 0
+    mut i0 = 0
+    while i0 < n0
+      mut pa = oa + i0 * sa0
+      mut pb = ob + i0 * sb0
+      mut i1 = 0
+      while i1 < n1
+        array_write(out, out_i, nd_eval_bin(op, da[pa], db[pb]))
+        pa += sa1
+        pb += sb1
+        out_i += 1
+        i1 += 1
+      i0 += 1
+    return NDArray(out, out_shape, [n1, 1], 0)
+  if r == 3
+    n0 = out_shape[0]
+    n1 = out_shape[1]
+    n2 = out_shape[2]
+    sa0 = ba.strides[0]
+    sa1 = ba.strides[1]
+    sa2 = ba.strides[2]
+    sb0 = bb.strides[0]
+    sb1 = bb.strides[1]
+    sb2 = bb.strides[2]
+    mut out = array_filled(sz, 0.0)
+    mut out_i = 0
+    mut i0 = 0
+    while i0 < n0
+      pa0 = oa + i0 * sa0
+      pb0 = ob + i0 * sb0
+      mut i1 = 0
+      while i1 < n1
+        mut pa = pa0 + i1 * sa1
+        mut pb = pb0 + i1 * sb1
+        mut i2 = 0
+        while i2 < n2
+          array_write(out, out_i, nd_eval_bin(op, da[pa], db[pb]))
+          pa += sa2
+          pb += sb2
+          out_i += 1
+          i2 += 1
+        i1 += 1
+      i0 += 1
+    return NDArray(out, out_shape, nd_c_strides(out_shape), 0)
+  // General N-D broadcast odometer
+  sh = Array(out_shape)
+  sta = Array(ba.strides)
+  stb = Array(bb.strides)
+  run_odom(coords: Buffer[Int]) -> Array[Float]
+    mut out = array_filled(sz, 0.0)
+    mut pa = oa
+    mut pb = ob
+    mut out_i = 0
+    while out_i < sz
+      array_write(out, out_i, nd_eval_bin(op, da[pa], db[pb]))
+      out_i += 1
+      if out_i < sz
+        mut ax = r - 1
+        mut carry = true
+        while ax >= 0 and carry
+          nxt = coords.at(ax) + 1
+          pa = pa + sta[ax]
+          pb = pb + stb[ax]
+          if nxt < sh[ax]
+            coords.set(ax, nxt)
+            carry = false
+            ()
+          else
+            pa = pa - sh[ax] * sta[ax]
+            pb = pb - sh[ax] * stb[ax]
+            coords.set(ax, 0)
+            ax -= 1
+            ()
+    out
+  NDArray(with_ints(r, 0, run_odom), out_shape, nd_c_strides(out_shape), 0)
+
+public
+add(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_ADD)
+sub(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_SUB)
+mul(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_MUL)
+div(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_DIV)
+power(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_POW)
+maximum(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_MAX)
+minimum(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_MIN)
+equal(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_EQ)
+not_equal(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_NE)
+less(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_LT)
+less_equal(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_LE)
+greater(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_GT)
+greater_equal(a: NDArray, b: NDArray) -> NDArray = nd_binary_op(a, b, BIN_GE)
+
+impl Add for NDArray
+  add(self, other: NDArray) -> NDArray = add(self, other)
+
+impl Sub for NDArray
+  sub(self, other: NDArray) -> NDArray = sub(self, other)
+
+impl Mul for NDArray
+  mul(self, other: NDArray) -> NDArray = mul(self, other)
+
+impl Div for NDArray
+  div(self, other: NDArray) -> NDArray = div(self, other)
+
+add_scalar(a: NDArray, s: Float) -> NDArray
+  c = contiguous_copy(a)
+  sz = c.size()
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut i = 0
+  while i < sz
+    array_write(out, i, d[i] + s)
+    i += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+sub_scalar(a: NDArray, s: Float) -> NDArray = add_scalar(a, 0.0 - s)
+
+scale(a: NDArray, s: Float) -> NDArray
+  c = contiguous_copy(a)
+  sz = c.size()
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut i = 0
+  while i < sz
+    array_write(out, i, d[i] * s)
+    i += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+div_scalar(a: NDArray, s: Float) -> NDArray = scale(a, 1.0 / s)
+
+private
+UN_NEG = 0
+UN_ABS = 1
+UN_SQRT = 2
+UN_EXP = 3
+UN_LOG = 4
+UN_LOG2 = 5
+UN_LOG10 = 6
+UN_SIN = 7
+UN_COS = 8
+UN_TAN = 9
+UN_TANH = 10
+UN_SIGMOID = 11
+UN_FLOOR = 12
+UN_CEIL = 13
+UN_ROUND = 14
+UN_SIGN = 15
+UN_SQUARE = 16
+UN_ISNAN = 17
+UN_ISINF = 18
+UN_ISFINITE = 19
+
+FLOAT_MAX_VAL = 1.7976931348623157e308
+
+nd_eval_unary(op: Int, x: Float) -> Float
+  if op == UN_NEG
+    0.0 - x
+  elif op == UN_ABS
+    abs_float(x)
+  elif op == UN_SQRT
+    sqrt(x)
+  elif op == UN_EXP
+    exp(x)
+  elif op == UN_LOG
+    ln(x)
+  elif op == UN_LOG2
+    log2(x)
+  elif op == UN_LOG10
+    log10(x)
+  elif op == UN_SIN
+    sin(x)
+  elif op == UN_COS
+    cos(x)
+  elif op == UN_TAN
+    tan(x)
+  elif op == UN_TANH
+    tanh(x)
+  elif op == UN_SIGMOID
+    if x >= 0.0
+      1.0 / (1.0 + exp(0.0 - x))
+    else
+      ex = exp(x)
+      ex / (1.0 + ex)
+  elif op == UN_FLOOR
+    floor(x)
+  elif op == UN_CEIL
+    ceil(x)
+  elif op == UN_ROUND
+    round(x)
+  elif op == UN_SIGN
+    if x > 0.0 then 1.0 elif x < 0.0 then -1.0 else 0.0
+  elif op == UN_SQUARE
+    x * x
+  elif op == UN_ISNAN
+    if x != x then 1.0 else 0.0
+  elif op == UN_ISINF
+    if x == x and abs_float(x) > FLOAT_MAX_VAL then 1.0 else 0.0
+  else
+    if x == x and abs_float(x) <= FLOAT_MAX_VAL then 1.0 else 0.0
+
+nd_unary_op(a: NDArray, op: Int) -> NDArray
+  c = contiguous_copy(a)
+  sz = c.size()
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut i = 0
+  while i < sz
+    array_write(out, i, nd_eval_unary(op, d[i]))
+    i += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+public
+neg(a: NDArray) -> NDArray = nd_unary_op(a, UN_NEG)
+abs(a: NDArray) -> NDArray = nd_unary_op(a, UN_ABS)
+nd_sqrt(a: NDArray) -> NDArray = nd_unary_op(a, UN_SQRT)
+nd_exp(a: NDArray) -> NDArray = nd_unary_op(a, UN_EXP)
+log(a: NDArray) -> NDArray = nd_unary_op(a, UN_LOG)
+nd_log2(a: NDArray) -> NDArray = nd_unary_op(a, UN_LOG2)
+nd_log10(a: NDArray) -> NDArray = nd_unary_op(a, UN_LOG10)
+nd_sin(a: NDArray) -> NDArray = nd_unary_op(a, UN_SIN)
+nd_cos(a: NDArray) -> NDArray = nd_unary_op(a, UN_COS)
+nd_tan(a: NDArray) -> NDArray = nd_unary_op(a, UN_TAN)
+nd_tanh(a: NDArray) -> NDArray = nd_unary_op(a, UN_TANH)
+sigmoid(a: NDArray) -> NDArray = nd_unary_op(a, UN_SIGMOID)
+nd_floor(a: NDArray) -> NDArray = nd_unary_op(a, UN_FLOOR)
+nd_ceil(a: NDArray) -> NDArray = nd_unary_op(a, UN_CEIL)
+nd_round(a: NDArray) -> NDArray = nd_unary_op(a, UN_ROUND)
+sign(a: NDArray) -> NDArray = nd_unary_op(a, UN_SIGN)
+square(a: NDArray) -> NDArray = nd_unary_op(a, UN_SQUARE)
+isnan(a: NDArray) -> NDArray = nd_unary_op(a, UN_ISNAN)
+isinf(a: NDArray) -> NDArray = nd_unary_op(a, UN_ISINF)
+isfinite(a: NDArray) -> NDArray = nd_unary_op(a, UN_ISFINITE)
+
+any_true(a: NDArray) -> Bool
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut i = 0
+  while i < n
+    if d[i] != 0.0
+      return true
+    i += 1
+  false
+
+all_true(a: NDArray) -> Bool
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut i = 0
+  while i < n
+    if d[i] == 0.0
+      return false
+    i += 1
+  true
+
+count_nonzero(a: NDArray) -> Int
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut cnt = 0
+  mut i = 0
+  while i < n
+    if d[i] != 0.0
+      cnt += 1
+    i += 1
+  cnt
+
+nonzero(a: NDArray) -> List[Int]
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut out: List[Int] = []
+  mut i = 0
+  while i < n
+    if d[i] != 0.0
+      out = [i] + out
+    i += 1
+  list_compact(list_reverse(out))
+
+argwhere(a: NDArray) -> List[List[Int]]
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  s = c.shape
+  r = len(s)
+  if n == 0
+    return []
+  if r == 0
+    return if d[0] != 0.0 then [[]] else []
+  st = nd_c_strides(s)
+  mut out: List[List[Int]] = []
+  mut i = 0
+  while i < n
+    if d[i] != 0.0
+      mut rem = i
+      mut coords: List[Int] = []
+      mut ax = 0
+      while ax < r
+        q = rem / st[ax]
+        rem = rem % st[ax]
+        coords = [q] + coords
+        ax += 1
+      out = [list_compact(list_reverse(coords))] + out
+    i += 1
+  list_compact(list_reverse(out))
+
+boolean_mask(a: NDArray, mask: NDArray) -> NDArray
+  if not nd_shapes_equal(a.shape, mask.shape)
+    abort("boolean_mask: array and mask shapes must match")
+  ca = contiguous_copy(a)
+  cm = contiguous_copy(mask)
+  da = ca.data
+  dm = cm.data
+  n = len(da)
+  mut cnt = 0
+  mut i = 0
+  while i < n
+    if dm[i] != 0.0
+      cnt += 1
+    i += 1
+  if cnt == 0
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  mut out = array_filled(cnt, 0.0)
+  mut pos = 0
+  mut j = 0
+  while j < n
+    if dm[j] != 0.0
+      array_write(out, pos, da[j])
+      pos += 1
+    j += 1
+  NDArray(out, [cnt], [1], 0)
+
+clip(a: NDArray, lo: Float, hi: Float) -> NDArray
+  if lo > hi
+    abort("clip: lo cannot exceed hi")
+  c = contiguous_copy(a)
+  sz = c.size()
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut i = 0
+  while i < sz
+    v = d[i]
+    clamped = if v < lo then lo elif v > hi then hi else v
+    array_write(out, i, clamped)
+    i += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+// ============================================================================
+// Full Reductions
+// ============================================================================
+
+sum(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut total = 0.0
+  mut i = 0
+  while i < n
+    total = total + d[i]
+    i += 1
+  total
+
+mean(a: NDArray) -> Float
+  sz = a.size()
+  if sz == 0
+    abort("mean requires a non-empty NDArray")
+  sum(a) / Float(sz)
+
+prod(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut acc = 1.0
+  mut i = 0
+  while i < n
+    acc = acc * d[i]
+    i += 1
+  acc
+
+min(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    abort("min requires a non-empty NDArray")
+  mut best = d[0]
+  mut i = 1
+  while i < n
+    if d[i] < best
+      best = d[i]
+    i += 1
+  best
+
+max(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    abort("max requires a non-empty NDArray")
+  mut best = d[0]
+  mut i = 1
+  while i < n
+    if d[i] > best
+      best = d[i]
+    i += 1
+  best
+
+argmin(a: NDArray) -> Int
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    abort("argmin requires a non-empty NDArray")
+  mut best_val = d[0]
+  mut best_idx = 0
+  mut i = 1
+  while i < n
+    if d[i] < best_val
+      best_val = d[i]
+      best_idx = i
+      ()
+    i += 1
+  best_idx
+
+argmax(a: NDArray) -> Int
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    abort("argmax requires a non-empty NDArray")
+  mut best_val = d[0]
+  mut best_idx = 0
+  mut i = 1
+  while i < n
+    if d[i] > best_val
+      best_val = d[i]
+      best_idx = i
+      ()
+    i += 1
+  best_idx
+
+var(a: NDArray, ddof: Int = 0) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0 or n - ddof <= 0
+    abort("var requires size > ddof")
+  mut total = 0.0
+  mut i = 0
+  while i < n
+    total = total + d[i]
+    i += 1
+  m = total / Float(n)
+  mut sq = 0.0
+  mut j = 0
+  while j < n
+    diff = d[j] - m
+    sq = sq + diff * diff
+    j += 1
+  sq / Float(n - ddof)
+
+std(a: NDArray, ddof: Int = 0) -> Float = sqrt(var(a, ddof))
+
+norm(a: NDArray) -> Float
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  mut sq = 0.0
+  mut i = 0
+  while i < n
+    v = d[i]
+    sq = sq + v * v
+    i += 1
+  sqrt(sq)
+
+all_close(a: NDArray, b: NDArray, rtol: Float = 1e-5, atol: Float = 1e-8) -> Bool
+  if not nd_shapes_equal(a.shape, b.shape)
+    return false
+  ca = contiguous_copy(a)
+  cb = contiguous_copy(b)
+  da = ca.data
+  db = cb.data
+  n = len(da)
+  mut i = 0
+  while i < n
+    va = da[i]
+    vb = db[i]
+    if va != va or vb != vb
+      return false
+    if abs_float(va - vb) > atol + rtol * abs_float(vb)
+      return false
+    i += 1
+  true
+
+private
+// ============================================================================
+// Axis Reductions & Cumulative Sum
+// ============================================================================
+
+nd_axis_outer_inner(shape: List[Int], ax: Int) -> (Int, Int, Int)
+  r = len(shape)
+  mut outer = 1
+  mut i = 0
+  while i < ax
+    outer = outer * shape[i]
+    i += 1
+  axis_len = shape[ax]
+  mut inner = 1
+  mut j = ax + 1
+  while j < r
+    inner = inner * shape[j]
+    j += 1
+  (outer, axis_len, inner)
+
+nd_reduced_shape(shape: List[Int], ax: Int, keepdims: Bool) -> List[Int]
+  if keepdims
+    nd_replace_list_int(shape, ax, 1)
+  else
+    nd_remove_list_int(shape, ax)
+
+RED_SUM = 0
+RED_MEAN = 1
+RED_PROD = 2
+RED_MIN = 3
+RED_MAX = 4
+RED_ARGMIN = 5
+RED_ARGMAX = 6
+
+nd_reduce_axis(a: NDArray, axis: Int, keepdims: Bool, kind: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  c = contiguous_copy(a)
+  dims = nd_axis_outer_inner(c.shape, ax)
+  outer = dims.0
+  axis_len = dims.1
+  inner = dims.2
+  if axis_len == 0 and (kind == RED_MEAN or kind == RED_MIN or kind == RED_MAX or kind == RED_ARGMIN or kind == RED_ARGMAX)
+    abort("axis reduction requires non-empty reduction axis")
+  out_shape = nd_reduced_shape(c.shape, ax, keepdims)
+  out_size = outer * inner
+  d = c.data
+  if out_size == 0
+    return NDArray(array_filled(0, 0.0), out_shape, nd_c_strides(out_shape), 0)
+  mut out = array_filled(out_size, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * axis_len * inner
+    out_o = o * inner
+    mut k = 0
+    while k < inner
+      if kind == RED_SUM or kind == RED_MEAN
+        mut acc = 0.0
+        mut j = 0
+        while j < axis_len
+          acc = acc + d[base_o + j * inner + k]
+          j += 1
+        res = if kind == RED_MEAN then acc / Float(axis_len) else acc
+        array_write(out, out_o + k, res)
+        ()
+      elif kind == RED_PROD
+        mut acc = 1.0
+        mut j = 0
+        while j < axis_len
+          acc = acc * d[base_o + j * inner + k]
+          j += 1
+        array_write(out, out_o + k, acc)
+        ()
+      elif kind == RED_MIN or kind == RED_ARGMIN
+        mut best_v = d[base_o + k]
+        mut best_j = 0
+        mut j = 1
+        while j < axis_len
+          v = d[base_o + j * inner + k]
+          if v < best_v
+            best_v = v
+            best_j = j
+            ()
+          j += 1
+        array_write(out, out_o + k, if kind == RED_MIN then best_v else Float(best_j))
+        ()
+      else
+        mut best_v = d[base_o + k]
+        mut best_j = 0
+        mut j = 1
+        while j < axis_len
+          v = d[base_o + j * inner + k]
+          if v > best_v
+            best_v = v
+            best_j = j
+            ()
+          j += 1
+        array_write(out, out_o + k, if kind == RED_MAX then best_v else Float(best_j))
+        ()
+      k += 1
+    o += 1
+  NDArray(out, out_shape, nd_c_strides(out_shape), 0)
+
+public
+sum_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_SUM)
+mean_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_MEAN)
+prod_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_PROD)
+min_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_MIN)
+max_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_MAX)
+argmin_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_ARGMIN)
+argmax_axis(a: NDArray, axis: Int, keepdims: Bool = false) -> NDArray = nd_reduce_axis(a, axis, keepdims, RED_ARGMAX)
+
+var_axis(a: NDArray, axis: Int, ddof: Int = 0, keepdims: Bool = false) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  c = contiguous_copy(a)
+  dims = nd_axis_outer_inner(c.shape, ax)
+  outer = dims.0
+  axis_len = dims.1
+  inner = dims.2
+  if axis_len == 0 or axis_len - ddof <= 0
+    abort("var_axis requires axis length > ddof")
+  out_shape = nd_reduced_shape(c.shape, ax, keepdims)
+  out_size = outer * inner
+  d = c.data
+  denom = Float(axis_len - ddof)
+  inv_n = 1.0 / Float(axis_len)
+  mut out = array_filled(out_size, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * axis_len * inner
+    out_o = o * inner
+    mut k = 0
+    while k < inner
+      mut total = 0.0
+      mut j = 0
+      while j < axis_len
+        total = total + d[base_o + j * inner + k]
+        j += 1
+      m = total * inv_n
+      mut sq = 0.0
+      mut j2 = 0
+      while j2 < axis_len
+        dv = d[base_o + j2 * inner + k] - m
+        sq = sq + dv * dv
+        j2 += 1
+      array_write(out, out_o + k, sq / denom)
+      k += 1
+    o += 1
+  NDArray(out, out_shape, nd_c_strides(out_shape), 0)
+
+std_axis(a: NDArray, axis: Int, ddof: Int = 0, keepdims: Bool = false) -> NDArray
+  nd_sqrt(var_axis(a, axis, ddof, keepdims))
+
+cumsum(a: NDArray) -> NDArray
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  mut out = array_filled(n, 0.0)
+  mut acc = 0.0
+  mut i = 0
+  while i < n
+    acc = acc + d[i]
+    array_write(out, i, acc)
+    i += 1
+  NDArray(out, [n], [1], 0)
+
+cumsum_axis(a: NDArray, axis: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  c = contiguous_copy(a)
+  dims = nd_axis_outer_inner(c.shape, ax)
+  outer = dims.0
+  axis_len = dims.1
+  inner = dims.2
+  sz = c.size()
+  d = c.data
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  mut out = array_filled(sz, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * axis_len * inner
+    mut k = 0
+    while k < inner
+      mut acc = 0.0
+      mut j = 0
+      while j < axis_len
+        idx = base_o + j * inner + k
+        acc = acc + d[idx]
+        array_write(out, idx, acc)
+        j += 1
+      k += 1
+    o += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+cumprod_axis(a: NDArray, axis: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  c = contiguous_copy(a)
+  dims = nd_axis_outer_inner(c.shape, ax)
+  outer = dims.0
+  axis_len = dims.1
+  inner = dims.2
+  sz = c.size()
+  d = c.data
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  mut out = array_filled(sz, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * axis_len * inner
+    mut k = 0
+    while k < inner
+      mut acc = 1.0
+      mut j = 0
+      while j < axis_len
+        idx = base_o + j * inner + k
+        acc = acc * d[idx]
+        array_write(out, idx, acc)
+        j += 1
+      k += 1
+    o += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+// ============================================================================
+// Products: dot, outer, matmul (NEON-accelerated array_matmul)
+// ============================================================================
+
+dot(a: NDArray, b: NDArray) -> Float
+  if len(a.shape) != 1 or len(b.shape) != 1
+    abort("dot requires two 1D NDArrays")
+  n = a.shape[0]
+  if n != b.shape[0]
+    abort("dot vector lengths differ")
+  da = a.data
+  db = b.data
+  sa = a.strides[0]
+  sb = b.strides[0]
+  mut pa = a.offset
+  mut pb = b.offset
+  mut total = 0.0
+  mut i = 0
+  while i < n
+    total = total + da[pa] * db[pb]
+    pa += sa
+    pb += sb
+    i += 1
+  total
+
+outer(a: NDArray, b: NDArray) -> NDArray
+  fa = flatten(a)
+  fb = flatten(b)
+  m = fa.shape[0]
+  n = fb.shape[0]
+  da = fa.data
+  db = fb.data
+  total = nd_checked_mul(m, n)
+  mut out = array_filled(total, 0.0)
+  mut i = 0
+  while i < m
+    ai = da[i]
+    base = i * n
+    mut j = 0
+    while j < n
+      array_write(out, base + j, ai * db[j])
+      j += 1
+    i += 1
+  NDArray(out, [m, n], [n, 1], 0)
+
+matmul(a: NDArray, b: NDArray) -> NDArray
+  ra = len(a.shape)
+  rb = len(b.shape)
+  if ra == 2 and rb == 2
+    m = a.shape[0]
+    k = a.shape[1]
+    n = b.shape[1]
+    if k != b.shape[0]
+      abort("matmul: inner dimensions differ (" + number_text(k) + " vs " + number_text(b.shape[0]) + ")")
+    ca = contiguous_copy(a)
+    cb = contiguous_copy(b)
+    if m == 0 or n == 0 or k == 0
+      return zeros([m, n])
+    out = array_matmul(ca.data, m, k, cb.data, n)
+    NDArray(out, [m, n], [n, 1], 0)
+  elif ra == 2 and rb == 1
+    m = a.shape[0]
+    k = a.shape[1]
+    if k != b.shape[0]
+      abort("matmul: matrix-vector inner dimensions differ")
+    ca = contiguous_copy(a)
+    cb = contiguous_copy(b)
+    if m == 0 or k == 0
+      return zeros([m])
+    out = array_matmul(ca.data, m, k, cb.data, 1)
+    NDArray(out, [m], [1], 0)
+  elif ra == 1 and rb == 2
+    k = a.shape[0]
+    n = b.shape[1]
+    if k != b.shape[0]
+      abort("matmul: vector-matrix inner dimensions differ")
+    ca = contiguous_copy(a)
+    cb = contiguous_copy(b)
+    if n == 0 or k == 0
+      return zeros([n])
+    out = array_matmul(ca.data, 1, k, cb.data, n)
+    NDArray(out, [n], [1], 0)
+  elif ra == 1 and rb == 1
+    NDArray(Array([dot(a, b)]), [], [], 0)
+  elif ra == 3 and rb == 3
+    ba = a.shape[0]
+    bb = b.shape[0]
+    batches = if ba == bb then ba elif ba == 1 then bb elif bb == 1 then ba else abort("matmul: batch dimensions cannot broadcast")
+    m = a.shape[1]
+    k = a.shape[2]
+    n = b.shape[2]
+    if k != b.shape[1]
+      abort("matmul: batched inner dimensions differ")
+    ca = contiguous_copy(a)
+    cb = contiguous_copy(b)
+    out_total = nd_checked_mul(batches, nd_checked_mul(m, n))
+    if out_total == 0 or k == 0
+      return zeros([batches, m, n])
+    slice_a_sz = m * k
+    slice_b_sz = k * n
+    slice_o_sz = m * n
+    da = ca.data
+    db = cb.data
+    mut out = array_filled(out_total, 0.0)
+    mut bi = 0
+    while bi < batches
+      ai = if ba == 1 then 0 else bi
+      bi2 = if bb == 1 then 0 else bi
+      // Extract contiguous 2D slices for NEON array_matmul
+      a_off = ai * slice_a_sz
+      b_off = bi2 * slice_b_sz
+      mut sa = array_filled(slice_a_sz, 0.0)
+      mut pa = 0
+      while pa < slice_a_sz
+        array_write(sa, pa, da[a_off + pa])
+        pa += 1
+      mut sb = array_filled(slice_b_sz, 0.0)
+      mut pb = 0
+      while pb < slice_b_sz
+        array_write(sb, pb, db[b_off + pb])
+        pb += 1
+      prod_slice = array_matmul(sa, m, k, sb, n)
+      out_off = bi * slice_o_sz
+      mut po = 0
+      while po < slice_o_sz
+        array_write(out, out_off + po, prod_slice[po])
+        po += 1
+      bi += 1
+    NDArray(out, [batches, m, n], [m * n, n, 1], 0)
+  else
+    abort("matmul supports rank 1, 2, or 3 NDArrays")
+
+private
+// ============================================================================
+// Einstein Summation (General N-D einsum1 & einsum)
+// ============================================================================
+
+nd_is_einsum_letter(b: Int) -> Bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+nd_einsum_strip(spec: String) -> String
+  n = len(spec)
+  mut bb = byte_buffer()
+  mut i = 0
+  while i < n
+    c = byte_at(spec, i)
+    if c != 32 and c != 9 and c != 10 and c != 13
+      bb = bb.append(byte_text(c))
+    i += 1
+  bb.finish()
+
+nd_einsum_find_int(xs: List[Int], target: Int) -> Int
+  n = len(xs)
+  mut i = 0
+  while i < n
+    if xs[i] == target
+      return i
+    i += 1
+  -1
+
+nd_einsum_split_arrow(clean: String) -> (Bool, String, String)
+  n = len(clean)
+  mut arrow_pos = -1
+  mut i = 0
+  while i + 1 < n
+    if byte_at(clean, i) == 45 and byte_at(clean, i + 1) == 62
+      if arrow_pos >= 0
+        abort("einsum: specification contains multiple '->'")
+      arrow_pos = i
+      ()
+    i += 1
+  if arrow_pos < 0
+    (false, clean, "")
+  else
+    (true, clean[0:arrow_pos], clean[arrow_pos + 2:n])
+
+nd_einsum_sort_ints(xs: List[Int]) -> List[Int]
+  n = len(xs)
+  if n <= 1
+    return xs
+  cur = list_compact(xs)
+  run_sort(used: Buffer[Int]) -> List[Int]
+    mut out: List[Int] = []
+    mut step = 0
+    while step < n
+      mut best_i = -1
+      mut best_v = 0
+      mut j = 0
+      while j < n
+        if used.at(j) == 0
+          if best_i < 0 or cur[j] < best_v
+            best_i = j
+            best_v = cur[j]
+            ()
+        j += 1
+      used.set(best_i, 1)
+      out = [best_v] + out
+      step += 1
+    list_compact(list_reverse(out))
+  with_ints(n, 0, run_sort)
+
+nd_einsum1_reduce(da: Array[Float], base_pa: Int, n_red: Int, red_dims: Array[Int], red_sa: Array[Int], red_size: Int) -> Float
+  if n_red == 0
+    return da[base_pa]
+  if n_red == 1
+    r0 = red_dims[0]
+    sa0 = red_sa[0]
+    mut pa = base_pa
+    mut acc = 0.0
+    mut i0 = 0
+    while i0 < r0
+      acc = acc + da[pa]
+      pa += sa0
+      i0 += 1
+    return acc
+  if n_red == 2
+    r0 = red_dims[0]
+    r1 = red_dims[1]
+    sa0 = red_sa[0]
+    sa1 = red_sa[1]
+    mut acc = 0.0
+    mut i0 = 0
+    while i0 < r0
+      mut pa = base_pa + i0 * sa0
+      mut i1 = 0
+      while i1 < r1
+        acc = acc + da[pa]
+        pa += sa1
+        i1 += 1
+      i0 += 1
+    return acc
+  run_r(coords: Buffer[Int]) -> Float
+    mut pa = base_pa
+    mut acc = 0.0
+    mut step = 0
+    while step < red_size
+      acc = acc + da[pa]
+      step += 1
+      if step < red_size
+        mut ax = n_red - 1
+        mut carry = true
+        while ax >= 0 and carry
+          nxt = coords.at(ax) + 1
+          pa = pa + red_sa[ax]
+          if nxt < red_dims[ax]
+            coords.set(ax, nxt)
+            carry = false
+            ()
+          else
+            pa = pa - red_dims[ax] * red_sa[ax]
+            coords.set(ax, 0)
+            ax -= 1
+            ()
+    acc
+  with_ints(n_red, 0, run_r)
+
+public
+einsum1(spec: String, a: NDArray) -> NDArray
+  clean = nd_einsum_strip(spec)
+  parts = nd_einsum_split_arrow(clean)
+  has_arrow = parts.0
+  lhs = parts.1
+  rhs_raw = parts.2
+  na = len(lhs)
+  if na != len(a.shape)
+    abort("einsum1: subscript count " + number_text(na) + " does not match rank " + number_text(len(a.shape)))
+  mut labels: List[Int] = []
+  mut dims: List[Int] = []
+  mut counts: List[Int] = []
+  mut sa_eff: List[Int] = []
+  mut i = 0
+  while i < na
+    ch = byte_at(lhs, i)
+    if not nd_is_einsum_letter(ch)
+      abort("einsum1: invalid subscript character")
+    d = a.shape[i]
+    st = a.strides[i]
+    idx = nd_einsum_find_int(labels, ch)
+    if idx < 0
+      labels = list_compact(labels + [ch])
+      dims = list_compact(dims + [d])
+      counts = list_compact(counts + [1])
+      sa_eff = list_compact(sa_eff + [st])
+      ()
+    else
+      if dims[idx] != d
+        abort("einsum1: repeated subscript dimension mismatch")
+      counts = nd_replace_list_int(counts, idx, counts[idx] + 1)
+      sa_eff = nd_replace_list_int(sa_eff, idx, sa_eff[idx] + st)
+      ()
+    i += 1
+  mut out_labels: List[Int] = []
+  if has_arrow
+    nr = len(rhs_raw)
+    mut j = 0
+    while j < nr
+      ch = byte_at(rhs_raw, j)
+      if not nd_is_einsum_letter(ch)
+        abort("einsum1: invalid output subscript character")
+      if nd_einsum_find_int(labels, ch) < 0
+        abort("einsum1: output subscript does not appear in input")
+      if nd_einsum_find_int(out_labels, ch) >= 0
+        abort("einsum1: duplicate output subscript")
+      out_labels = list_compact(out_labels + [ch])
+      j += 1
+  else
+    mut raw_out: List[Int] = []
+    mut j = 0
+    while j < len(labels)
+      if counts[j] == 1
+        raw_out = [labels[j]] + raw_out
+      j += 1
+    out_labels = nd_einsum_sort_ints(raw_out)
+
+  n_out = len(out_labels)
+  mut out_dims_l: List[Int] = []
+  mut out_sa_l: List[Int] = []
+  mut oi = 0
+  while oi < n_out
+    idx = nd_einsum_find_int(labels, out_labels[oi])
+    out_dims_l = [dims[idx]] + out_dims_l
+    out_sa_l = [sa_eff[idx]] + out_sa_l
+    oi += 1
+  out_shape = list_compact(list_reverse(out_dims_l))
+  out_sa = Array(list_reverse(out_sa_l))
+
+  mut red_dims_l: List[Int] = []
+  mut red_sa_l: List[Int] = []
+  mut li = 0
+  while li < len(labels)
+    if nd_einsum_find_int(out_labels, labels[li]) < 0
+      red_dims_l = [dims[li]] + red_dims_l
+      red_sa_l = [sa_eff[li]] + red_sa_l
+    li += 1
+  red_dims_list = list_compact(list_reverse(red_dims_l))
+  n_red = len(red_dims_list)
+  red_dims = Array(red_dims_list)
+  red_sa = Array(list_reverse(red_sa_l))
+
+  out_size = nd_shape_size(out_shape)
+  red_size = nd_shape_size(red_dims_list)
+  if out_size == 0 or red_size == 0
+    return NDArray(array_filled(out_size, 0.0), out_shape, nd_c_strides(out_shape), 0)
+
+  da = a.data
+  oa = a.offset
+  if n_out == 0
+    val = nd_einsum1_reduce(da, oa, n_red, red_dims, red_sa, red_size)
+    return NDArray(Array([val]), [], [], 0)
+
+  out_dims_arr = Array(out_shape)
+  run_out(coords: Buffer[Int]) -> Array[Float]
+    mut out = array_filled(out_size, 0.0)
+    mut pa = oa
+    mut out_i = 0
+    while out_i < out_size
+      array_write(out, out_i, nd_einsum1_reduce(da, pa, n_red, red_dims, red_sa, red_size))
+      out_i += 1
+      if out_i < out_size
+        mut ax = n_out - 1
+        mut carry = true
+        while ax >= 0 and carry
+          nxt = coords.at(ax) + 1
+          pa = pa + out_sa[ax]
+          if nxt < out_dims_arr[ax]
+            coords.set(ax, nxt)
+            carry = false
+            ()
+          else
+            pa = pa - out_dims_arr[ax] * out_sa[ax]
+            coords.set(ax, 0)
+            ax -= 1
+            ()
+    out
+  NDArray(with_ints(n_out, 0, run_out), out_shape, nd_c_strides(out_shape), 0)
+
+private
+nd_einsum2_reduce(da: Array[Float], db: Array[Float], base_pa: Int, base_pb: Int, n_red: Int, red_dims: Array[Int], red_sa: Array[Int], red_sb: Array[Int], red_size: Int) -> Float
+  if n_red == 0
+    return da[base_pa] * db[base_pb]
+  if n_red == 1
+    r0 = red_dims[0]
+    sa0 = red_sa[0]
+    sb0 = red_sb[0]
+    mut pa = base_pa
+    mut pb = base_pb
+    mut acc = 0.0
+    mut i0 = 0
+    while i0 < r0
+      acc = acc + da[pa] * db[pb]
+      pa += sa0
+      pb += sb0
+      i0 += 1
+    return acc
+  if n_red == 2
+    r0 = red_dims[0]
+    r1 = red_dims[1]
+    sa0 = red_sa[0]
+    sa1 = red_sa[1]
+    sb0 = red_sb[0]
+    sb1 = red_sb[1]
+    mut acc = 0.0
+    mut i0 = 0
+    while i0 < r0
+      mut pa = base_pa + i0 * sa0
+      mut pb = base_pb + i0 * sb0
+      mut i1 = 0
+      while i1 < r1
+        acc = acc + da[pa] * db[pb]
+        pa += sa1
+        pb += sb1
+        i1 += 1
+      i0 += 1
+    return acc
+  run_r(coords: Buffer[Int]) -> Float
+    mut pa = base_pa
+    mut pb = base_pb
+    mut acc = 0.0
+    mut step = 0
+    while step < red_size
+      acc = acc + da[pa] * db[pb]
+      step += 1
+      if step < red_size
+        mut ax = n_red - 1
+        mut carry = true
+        while ax >= 0 and carry
+          nxt = coords.at(ax) + 1
+          pa = pa + red_sa[ax]
+          pb = pb + red_sb[ax]
+          if nxt < red_dims[ax]
+            coords.set(ax, nxt)
+            carry = false
+            ()
+          else
+            pa = pa - red_dims[ax] * red_sa[ax]
+            pb = pb - red_dims[ax] * red_sb[ax]
+            coords.set(ax, 0)
+            ax -= 1
+            ()
+    acc
+  with_ints(n_red, 0, run_r)
+
+public
+einsum(spec: String, a: NDArray, b: NDArray) -> NDArray
+  clean = nd_einsum_strip(spec)
+  // NEON fast paths for common 2D & batched 3D contractions
+  if clean == "ij,jk->ik" and len(a.shape) == 2 and len(b.shape) == 2
+    return matmul(a, b)
+  if clean == "ij,kj->ik" and len(a.shape) == 2 and len(b.shape) == 2
+    return matmul(a, b.t())
+  if clean == "ji,jk->ik" and len(a.shape) == 2 and len(b.shape) == 2
+    return matmul(a.t(), b)
+  if clean == "ji,kj->ik" and len(a.shape) == 2 and len(b.shape) == 2
+    return matmul(a.t(), b.t())
+  if clean == "bij,bjk->bik" and len(a.shape) == 3 and len(b.shape) == 3 and a.shape[0] == b.shape[0]
+    return matmul(a, b)
+
+  parts = nd_einsum_split_arrow(clean)
+  has_arrow = parts.0
+  lhs = parts.1
+  rhs_raw = parts.2
+  // Split lhs at single ','
+  n_lhs = len(lhs)
+  mut comma_pos = -1
+  mut ci = 0
+  while ci < n_lhs
+    if byte_at(lhs, ci) == 44
+      if comma_pos >= 0
+        abort("einsum: expected exactly 2 operands separated by ','")
+      comma_pos = ci
+      ()
+    ci += 1
+  if comma_pos < 0
+    abort("einsum: expected two operands separated by ',' (use einsum1 for a single operand)")
+  sub_a = lhs[0:comma_pos]
+  sub_b = lhs[comma_pos + 1:n_lhs]
+  na = len(sub_a)
+  nb = len(sub_b)
+  if na != len(a.shape)
+    abort("einsum: first operand subscript length does not match rank")
+  if nb != len(b.shape)
+    abort("einsum: second operand subscript length does not match rank")
+
+  mut labels: List[Int] = []
+  mut dims: List[Int] = []
+  mut counts: List[Int] = []
+  mut sa_eff: List[Int] = []
+  mut sb_eff: List[Int] = []
+
+  mut ia = 0
+  while ia < na
+    ch = byte_at(sub_a, ia)
+    if not nd_is_einsum_letter(ch)
+      abort("einsum: invalid subscript character in first operand")
+    d = a.shape[ia]
+    st = a.strides[ia]
+    idx = nd_einsum_find_int(labels, ch)
+    if idx < 0
+      labels = list_compact(labels + [ch])
+      dims = list_compact(dims + [d])
+      counts = list_compact(counts + [1])
+      sa_eff = list_compact(sa_eff + [st])
+      sb_eff = list_compact(sb_eff + [0])
+      ()
+    else
+      if dims[idx] != d
+        abort("einsum: dimension mismatch for repeated subscript in first operand")
+      counts = nd_replace_list_int(counts, idx, counts[idx] + 1)
+      sa_eff = nd_replace_list_int(sa_eff, idx, sa_eff[idx] + st)
+      ()
+    ia += 1
+
+  mut ib = 0
+  while ib < nb
+    ch = byte_at(sub_b, ib)
+    if not nd_is_einsum_letter(ch)
+      abort("einsum: invalid subscript character in second operand")
+    d = b.shape[ib]
+    st = b.strides[ib]
+    idx = nd_einsum_find_int(labels, ch)
+    if idx < 0
+      labels = list_compact(labels + [ch])
+      dims = list_compact(dims + [d])
+      counts = list_compact(counts + [1])
+      sa_eff = list_compact(sa_eff + [0])
+      sb_eff = list_compact(sb_eff + [st])
+      ()
+    else
+      if dims[idx] != d
+        abort("einsum: dimension mismatch between operands")
+      counts = nd_replace_list_int(counts, idx, counts[idx] + 1)
+      sb_eff = nd_replace_list_int(sb_eff, idx, sb_eff[idx] + st)
+      ()
+    ib += 1
+
+  mut out_labels: List[Int] = []
+  if has_arrow
+    nr = len(rhs_raw)
+    mut j = 0
+    while j < nr
+      ch = byte_at(rhs_raw, j)
+      if not nd_is_einsum_letter(ch)
+        abort("einsum: invalid output subscript character")
+      if nd_einsum_find_int(labels, ch) < 0
+        abort("einsum: output subscript does not appear in inputs")
+      if nd_einsum_find_int(out_labels, ch) >= 0
+        abort("einsum: duplicate output subscript")
+      out_labels = list_compact(out_labels + [ch])
+      j += 1
+  else
+    mut raw_out: List[Int] = []
+    mut j = 0
+    while j < len(labels)
+      if counts[j] == 1
+        raw_out = [labels[j]] + raw_out
+      j += 1
+    out_labels = nd_einsum_sort_ints(raw_out)
+
+  n_out = len(out_labels)
+  mut out_dims_l: List[Int] = []
+  mut out_sa_l: List[Int] = []
+  mut out_sb_l: List[Int] = []
+  mut oi = 0
+  while oi < n_out
+    idx = nd_einsum_find_int(labels, out_labels[oi])
+    out_dims_l = [dims[idx]] + out_dims_l
+    out_sa_l = [sa_eff[idx]] + out_sa_l
+    out_sb_l = [sb_eff[idx]] + out_sb_l
+    oi += 1
+  out_shape = list_compact(list_reverse(out_dims_l))
+  out_sa = Array(list_reverse(out_sa_l))
+  out_sb = Array(list_reverse(out_sb_l))
+
+  mut red_dims_l: List[Int] = []
+  mut red_sa_l: List[Int] = []
+  mut red_sb_l: List[Int] = []
+  mut li = 0
+  while li < len(labels)
+    if nd_einsum_find_int(out_labels, labels[li]) < 0
+      red_dims_l = [dims[li]] + red_dims_l
+      red_sa_l = [sa_eff[li]] + red_sa_l
+      red_sb_l = [sb_eff[li]] + red_sb_l
+    li += 1
+  red_dims_list = list_compact(list_reverse(red_dims_l))
+  n_red = len(red_dims_list)
+  red_dims = Array(red_dims_list)
+  red_sa = Array(list_reverse(red_sa_l))
+  red_sb = Array(list_reverse(red_sb_l))
+
+  out_size = nd_shape_size(out_shape)
+  red_size = nd_shape_size(red_dims_list)
+  if out_size == 0 or red_size == 0
+    return NDArray(array_filled(out_size, 0.0), out_shape, nd_c_strides(out_shape), 0)
+
+  da = a.data
+  db = b.data
+  oa = a.offset
+  ob = b.offset
+  if n_out == 0
+    val = nd_einsum2_reduce(da, db, oa, ob, n_red, red_dims, red_sa, red_sb, red_size)
+    return NDArray(Array([val]), [], [], 0)
+
+  out_dims_arr = Array(out_shape)
+  run_out(coords: Buffer[Int]) -> Array[Float]
+    mut out = array_filled(out_size, 0.0)
+    mut pa = oa
+    mut pb = ob
+    mut out_i = 0
+    while out_i < out_size
+      array_write(out, out_i, nd_einsum2_reduce(da, db, pa, pb, n_red, red_dims, red_sa, red_sb, red_size))
+      out_i += 1
+      if out_i < out_size
+        mut ax = n_out - 1
+        mut carry = true
+        while ax >= 0 and carry
+          nxt = coords.at(ax) + 1
+          pa = pa + out_sa[ax]
+          pb = pb + out_sb[ax]
+          if nxt < out_dims_arr[ax]
+            coords.set(ax, nxt)
+            carry = false
+            ()
+          else
+            pa = pa - out_dims_arr[ax] * out_sa[ax]
+            pb = pb - out_dims_arr[ax] * out_sb[ax]
+            coords.set(ax, 0)
+            ax -= 1
+            ()
+    out
+  NDArray(with_ints(n_out, 0, run_out), out_shape, nd_c_strides(out_shape), 0)
+
+// ============================================================================
+// Manipulation: concatenate, stack, vstack, hstack, where_mask, take, sort
+// ============================================================================
+
+concatenate(arrays: List[NDArray], axis: Int = 0) -> NDArray
+  items = list_compact(arrays)
+  k = len(items)
+  if k == 0
+    abort("concatenate requires at least one NDArray")
+  first = contiguous_copy(items[0])
+  r = len(first.shape)
+  ax = nd_normalize_axis(axis, r)
+  mut total_ax = 0
+  mut contigs: List[NDArray] = []
+  mut i = 0
+  while i < k
+    cur = contiguous_copy(items[i])
+    if len(cur.shape) != r
+      abort("concatenate: all arrays must have the same rank")
+    mut j = 0
+    while j < r
+      if j != ax and cur.shape[j] != first.shape[j]
+        abort("concatenate: non-concatenated dimensions must match")
+      j += 1
+    total_ax = total_ax + cur.shape[ax]
+    contigs = [cur] + contigs
+    i += 1
+  ordered = list_compact(list_reverse(contigs))
+  out_shape = nd_replace_list_int(first.shape, ax, total_ax)
+  out_size = nd_shape_size(out_shape)
+  dims = nd_axis_outer_inner(out_shape, ax)
+  outer = dims.0
+  inner = dims.2
+  if out_size == 0
+    return NDArray(array_filled(0, 0.0), out_shape, nd_c_strides(out_shape), 0)
+  mut out = array_filled(out_size, 0.0)
+  mut out_pos = 0
+  mut o = 0
+  while o < outer
+    mut m = 0
+    while m < k
+      arr = ordered[m]
+      chunk = arr.shape[ax] * inner
+      src_base = o * chunk
+      src = arr.data
+      mut p = 0
+      while p < chunk
+        array_write(out, out_pos, src[src_base + p])
+        out_pos += 1
+        p += 1
+      m += 1
+    o += 1
+  NDArray(out, out_shape, nd_c_strides(out_shape), 0)
+
+stack(arrays: List[NDArray], axis: Int = 0) -> NDArray
+  items = list_compact(arrays)
+  k = len(items)
+  if k == 0
+    abort("stack requires at least one NDArray")
+  r = len(items[0].shape)
+  ax = nd_normalize_insert_axis(axis, r)
+  mut expanded: List[NDArray] = []
+  mut i = 0
+  while i < k
+    expanded = [unsqueeze(items[i], ax)] + expanded
+    i += 1
+  concatenate(list_reverse(expanded), ax)
+
+vstack(arrays: List[NDArray]) -> NDArray
+  items = list_compact(arrays)
+  k = len(items)
+  if k == 0
+    abort("vstack requires at least one NDArray")
+  mut promoted: List[NDArray] = []
+  mut i = 0
+  while i < k
+    a = items[i]
+    p = if len(a.shape) == 1 then unsqueeze(a, 0) else a
+    promoted = [p] + promoted
+    i += 1
+  concatenate(list_reverse(promoted), 0)
+
+hstack(arrays: List[NDArray]) -> NDArray
+  items = list_compact(arrays)
+  k = len(items)
+  if k == 0
+    abort("hstack requires at least one NDArray")
+  if len(items[0].shape) == 1
+    concatenate(items, 0)
+  else
+    concatenate(items, 1)
+
+where_mask(cond: NDArray, x: NDArray, y: NDArray) -> NDArray
+  if cond.is_contiguous() and x.is_contiguous() and y.is_contiguous() and nd_shapes_equal(cond.shape, x.shape) and nd_shapes_equal(cond.shape, y.shape)
+    sz = cond.size()
+    if sz == 0
+      return NDArray(array_filled(0, 0.0), cond.shape, nd_c_strides(cond.shape), 0)
+    dc = cond.data
+    dx = x.data
+    dy = y.data
+    mut out = array_filled(sz, 0.0)
+    mut i = 0
+    while i < sz
+      array_write(out, i, if dc[i] != 0.0 then dx[i] else dy[i])
+      i += 1
+    return NDArray(out, cond.shape, nd_c_strides(cond.shape), 0)
+  s1 = broadcast_shape(cond.shape, x.shape)
+  out_shape = broadcast_shape(s1, y.shape)
+  sz = nd_shape_size(out_shape)
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), out_shape, nd_c_strides(out_shape), 0)
+  bc = contiguous_copy(broadcast_to(cond, out_shape))
+  bx = contiguous_copy(broadcast_to(x, out_shape))
+  by = contiguous_copy(broadcast_to(y, out_shape))
+  dc = bc.data
+  dx = bx.data
+  dy = by.data
+  mut out = array_filled(sz, 0.0)
+  mut i = 0
+  while i < sz
+    array_write(out, i, if dc[i] != 0.0 then dx[i] else dy[i])
+    i += 1
+  NDArray(out, out_shape, nd_c_strides(out_shape), 0)
+
+take(a: NDArray, indices: List[Int]) -> NDArray
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  idxs = list_compact(indices)
+  m = len(idxs)
+  if m == 0
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  mut out = array_filled(m, 0.0)
+  mut i = 0
+  while i < m
+    raw = idxs[i]
+    idx = if raw < 0 then raw + n else raw
+    if idx < 0 or idx >= n
+      abort("take: index " + number_text(raw) + " out of bounds for size " + number_text(n))
+    array_write(out, i, d[idx])
+    i += 1
+  NDArray(out, [m], [1], 0)
+
+// ============================================================================
+// Extended Manipulation: flip, roll, rot90, tile, repeat_1d, pad, split,
+// chunk, meshgrid, triu, tril
+// ============================================================================
+
+flip(a: NDArray, axis: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  c = contiguous_copy(a)
+  sz = c.size()
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  dims = nd_axis_outer_inner(c.shape, ax)
+  outer = dims.0
+  axis_len = dims.1
+  inner = dims.2
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * axis_len * inner
+    mut j = 0
+    while j < axis_len
+      src_j = axis_len - 1 - j
+      dst_off = base_o + j * inner
+      src_off = base_o + src_j * inner
+      mut k = 0
+      while k < inner
+        array_write(out, dst_off + k, d[src_off + k])
+        k += 1
+      j += 1
+    o += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+roll(a: NDArray, shift: Int, axis: Int) -> NDArray
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  c = contiguous_copy(a)
+  sz = c.size()
+  dims = nd_axis_outer_inner(c.shape, ax)
+  outer = dims.0
+  axis_len = dims.1
+  inner = dims.2
+  if sz == 0 or axis_len == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  s = ((shift % axis_len) + axis_len) % axis_len
+  if s == 0
+    return c
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut o = 0
+  while o < outer
+    base_o = o * axis_len * inner
+    mut j = 0
+    while j < axis_len
+      src_j = (j - s + axis_len) % axis_len
+      dst_off = base_o + j * inner
+      src_off = base_o + src_j * inner
+      mut k = 0
+      while k < inner
+        array_write(out, dst_off + k, d[src_off + k])
+        k += 1
+      j += 1
+    o += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+rot90(a: NDArray, k: Int = 1) -> NDArray
+  if len(a.shape) < 2
+    abort("rot90 requires an NDArray of rank >= 2")
+  kk = ((k % 4) + 4) % 4
+  if kk == 0
+    contiguous_copy(a)
+  elif kk == 1
+    flip(transpose(a, 0, 1), 0)
+  elif kk == 2
+    flip(flip(a, 0), 1)
+  else
+    contiguous_copy(transpose(flip(a, 0), 0, 1))
+
+tile(a: NDArray, reps: List[Int]) -> NDArray
+  reps_c = list_compact(reps)
+  r_reps = len(reps_c)
+  mut ri = 0
+  while ri < r_reps
+    if reps_c[ri] < 0
+      abort("tile: repetitions cannot be negative")
+    ri += 1
+  c = contiguous_copy(a)
+  r_a = len(c.shape)
+  d_rank = if r_reps > r_a then r_reps else r_a
+  if d_rank == 0
+    return c
+  mut a_sh: List[Int] = []
+  mut rep_sh: List[Int] = []
+  mut out_sh: List[Int] = []
+  mut i = 0
+  while i < d_rank
+    ad = if i < d_rank - r_a then 1 else c.shape[i - (d_rank - r_a)]
+    rd = if i < d_rank - r_reps then 1 else reps_c[i - (d_rank - r_reps)]
+    a_sh = [ad] + a_sh
+    rep_sh = [rd] + rep_sh
+    out_sh = [nd_checked_mul(ad, rd)] + out_sh
+    i += 1
+  a_shape = list_compact(list_reverse(a_sh))
+  out_shape = list_compact(list_reverse(out_sh))
+  out_size = nd_shape_size(out_shape)
+  if out_size == 0
+    return NDArray(array_filled(0, 0.0), out_shape, nd_c_strides(out_shape), 0)
+  a_strides = nd_c_strides(a_shape)
+  d = c.data
+  if d_rank == 1
+    n0 = a_shape[0]
+    o0 = out_shape[0]
+    mut out = array_filled(out_size, 0.0)
+    mut idx = 0
+    while idx < o0
+      array_write(out, idx, d[idx % n0])
+      idx += 1
+    return NDArray(out, out_shape, [1], 0)
+  if d_rank == 2
+    a0 = a_shape[0]
+    a1 = a_shape[1]
+    o0 = out_shape[0]
+    o1 = out_shape[1]
+    mut out = array_filled(out_size, 0.0)
+    mut out_i = 0
+    mut r0 = 0
+    while r0 < o0
+      src_r_off = (r0 % a0) * a1
+      mut c0 = 0
+      while c0 < o1
+        array_write(out, out_i, d[src_r_off + (c0 % a1)])
+        out_i += 1
+        c0 += 1
+      r0 += 1
+    return NDArray(out, out_shape, [o1, 1], 0)
+  ash_arr = Array(a_shape)
+  ast_arr = Array(a_strides)
+  osh_arr = Array(out_shape)
+  run_tile(coords: Buffer[Int]) -> Array[Float]
+    mut out = array_filled(out_size, 0.0)
+    mut out_i = 0
+    while out_i < out_size
+      mut src_pos = 0
+      mut ax = 0
+      while ax < d_rank
+        src_pos = src_pos + (coords.at(ax) % ash_arr[ax]) * ast_arr[ax]
+        ax += 1
+      array_write(out, out_i, d[src_pos])
+      out_i += 1
+      if out_i < out_size
+        mut ax2 = d_rank - 1
+        mut carry = true
+        while ax2 >= 0 and carry
+          nxt = coords.at(ax2) + 1
+          if nxt < osh_arr[ax2]
+            coords.set(ax2, nxt)
+            carry = false
+            ()
+          else
+            coords.set(ax2, 0)
+            ax2 -= 1
+            ()
+    out
+  NDArray(with_ints(d_rank, 0, run_tile), out_shape, nd_c_strides(out_shape), 0)
+
+repeat_1d(a: NDArray, repeats: Int) -> NDArray
+  if repeats < 0
+    abort("repeat_1d: repeats cannot be negative")
+  flat = flatten(a)
+  d = flat.data
+  n = len(d)
+  out_n = nd_checked_mul(n, repeats)
+  if out_n == 0
+    return NDArray(array_filled(0, 0.0), [0], [1], 0)
+  mut out = array_filled(out_n, 0.0)
+  mut pos = 0
+  mut i = 0
+  while i < n
+    v = d[i]
+    mut k = 0
+    while k < repeats
+      array_write(out, pos, v)
+      pos += 1
+      k += 1
+    i += 1
+  NDArray(out, [out_n], [1], 0)
+
+pad_2d(a: NDArray, pad_top: Int, pad_bottom: Int, pad_left: Int, pad_right: Int, value: Float = 0.0) -> NDArray
+  if len(a.shape) != 2
+    abort("pad_2d requires a 2D NDArray")
+  if pad_top < 0 or pad_bottom < 0 or pad_left < 0 or pad_right < 0
+    abort("pad_2d: padding widths cannot be negative")
+  c = contiguous_copy(a)
+  nr = c.shape[0]
+  nc = c.shape[1]
+  out_r = nr + pad_top + pad_bottom
+  out_c = nc + pad_left + pad_right
+  out_sz = nd_checked_mul(out_r, out_c)
+  mut out = array_filled(out_sz, value)
+  d = c.data
+  mut r = 0
+  while r < nr
+    dst_row = (r + pad_top) * out_c + pad_left
+    src_row = r * nc
+    mut col = 0
+    while col < nc
+      array_write(out, dst_row + col, d[src_row + col])
+      col += 1
+    r += 1
+  NDArray(out, [out_r, out_c], [out_c, 1], 0)
+
+pad_constant(a: NDArray, pad_before: Int, pad_after: Int, value: Float = 0.0) -> NDArray
+  if pad_before < 0 or pad_after < 0
+    abort("pad_constant: padding widths cannot be negative")
+  r = len(a.shape)
+  if r == 0
+    return contiguous_copy(a)
+  if r == 1
+    c = contiguous_copy(a)
+    n = c.shape[0]
+    out_n = n + pad_before + pad_after
+    mut out = array_filled(out_n, value)
+    d = c.data
+    mut i = 0
+    while i < n
+      array_write(out, pad_before + i, d[i])
+      i += 1
+    return NDArray(out, [out_n], [1], 0)
+  if r == 2
+    return pad_2d(a, pad_before, pad_after, pad_before, pad_after, value)
+  c = contiguous_copy(a)
+  mut out_sh_rev: List[Int] = []
+  mut i = 0
+  while i < r
+    out_sh_rev = [c.shape[i] + pad_before + pad_after] + out_sh_rev
+    i += 1
+  out_shape = list_compact(list_reverse(out_sh_rev))
+  out_sz = nd_shape_size(out_shape)
+  out_strides = nd_c_strides(out_shape)
+  in_sz = c.size()
+  if in_sz == 0
+    return NDArray(array_filled(out_sz, value), out_shape, out_strides, 0)
+  d = c.data
+  in_sh = Array(c.shape)
+  ost = Array(out_strides)
+  run_pad(coords: Buffer[Int]) -> Array[Float]
+    mut out = array_filled(out_sz, value)
+    mut base_out = 0
+    mut ax0 = 0
+    while ax0 < r
+      base_out = base_out + pad_before * ost[ax0]
+      ax0 += 1
+    mut dst_pos = base_out
+    mut src_i = 0
+    while src_i < in_sz
+      array_write(out, dst_pos, d[src_i])
+      src_i += 1
+      if src_i < in_sz
+        mut ax = r - 1
+        mut carry = true
+        while ax >= 0 and carry
+          nxt = coords.at(ax) + 1
+          dst_pos = dst_pos + ost[ax]
+          if nxt < in_sh[ax]
+            coords.set(ax, nxt)
+            carry = false
+            ()
+          else
+            dst_pos = dst_pos - in_sh[ax] * ost[ax]
+            coords.set(ax, 0)
+            ax -= 1
+            ()
+    out
+  NDArray(with_ints(r, 0, run_pad), out_shape, out_strides, 0)
+
+split_axis(a: NDArray, num_splits: Int, axis: Int = 0) -> List[NDArray]
+  if num_splits <= 0
+    abort("split_axis: num_splits must be positive")
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  dim = a.shape[ax]
+  if dim % num_splits != 0
+    abort("split_axis: axis dimension " + number_text(dim) + " is not divisible by " + number_text(num_splits))
+  step = dim / num_splits
+  mut parts: List[NDArray] = []
+  mut i = 0
+  while i < num_splits
+    parts = [contiguous_copy(slice_axis(a, ax, i * step, (i + 1) * step))] + parts
+    i += 1
+  list_compact(list_reverse(parts))
+
+chunk_axis(a: NDArray, chunk_size: Int, axis: Int = 0) -> List[NDArray]
+  if chunk_size <= 0
+    abort("chunk_axis: chunk_size must be positive")
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  dim = a.shape[ax]
+  mut parts: List[NDArray] = []
+  mut start = 0
+  while start < dim
+    end_i = if start + chunk_size < dim then start + chunk_size else dim
+    parts = [contiguous_copy(slice_axis(a, ax, start, end_i))] + parts
+    start = end_i
+  list_compact(list_reverse(parts))
+
+class Meshgrid2D
+  xx: NDArray
+  yy: NDArray
+
+meshgrid(x: NDArray, y: NDArray) -> Meshgrid2D
+  fx = flatten(x)
+  fy = flatten(y)
+  nx = fx.shape[0]
+  ny = fy.shape[0]
+  dx = fx.data
+  dy = fy.data
+  total = nd_checked_mul(ny, nx)
+  mut xx = array_filled(total, 0.0)
+  mut yy = array_filled(total, 0.0)
+  mut j = 0
+  while j < ny
+    yv = dy[j]
+    row_off = j * nx
+    mut i = 0
+    while i < nx
+      array_write(xx, row_off + i, dx[i])
+      array_write(yy, row_off + i, yv)
+      i += 1
+    j += 1
+  Meshgrid2D(NDArray(xx, [ny, nx], [nx, 1], 0), NDArray(yy, [ny, nx], [nx, 1], 0))
+
+triu(a: NDArray, k: Int = 0) -> NDArray
+  r = len(a.shape)
+  if r < 2
+    abort("triu requires an NDArray of rank >= 2")
+  c = contiguous_copy(a)
+  rows = c.shape[r - 2]
+  cols = c.shape[r - 1]
+  mat_sz = rows * cols
+  sz = c.size()
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  batches = sz / mat_sz
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut b = 0
+  while b < batches
+    b_off = b * mat_sz
+    mut row = 0
+    while row < rows
+      r_off = b_off + row * cols
+      c_start = if row + k > 0 then row + k else 0
+      mut col = c_start
+      while col < cols
+        array_write(out, r_off + col, d[r_off + col])
+        col += 1
+      row += 1
+    b += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+tril(a: NDArray, k: Int = 0) -> NDArray
+  r = len(a.shape)
+  if r < 2
+    abort("tril requires an NDArray of rank >= 2")
+  c = contiguous_copy(a)
+  rows = c.shape[r - 2]
+  cols = c.shape[r - 1]
+  mat_sz = rows * cols
+  sz = c.size()
+  if sz == 0
+    return NDArray(array_filled(0, 0.0), c.shape, c.strides, 0)
+  batches = sz / mat_sz
+  d = c.data
+  mut out = array_filled(sz, 0.0)
+  mut b = 0
+  while b < batches
+    b_off = b * mat_sz
+    mut row = 0
+    while row < rows
+      r_off = b_off + row * cols
+      raw_end = row + k + 1
+      c_end = if raw_end < 0 then 0 elif raw_end > cols then cols else raw_end
+      mut col = 0
+      while col < c_end
+        array_write(out, r_off + col, d[r_off + col])
+        col += 1
+      row += 1
+    b += 1
+  NDArray(out, c.shape, c.strides, 0)
+
+// ============================================================================
+// Numerical Calculus & Interpolation: diff, gradient_1d, trapz, trapz_x, interp
+// ============================================================================
+
+diff(a: NDArray, n: Int = 1, axis: Int = -1) -> NDArray
+  if n < 0
+    abort("diff: order n cannot be negative")
+  r = len(a.shape)
+  ax = nd_normalize_axis(axis, r)
+  mut cur = contiguous_copy(a)
+  if n == 0
+    return cur
+  mut step = 0
+  while step < n
+    dims = nd_axis_outer_inner(cur.shape, ax)
+    outer = dims.0
+    axis_len = dims.1
+    inner = dims.2
+    if axis_len <= 1
+      out_sh = nd_replace_list_int(cur.shape, ax, 0)
+      return NDArray(array_filled(0, 0.0), out_sh, nd_c_strides(out_sh), 0)
+    new_len = axis_len - 1
+    out_sh = nd_replace_list_int(cur.shape, ax, new_len)
+    out_sz = outer * new_len * inner
+    d = cur.data
+    mut out = array_filled(out_sz, 0.0)
+    mut o = 0
+    while o < outer
+      src_o = o * axis_len * inner
+      dst_o = o * new_len * inner
+      mut j = 0
+      while j < new_len
+        s0 = src_o + j * inner
+        s1 = s0 + inner
+        dst = dst_o + j * inner
+        mut k = 0
+        while k < inner
+          array_write(out, dst + k, d[s1 + k] - d[s0 + k])
+          k += 1
+        j += 1
+      o += 1
+    cur = NDArray(out, out_sh, nd_c_strides(out_sh), 0)
+    step += 1
+  cur
+
+gradient_1d(y: NDArray, dx: Float = 1.0) -> NDArray
+  if len(y.shape) != 1
+    abort("gradient_1d requires a 1D NDArray")
+  if dx == 0.0
+    abort("gradient_1d: dx cannot be zero")
+  c = contiguous_copy(y)
+  n = c.shape[0]
+  if n < 2
+    abort("gradient_1d requires at least 2 elements")
+  d = c.data
+  inv_dx = 1.0 / dx
+  inv_2dx = 0.5 / dx
+  mut out = array_filled(n, 0.0)
+  array_write(out, 0, (d[1] - d[0]) * inv_dx)
+  mut i = 1
+  while i < n - 1
+    array_write(out, i, (d[i + 1] - d[i - 1]) * inv_2dx)
+    i += 1
+  array_write(out, n - 1, (d[n - 1] - d[n - 2]) * inv_dx)
+  NDArray(out, [n], [1], 0)
+
+trapz(y: NDArray, dx: Float = 1.0) -> Float
+  if len(y.shape) != 1
+    abort("trapz requires a 1D NDArray")
+  c = contiguous_copy(y)
+  n = c.shape[0]
+  if n < 2
+    return 0.0
+  d = c.data
+  mut acc = 0.5 * (d[0] + d[n - 1])
+  mut i = 1
+  while i < n - 1
+    acc = acc + d[i]
+    i += 1
+  acc * dx
+
+trapz_x(y: NDArray, x: NDArray) -> Float
+  if len(y.shape) != 1 or len(x.shape) != 1
+    abort("trapz_x requires 1D NDArrays")
+  if y.shape[0] != x.shape[0]
+    abort("trapz_x: y and x lengths must match")
+  cy = contiguous_copy(y)
+  cx = contiguous_copy(x)
+  n = cy.shape[0]
+  if n < 2
+    return 0.0
+  dy = cy.data
+  dx = cx.data
+  mut acc = 0.0
+  mut i = 0
+  while i < n - 1
+    acc = acc + 0.5 * (dy[i] + dy[i + 1]) * (dx[i + 1] - dx[i])
+    i += 1
+  acc
+
+interp(x_new: NDArray, xp: NDArray, fp: NDArray) -> NDArray
+  if len(xp.shape) != 1 or len(fp.shape) != 1
+    abort("interp requires 1D xp and fp arrays")
+  n = xp.shape[0]
+  if n == 0 or n != fp.shape[0]
+    abort("interp requires non-empty xp and fp of equal length")
+  cxp = contiguous_copy(xp)
+  cfp = contiguous_copy(fp)
+  cxn = contiguous_copy(x_new)
+  dxp = cxp.data
+  dfp = cfp.data
+  dxn = cxn.data
+  m = len(dxn)
+  if m == 0
+    return NDArray(array_filled(0, 0.0), cxn.shape, cxn.strides, 0)
+  x_min = dxp[0]
+  x_max = dxp[n - 1]
+  f_min = dfp[0]
+  f_max = dfp[n - 1]
+  mut out = array_filled(m, 0.0)
+  mut i = 0
+  while i < m
+    xq = dxn[i]
+    val = if xq != xq
+      xq
+    elif xq <= x_min
+      f_min
+    elif xq >= x_max
+      f_max
+    else
+      mut lo = 0
+      mut hi = n - 1
+      while hi - lo > 1
+        mid = lo + ((hi - lo) >> 1)
+        if dxp[mid] <= xq
+          lo = mid
+        else
+          hi = mid
+      x0 = dxp[lo]
+      x1 = dxp[lo + 1]
+      if x1 == x0
+        dfp[lo]
+      else
+        t = (xq - x0) / (x1 - x0)
+        dfp[lo] + t * (dfp[lo + 1] - dfp[lo])
+    array_write(out, i, val)
+    i += 1
+  NDArray(out, cxn.shape, cxn.strides, 0)
+
+interp1d(x_new: NDArray, xp: NDArray, fp: NDArray) -> NDArray
+  interp(x_new, xp, fp)
+
+// Stable O(N log N) bottom-up merge sort on index buffer (zero recursion)
+argsort_1d(a: NDArray) -> List[Int]
+  c = flatten(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    return []
+  if n == 1
+    return [0]
+  run_sort(idx: Buffer[Int]) -> List[Int]
+    run_tmp(tmp: Buffer[Int]) -> List[Int]
+      mut i = 0
+      while i < n
+        idx.set(i, i)
+        i += 1
+      mut width = 1
+      while width < n
+        mut left = 0
+        while left < n
+          mid = if left + width < n then left + width else n
+          right = if left + 2 * width < n then left + 2 * width else n
+          mut p = left
+          mut q = mid
+          mut out_i = left
+          while p < mid and q < right
+            ip = idx.at(p)
+            iq = idx.at(q)
+            vp = d[ip]
+            vq = d[iq]
+            take_right = (vq == vq and vp != vp) or (vq < vp)
+            if take_right
+              tmp.set(out_i, iq)
+              q += 1
+            else
+              tmp.set(out_i, ip)
+              p += 1
+            out_i += 1
+          while p < mid
+            tmp.set(out_i, idx.at(p))
+            p += 1
+            out_i += 1
+          while q < right
+            tmp.set(out_i, idx.at(q))
+            q += 1
+            out_i += 1
+          left = left + 2 * width
+        mut cp = 0
+        while cp < n
+          idx.set(cp, tmp.at(cp))
+          cp += 1
+        width = width * 2
+      idx.snapshot()
+    with_ints(n, 0, run_tmp)
+  with_ints(n, 0, run_sort)
+
+private
+nd_sift_down(a: Array[Float], base: Int, start: Int, end_i: Int) -> Array[Float]
+  mut arr = a
+  mut root = start
+  while true
+    child = root * 2 + 1
+    if child > end_i
+      return arr
+    mut swap_i = root
+    if arr[base + swap_i] < arr[base + child]
+      swap_i = child
+    if child + 1 <= end_i and arr[base + swap_i] < arr[base + child + 1]
+      swap_i = child + 1
+    if swap_i == root
+      return arr
+    tmp = arr[base + root]
+    array_write(arr, base + root, arr[base + swap_i])
+    array_write(arr, base + swap_i, tmp)
+    root = swap_i
+  arr
+
+nd_heapsort_range(a: Array[Float], lo: Int, hi: Int) -> Array[Float]
+  count = hi - lo + 1
+  if count <= 1
+    return a
+  mut arr = a
+  mut start = (count - 2) / 2
+  while start >= 0
+    arr = nd_sift_down(arr, lo, start, count - 1)
+    start -= 1
+  mut end_i = count - 1
+  while end_i > 0
+    tmp = arr[lo + end_i]
+    array_write(arr, lo + end_i, arr[lo])
+    array_write(arr, lo, tmp)
+    end_i -= 1
+    arr = nd_sift_down(arr, lo, 0, end_i)
+  arr
+
+nd_introsort(a: Array[Float], lo: Int, hi: Int, depth_limit: Int) -> Array[Float]
+  mut arr = a
+  mut l = lo
+  mut r = hi
+  mut dl = depth_limit
+  while r - l >= 24
+    if dl == 0
+      return nd_heapsort_range(arr, l, r)
+    dl -= 1
+    mid = l + ((r - l) >> 1)
+    // Median-of-three pivot selection into mid
+    if arr[mid] < arr[l]
+      t0 = arr[l]
+      array_write(arr, l, arr[mid])
+      array_write(arr, mid, t0)
+    if arr[r] < arr[l]
+      t1 = arr[l]
+      array_write(arr, l, arr[r])
+      array_write(arr, r, t1)
+    if arr[r] < arr[mid]
+      t2 = arr[mid]
+      array_write(arr, mid, arr[r])
+      array_write(arr, r, t2)
+    pivot = arr[mid]
+    // Hoare partition: scan loops are pure read-only (zero array_write inside!)
+    mut i = l
+    mut j = r
+    while true
+      while arr[i] < pivot
+        i += 1
+      while arr[j] > pivot
+        j -= 1
+      if i >= j
+        break
+      tmp = arr[i]
+      array_write(arr, i, arr[j])
+      array_write(arr, j, tmp)
+      i += 1
+      j -= 1
+    // Recurse on smaller partition, tail-loop on larger (O(log N) stack depth)
+    if j - l < r - j
+      arr = nd_introsort(arr, l, j, dl)
+      l = j + 1
+    else
+      arr = nd_introsort(arr, j + 1, r, dl)
+      r = j
+  // Insertion sort on remaining tiny segment [l..r]
+  mut ii = l + 1
+  while ii <= r
+    key = arr[ii]
+    mut jj = ii - 1
+    while jj >= l and arr[jj] > key
+      array_write(arr, jj + 1, arr[jj])
+      jj -= 1
+    array_write(arr, jj + 1, key)
+    ii += 1
+  arr
+
+public
+sort_1d(a: NDArray) -> NDArray
+  c = flatten(a)
+  d = c.data
+  n = len(d)
+  if n <= 1
+    return c
+  // Partition NaNs to the tail so nd_introsort only sees ordered values.
+  mut arr = array_filled(n, 0.0)
+  mut lo_i = 0
+  mut hi_i = n - 1
+  mut ci = 0
+  while ci < n
+    v = d[ci]
+    if v != v
+      array_write(arr, hi_i, v)
+      hi_i -= 1
+    else
+      array_write(arr, lo_i, v)
+      lo_i += 1
+    ci += 1
+  if lo_i > 1
+    mut depth = 0
+    mut m = lo_i
+    while m > 1
+      m = m >> 1
+      depth += 2
+    arr = nd_introsort(arr, 0, lo_i - 1, depth)
+  NDArray(arr, [n], [1], 0)
+
+unique_1d(a: NDArray) -> NDArray
+  sorted = sort_1d(a)
+  d = sorted.data
+  n = len(d)
+  if n == 0
+    return sorted
+  mut kept: List[Float] = [d[0]]
+  mut prev = d[0]
+  mut i = 1
+  while i < n
+    cur = d[i]
+    if cur != prev
+      kept = [cur] + kept
+      prev = cur
+      ()
+    i += 1
+  from_1d(list_reverse(kept))
+
+// ============================================================================
+// Conversion & Formatting
+// ============================================================================
+
+to_array(a: NDArray) -> Array[Float]
+  contiguous_copy(a).data
+
+to_list(a: NDArray) -> List[Float]
+  c = contiguous_copy(a)
+  d = c.data
+  n = len(d)
+  if n == 0
+    return []
+  run(buf: Buffer[Float]) -> List[Float]
+    mut i = 0
+    while i < n
+      buf.set(i, d[i])
+      i += 1
+    buf.snapshot()
+  with_floats(n, 0.0, run)
+
+private
+nd_format_float(x: Float) -> String
+  if x == 0.0
+    "0"
+  else
+    float_text(x)
+
+nd_pretty_1d(d: Array[Float], start: Int, count: Int) -> String
+  mut bb = byte_buffer().append("[")
+  if count <= 10
+    mut i = 0
+    while i < count
+      if i > 0
+        bb = bb.append(", ")
+      bb = bb.append(nd_format_float(d[start + i]))
+      i += 1
+  else
+    mut i = 0
+    while i < 4
+      if i > 0
+        bb = bb.append(", ")
+      bb = bb.append(nd_format_float(d[start + i]))
+      i += 1
+    bb = bb.append(", ..., ")
+    mut j = count - 3
+    while j < count
+      if j > count - 3
+        bb = bb.append(", ")
+      bb = bb.append(nd_format_float(d[start + j]))
+      j += 1
+  bb.append("]").finish()
+
+public
+pretty(a: NDArray) -> String
+  c = contiguous_copy(a)
+  r = len(c.shape)
+  d = c.data
+  if r == 0
+    return "NDArray(" + nd_format_float(d[0]) + ")"
+  if r == 1
+    return "NDArray(" + nd_pretty_1d(d, 0, c.shape[0]) + ")"
+  if r == 2
+    rows = c.shape[0]
+    cols = c.shape[1]
+    mut bb = byte_buffer().append("NDArray([")
+    mut i = 0
+    while i < rows
+      if i > 0
+        bb = bb.append(",\n         ")
+      if rows > 10 and i == 4
+        bb = bb.append("...")
+        i = rows - 3
+        ()
+      else
+        bb = bb.append(nd_pretty_1d(d, i * cols, cols))
+        i += 1
+        ()
+    return bb.append("])").finish()
+  mut sh = byte_buffer().append("NDArray(shape=[")
+  mut i = 0
+  while i < r
+    if i > 0
+      sh = sh.append(", ")
+    sh = sh.append(number_text(c.shape[i]))
+    i += 1
+  sh = sh.append("], data=").append(nd_pretty_1d(d, 0, len(d))).append(")")
+  sh.finish()

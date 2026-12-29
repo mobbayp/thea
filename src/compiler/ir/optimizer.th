@@ -1,0 +1,3904 @@
+from thea.compiler.ir.lower import *
+from thea.compiler.ir.tail_calls import eliminate_self_tail_calls
+from thea.compiler.ir.scalar_inlining import inline_scalar_ir_program, inline_general_ir_program, general_prefix_id_from_name, general_max_prefix_id_stmts, general_collect_prefix_info, general_alloc_id, GeneralPrefixInfo
+from thea.compiler.ir.typed_ir import *
+from thea.compiler.analysis.checked_syntax import SymbolMap, EmptySymbolMap, SymbolEntry, IndexSymbol, SymbolFound, SymbolMissing
+from thea.compiler.analysis.checker_context import symbol_hash, symbol_map_put_at, symbol_map_lookup_at
+from thea.compiler.analysis.type_system import *
+from thea.language.program.builtins import thea_bare_metal_name, thea_bit_cast_name, thea_static_bytes_builtin_name, thea_c_foreign_name, thea_typed_storage_name, thea_numeric_conversion_name, thea_math_name
+from thea.language.program.tokens import *
+from thea.language.program.exact_width import *
+from thea.language.program.simd import SIMD_F32X4, SIMD_F32X8, SIMD_F64X4
+from thea.language.source_location import Span
+
+type OptimizedExprResult
+  OptimizedExpr(value: IrExpr, rewrites: Int)
+
+type OptimizedExprListResult
+  OptimizedExprList(values: List[IrExpr], rewrites: Int)
+
+type OptimizedNamedValueListResult
+  OptimizedNamedValueList(values: List[IrNamedValue], rewrites: Int)
+
+type OptimizedOptionalExprResult
+  OptimizedOptionalExpr(value: IrOptionalExpr, rewrites: Int)
+
+type OptimizedStmtResult
+  OptimizedStmt(value: IrStmt, rewrites: Int)
+
+type OptimizedStmtListResult
+  OptimizedStmtList(values: List[IrStmt], rewrites: Int)
+
+type OptimizedArmListResult
+  OptimizedArmList(values: List[IrMatchArm], rewrites: Int)
+
+type OptimizationResult
+  OptimizationResult(program: IrProgram, rewrites: Int)
+
+type LiteralKey
+  NoLiteralKey()
+  IntegerLiteralKey(kind: Int, value: Int)
+  TextLiteralKey(value: String)
+
+type TextLiteralResult
+  NotTextLiteral()
+  TextLiteral(value: String)
+
+type ListLiteralResult
+  NotListLiteral()
+  ListLiteral(values: List[IrExpr])
+
+optimizer_bool_word(value)
+  if value
+    1
+  else
+    0
+
+literal_key(value)
+  match value
+    IrNumber(number, value_type, value_span)
+      IntegerLiteralKey(0, number)
+    IrFloat(text, value_type, value_span)
+      NoLiteralKey()
+    IrBool(flag, value_type, value_span)
+      IntegerLiteralKey(1, flag)
+    IrString(text, value_type, value_span)
+      TextLiteralKey(text)
+    IrList(elements, value_type, value_span)
+      NoLiteralKey()
+    IrName(name, value_type, value_span)
+      NoLiteralKey()
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      NoLiteralKey()
+    IrUnary(op, right, value_type, value_span)
+      NoLiteralKey()
+    IrBinary(op, left, right, value_type, value_span)
+      NoLiteralKey()
+    IrCall(callee, args, value_type, value_span)
+      NoLiteralKey()
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      NoLiteralKey()
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      NoLiteralKey()
+    IrIndex(sequence, target, index, value_type, value_span)
+      NoLiteralKey()
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      NoLiteralKey()
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      NoLiteralKey()
+    IrBlockExpr(body, value_type, value_span)
+      NoLiteralKey()
+
+// A negative result keeps all non-integer expressions on their usual path.
+native_immediate_integer_kind(value_type)
+  match value_type
+    FixedIntType(kind)
+      kind
+    VariableType(id)
+      -1
+    NumberType()
+      -1
+    FloatType()
+      -1
+    F32Type()
+      -1
+    SimdType(sk)
+      -1
+    BoolType()
+      -1
+    StringType()
+      -1
+    ListType(element)
+      -1
+    ArrayType(element)
+      -1
+    FixedArrayType(element, length)
+      -1
+    FunctionType(params, result)
+      -1
+    NominalType(name)
+      -1
+    AppliedNominalType(owner, type_arguments)
+      -1
+
+native_local_operand_name(value)
+  match value
+    IrNumber(number, value_type, value_span)
+      ""
+    IrFloat(text, value_type, value_span)
+      ""
+    IrBool(flag, value_type, value_span)
+      ""
+    IrString(text, value_type, value_span)
+      ""
+    IrList(elements, value_type, value_span)
+      ""
+    IrName(name, value_type, value_span)
+      name
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      ""
+    IrUnary(op, right, value_type, value_span)
+      ""
+    IrBinary(op, left, right, value_type, value_span)
+      ""
+    IrCall(callee, args, value_type, value_span)
+      ""
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      ""
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      ""
+    IrIndex(sequence, target, index, value_type, value_span)
+      ""
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      ""
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      ""
+    IrBlockExpr(body, value_type, value_span)
+      ""
+
+text_literal(value)
+  match value
+    IrString(text, value_type, value_span)
+      TextLiteral(text)
+    IrNumber(number, value_type, value_span)
+      NotTextLiteral()
+    IrFloat(text, value_type, value_span)
+      NotTextLiteral()
+    IrBool(flag, value_type, value_span)
+      NotTextLiteral()
+    IrList(elements, value_type, value_span)
+      NotTextLiteral()
+    IrName(name, value_type, value_span)
+      NotTextLiteral()
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      NotTextLiteral()
+    IrUnary(op, right, value_type, value_span)
+      NotTextLiteral()
+    IrBinary(op, left, right, value_type, value_span)
+      NotTextLiteral()
+    IrCall(callee, args, value_type, value_span)
+      NotTextLiteral()
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      NotTextLiteral()
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      NotTextLiteral()
+    IrIndex(sequence, target, index, value_type, value_span)
+      NotTextLiteral()
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      NotTextLiteral()
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      NotTextLiteral()
+    IrBlockExpr(body, value_type, value_span)
+      NotTextLiteral()
+
+list_literal(value)
+  match value
+    IrList(elements, value_type, value_span)
+      ListLiteral(elements)
+    IrNumber(number, value_type, value_span)
+      NotListLiteral()
+    IrFloat(text, value_type, value_span)
+      NotListLiteral()
+    IrBool(flag, value_type, value_span)
+      NotListLiteral()
+    IrString(text, value_type, value_span)
+      NotListLiteral()
+    IrName(name, value_type, value_span)
+      NotListLiteral()
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      NotListLiteral()
+    IrUnary(op, right, value_type, value_span)
+      NotListLiteral()
+    IrBinary(op, left, right, value_type, value_span)
+      NotListLiteral()
+    IrCall(callee, args, value_type, value_span)
+      NotListLiteral()
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      NotListLiteral()
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      NotListLiteral()
+    IrIndex(sequence, target, index, value_type, value_span)
+      NotListLiteral()
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      NotListLiteral()
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      NotListLiteral()
+    IrBlockExpr(body, value_type, value_span)
+      NotListLiteral()
+
+same_literal_keys(left, right)
+  match left
+    NoLiteralKey()
+      -1
+    IntegerLiteralKey(left_kind, left_value)
+      match right
+        IntegerLiteralKey(right_kind, right_value)
+          if left_kind == right_kind
+            optimizer_bool_word(left_value == right_value)
+          else
+            -1
+        NoLiteralKey()
+          -1
+        TextLiteralKey(value)
+          -1
+    TextLiteralKey(left_value)
+      match right
+        TextLiteralKey(right_value)
+          optimizer_bool_word(left_value == right_value)
+        NoLiteralKey()
+          -1
+        IntegerLiteralKey(kind, value)
+          -1
+
+fold_equality(op, left, right, value_span)
+  equal = same_literal_keys(literal_key(left), literal_key(right))
+  if equal < 0
+    OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+  else
+    if op == IR_NOT_EQUAL
+      OptimizedExpr(IrBool(optimizer_bool_word(equal == 0), BoolType(), value_span), 1)
+    else
+      OptimizedExpr(IrBool(equal, BoolType(), value_span), 1)
+
+fold_int_comparison(op, left, right, value_span)
+  match literal_key(left)
+    IntegerLiteralKey(left_kind, a)
+      match literal_key(right)
+        IntegerLiteralKey(right_kind, b)
+          if left_kind == 0 and ir_expr_type(left) == ir_expr_type(right)
+            if right_kind == 0
+              if op == IR_LESS_NUMBER
+                OptimizedExpr(IrBool(optimizer_bool_word(optimizer_integer_less(a, b, ir_expr_type(left))), BoolType(), value_span), 1)
+              else
+                if op == IR_GREATER_NUMBER
+                  OptimizedExpr(IrBool(optimizer_bool_word(optimizer_integer_less(b, a, ir_expr_type(left))), BoolType(), value_span), 1)
+                else
+                  if op == IR_LESS_EQUAL_NUMBER
+                    OptimizedExpr(IrBool(optimizer_bool_word(not optimizer_integer_less(b, a, ir_expr_type(left))), BoolType(), value_span), 1)
+                  else
+                    OptimizedExpr(IrBool(optimizer_bool_word(not optimizer_integer_less(a, b, ir_expr_type(left))), BoolType(), value_span), 1)
+            else
+              OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+          else
+            OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+        NoLiteralKey()
+          OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+        TextLiteralKey(value)
+          OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+    NoLiteralKey()
+      OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+    TextLiteralKey(value)
+      OptimizedExpr(IrBinary(op, left, right, BoolType(), value_span), 0)
+
+optimizer_integer_less(left, right, value_type)
+  kind = native_immediate_integer_kind(value_type)
+  if kind >= 0 then exact_width_less(kind, left, right) else left < right
+
+// Guard the host operations too: optimization must never execute a source trap.
+optimizer_int_add_fits(a, b)
+  if b > 0
+    a <= 9223372036854775807 - b
+  else
+    if b < 0
+      a >= (0 - 9223372036854775807 - 1) - b
+    else
+      true
+
+optimizer_int_sub_fits(a, b)
+  if b > 0
+    a >= (0 - 9223372036854775807 - 1) + b
+  else
+    if b < 0
+      a <= 9223372036854775807 + b
+    else
+      true
+
+optimizer_int_mul_fits(a, b)
+  if a == 0 or b == 0
+    true
+  else
+    if a > 0
+      if b > 0
+        a <= 9223372036854775807 / b
+      else
+        b >= (0 - 9223372036854775807 - 1) / a
+    else
+      if b > 0
+        a >= (0 - 9223372036854775807 - 1) / b
+      else
+        a >= 9223372036854775807 / b
+
+fold_int_values(op, a, b, fallback, value_span)
+  if op == IR_ADD_NUMBER and optimizer_int_add_fits(a, b)
+    OptimizedExpr(IrNumber(a + b, NumberType(), value_span), 1)
+  elif op == IR_SUB_NUMBER and optimizer_int_sub_fits(a, b)
+    OptimizedExpr(IrNumber(a - b, NumberType(), value_span), 1)
+  elif op == IR_MUL_NUMBER and optimizer_int_mul_fits(a, b)
+    OptimizedExpr(IrNumber(a * b, NumberType(), value_span), 1)
+  elif (op == IR_DIV_NUMBER or op == IR_REMAINDER_NUMBER) and b != 0
+    if a == (0 - 9223372036854775807 - 1) and b == -1
+      if op == IR_REMAINDER_NUMBER
+        OptimizedExpr(IrNumber(0, NumberType(), value_span), 1)
+      else
+        fallback
+    elif op == IR_DIV_NUMBER
+      OptimizedExpr(IrNumber(a / b, NumberType(), value_span), 1)
+    else
+      OptimizedExpr(IrNumber(a % b, NumberType(), value_span), 1)
+  elif op == IR_BIT_AND
+    OptimizedExpr(IrNumber(a & b, NumberType(), value_span), 1)
+  elif op == IR_BIT_OR
+    OptimizedExpr(IrNumber(a | b, NumberType(), value_span), 1)
+  elif op == IR_BIT_XOR
+    OptimizedExpr(IrNumber(a ^ b, NumberType(), value_span), 1)
+  elif op == IR_SHIFT_LEFT
+    OptimizedExpr(IrNumber(a << (b & 63), NumberType(), value_span), 1)
+  elif op == IR_SHIFT_RIGHT
+    OptimizedExpr(IrNumber(a >> (b & 63), NumberType(), value_span), 1)
+  else
+    fallback
+
+fold_fixed_binary(op, left, right, value_type, value_span)
+  fallback = OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+  kind = native_immediate_integer_kind(value_type)
+  if kind < 0 or ir_expr_type(left) != value_type
+    fallback
+  elif op == IR_SHIFT_LEFT_FIXED or op == IR_SHIFT_RIGHT_FIXED
+    if ir_expr_type(right) != NumberType()
+      fallback
+    else
+      match literal_key(left)
+        IntegerLiteralKey(left_kind, a)
+          match literal_key(right)
+            IntegerLiteralKey(right_kind, b)
+              if left_kind != 0 or right_kind != 0 or b < 0 or b >= exact_width_bits(kind)
+                fallback
+              elif op == IR_SHIFT_LEFT_FIXED
+                OptimizedExpr(IrNumber(exact_width_shift_left(kind, a, b), value_type, value_span), 1)
+              else
+                OptimizedExpr(IrNumber(exact_width_shift_right(kind, a, b), value_type, value_span), 1)
+            NoLiteralKey()
+              fallback
+            TextLiteralKey(text)
+              fallback
+        NoLiteralKey()
+          fallback
+        TextLiteralKey(text)
+          fallback
+  elif ir_expr_type(right) != value_type
+    fallback
+  else
+    match literal_key(left)
+      IntegerLiteralKey(left_kind, a)
+        match literal_key(right)
+          IntegerLiteralKey(right_kind, b)
+            if left_kind != 0 or right_kind != 0
+              fallback
+            elif op == IR_ADD_FIXED
+              OptimizedExpr(IrNumber(exact_width_normalize(kind, wrapping_add(a, b)), value_type, value_span), 1)
+            elif op == IR_SUB_FIXED
+              OptimizedExpr(IrNumber(exact_width_normalize(kind, wrapping_sub(a, b)), value_type, value_span), 1)
+            elif op == IR_MUL_FIXED
+              OptimizedExpr(IrNumber(exact_width_normalize(kind, wrapping_mul(a, b)), value_type, value_span), 1)
+            elif op == IR_BIT_AND
+              OptimizedExpr(IrNumber(exact_width_normalize(kind, a & b), value_type, value_span), 1)
+            elif op == IR_BIT_OR
+              OptimizedExpr(IrNumber(exact_width_normalize(kind, a | b), value_type, value_span), 1)
+            elif op == IR_BIT_XOR
+              OptimizedExpr(IrNumber(exact_width_normalize(kind, a ^ b), value_type, value_span), 1)
+            elif op == IR_DIV_FIXED and b != 0 and (exact_width_is_unsigned(kind) or not (a == exact_width_minimum(kind) and b == -1))
+              OptimizedExpr(IrNumber(exact_width_divide(kind, a, b), value_type, value_span), 1)
+            elif op == IR_REMAINDER_FIXED and b != 0
+              OptimizedExpr(IrNumber(exact_width_remainder(kind, a, b), value_type, value_span), 1)
+            else
+              fallback
+          NoLiteralKey()
+            fallback
+          TextLiteralKey(text)
+            fallback
+      NoLiteralKey()
+        fallback
+      TextLiteralKey(text)
+        fallback
+
+fold_int_binary(op, left, right, value_type, value_span)
+  fallback = OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+  if value_type != NumberType()
+    fold_fixed_binary(op, left, right, value_type, value_span)
+  else
+    match literal_key(left)
+      IntegerLiteralKey(left_kind, a)
+        match literal_key(right)
+          IntegerLiteralKey(right_kind, b)
+            if left_kind == 0 and right_kind == 0
+              fold_int_values(op, a, b, fallback, value_span)
+            else
+              fallback
+          NoLiteralKey()
+            fallback
+          TextLiteralKey(value)
+            fallback
+      NoLiteralKey()
+        fallback
+      TextLiteralKey(value)
+        fallback
+
+optimize_binary(op, left, right, value_type, value_span)
+  if op == IR_CONCAT_STRING
+    match text_literal(left)
+      TextLiteral(a)
+        match text_literal(right)
+          TextLiteral(b)
+            OptimizedExpr(IrString(a + b, StringType(), value_span), 1)
+          NotTextLiteral()
+            OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+      NotTextLiteral()
+        OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+  elif op == IR_CONCAT_LIST
+    match list_literal(left)
+      ListLiteral(a)
+        match list_literal(right)
+          ListLiteral(b)
+            OptimizedExpr(IrList(a + b, value_type, value_span), 1)
+          NotListLiteral()
+            OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+      NotListLiteral()
+        OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+  elif op == IR_EQUAL or op == IR_NOT_EQUAL
+    masked = opt_signed_power_divisibility(left, right)
+    if masked.0
+      OptimizedExpr(IrBinary(op, masked.1, right, BoolType(), value_span), 1)
+    else
+      swapped = opt_signed_power_divisibility(right, left)
+      if swapped.0 then OptimizedExpr(IrBinary(op, left, swapped.1, BoolType(), value_span), 1) else fold_equality(op, left, right, value_span)
+  elif op >= IR_LESS_NUMBER and op <= IR_GREATER_EQUAL_NUMBER
+    fold_int_comparison(op, left, right, value_span)
+  else
+    match fold_int_binary(op, left, right, value_type, value_span)
+      OptimizedExpr(fval, frewrites)
+        if frewrites > 0
+          OptimizedExpr(fval, frewrites)
+        else
+          opt_float_or_algebraic(op, left, right, value_type, value_span)
+
+opt_is_pure_leaf(e: IrExpr) -> Bool
+  match e
+    IrNumber(n, vt, sp)
+      true
+    IrFloat(t, vt, sp)
+      true
+    IrBool(f, vt, sp)
+      true
+    IrName(name, vt, sp)
+      true
+    _
+      false
+
+opt_is_finite_float(v: Float) -> Bool
+  v == v and (v - v) == 0.0
+
+opt_safe_float_text(v: Float) -> String
+  if v == 0.0
+    if (1.0 / v) < 0.0 then "-0.0" else "0.0"
+  else
+    float_text(v)
+
+opt_float_literal(e: IrExpr) -> (Bool, Float)
+  match e
+    IrFloat(text, vt, sp)
+      v = parse_float(text)
+      (opt_is_finite_float(v), v)
+    _
+      (false, 0.0)
+
+opt_all_ones_value(value_type: TypeNode) -> (Bool, Int)
+  if value_type == NumberType()
+    (true, -1)
+  else
+    kind = native_immediate_integer_kind(value_type)
+    if kind >= 0
+      (true, exact_width_normalize(kind, -1))
+    else
+      (false, 0)
+
+opt_pow2_shift(v: Int, bits: Int) -> Int
+  if bits == 64 and v == (0 - 9223372036854775807 - 1)
+    return 63
+  if v <= 1
+    return -1
+  if (v & (v - 1)) != 0
+    return -1
+  mut k = 0
+  mut x = v
+  while x > 1
+    x = x >> 1
+    k = k + 1
+  if k >= 1 and k < bits then k else -1
+
+// One nontrapping signed literal, before or after constant folding. A single
+// unary minus of an Int literal is accepted; the checked Int-min negation
+// is not. Exact-width conversion calls are reserved by the checker and may
+// only be treated as literals when their argument is representable.
+signed_plain_integer(value: IrExpr) -> (Bool, Int)
+  match value
+    IrNumber(number, _, _)
+      (true, number)
+    IrUnary(op, operand, value_type, _)
+      if op == TOKEN_MINUS and value_type == NumberType()
+        match operand
+          IrNumber(number, operand_type, _)
+            if operand_type == NumberType() and number != (0 - 9223372036854775807 - 1) then (true, 0 - number) else (false, 0)
+          _
+            (false, 0)
+      else
+        (false, 0)
+    _
+      (false, 0)
+
+// (power shift or -1, literal divisor or zero for the ordinary path).
+native_literal_divisor(op: Int, left: IrExpr, right: IrExpr) -> (Int, Int)
+  vt = ir_expr_type(left)
+  if vt != ir_expr_type(right)
+    return (-1, 0)
+  kind = native_immediate_integer_kind(vt)
+  number_op = vt == NumberType() and (op == IR_DIV_NUMBER or op == IR_REMAINDER_NUMBER)
+  fixed_op = kind >= EXACT_U8 and kind <= EXACT_I64 and (op == IR_DIV_FIXED or op == IR_REMAINDER_FIXED)
+  if not number_op and not fixed_op
+    return (-1, 0)
+  constant = match right
+    IrCall(callee, args, _, _)
+      if fixed_op and len(args) == 1 and exact_width_kind(native_local_operand_name(callee)) == kind and ir_expr_type(head(args)) == NumberType()
+        arg = signed_plain_integer(head(args))
+        if arg.0 and exact_width_accepts_int(kind, arg.1) then arg else (false, 0)
+      else
+        (false, 0)
+    _
+      signed_plain_integer(right)
+  value = constant.1
+  if not constant.0 or value == 0 or (value == -1 and (op == IR_DIV_NUMBER or op == IR_DIV_FIXED))
+    return (-1, 0)
+  // Keep large unsigned divisors (including high-bit U64 patterns) on the
+  // ordinary path. Both reciprocal construction and x86 IMUL use this bound.
+  if exact_width_is_unsigned(kind) and (value < 1 or value > 2147483647)
+    return (-1, 0)
+  if value == 1 or value == -1
+    return (0, value)
+  minimum = 0 - 9223372036854775807 - 1
+  magnitude_bits = if value == minimum then minimum else (if value < 0 then 0 - value else value)
+  shift = opt_pow2_shift(magnitude_bits, if number_op then 64 else exact_width_bits(kind))
+  if shift < 0 and (value < -2147483647 or value > 2147483647) then (-1, 0) else (shift, value)
+
+opt_signed_power_divisibility(value: IrExpr, zero: IrExpr) -> (Bool, IrExpr)
+  match value
+    IrBinary(op, dividend, divisor, value_type, span)
+      if (op != IR_REMAINDER_NUMBER and op != IR_REMAINDER_FIXED) or value_type != ir_expr_type(zero) or literal_key(zero) != IntegerLiteralKey(0, 0)
+        return (false, value)
+      if exact_width_is_unsigned(native_immediate_integer_kind(value_type))
+        return (false, value)
+      power = native_literal_divisor(op, dividend, divisor)
+      if power.0 < 1
+        return (false, value)
+      // The sign of the remainder does not matter when testing for zero.
+      mask = if power.0 == 63 then 9223372036854775807 else (1 << power.0) - 1
+      (true, IrBinary(IR_BIT_AND, dividend, IrNumber(mask, value_type, span), value_type, span))
+    _
+      (false, value)
+
+opt_float_or_algebraic(op: Int, left: IrExpr, right: IrExpr, value_type: TypeNode, value_span: Span) -> OptimizedExprResult
+  // 1. Finite Float binary constant folding (preserving -0.0 sign bit; NEVER
+  // applying algebraic identities like x + 0.0 -> x or x * 0.0 -> 0.0 to Floats!)
+  if op == IR_ADD_FLOAT or op == IR_SUB_FLOAT or op == IR_MUL_FLOAT or op == IR_DIV_FLOAT
+    fl = opt_float_literal(left)
+    fr = opt_float_literal(right)
+    if fl.0 and fr.0
+      if op == IR_DIV_FLOAT and fr.1 == 0.0
+        return OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+      res = if op == IR_ADD_FLOAT then fl.1 + fr.1 elif op == IR_SUB_FLOAT then fl.1 - fr.1 elif op == IR_MUL_FLOAT then fl.1 * fr.1 else fl.1 / fr.1
+      if opt_is_finite_float(res)
+        return OptimizedExpr(IrFloat(opt_safe_float_text(res), value_type, value_span), 1)
+    return OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+
+  // 2. Boolean short-circuit and constant identities
+  lk = literal_key(left)
+  rk = literal_key(right)
+  if op == IR_AND and value_type == BoolType()
+    match lk
+      IntegerLiteralKey(k, lv)
+        if k == 1
+          if lv == 0
+            return OptimizedExpr(IrBool(0, BoolType(), value_span), 1)
+          elif ir_expr_type(right) == BoolType()
+            return OptimizedExpr(right, 1)
+        unit
+      _
+        unit
+    match rk
+      IntegerLiteralKey(k, rv)
+        if k == 1
+          if rv != 0 and ir_expr_type(left) == BoolType()
+            return OptimizedExpr(left, 1)
+          if rv == 0 and opt_is_pure_leaf(left)
+            return OptimizedExpr(IrBool(0, BoolType(), value_span), 1)
+        unit
+      _
+        unit
+    return OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+  if op == IR_OR and value_type == BoolType()
+    match lk
+      IntegerLiteralKey(k, lv)
+        if k == 1
+          if lv != 0
+            return OptimizedExpr(IrBool(1, BoolType(), value_span), 1)
+          elif ir_expr_type(right) == BoolType()
+            return OptimizedExpr(right, 1)
+        unit
+      _
+        unit
+    match rk
+      IntegerLiteralKey(k, rv)
+        if k == 1
+          if rv == 0 and ir_expr_type(left) == BoolType()
+            return OptimizedExpr(left, 1)
+          if rv != 0 and opt_is_pure_leaf(left)
+            return OptimizedExpr(IrBool(1, BoolType(), value_span), 1)
+        unit
+      _
+        unit
+    return OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+
+  // 3. Shift-by-zero identities (0 is always valid for both Int and fixed-width)
+  is_shift = op == IR_SHIFT_LEFT or op == IR_SHIFT_RIGHT or op == IR_SHIFT_LEFT_FIXED or op == IR_SHIFT_RIGHT_FIXED
+  if is_shift and ir_expr_type(left) == value_type
+    match rk
+      IntegerLiteralKey(k, rv)
+        if k == 0 and rv == 0
+          return OptimizedExpr(left, 1)
+        unit
+      _
+        unit
+
+  // 4. Integer algebraic identities (preserving exact-width & checked Int semantics)
+  is_add = op == IR_ADD_NUMBER or op == IR_ADD_FIXED
+  is_sub = op == IR_SUB_NUMBER or op == IR_SUB_FIXED
+  is_mul = op == IR_MUL_NUMBER or op == IR_MUL_FIXED
+  is_div = op == IR_DIV_NUMBER or op == IR_DIV_FIXED
+  ones = opt_all_ones_value(value_type)
+  if ir_expr_type(left) == value_type
+    match rk
+      IntegerLiteralKey(k, rv)
+        if k == 0
+          if (is_add or is_sub or op == IR_BIT_OR or op == IR_BIT_XOR) and rv == 0
+            return OptimizedExpr(left, 1)
+          if (is_mul or is_div) and rv == 1
+            return OptimizedExpr(left, 1)
+          if op == IR_BIT_AND and ones.0 and rv == ones.1
+            return OptimizedExpr(left, 1)
+          if (is_mul or op == IR_BIT_AND) and rv == 0 and opt_is_pure_leaf(left)
+            return OptimizedExpr(IrNumber(0, value_type, value_span), 1)
+          if op == IR_BIT_OR and ones.0 and rv == ones.1 and opt_is_pure_leaf(left)
+            return OptimizedExpr(IrNumber(ones.1, value_type, value_span), 1)
+        unit
+      _
+        unit
+  if ir_expr_type(right) == value_type
+    match lk
+      IntegerLiteralKey(k, lv)
+        if k == 0
+          if (is_add or op == IR_BIT_OR or op == IR_BIT_XOR) and lv == 0
+            return OptimizedExpr(right, 1)
+          if is_mul and lv == 1
+            return OptimizedExpr(right, 1)
+          if op == IR_BIT_AND and ones.0 and lv == ones.1
+            return OptimizedExpr(right, 1)
+          if (is_mul or op == IR_BIT_AND) and lv == 0 and opt_is_pure_leaf(right)
+            return OptimizedExpr(IrNumber(0, value_type, value_span), 1)
+          if op == IR_BIT_OR and ones.0 and lv == ones.1 and opt_is_pure_leaf(right)
+            return OptimizedExpr(IrNumber(ones.1, value_type, value_span), 1)
+        unit
+      _
+        unit
+  // 4b. Unsigned exact-width power-of-2 strength reductions (U8/U16/U32/U64):
+  //   u * 2^k -> u << k, 2^k * u -> u << k
+  //   u / 2^k -> u >> k
+  //   u % 2^k -> u & (2^k - 1), u % 1 -> 0 (pure leaf)
+  // NEVER applied to signed Int or I8/I16/I32/I64 (preserves negative % and overflow traps!).
+  ukind = native_immediate_integer_kind(value_type)
+  if ukind >= 0 and exact_width_is_unsigned(ukind) and ir_expr_type(left) == value_type and ir_expr_type(right) == value_type
+    ubits = exact_width_bits(ukind)
+    match rk
+      IntegerLiteralKey(k, rv)
+        if k == 0
+          if op == IR_REMAINDER_FIXED and rv == 1 and opt_is_pure_leaf(left)
+            return OptimizedExpr(IrNumber(0, value_type, value_span), 1)
+          sh = opt_pow2_shift(rv, ubits)
+          if sh >= 1
+            if op == IR_MUL_FIXED
+              return OptimizedExpr(IrBinary(IR_SHIFT_LEFT_FIXED, left, IrNumber(sh, NumberType(), value_span), value_type, value_span), 1)
+            if op == IR_DIV_FIXED
+              return OptimizedExpr(IrBinary(IR_SHIFT_RIGHT_FIXED, left, IrNumber(sh, NumberType(), value_span), value_type, value_span), 1)
+            if op == IR_REMAINDER_FIXED
+              mask = if sh == 63 then 9223372036854775807 else (rv - 1)
+              return OptimizedExpr(IrBinary(IR_BIT_AND, left, IrNumber(mask, value_type, value_span), value_type, value_span), 1)
+        unit
+      _
+        unit
+    if op == IR_MUL_FIXED
+      match lk
+        IntegerLiteralKey(k, lv)
+          if k == 0
+            sh = opt_pow2_shift(lv, ubits)
+            if sh >= 1
+              return OptimizedExpr(IrBinary(IR_SHIFT_LEFT_FIXED, right, IrNumber(sh, NumberType(), value_span), value_type, value_span), 1)
+          unit
+        _
+          unit
+
+  // 5. Same-local integer identities: a & a -> a, a | a -> a, a ^ a -> 0, a - a -> 0
+  lname = native_local_operand_name(left)
+  rname = native_local_operand_name(right)
+  if lname != "" and lname == rname and ir_expr_type(left) == value_type
+    if op == IR_BIT_AND or op == IR_BIT_OR
+      return OptimizedExpr(left, 1)
+    if op == IR_BIT_XOR or is_sub
+      return OptimizedExpr(IrNumber(0, value_type, value_span), 1)
+  OptimizedExpr(IrBinary(op, left, right, value_type, value_span), 0)
+
+optimize_ir_expr_list(values, reversed, rewrites)
+  if len(values) == 0
+    OptimizedExprList(reverse_ir_exprs(reversed, []), rewrites)
+  else
+    match optimize_ir_expr(head(values))
+      OptimizedExpr(value, next_rewrites)
+        optimize_ir_expr_list(tail(values), [value] + reversed, rewrites + next_rewrites)
+
+optimize_ir_named_values(values, reversed, rewrites)
+  if len(values) == 0
+    OptimizedNamedValueList(reverse_ir_named_values(reversed, []), rewrites)
+  else
+    match head(values)
+      IrNamedValue(name, index, value, value_span)
+        match optimize_ir_expr(value)
+          OptimizedExpr(optimized, next_rewrites)
+            item = IrNamedValue(name, index, optimized, value_span)
+            optimize_ir_named_values(tail(values), [item] + reversed, rewrites + next_rewrites)
+
+optimize_optional(value)
+  match value
+    NoIrExpr()
+      OptimizedOptionalExpr(NoIrExpr(), 0)
+    SomeIrExpr(expression)
+      match optimize_ir_expr(expression)
+        OptimizedExpr(optimized, rewrites)
+          OptimizedOptionalExpr(SomeIrExpr(optimized), rewrites)
+
+optimize_conditional_arms(condition, consequent, alternative, value_type, value_span, condition_rewrites)
+  match optimize_ir_expr(consequent)
+    OptimizedExpr(optimized_consequent, consequent_rewrites)
+      match optimize_ir_expr(alternative)
+        OptimizedExpr(optimized_alternative, alternative_rewrites)
+          total = condition_rewrites + consequent_rewrites + alternative_rewrites
+          OptimizedExpr(IrConditional(condition, optimized_consequent, optimized_alternative, value_type, value_span), total)
+
+optimize_constant_conditional_arm(selected, condition, consequent, alternative, value_type, value_span, condition_rewrites)
+  if ir_expr_type(selected) == value_type
+    match optimize_ir_expr(selected)
+      OptimizedExpr(optimized, selected_rewrites)
+        OptimizedExpr(optimized, condition_rewrites + selected_rewrites + 1)
+  else
+    optimize_conditional_arms(condition, consequent, alternative, value_type, value_span, condition_rewrites)
+
+opt_exact_widens_losslessly(src_kind: Int, dst_kind: Int) -> Bool
+  src_kind >= 0 and dst_kind >= 0 and src_kind != EXACT_U64 and exact_width_minimum(dst_kind) <= exact_width_minimum(src_kind) and exact_width_maximum(src_kind) <= exact_width_maximum(dst_kind)
+
+// Fold checked conversions whose argument is a known valid scalar, plus
+// provably lossless same-tag round-trips and wrapping_* constant/identity ops.
+// Invalid ranges remain calls so runtime diagnostics and effect order stay exact.
+optimizer_fold_numeric_call(callee, args, value_type, value_span)
+  fallback = OptimizedExpr(IrCall(callee, args, value_type, value_span), 0)
+  name = native_local_operand_name(callee)
+  if len(args) == 2 and value_type == NumberType() and (name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul")
+    a0 = args[0]
+    a1 = args[1]
+    if ir_expr_type(a0) != NumberType() or ir_expr_type(a1) != NumberType()
+      return fallback
+    k0 = literal_key(a0)
+    k1 = literal_key(a1)
+    match k0
+      IntegerLiteralKey(lk0, v0)
+        if lk0 == 0
+          match k1
+            IntegerLiteralKey(lk1, v1)
+              if lk1 == 0
+                if name == "wrapping_add"
+                  return OptimizedExpr(IrNumber(wrapping_add(v0, v1), NumberType(), value_span), 1)
+                elif name == "wrapping_sub"
+                  return OptimizedExpr(IrNumber(wrapping_sub(v0, v1), NumberType(), value_span), 1)
+                else
+                  return OptimizedExpr(IrNumber(wrapping_mul(v0, v1), NumberType(), value_span), 1)
+              unit
+            _
+              unit
+          if name == "wrapping_add" and v0 == 0
+            return OptimizedExpr(a1, 1)
+          if name == "wrapping_mul" and v0 == 1
+            return OptimizedExpr(a1, 1)
+          if name == "wrapping_mul" and v0 == 0 and opt_is_pure_leaf(a1)
+            return OptimizedExpr(IrNumber(0, NumberType(), value_span), 1)
+        unit
+      _
+        unit
+    match k1
+      IntegerLiteralKey(lk1, v1)
+        if lk1 == 0
+          if (name == "wrapping_add" or name == "wrapping_sub") and v1 == 0
+            return OptimizedExpr(a0, 1)
+          if name == "wrapping_mul" and v1 == 1
+            return OptimizedExpr(a0, 1)
+          if name == "wrapping_mul" and v1 == 0 and opt_is_pure_leaf(a0)
+            return OptimizedExpr(IrNumber(0, NumberType(), value_span), 1)
+        unit
+      _
+        unit
+    if name == "wrapping_sub"
+      n0 = native_local_operand_name(a0)
+      n1 = native_local_operand_name(a1)
+      if n0 != "" and n0 == n1
+        return OptimizedExpr(IrNumber(0, NumberType(), value_span), 1)
+    return fallback
+  if len(args) == 2 and name == "@thea:eq:StaticBytes" and value_type == BoolType()
+    n0 = native_local_operand_name(args[0])
+    n1 = native_local_operand_name(args[1])
+    if n0 != "" and n0 == n1
+      return OptimizedExpr(IrBool(1, BoolType(), value_span), 1)
+    match (args[0], args[1])
+      (IrCall(c0, a0, _, _), IrCall(c1, a1, _, _))
+        if native_local_operand_name(c0) == "static_bytes" and native_local_operand_name(c1) == "static_bytes" and len(a0) == 1 and len(a1) == 1
+          match (head(a0), head(a1))
+            (IrString(t0, _, _), IrString(t1, _, _))
+              return OptimizedExpr(IrBool(if t0 == t1 then 1 else 0, BoolType(), value_span), 1)
+            _
+              unit
+      _
+        unit
+    return fallback
+  if len(args) == 2 and name == "byte_at" and value_type == NumberType()
+    match (args[0], args[1])
+      (IrCall(sc, sargs, _, _), IrNumber(idx, NumberType(), _))
+        if native_local_operand_name(sc) == "static_bytes" and len(sargs) == 1
+          match head(sargs)
+            IrString(txt, _, _)
+              n = len(txt)
+              k = if idx < 0 then idx + n else idx
+              if k >= 0 and k < n
+                return OptimizedExpr(IrNumber(byte_at(txt, k), NumberType(), value_span), 1)
+            _
+              unit
+      _
+        unit
+    return fallback
+  if len(args) != 1
+    return fallback
+  kind = exact_width_kind(name)
+  argument = head(args)
+  if name == "len" and value_type == NumberType()
+    match argument
+      IrCall(sc, sargs, _, _)
+        if native_local_operand_name(sc) == "static_bytes" and len(sargs) == 1
+          match head(sargs)
+            IrString(txt, _, _)
+              return OptimizedExpr(IrNumber(len(txt), NumberType(), value_span), 1)
+            _
+              unit
+      _
+        unit
+  if name == "u64_bits" and value_type == FixedIntType(EXACT_U64) and ir_expr_type(argument) == NumberType()
+    match argument
+      IrNumber(number, _, _)
+        return OptimizedExpr(IrNumber(number, value_type, value_span), 1)
+      IrCall(ic, iargs, _, _)
+        if len(iargs) == 1 and native_local_operand_name(ic) == "i64_bits" and ir_expr_type(head(iargs)) == FixedIntType(EXACT_U64)
+          return OptimizedExpr(head(iargs), 1)
+      _
+        unit
+    return fallback
+  if name == "i64_bits" and value_type == NumberType() and ir_expr_type(argument) == FixedIntType(EXACT_U64)
+    match argument
+      IrNumber(number, _, _)
+        return OptimizedExpr(IrNumber(number, value_type, value_span), 1)
+      IrCall(ic, iargs, _, _)
+        if len(iargs) == 1 and native_local_operand_name(ic) == "u64_bits" and ir_expr_type(head(iargs)) == NumberType()
+          return OptimizedExpr(head(iargs), 1)
+      _
+        unit
+    return fallback
+  // 1. Constant conversion folding (never fold out-of-range values!)
+  match literal_key(argument)
+    IntegerLiteralKey(literal_kind, number)
+      if literal_kind == 0
+        if kind >= 0 and value_type == FixedIntType(kind) and ir_expr_type(argument) == NumberType() and number >= exact_width_minimum(kind) and number <= exact_width_maximum(kind)
+          return OptimizedExpr(IrNumber(number, value_type, value_span), 1)
+        if name == "Int" and value_type == NumberType() and (ir_expr_type(argument) == NumberType() or native_immediate_integer_kind(ir_expr_type(argument)) >= 0) and (native_immediate_integer_kind(ir_expr_type(argument)) != EXACT_U64 or number >= 0)
+          return OptimizedExpr(IrNumber(number, value_type, value_span), 1)
+      unit
+    _
+      unit
+  // 2. Lossless same-tag round-trip and redundant intermediate widening folding
+  if name == "Int" and value_type == NumberType()
+    match argument
+      IrCall(inner_callee, inner_args, inner_vt, inner_sp)
+        if len(inner_args) == 1
+          inner_name = native_local_operand_name(inner_callee)
+          inner_kind = exact_width_kind(inner_name)
+          inner_arg = head(inner_args)
+          // Int(I64(x: Int)) -> x
+          if inner_kind == EXACT_I64 and ir_expr_type(inner_arg) == NumberType()
+            return OptimizedExpr(inner_arg, 1)
+          // Int(T(Int(x: narrow))) -> Int(x) when T accepts all values of narrow
+          if inner_kind >= 0 and ir_expr_type(inner_arg) == NumberType()
+            match inner_arg
+              IrCall(i2_callee, i2_args, i2_vt, i2_sp)
+                if len(i2_args) == 1 and native_local_operand_name(i2_callee) == "Int"
+                  src_kind = native_immediate_integer_kind(ir_expr_type(head(i2_args)))
+                  if opt_exact_widens_losslessly(src_kind, inner_kind)
+                    return OptimizedExpr(inner_arg, 1)
+                unit
+              _
+                unit
+        unit
+      _
+        unit
+  elif kind >= 0 and value_type == FixedIntType(kind) and ir_expr_type(argument) == NumberType()
+    match argument
+      IrCall(inner_callee, inner_args, inner_vt, inner_sp)
+        if len(inner_args) == 1 and native_local_operand_name(inner_callee) == "Int"
+          inner_arg = head(inner_args)
+          src_kind = native_immediate_integer_kind(ir_expr_type(inner_arg))
+          // T(Int(x: T)) -> x for all non-U64 exact-width types
+          if src_kind == kind and kind != EXACT_U64
+            return OptimizedExpr(inner_arg, 1)
+          // T_dst(Int(T_mid(Int(x: src)))) -> T_dst(Int(x)) when T_mid losslessly widens src
+          match inner_arg
+            IrCall(mid_callee, mid_args, mid_vt, mid_sp)
+              if len(mid_args) == 1
+                mid_kind = exact_width_kind(native_local_operand_name(mid_callee))
+                mid_arg = head(mid_args)
+                if mid_kind >= 0 and ir_expr_type(mid_arg) == NumberType()
+                  match mid_arg
+                    IrCall(base_callee, base_args, base_vt, base_sp)
+                      if len(base_args) == 1 and native_local_operand_name(base_callee) == "Int"
+                        base_kind = native_immediate_integer_kind(ir_expr_type(head(base_args)))
+                        if opt_exact_widens_losslessly(base_kind, mid_kind)
+                          return OptimizedExpr(IrCall(callee, [mid_arg], value_type, value_span), 1)
+                      unit
+                    _
+                      unit
+              unit
+            _
+              unit
+        unit
+      _
+        unit
+  fallback
+
+optimize_ir_expr(value)
+  match value
+    IrNumber(number, value_type, value_span)
+      OptimizedExpr(value, 0)
+    IrFloat(text, value_type, value_span)
+      OptimizedExpr(value, 0)
+    IrBool(flag, value_type, value_span)
+      OptimizedExpr(value, 0)
+    IrString(text, value_type, value_span)
+      OptimizedExpr(value, 0)
+    IrList(elements, value_type, value_span)
+      match optimize_ir_expr_list(elements, [], 0)
+        OptimizedExprList(optimized, rewrites)
+          OptimizedExpr(IrList(optimized, value_type, value_span), rewrites)
+    IrName(name, value_type, value_span)
+      OptimizedExpr(value, 0)
+    IrConstructor(type_name, name, field_names, layout, value_type, value_span)
+      OptimizedExpr(value, 0)
+    IrUnary(op, right, value_type, value_span)
+      match optimize_ir_expr(right)
+        OptimizedExpr(optimized, rewrites)
+          match literal_key(optimized)
+            IntegerLiteralKey(kind, flag)
+              if op == TOKEN_NOT and kind == 1
+                OptimizedExpr(IrBool(optimizer_bool_word(flag == 0), BoolType(), value_span), rewrites + 1)
+              elif op == TOKEN_MINUS and kind == 0 and value_type == NumberType() and flag != (0 - 9223372036854775807 - 1)
+                OptimizedExpr(IrNumber(0 - flag, value_type, value_span), rewrites + 1)
+              elif op == TOKEN_TILDE and kind == 0
+                if value_type == NumberType()
+                  OptimizedExpr(IrNumber(~flag, value_type, value_span), rewrites + 1)
+                else
+                  fk = native_immediate_integer_kind(value_type)
+                  if fk >= 0
+                    OptimizedExpr(IrNumber(exact_width_normalize(fk, ~flag), value_type, value_span), rewrites + 1)
+                  else
+                    OptimizedExpr(IrUnary(op, optimized, value_type, value_span), rewrites)
+              else
+                OptimizedExpr(IrUnary(op, optimized, value_type, value_span), rewrites)
+            NoLiteralKey()
+              match optimized
+                IrUnary(inner_op, inner_val, inner_vt, inner_sp)
+                  if op == TOKEN_NOT and inner_op == TOKEN_NOT and value_type == BoolType() and ir_expr_type(inner_val) == BoolType()
+                    OptimizedExpr(inner_val, rewrites + 1)
+                  elif op == TOKEN_TILDE and inner_op == TOKEN_TILDE and ir_expr_type(inner_val) == value_type and (value_type == NumberType() or native_immediate_integer_kind(value_type) >= 0)
+                    OptimizedExpr(inner_val, rewrites + 1)
+                  else
+                    OptimizedExpr(IrUnary(op, optimized, value_type, value_span), rewrites)
+                _
+                  OptimizedExpr(IrUnary(op, optimized, value_type, value_span), rewrites)
+            TextLiteralKey(text)
+              OptimizedExpr(IrUnary(op, optimized, value_type, value_span), rewrites)
+    IrBinary(op, left, right, value_type, value_span)
+      match optimize_ir_expr(left)
+        OptimizedExpr(optimized_left, left_rewrites)
+          match optimize_ir_expr(right)
+            OptimizedExpr(optimized_right, right_rewrites)
+              match optimize_binary(op, optimized_left, optimized_right, value_type, value_span)
+                OptimizedExpr(optimized, local_rewrites)
+                  OptimizedExpr(optimized, left_rewrites + right_rewrites + local_rewrites)
+    IrCall(callee, args, value_type, value_span)
+      match optimize_ir_expr(callee)
+        OptimizedExpr(optimized_callee, callee_rewrites)
+          match optimize_ir_expr_list(args, [], 0)
+            OptimizedExprList(optimized_args, arg_rewrites)
+              match optimizer_fold_numeric_call(optimized_callee, optimized_args, value_type, value_span)
+                OptimizedExpr(optimized, local_rewrites)
+                  OptimizedExpr(optimized, callee_rewrites + arg_rewrites + local_rewrites)
+    IrRecordBuild(base, type_name, name, field_names, values, layout, value_type, value_span)
+      match optimize_optional(base)
+        OptimizedOptionalExpr(optimized_base, base_rewrites)
+          match optimize_ir_named_values(values, [], 0)
+            OptimizedNamedValueList(optimized_values, rewrites)
+              OptimizedExpr(IrRecordBuild(optimized_base, type_name, name, field_names, optimized_values, layout, value_type, value_span), base_rewrites + rewrites)
+    IrFieldAccess(target, index, name, layout, value_type, value_span)
+      match optimize_ir_expr(target)
+        OptimizedExpr(optimized_target, rewrites)
+          OptimizedExpr(IrFieldAccess(optimized_target, index, name, layout, value_type, value_span), rewrites)
+    IrIndex(sequence, target, index, value_type, value_span)
+      match optimize_ir_expr(target)
+        OptimizedExpr(optimized_target, target_rewrites)
+          match optimize_ir_expr(index)
+            OptimizedExpr(optimized_index, index_rewrites)
+              OptimizedExpr(IrIndex(sequence, optimized_target, optimized_index, value_type, value_span), target_rewrites + index_rewrites)
+    IrSlice(sequence, target, start, end, value_type, value_span)
+      match optimize_ir_expr(target)
+        OptimizedExpr(optimized_target, target_rewrites)
+          match optimize_optional(start)
+            OptimizedOptionalExpr(optimized_start, start_rewrites)
+              match optimize_optional(end)
+                OptimizedOptionalExpr(optimized_end, end_rewrites)
+                  OptimizedExpr(IrSlice(sequence, optimized_target, optimized_start, optimized_end, value_type, value_span), target_rewrites + start_rewrites + end_rewrites)
+    IrConditional(condition, consequent, alternative, value_type, value_span)
+      match optimize_ir_expr(condition)
+        OptimizedExpr(optimized_condition, condition_rewrites)
+          match literal_key(optimized_condition)
+            IntegerLiteralKey(kind, flag)
+              if kind == 1
+                if flag == 0
+                  optimize_constant_conditional_arm(alternative, optimized_condition, consequent, alternative, value_type, value_span, condition_rewrites)
+                else
+                  optimize_constant_conditional_arm(consequent, optimized_condition, consequent, alternative, value_type, value_span, condition_rewrites)
+              else
+                optimize_conditional_arms(optimized_condition, consequent, alternative, value_type, value_span, condition_rewrites)
+            NoLiteralKey()
+              optimize_conditional_arms(optimized_condition, consequent, alternative, value_type, value_span, condition_rewrites)
+            TextLiteralKey(text)
+              optimize_conditional_arms(optimized_condition, consequent, alternative, value_type, value_span, condition_rewrites)
+    IrBlockExpr(body, value_type, value_span)
+      match optimize_statement_list(body, [], 0)
+        OptimizedStmtList(optimized_body, rewrites)
+          OptimizedExpr(IrBlockExpr(optimized_body, value_type, value_span), rewrites)
+
+optimize_arm_list(values, reversed, rewrites)
+  if len(values) == 0
+    OptimizedArmList(reverse_ir_arms(reversed, []), rewrites)
+  else
+    match head(values)
+      IrMatchArm(variant, bindings, body, value_span)
+        match optimize_statement_list(body, [], 0)
+          OptimizedStmtList(optimized_body, body_rewrites)
+            optimized = IrMatchArm(variant, bindings, optimized_body, value_span)
+            optimize_arm_list(tail(values), [optimized] + reversed, rewrites + body_rewrites)
+
+optimize_ir_statement(value)
+  match value
+    IrBind(name, expression, value_type, value_span)
+      match optimize_ir_expr(expression)
+        OptimizedExpr(optimized, rewrites)
+          OptimizedStmt(IrBind(name, optimized, value_type, value_span), rewrites)
+    IrFunction(name, params, body, value_type, fn_no_alloc, value_span)
+      match optimize_statement_list(body, [], 0)
+        OptimizedStmtList(optimized, rewrites)
+          OptimizedStmt(IrFunction(name, params, optimized, value_type, fn_no_alloc, value_span), rewrites)
+    IrExprStmt(expression, value_type, value_span)
+      match optimize_ir_expr(expression)
+        OptimizedExpr(optimized, rewrites)
+          OptimizedStmt(IrExprStmt(optimized, value_type, value_span), rewrites)
+    IrIf(condition, body, alternative, value_type, value_span)
+      match optimize_ir_expr(condition)
+        OptimizedExpr(optimized_condition, condition_rewrites)
+          match optimize_statement_list(body, [], 0)
+            OptimizedStmtList(optimized_body, body_rewrites)
+              match optimize_statement_list(alternative, [], 0)
+                OptimizedStmtList(optimized_alternative, alternative_rewrites)
+                  OptimizedStmt(IrIf(optimized_condition, optimized_body, optimized_alternative, value_type, value_span), condition_rewrites + body_rewrites + alternative_rewrites)
+    IrType(name, variants, layout, value_type, value_span)
+      OptimizedStmt(value, 0)
+    IrMatch(target, arms, value_type, value_span)
+      match optimize_ir_expr(target)
+        OptimizedExpr(optimized_target, target_rewrites)
+          match optimize_arm_list(arms, [], 0)
+            OptimizedArmList(optimized_arms, arm_rewrites)
+              OptimizedStmt(IrMatch(optimized_target, optimized_arms, value_type, value_span), target_rewrites + arm_rewrites)
+    IrAssign(name, expression, value_type, value_span)
+      match optimize_ir_expr(expression)
+        OptimizedExpr(optimized, rewrites)
+          OptimizedStmt(IrAssign(name, optimized, value_type, value_span), rewrites)
+    IrWhile(condition, body, value_type, value_span)
+      match optimize_ir_expr(condition)
+        OptimizedExpr(optimized_condition, condition_rewrites)
+          match optimize_statement_list(body, [], 0)
+            OptimizedStmtList(optimized_body, body_rewrites)
+              OptimizedStmt(IrWhile(optimized_condition, optimized_body, value_type, value_span), condition_rewrites + body_rewrites)
+    IrReturn(expression, value_type, value_span)
+      match optimize_ir_expr(expression)
+        OptimizedExpr(optimized, rewrites)
+          OptimizedStmt(IrReturn(optimized, value_type, value_span), rewrites)
+    IrBreak(value_type, value_span)
+      OptimizedStmt(value, 0)
+    IrContinue(value_type, value_span)
+      OptimizedStmt(value, 0)
+
+optimize_statement_list(values, reversed, rewrites)
+  if len(values) == 0
+    OptimizedStmtList(reverse_ir_statements(reversed, []), rewrites)
+  else
+    match optimize_ir_statement(head(values))
+      OptimizedStmt(value, local_rewrites)
+        optimize_statement_list(tail(values), [value] + reversed, rewrites + local_rewrites)
+
+// ============================================================================
+// Shared IR Expression Span / Type / Structural Equality Helpers
+// ============================================================================
+
+opt_expr_span(expr: IrExpr) -> Span
+  match expr
+    IrNumber(n, vt, sp)
+      sp
+    IrFloat(t, vt, sp)
+      sp
+    IrBool(f, vt, sp)
+      sp
+    IrString(t, vt, sp)
+      sp
+    IrList(el, vt, sp)
+      sp
+    IrName(name, vt, sp)
+      sp
+    IrConstructor(tn, n, fs, l, vt, sp)
+      sp
+    IrUnary(op, r, vt, sp)
+      sp
+    IrBinary(op, l, r, vt, sp)
+      sp
+    IrCall(c, a, vt, sp)
+      sp
+    IrRecordBuild(b, tn, n, fs, vs, l, vt, sp)
+      sp
+    IrFieldAccess(t, i, n, l, vt, sp)
+      sp
+    IrIndex(seq, t, i, vt, sp)
+      sp
+    IrSlice(seq, t, s, e, vt, sp)
+      sp
+    IrConditional(c, y, n, vt, sp)
+      sp
+    IrBlockExpr(b, vt, sp)
+      sp
+
+opt_stmt_type(stmt: IrStmt) -> TypeNode
+  match stmt
+    IrBind(n, v, vt, sp)
+      vt
+    IrFunction(n, p, b, vt, na, sp)
+      vt
+    IrExprStmt(v, vt, sp)
+      vt
+    IrIf(c, b, a, vt, sp)
+      vt
+    IrType(n, vs, l, vt, sp)
+      vt
+    IrMatch(t, arms, vt, sp)
+      vt
+    IrAssign(n, v, vt, sp)
+      vt
+    IrWhile(c, b, vt, sp)
+      vt
+    IrReturn(v, vt, sp)
+      vt
+    IrBreak(vt, sp)
+      vt
+    IrContinue(vt, sp)
+      vt
+
+ir_expr_structural_eq(a: IrExpr, b: IrExpr) -> Bool
+  if ir_expr_type(a) != ir_expr_type(b)
+    return false
+  match a
+    IrNumber(na, vta, spa)
+      match b
+        IrNumber(nb, vtb, spb)
+          na == nb
+        _
+          false
+    IrFloat(ta, vta, spa)
+      match b
+        IrFloat(tb, vtb, spb)
+          ta == tb
+        _
+          false
+    IrBool(fa, vta, spa)
+      match b
+        IrBool(fb, vtb, spb)
+          fa == fb
+        _
+          false
+    IrString(sa, vta, spa)
+      match b
+        IrString(sb, vtb, spb)
+          sa == sb
+        _
+          false
+    IrName(na, vta, spa)
+      match b
+        IrName(nb, vtb, spb)
+          na == nb
+        _
+          false
+    IrUnary(opa, ra, vta, spa)
+      match b
+        IrUnary(opb, rb, vtb, spb)
+          opa == opb and ir_expr_structural_eq(ra, rb)
+        _
+          false
+    IrBinary(opa, la, ra, vta, spa)
+      match b
+        IrBinary(opb, lb, rb, vtb, spb)
+          opa == opb and ir_expr_structural_eq(la, lb) and ir_expr_structural_eq(ra, rb)
+        _
+          false
+    IrFieldAccess(ta, ia, na, lay_a, vta, spa)
+      match b
+        IrFieldAccess(tb, ib, nb, lay_b, vtb, spb)
+          ia == ib and na == nb and lay_a == lay_b and ir_expr_structural_eq(ta, tb)
+        _
+          false
+    IrIndex(seqa, ta, ia, vta, spa)
+      match b
+        IrIndex(seqb, tb, ib, vtb, spb)
+          seqa == seqb and ir_expr_structural_eq(ta, tb) and ir_expr_structural_eq(ia, ib)
+        _
+          false
+    IrCall(ca, argsa, vta, spa)
+      match b
+        IrCall(cb, argsb, vtb, spb)
+          if not ir_expr_structural_eq(ca, cb) or len(argsa) != len(argsb)
+            return false
+          mut i = 0
+          n = len(argsa)
+          while i < n
+            if not ir_expr_structural_eq(argsa[i], argsb[i])
+              return false
+            i = i + 1
+          true
+        _
+          false
+    IrConditional(ca, ya, na, vta, spa)
+      match b
+        IrConditional(cb, yb, nb, vtb, spb)
+          ir_expr_structural_eq(ca, cb) and ir_expr_structural_eq(ya, yb) and ir_expr_structural_eq(na, nb)
+        _
+          false
+    _
+      false
+
+// ============================================================================
+// Dead Branch & Dead Loop Elimination (Speed Mode Only, Never Debug-Lines)
+// ============================================================================
+
+dce_is_bind(st: IrStmt) -> Bool
+  match st
+    IrBind(n, v, vt, sp)
+      true
+    _
+      false
+
+dce_stmts_have_bind(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    if dce_is_bind(st)
+      return true
+  false
+
+dce_stmts_have_ctrl(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    match st
+      IrBreak(vt, sp)
+        return true
+      IrContinue(vt, sp)
+        return true
+      IrReturn(v, vt, sp)
+        return true
+      IrIf(c, y, n, vt, sp)
+        if dce_stmts_have_ctrl(y) or dce_stmts_have_ctrl(n)
+          return true
+        unit
+      IrWhile(c, b, vt, sp)
+        if dce_stmts_have_ctrl(b)
+          return true
+        unit
+      IrMatch(t, arms, vt, sp)
+        for arm in arms
+          if dce_stmts_have_ctrl(arm.body)
+            return true
+        unit
+      _
+        unit
+  false
+
+dce_last_matches_type(stmts: List[IrStmt], vt: TypeNode, is_tail: Bool) -> Bool
+  if not is_tail
+    true
+  elif len(stmts) == 0
+    false
+  else
+    opt_stmt_type(stmts[len(stmts) - 1]) == vt
+
+dce_cfg_expr(expr: IrExpr) -> (IrExpr, Int)
+  match expr
+    IrUnary(op, right, vt, sp)
+      r = dce_cfg_expr(right)
+      (IrUnary(op, r.0, vt, sp), r.1)
+    IrBinary(op, left, right, vt, sp)
+      r1 = dce_cfg_expr(left)
+      r2 = dce_cfg_expr(right)
+      (IrBinary(op, r1.0, r2.0, vt, sp), r1.1 + r2.1)
+    IrCall(callee, args, vt, sp)
+      rc = dce_cfg_expr(callee)
+      mut rew = rc.1
+      mut nargs: List[IrExpr] = []
+      for a in args
+        ra = dce_cfg_expr(a)
+        nargs = [ra.0] + nargs
+        rew = rew + ra.1
+      (IrCall(rc.0, list_reverse(nargs), vt, sp), rew)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = dce_cfg_expr(target)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = dce_cfg_expr(target)
+      r2 = dce_cfg_expr(idx)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r1.1 + r2.1)
+    IrConditional(c, y, n, vt, sp)
+      r1 = dce_cfg_expr(c)
+      r2 = dce_cfg_expr(y)
+      r3 = dce_cfg_expr(n)
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), r1.1 + r2.1 + r3.1)
+    IrBlockExpr(body, vt, sp)
+      rb = dce_cfg_stmts(body)
+      (IrBlockExpr(rb.0, vt, sp), rb.1)
+    _
+      (expr, 0)
+
+dce_cfg_stmts(stmts: List[IrStmt]) -> (List[IrStmt], Int)
+  mut out: List[IrStmt] = []
+  mut rewrites = 0
+  n = len(stmts)
+  mut i = 0
+  while i < n
+    st = stmts[i]
+    is_tail = (i == n - 1)
+    match st
+      IrIf(cond, yes, no, vt, sp)
+        rc = dce_cfg_expr(cond)
+        ry = dce_cfg_stmts(yes)
+        rn = dce_cfg_stmts(no)
+        rewrites = rewrites + rc.1 + ry.1 + rn.1
+        match rc.0
+          IrBool(flag, _, _)
+            chosen = if flag != 0 then ry.0 else rn.0
+            if len(chosen) == 0
+              if is_tail
+                if vt == NumberType()
+                  out = [IrExprStmt(IrNumber(0, vt, sp), vt, sp)] + out
+                  rewrites = rewrites + 1
+                else
+                  out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+              else
+                rewrites = rewrites + 1
+              unit
+            elif not dce_stmts_have_bind(chosen) and dce_last_matches_type(chosen, vt, is_tail)
+              for cst in chosen
+                out = [cst] + out
+              rewrites = rewrites + 1
+              unit
+            elif not dce_stmts_have_ctrl(chosen) and dce_last_matches_type(chosen, vt, is_tail)
+              out = [IrExprStmt(IrBlockExpr(chosen, vt, sp), vt, sp)] + out
+              rewrites = rewrites + 1
+              unit
+            else
+              out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+              unit
+          _
+            out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+            unit
+        unit
+      IrWhile(cond, body, vt, sp)
+        rc = dce_cfg_expr(cond)
+        rb = dce_cfg_stmts(body)
+        rewrites = rewrites + rc.1 + rb.1
+        match rc.0
+          IrBool(flag, _, _)
+            if flag == 0
+              if is_tail
+                if vt == NumberType()
+                  out = [IrExprStmt(IrNumber(0, vt, sp), vt, sp)] + out
+                  rewrites = rewrites + 1
+                else
+                  out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+              else
+                rewrites = rewrites + 1
+            else
+              out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+            unit
+          _
+            out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+            unit
+        unit
+      IrMatch(target, arms, vt, sp)
+        rt = dce_cfg_expr(target)
+        rewrites = rewrites + rt.1
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          ra = dce_cfg_stmts(arm.body)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          rewrites = rewrites + ra.1
+        out = [IrMatch(rt.0, list_reverse(narms), vt, sp)] + out
+        unit
+      IrBind(name, expr, vt, sp)
+        re = dce_cfg_expr(expr)
+        rewrites = rewrites + re.1
+        out = [IrBind(name, re.0, vt, sp)] + out
+        unit
+      IrAssign(name, expr, vt, sp)
+        re = dce_cfg_expr(expr)
+        rewrites = rewrites + re.1
+        out = [IrAssign(name, re.0, vt, sp)] + out
+        unit
+      IrExprStmt(expr, vt, sp)
+        re = dce_cfg_expr(expr)
+        rewrites = rewrites + re.1
+        out = [IrExprStmt(re.0, vt, sp)] + out
+        unit
+      IrReturn(expr, vt, sp)
+        re = dce_cfg_expr(expr)
+        rewrites = rewrites + re.1
+        out = [IrReturn(re.0, vt, sp)] + out
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = dce_cfg_stmts(body)
+        rewrites = rewrites + rb.1
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        unit
+      _
+        out = [st] + out
+        unit
+    i = i + 1
+  (list_reverse(out), rewrites)
+
+dce_cfg_program(program: IrProgram) -> OptimizationResult
+  mut out: List[IrStmt] = []
+  mut rewrites = 0
+  for st in program.statements
+    match st
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = dce_cfg_stmts(body)
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        rewrites = rewrites + rb.1
+        unit
+      _
+        out = [st] + out
+        unit
+  OptimizationResult(IrProgram(list_reverse(out), program.state), rewrites)
+
+// ============================================================================
+// Real Expression & Immutable-Field LICM (100% Trap-Safe & Bare-Metal Safe)
+// ============================================================================
+
+licm_has_name(xs: List[String], target: String) -> Bool
+  for x in xs
+    if x == target
+      return true
+  false
+
+licm_hoistable_type(vt: TypeNode) -> Bool
+  match vt
+    NumberType()
+      true
+    FixedIntType(kind)
+      true
+    FloatType()
+      true
+    F32Type()
+      true
+    SimdType(sk)
+      true
+    BoolType()
+      true
+    StringType()
+      true
+    ListType(el)
+      true
+    ArrayType(el)
+      true
+    NominalType(name)
+      true
+    _
+      false
+
+licm_collect_writes_expr(expr: IrExpr, acc: List[String]) -> List[String]
+  match expr
+    IrUnary(op, right, vt, sp)
+      licm_collect_writes_expr(right, acc)
+    IrBinary(op, left, right, vt, sp)
+      licm_collect_writes_expr(right, licm_collect_writes_expr(left, acc))
+    IrCall(callee, args, vt, sp)
+      mut out = licm_collect_writes_expr(callee, acc)
+      for a in args
+        out = licm_collect_writes_expr(a, out)
+      out
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      licm_collect_writes_expr(target, acc)
+    IrIndex(seq, target, idx, vt, sp)
+      licm_collect_writes_expr(idx, licm_collect_writes_expr(target, acc))
+    IrSlice(seq, target, s, e, vt, sp)
+      mut out = licm_collect_writes_expr(target, acc)
+      match s
+        SomeIrExpr(se)
+          out = licm_collect_writes_expr(se, out)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          out = licm_collect_writes_expr(ee, out)
+          unit
+        NoIrExpr()
+          unit
+      out
+    IrConditional(c, y, n, vt, sp)
+      licm_collect_writes_expr(n, licm_collect_writes_expr(y, licm_collect_writes_expr(c, acc)))
+    IrList(elems, vt, sp)
+      mut out = acc
+      for el in elems
+        out = licm_collect_writes_expr(el, out)
+      out
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut out = acc
+      match base
+        SomeIrExpr(be)
+          out = licm_collect_writes_expr(be, out)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        out = licm_collect_writes_expr(nv.value, out)
+      out
+    IrBlockExpr(body, vt, sp)
+      licm_collect_writes(body, acc)
+    _
+      acc
+
+licm_collect_writes(stmts: List[IrStmt], acc: List[String]) -> List[String]
+  mut out = acc
+  for st in stmts
+    match st
+      IrAssign(name, expr, vt, sp)
+        out = licm_collect_writes_expr(expr, [name] + out)
+        unit
+      IrBind(name, expr, vt, sp)
+        out = licm_collect_writes_expr(expr, [name] + out)
+        unit
+      IrExprStmt(expr, vt, sp)
+        out = licm_collect_writes_expr(expr, out)
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        out = licm_collect_writes(no, licm_collect_writes(yes, licm_collect_writes_expr(cond, out)))
+        unit
+      IrWhile(cond, body, vt, sp)
+        out = licm_collect_writes(body, licm_collect_writes_expr(cond, out))
+        unit
+      IrMatch(target, arms, vt, sp)
+        out = licm_collect_writes_expr(target, out)
+        for arm in arms
+          out = licm_collect_writes(arm.body, arm.bindings + out)
+        unit
+      IrReturn(expr, vt, sp)
+        out = licm_collect_writes_expr(expr, out)
+        unit
+      _
+        unit
+  out
+
+licm_non_u64_fixed_type(vt: TypeNode) -> Bool
+  k = native_immediate_integer_kind(vt)
+  k >= 0 and k != EXACT_U64
+
+licm_is_lossless_widening_call(cname: String, args: List[IrExpr]) -> Bool
+  dst_kind = exact_width_kind(cname)
+  if dst_kind < 0 or len(args) != 1
+    return false
+  match head(args)
+    IrCall(inner_callee, inner_args, inner_vt, inner_sp)
+      if len(inner_args) == 1 and native_local_operand_name(inner_callee) == "Int"
+        src_kind = native_immediate_integer_kind(ir_expr_type(head(inner_args)))
+        opt_exact_widens_losslessly(src_kind, dst_kind)
+      else
+        false
+    _
+      false
+
+// Only strictly pure, guaranteed non-trapping, non-allocating expressions that
+// read ONLY known non-written outer locals may be unconditionally hoisted
+// before a while loop (100% safe even on 0-trip loops and bare-metal code!).
+licm_expr_invariant_safe(expr: IrExpr, outer_locals: List[String], written: List[String]) -> Bool
+  match expr
+    IrNumber(n, vt, sp)
+      true
+    IrFloat(t, vt, sp)
+      true
+    IrBool(f, vt, sp)
+      true
+    IrString(t, vt, sp)
+      true
+    IrName(name, vt, sp)
+      licm_has_name(outer_locals, name) and not licm_has_name(written, name)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      licm_hoistable_type(vt) and licm_expr_invariant_safe(target, outer_locals, written)
+    IrUnary(op, right, vt, sp)
+      (op == TOKEN_NOT or op == TOKEN_TILDE or (op == TOKEN_MINUS and (ir_expr_type(right) == FloatType() or ir_expr_type(right) == F32Type()))) and licm_expr_invariant_safe(right, outer_locals, written)
+    IrBinary(op, left, right, vt, sp)
+      safe_op = if op == IR_ADD_FLOAT or op == IR_SUB_FLOAT or op == IR_MUL_FLOAT or op == IR_DIV_FLOAT or op == IR_ADD_F32 or op == IR_SUB_F32 or op == IR_MUL_F32 or op == IR_DIV_F32 or op == IR_ADD_SIMD or op == IR_SUB_SIMD or op == IR_MUL_SIMD
+        true
+      elif op == IR_DIV_SIMD
+        match vt
+          SimdType(sk)
+            sk == SIMD_F32X4 or sk == SIMD_F32X8 or sk == SIMD_F64X4
+          _
+            false
+      elif op == IR_ADD_FIXED or op == IR_SUB_FIXED or op == IR_MUL_FIXED
+        true
+      elif op == IR_BIT_AND or op == IR_BIT_OR or op == IR_BIT_XOR or op == IR_SHIFT_LEFT or op == IR_SHIFT_RIGHT
+        true
+      elif (op >= IR_LESS_NUMBER and op <= IR_GREATER_EQUAL_NUMBER) or (op >= IR_LESS_FLOAT and op <= IR_GREATER_EQUAL_FLOAT) or (op >= IR_LESS_F32 and op <= IR_GREATER_EQUAL_F32)
+        true
+      elif op == IR_AND or op == IR_OR
+        true
+      elif op == IR_EQUAL or op == IR_NOT_EQUAL
+        lt = ir_expr_type(left)
+        lt == NumberType() or lt == BoolType() or lt == FloatType() or lt == F32Type() or native_immediate_integer_kind(lt) >= 0
+      elif op == IR_SHIFT_LEFT_FIXED or op == IR_SHIFT_RIGHT_FIXED
+        lk = native_immediate_integer_kind(ir_expr_type(left))
+        if lk < 0
+          false
+        else
+          match right
+            IrNumber(c, _, _)
+              c >= 0 and c < exact_width_bits(lk)
+            _
+              false
+      elif op == IR_DIV_FIXED or op == IR_REMAINDER_FIXED
+        lk = native_immediate_integer_kind(ir_expr_type(left))
+        if lk < 0
+          false
+        else
+          match right
+            IrNumber(c, _, _)
+              c != 0 and (exact_width_is_unsigned(lk) or c != -1)
+            _
+              false
+      elif op == IR_DIV_NUMBER or op == IR_REMAINDER_NUMBER
+        match right
+          IrNumber(c, _, _)
+            c != 0 and c != -1
+          _
+            false
+      else
+        false
+      safe_op and licm_expr_invariant_safe(left, outer_locals, written) and licm_expr_invariant_safe(right, outer_locals, written)
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if cname == "" or licm_has_name(outer_locals, cname) or licm_has_name(written, cname)
+        return false
+      if thea_bare_metal_name(cname) or thea_c_foreign_name(cname) or thea_typed_storage_name(cname)
+        return false
+      if cname == "len" and len(args) == 1
+        licm_expr_invariant_safe(args[0], outer_locals, written)
+      elif (cname == "wrapping_add" or cname == "wrapping_sub" or cname == "wrapping_mul") and len(args) == 2
+        licm_expr_invariant_safe(args[0], outer_locals, written) and licm_expr_invariant_safe(args[1], outer_locals, written)
+      elif (thea_bit_cast_name(cname) or thea_static_bytes_builtin_name(cname)) and len(args) == 1
+        licm_expr_invariant_safe(args[0], outer_locals, written)
+      elif (cname == "Float" or cname == "I64") and len(args) == 1 and ir_expr_type(args[0]) == NumberType()
+        licm_expr_invariant_safe(args[0], outer_locals, written)
+      elif cname == "Int" and len(args) == 1 and licm_non_u64_fixed_type(ir_expr_type(args[0]))
+        licm_expr_invariant_safe(args[0], outer_locals, written)
+      elif cname == "abs_float" and len(args) == 1
+        licm_expr_invariant_safe(args[0], outer_locals, written)
+      elif licm_is_lossless_widening_call(cname, args)
+        licm_expr_invariant_safe(args[0], outer_locals, written)
+      else
+        false
+    IrConditional(c, y, n, vt, sp)
+      licm_hoistable_type(vt) and licm_expr_invariant_safe(c, outer_locals, written) and licm_expr_invariant_safe(y, outer_locals, written) and licm_expr_invariant_safe(n, outer_locals, written)
+    _
+      false
+
+licm_is_trivial(expr: IrExpr) -> Bool
+  match expr
+    IrNumber(n, vt, sp)
+      true
+    IrFloat(t, vt, sp)
+      true
+    IrBool(f, vt, sp)
+      true
+    IrString(t, vt, sp)
+      true
+    IrName(name, vt, sp)
+      true
+    _
+      false
+
+licm_expr_has_var(expr: IrExpr) -> Bool
+  match expr
+    IrName(name, vt, sp)
+      true
+    IrUnary(op, right, vt, sp)
+      licm_expr_has_var(right)
+    IrBinary(op, left, right, vt, sp)
+      licm_expr_has_var(left) or licm_expr_has_var(right)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      licm_expr_has_var(target)
+    IrIndex(seq, target, idx, vt, sp)
+      licm_expr_has_var(target) or licm_expr_has_var(idx)
+    IrCall(callee, args, vt, sp)
+      for a in args
+        if licm_expr_has_var(a)
+          return true
+      false
+    IrConditional(c, y, n, vt, sp)
+      licm_expr_has_var(c) or licm_expr_has_var(y) or licm_expr_has_var(n)
+    _
+      false
+
+licm_worth_hoisting(expr: IrExpr) -> Bool
+  not licm_is_trivial(expr) and licm_hoistable_type(ir_expr_type(expr)) and licm_expr_has_var(expr)
+
+licm_rename_expr(expr: IrExpr, old_name: String, new_name: String) -> IrExpr
+  match expr
+    IrName(name, vt, sp)
+      if name == old_name then IrName(new_name, vt, sp) else expr
+    IrUnary(op, right, vt, sp)
+      IrUnary(op, licm_rename_expr(right, old_name, new_name), vt, sp)
+    IrBinary(op, left, right, vt, sp)
+      IrBinary(op, licm_rename_expr(left, old_name, new_name), licm_rename_expr(right, old_name, new_name), vt, sp)
+    IrCall(callee, args, vt, sp)
+      mut nargs: List[IrExpr] = []
+      for a in args
+        nargs = [licm_rename_expr(a, old_name, new_name)] + nargs
+      IrCall(licm_rename_expr(callee, old_name, new_name), list_reverse(nargs), vt, sp)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      IrFieldAccess(licm_rename_expr(target, old_name, new_name), idx, fname, layout, vt, sp)
+    IrIndex(seq, target, idx, vt, sp)
+      IrIndex(seq, licm_rename_expr(target, old_name, new_name), licm_rename_expr(idx, old_name, new_name), vt, sp)
+    IrSlice(seq, target, s, e, vt, sp)
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          ns = SomeIrExpr(licm_rename_expr(se, old_name, new_name))
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          ne = SomeIrExpr(licm_rename_expr(ee, old_name, new_name))
+          unit
+        NoIrExpr()
+          unit
+      IrSlice(seq, licm_rename_expr(target, old_name, new_name), ns, ne, vt, sp)
+    IrConditional(c, y, n, vt, sp)
+      IrConditional(licm_rename_expr(c, old_name, new_name), licm_rename_expr(y, old_name, new_name), licm_rename_expr(n, old_name, new_name), vt, sp)
+    IrList(elems, vt, sp)
+      mut ne: List[IrExpr] = []
+      for el in elems
+        ne = [licm_rename_expr(el, old_name, new_name)] + ne
+      IrList(list_reverse(ne), vt, sp)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          nb = SomeIrExpr(licm_rename_expr(be, old_name, new_name))
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        nvals = [IrNamedValue(nv.name, nv.index, licm_rename_expr(nv.value, old_name, new_name), nv.span)] + nvals
+      IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp)
+    IrBlockExpr(body, vt, sp)
+      IrBlockExpr(licm_rename_stmts(body, old_name, new_name), vt, sp)
+    _
+      expr
+
+licm_rename_stmts(stmts: List[IrStmt], old_name: String, new_name: String) -> List[IrStmt]
+  mut out: List[IrStmt] = []
+  mut shadowed = false
+  for st in stmts
+    if shadowed
+      out = [st] + out
+      unit
+    else
+      match st
+        IrBind(name, expr, vt, sp)
+          out = [IrBind(name, licm_rename_expr(expr, old_name, new_name), vt, sp)] + out
+          if name == old_name
+            shadowed = true
+          unit
+        IrAssign(name, expr, vt, sp)
+          out = [IrAssign(name, licm_rename_expr(expr, old_name, new_name), vt, sp)] + out
+          unit
+        IrExprStmt(expr, vt, sp)
+          out = [IrExprStmt(licm_rename_expr(expr, old_name, new_name), vt, sp)] + out
+          unit
+        IrIf(cond, yes, no, vt, sp)
+          out = [IrIf(licm_rename_expr(cond, old_name, new_name), licm_rename_stmts(yes, old_name, new_name), licm_rename_stmts(no, old_name, new_name), vt, sp)] + out
+          unit
+        IrWhile(cond, body, vt, sp)
+          out = [IrWhile(licm_rename_expr(cond, old_name, new_name), licm_rename_stmts(body, old_name, new_name), vt, sp)] + out
+          unit
+        IrMatch(target, arms, vt, sp)
+          mut narms: List[IrMatchArm] = []
+          for arm in arms
+            abody = if licm_has_name(arm.bindings, old_name) then arm.body else licm_rename_stmts(arm.body, old_name, new_name)
+            narms = [IrMatchArm(arm.variant, arm.bindings, abody, arm.span)] + narms
+          out = [IrMatch(licm_rename_expr(target, old_name, new_name), list_reverse(narms), vt, sp)] + out
+          unit
+        IrReturn(expr, vt, sp)
+          out = [IrReturn(licm_rename_expr(expr, old_name, new_name), vt, sp)] + out
+          unit
+        _
+          out = [st] + out
+          unit
+  list_reverse(out)
+
+licm_assigned_in_expr(expr: IrExpr, target: String) -> Bool
+  match expr
+    IrUnary(op, right, vt, sp)
+      licm_assigned_in_expr(right, target)
+    IrBinary(op, left, right, vt, sp)
+      licm_assigned_in_expr(left, target) or licm_assigned_in_expr(right, target)
+    IrCall(callee, args, vt, sp)
+      if licm_assigned_in_expr(callee, target)
+        return true
+      for a in args
+        if licm_assigned_in_expr(a, target)
+          return true
+      false
+    IrFieldAccess(t, idx, fname, layout, vt, sp)
+      licm_assigned_in_expr(t, target)
+    IrIndex(seq, t, idx, vt, sp)
+      licm_assigned_in_expr(t, target) or licm_assigned_in_expr(idx, target)
+    IrSlice(seq, t, s, e, vt, sp)
+      if licm_assigned_in_expr(t, target)
+        return true
+      match s
+        SomeIrExpr(se)
+          if licm_assigned_in_expr(se, target)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          if licm_assigned_in_expr(ee, target)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      false
+    IrConditional(c, y, n, vt, sp)
+      licm_assigned_in_expr(c, target) or licm_assigned_in_expr(y, target) or licm_assigned_in_expr(n, target)
+    IrList(elems, vt, sp)
+      for el in elems
+        if licm_assigned_in_expr(el, target)
+          return true
+      false
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      match base
+        SomeIrExpr(be)
+          if licm_assigned_in_expr(be, target)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if licm_assigned_in_expr(nv.value, target)
+          return true
+      false
+    IrBlockExpr(body, vt, sp)
+      licm_assigned_in_stmts(body, target)
+    _
+      false
+
+licm_assigned_in_stmts(stmts: List[IrStmt], target: String) -> Bool
+  for st in stmts
+    match st
+      IrAssign(name, expr, vt, sp)
+        if name == target or licm_assigned_in_expr(expr, target)
+          return true
+        unit
+      IrBind(name, expr, vt, sp)
+        if licm_assigned_in_expr(expr, target)
+          return true
+        unit
+      IrExprStmt(expr, vt, sp)
+        if licm_assigned_in_expr(expr, target)
+          return true
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        if licm_assigned_in_expr(cond, target) or licm_assigned_in_stmts(yes, target) or licm_assigned_in_stmts(no, target)
+          return true
+        unit
+      IrWhile(cond, body, vt, sp)
+        if licm_assigned_in_expr(cond, target) or licm_assigned_in_stmts(body, target)
+          return true
+        unit
+      IrMatch(t, arms, vt, sp)
+        if licm_assigned_in_expr(t, target)
+          return true
+        for arm in arms
+          if licm_assigned_in_stmts(arm.body, target)
+            return true
+        unit
+      IrReturn(expr, vt, sp)
+        if licm_assigned_in_expr(expr, target)
+          return true
+        unit
+      _
+        unit
+  false
+
+class LicmSubState
+  hoisted: List[IrStmt]
+  cache: List[(IrExpr, String)]
+  outer_locals: List[String]
+  next_id: Int
+  rewrites: Int
+  hoisted_count: Int
+  reserved: SymbolMap
+
+licm_cache_lookup(expr: IrExpr, cache: List[(IrExpr, String)]) -> String
+  for item in cache
+    if ir_expr_structural_eq(expr, item.0)
+      return item.1
+  ""
+
+licm_hoist_subexpr(expr: IrExpr, written: List[String], st: LicmSubState, skip_top: Bool) -> (IrExpr, LicmSubState)
+  if not skip_top and licm_worth_hoisting(expr) and licm_expr_invariant_safe(expr, st.outer_locals, written)
+    cached = licm_cache_lookup(expr, st.cache)
+    if cached != ""
+      return (IrName(cached, ir_expr_type(expr), opt_expr_span(expr)), LicmSubState(st.hoisted, st.cache, st.outer_locals, st.next_id, st.rewrites + 1, st.hoisted_count, st.reserved))
+    if st.hoisted_count < 12
+      alloc_id = general_alloc_id(st.next_id, st.reserved)
+      fresh = "__licm_" + number_text(alloc_id)
+      vt = ir_expr_type(expr)
+      sp = opt_expr_span(expr)
+      new_st = LicmSubState([IrBind(fresh, expr, vt, sp)] + st.hoisted, [(expr, fresh)] + st.cache, [fresh] + st.outer_locals, alloc_id + 1, st.rewrites + 1, st.hoisted_count + 1, st.reserved)
+      return (IrName(fresh, vt, sp), new_st)
+  match expr
+    IrUnary(op, right, vt, sp)
+      r = licm_hoist_subexpr(right, written, st, false)
+      (IrUnary(op, r.0, vt, sp), r.1)
+    IrBinary(op, left, right, vt, sp)
+      r1 = licm_hoist_subexpr(left, written, st, false)
+      r2 = licm_hoist_subexpr(right, written, r1.1, false)
+      (IrBinary(op, r1.0, r2.0, vt, sp), r2.1)
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if thea_bare_metal_name(cname) or thea_c_foreign_name(cname)
+        return (expr, st)
+      rc = licm_hoist_subexpr(callee, written, st, false)
+      mut cur_st = rc.1
+      mut nargs: List[IrExpr] = []
+      for a in args
+        ra = licm_hoist_subexpr(a, written, cur_st, false)
+        nargs = [ra.0] + nargs
+        cur_st = ra.1
+      (IrCall(rc.0, list_reverse(nargs), vt, sp), cur_st)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = licm_hoist_subexpr(target, written, st, false)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = licm_hoist_subexpr(target, written, st, false)
+      r2 = licm_hoist_subexpr(idx, written, r1.1, false)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r2.1)
+    IrSlice(seq, target, s, e, vt, sp)
+      rt = licm_hoist_subexpr(target, written, st, false)
+      mut cur_st = rt.1
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          rs = licm_hoist_subexpr(se, written, cur_st, false)
+          ns = SomeIrExpr(rs.0)
+          cur_st = rs.1
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          re = licm_hoist_subexpr(ee, written, cur_st, false)
+          ne = SomeIrExpr(re.0)
+          cur_st = re.1
+          unit
+        NoIrExpr()
+          unit
+      (IrSlice(seq, rt.0, ns, ne, vt, sp), cur_st)
+    IrConditional(c, y, n, vt, sp)
+      r1 = licm_hoist_subexpr(c, written, st, false)
+      r2 = licm_hoist_subexpr(y, written, r1.1, false)
+      r3 = licm_hoist_subexpr(n, written, r2.1, false)
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), r3.1)
+    IrList(elems, vt, sp)
+      mut cur_st = st
+      mut nel: List[IrExpr] = []
+      for el in elems
+        re = licm_hoist_subexpr(el, written, cur_st, false)
+        nel = [re.0] + nel
+        cur_st = re.1
+      (IrList(list_reverse(nel), vt, sp), cur_st)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur_st = st
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          rb = licm_hoist_subexpr(be, written, cur_st, false)
+          nb = SomeIrExpr(rb.0)
+          cur_st = rb.1
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        rv = licm_hoist_subexpr(nv.value, written, cur_st, false)
+        nvals = [IrNamedValue(nv.name, nv.index, rv.0, nv.span)] + nvals
+        cur_st = rv.1
+      (IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp), cur_st)
+    IrBlockExpr(body, vt, sp)
+      rb = licm_hoist_subexpr_stmts(body, written, st)
+      (IrBlockExpr(rb.0, vt, sp), rb.1)
+    _
+      (expr, st)
+
+licm_hoist_subexpr_stmts(stmts: List[IrStmt], written: List[String], st: LicmSubState) -> (List[IrStmt], LicmSubState)
+  mut cur_st = st
+  mut out: List[IrStmt] = []
+  for stmt in stmts
+    match stmt
+      IrBind(name, expr, vt, sp)
+        r = licm_hoist_subexpr(expr, written, cur_st, false)
+        out = [IrBind(name, r.0, vt, sp)] + out
+        cur_st = r.1
+        unit
+      IrAssign(name, expr, vt, sp)
+        r = licm_hoist_subexpr(expr, written, cur_st, false)
+        out = [IrAssign(name, r.0, vt, sp)] + out
+        cur_st = r.1
+        unit
+      IrExprStmt(expr, vt, sp)
+        r = licm_hoist_subexpr(expr, written, cur_st, false)
+        out = [IrExprStmt(r.0, vt, sp)] + out
+        cur_st = r.1
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        rc = licm_hoist_subexpr(cond, written, cur_st, false)
+        ry = licm_hoist_subexpr_stmts(yes, written, rc.1)
+        rn = licm_hoist_subexpr_stmts(no, written, ry.1)
+        out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+        cur_st = rn.1
+        unit
+      IrWhile(cond, body, vt, sp)
+        rc = licm_hoist_subexpr(cond, written, cur_st, true)
+        rb = licm_hoist_subexpr_stmts(body, written, rc.1)
+        out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+        cur_st = rb.1
+        unit
+      IrMatch(target, arms, vt, sp)
+        rt = licm_hoist_subexpr(target, written, cur_st, false)
+        mut c = rt.1
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          ra = licm_hoist_subexpr_stmts(arm.body, written, c)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          c = ra.1
+        out = [IrMatch(rt.0, list_reverse(narms), vt, sp)] + out
+        cur_st = c
+        unit
+      IrReturn(expr, vt, sp)
+        r = licm_hoist_subexpr(expr, written, cur_st, false)
+        out = [IrReturn(r.0, vt, sp)] + out
+        cur_st = r.1
+        unit
+      _
+        out = [stmt] + out
+        unit
+  (list_reverse(out), cur_st)
+
+// Guarded LICM for potentially-trapping invariant checked Int arithmetic
+// (e.g. `i * n` inside a nested loop): ONLY hoisted when on the strictly pure
+// unconditional entry prefix of the loop body AND wrapped inside `if cond` so
+// 0-iteration loops NEVER gain a spurious trap!
+licm_is_small_constant_cond(cond: IrExpr) -> Bool
+  match cond
+    IrBinary(op, left, right, vt, sp)
+      match right
+        IrNumber(v, _, _)
+          v >= -16 and v <= 16
+        _
+          match left
+            IrNumber(v, _, _)
+              v >= -16 and v <= 16
+            _
+              false
+    _
+      false
+
+licm_is_checked_int_arith(op: Int) -> Bool
+  op == IR_ADD_NUMBER or op == IR_SUB_NUMBER or op == IR_MUL_NUMBER
+
+licm_replace_matching_expr(expr: IrExpr, target: IrExpr, fresh: String) -> (IrExpr, Int)
+  if ir_expr_structural_eq(expr, target)
+    return (IrName(fresh, ir_expr_type(expr), opt_expr_span(expr)), 1)
+  match expr
+    IrUnary(op, right, vt, sp)
+      r = licm_replace_matching_expr(right, target, fresh)
+      (IrUnary(op, r.0, vt, sp), r.1)
+    IrBinary(op, left, right, vt, sp)
+      r1 = licm_replace_matching_expr(left, target, fresh)
+      r2 = licm_replace_matching_expr(right, target, fresh)
+      (IrBinary(op, r1.0, r2.0, vt, sp), r1.1 + r2.1)
+    IrCall(callee, args, vt, sp)
+      rc = licm_replace_matching_expr(callee, target, fresh)
+      mut rew = rc.1
+      mut nargs: List[IrExpr] = []
+      for a in args
+        ra = licm_replace_matching_expr(a, target, fresh)
+        nargs = [ra.0] + nargs
+        rew = rew + ra.1
+      (IrCall(rc.0, list_reverse(nargs), vt, sp), rew)
+    IrFieldAccess(t, idx, fname, layout, vt, sp)
+      r = licm_replace_matching_expr(t, target, fresh)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1)
+    IrIndex(seq, t, idx, vt, sp)
+      r1 = licm_replace_matching_expr(t, target, fresh)
+      r2 = licm_replace_matching_expr(idx, target, fresh)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r1.1 + r2.1)
+    IrConditional(c, y, n, vt, sp)
+      r1 = licm_replace_matching_expr(c, target, fresh)
+      r2 = licm_replace_matching_expr(y, target, fresh)
+      r3 = licm_replace_matching_expr(n, target, fresh)
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), r1.1 + r2.1 + r3.1)
+    IrList(elems, vt, sp)
+      mut rew = 0
+      mut nel: List[IrExpr] = []
+      for el in elems
+        re = licm_replace_matching_expr(el, target, fresh)
+        nel = [re.0] + nel
+        rew = rew + re.1
+      (IrList(list_reverse(nel), vt, sp), rew)
+    IrSlice(seq, t, s, e, vt, sp)
+      rt = licm_replace_matching_expr(t, target, fresh)
+      mut rew = rt.1
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          rs = licm_replace_matching_expr(se, target, fresh)
+          ns = SomeIrExpr(rs.0)
+          rew = rew + rs.1
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          re = licm_replace_matching_expr(ee, target, fresh)
+          ne = SomeIrExpr(re.0)
+          rew = rew + re.1
+          unit
+        NoIrExpr()
+          unit
+      (IrSlice(seq, rt.0, ns, ne, vt, sp), rew)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut rew = 0
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          rb = licm_replace_matching_expr(be, target, fresh)
+          nb = SomeIrExpr(rb.0)
+          rew = rew + rb.1
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        rv = licm_replace_matching_expr(nv.value, target, fresh)
+        nvals = [IrNamedValue(nv.name, nv.index, rv.0, nv.span)] + nvals
+        rew = rew + rv.1
+      (IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp), rew)
+    IrBlockExpr(body, vt, sp)
+      rb = licm_replace_matching_stmts(body, target, fresh)
+      (IrBlockExpr(rb.0, vt, sp), rb.1)
+    _
+      (expr, 0)
+
+licm_replace_matching_stmts(stmts: List[IrStmt], target: IrExpr, fresh: String) -> (List[IrStmt], Int)
+  mut out: List[IrStmt] = []
+  mut rew = 0
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        r = licm_replace_matching_expr(expr, target, fresh)
+        out = [IrBind(name, r.0, vt, sp)] + out
+        rew = rew + r.1
+        unit
+      IrAssign(name, expr, vt, sp)
+        r = licm_replace_matching_expr(expr, target, fresh)
+        out = [IrAssign(name, r.0, vt, sp)] + out
+        rew = rew + r.1
+        unit
+      IrExprStmt(expr, vt, sp)
+        r = licm_replace_matching_expr(expr, target, fresh)
+        out = [IrExprStmt(r.0, vt, sp)] + out
+        rew = rew + r.1
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        rc = licm_replace_matching_expr(cond, target, fresh)
+        ry = licm_replace_matching_stmts(yes, target, fresh)
+        rn = licm_replace_matching_stmts(no, target, fresh)
+        out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+        rew = rew + rc.1 + ry.1 + rn.1
+        unit
+      IrWhile(cond, body, vt, sp)
+        rc = licm_replace_matching_expr(cond, target, fresh)
+        rb = licm_replace_matching_stmts(body, target, fresh)
+        out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+        rew = rew + rc.1 + rb.1
+        unit
+      IrMatch(t, arms, vt, sp)
+        rt = licm_replace_matching_expr(t, target, fresh)
+        rew = rew + rt.1
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          ra = licm_replace_matching_stmts(arm.body, target, fresh)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          rew = rew + ra.1
+        out = [IrMatch(rt.0, list_reverse(narms), vt, sp)] + out
+        unit
+      IrReturn(expr, vt, sp)
+        r = licm_replace_matching_expr(expr, target, fresh)
+        out = [IrReturn(r.0, vt, sp)] + out
+        rew = rew + r.1
+        unit
+      _
+        out = [st] + out
+        unit
+  (list_reverse(out), rew)
+
+// Find the first checked Int invariant binary op on the strictly pure,
+// trap-free unconditional entry prefix of an expression.
+// Returns (found: IrOptionalExpr, expr_was_pure_trapfree: Bool).
+licm_find_guarded_expr(expr: IrExpr, all_locals: List[String], outer_locals: List[String], written: List[String]) -> (IrOptionalExpr, Bool)
+  if licm_expr_invariant_safe(expr, all_locals, [])
+    return (NoIrExpr(), true)
+  match expr
+    IrUnary(op, right, vt, sp)
+      r = licm_find_guarded_expr(right, all_locals, outer_locals, written)
+      match r.0
+        SomeIrExpr(found)
+          (r.0, false)
+        NoIrExpr()
+          safe_op = op == TOKEN_NOT or op == TOKEN_TILDE or (op == TOKEN_MINUS and (ir_expr_type(right) == FloatType() or ir_expr_type(right) == F32Type()))
+          (NoIrExpr(), r.1 and safe_op)
+    IrBinary(op, left, right, vt, sp)
+      if licm_is_checked_int_arith(op) and licm_expr_invariant_safe(left, outer_locals, written) and licm_expr_invariant_safe(right, outer_locals, written) and licm_expr_has_var(expr)
+        return (SomeIrExpr(expr), false)
+      r1 = licm_find_guarded_expr(left, all_locals, outer_locals, written)
+      match r1.0
+        SomeIrExpr(found)
+          return (r1.0, false)
+        NoIrExpr()
+          unit
+      if op == IR_AND or op == IR_OR or not r1.1
+        return (NoIrExpr(), false)
+      r2 = licm_find_guarded_expr(right, all_locals, outer_locals, written)
+      match r2.0
+        SomeIrExpr(found)
+          (r2.0, false)
+        NoIrExpr()
+          (NoIrExpr(), false)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      licm_find_guarded_expr(target, all_locals, outer_locals, written)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = licm_find_guarded_expr(target, all_locals, outer_locals, written)
+      match r1.0
+        SomeIrExpr(found)
+          return (r1.0, false)
+        NoIrExpr()
+          unit
+      if not r1.1
+        return (NoIrExpr(), false)
+      r2 = licm_find_guarded_expr(idx, all_locals, outer_locals, written)
+      (r2.0, false)
+    _
+      (NoIrExpr(), false)
+
+licm_find_guarded_in_body(body: List[IrStmt], all_locals: List[String], outer_locals: List[String], written: List[String]) -> IrOptionalExpr
+  for st in body
+    match st
+      IrBind(name, expr, vt, sp)
+        r = licm_find_guarded_expr(expr, all_locals, outer_locals, written)
+        match r.0
+          SomeIrExpr(found)
+            return r.0
+          NoIrExpr()
+            if not r.1
+              return NoIrExpr()
+            unit
+        unit
+      IrAssign(name, expr, vt, sp)
+        r = licm_find_guarded_expr(expr, all_locals, outer_locals, written)
+        match r.0
+          SomeIrExpr(found)
+            return r.0
+          NoIrExpr()
+            if not r.1
+              return NoIrExpr()
+            unit
+        unit
+      IrExprStmt(expr, vt, sp)
+        r = licm_find_guarded_expr(expr, all_locals, outer_locals, written)
+        match r.0
+          SomeIrExpr(found)
+            return r.0
+          NoIrExpr()
+            if not r.1
+              return NoIrExpr()
+            unit
+        unit
+      _
+        return NoIrExpr()
+  NoIrExpr()
+
+licm_hoist_while(cond: IrExpr, body: List[IrStmt], vt: TypeNode, sp: Span, outer_locals: List[String], counter: Int, reserved: SymbolMap) -> (List[IrStmt], List[IrStmt], Int, Int, List[String])
+  written = licm_collect_writes_expr(cond, licm_collect_writes(body, []))
+  mut cur_outer = outer_locals
+  mut hoisted: List[IrStmt] = []
+  mut cache: List[(IrExpr, String)] = []
+  mut cur_id = counter
+  mut rewrites = 0
+  mut hoisted_count = 0
+
+  // Phase A: Hoist pure non-trapping invariant IrBinds anywhere on the top-level spine
+  mut spine_out: List[IrStmt] = []
+  mut remaining = body
+  while len(remaining) > 0
+    st = head(remaining)
+    rest = tail(remaining)
+    match st
+      IrBind(name, expr, bvt, bsp)
+        can_remove = len(spine_out) + len(rest) > 0
+        if can_remove and hoisted_count < 12 and not licm_is_trivial(expr) and licm_hoistable_type(bvt) and not licm_assigned_in_stmts(rest, name) and licm_expr_invariant_safe(expr, cur_outer, written)
+          cached = licm_cache_lookup(expr, cache)
+          mut fresh = cached
+          if cached == ""
+            alloc_id = general_alloc_id(cur_id, reserved)
+            fresh = "__licm_" + number_text(alloc_id) + "_" + name
+            hoisted = [IrBind(fresh, expr, bvt, bsp)] + hoisted
+            cache = [(expr, fresh)] + cache
+            cur_outer = [fresh] + cur_outer
+            cur_id = alloc_id + 1
+            hoisted_count = hoisted_count + 1
+          remaining = licm_rename_stmts(rest, name, fresh)
+          rewrites = rewrites + 1
+          unit
+        else
+          spine_out = [st] + spine_out
+          remaining = rest
+          unit
+      _
+        spine_out = [st] + spine_out
+        remaining = rest
+        unit
+  body_a = list_reverse(spine_out)
+
+  // Phase B: Hoist maximal pure non-trapping invariant subexpressions (IrFieldAccess,
+  // pure Float/Fixed/Bitwise ops, len(arr), etc.) out of cond and body statements
+  sub_st0 = LicmSubState(hoisted, cache, cur_outer, cur_id, rewrites, hoisted_count, reserved)
+  rc = licm_hoist_subexpr(cond, written, sub_st0, true)
+  rb = licm_hoist_subexpr_stmts(body_a, written, rc.1)
+  new_cond = rc.0
+  new_body = rb.0
+  cur_st = rb.1
+
+  // Phase C: Guarded hoisting (`if cond { __licm_0 = i * n; ...; while cond ... }`) for
+  // checked Int invariant ops on the strictly pure unconditional loop entry prefix
+  all_locals = cur_st.outer_locals + written
+  if cur_st.hoisted_count < 12 and not licm_is_small_constant_cond(new_cond) and licm_expr_invariant_safe(new_cond, all_locals, [])
+    mut cur_body = new_body
+    mut cur_outer_g = cur_st.outer_locals
+    mut cur_all_g = all_locals
+    mut cur_id_g = cur_st.next_id
+    mut cur_rew_g = cur_st.rewrites
+    mut gbinds: List[IrStmt] = []
+    mut g_rounds = 0
+    while g_rounds < 4 and cur_st.hoisted_count + g_rounds < 12
+      match licm_find_guarded_in_body(cur_body, cur_all_g, cur_outer_g, written)
+        SomeIrExpr(gexpr)
+          alloc_id = general_alloc_id(cur_id_g, reserved)
+          fresh = "__licm_" + number_text(alloc_id)
+          rep = licm_replace_matching_stmts(cur_body, gexpr, fresh)
+          if rep.1 > 0
+            gbinds = [IrBind(fresh, gexpr, ir_expr_type(gexpr), opt_expr_span(gexpr))] + gbinds
+            cur_body = rep.0
+            cur_outer_g = [fresh] + cur_outer_g
+            cur_all_g = [fresh] + cur_all_g
+            cur_id_g = alloc_id + 1
+            cur_rew_g = cur_rew_g + rep.1
+            g_rounds = g_rounds + 1
+          else
+            g_rounds = 4
+          unit
+        NoIrExpr()
+          g_rounds = 4
+          unit
+    if len(gbinds) > 0
+      guarded_if = IrIf(new_cond, list_reverse(gbinds) + [IrWhile(new_cond, cur_body, vt, sp)], [], vt, sp)
+      return (list_reverse(cur_st.hoisted), [guarded_if], cur_id_g, cur_rew_g, written)
+
+  (list_reverse(cur_st.hoisted), [IrWhile(new_cond, new_body, vt, sp)], cur_st.next_id, cur_st.rewrites, written)
+
+licm_is_literal_bind_in(st: IrStmt, written: List[String]) -> Bool
+  match st
+    IrBind(name, expr, vt, sp)
+      match expr
+        IrNumber(n, _, _)
+          licm_has_name(written, name)
+        _
+          false
+    _
+      false
+
+licm_stmts(stmts: List[IrStmt], locals: List[String], counter: Int, reserved: SymbolMap) -> (List[IrStmt], Int, Int)
+  mut cur_locals = locals
+  mut out: List[IrStmt] = []
+  mut cur_id = counter
+  mut rewrites = 0
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        out = [st] + out
+        cur_locals = [name] + cur_locals
+        unit
+      IrWhile(cond, body, vt, sp)
+        inner = licm_stmts(body, cur_locals, cur_id, reserved)
+        hw = licm_hoist_while(cond, inner.0, vt, sp, cur_locals, inner.1, reserved)
+        hoisted_binds = hw.0
+        loop_stmts = hw.1
+        written = hw.4
+        // Keep `[IrBind(i, 0), IrWhile(i < K, ...)]` adjacent for constant_loops
+        // by placing hoisted bindings (which cannot reference `i`) before `IrBind(i, 0)`.
+        if len(hoisted_binds) > 0 and len(out) > 0 and licm_is_literal_bind_in(head(out), written)
+          prev_bind = head(out)
+          mut rest_out = tail(out)
+          for hst in hoisted_binds
+            rest_out = [hst] + rest_out
+          rest_out = [prev_bind] + rest_out
+          for lst in loop_stmts
+            rest_out = [lst] + rest_out
+          out = rest_out
+        else
+          for hst in hoisted_binds
+            out = [hst] + out
+          for lst in loop_stmts
+            out = [lst] + out
+        for hst in hoisted_binds
+          match hst
+            IrBind(hn, he, hvt, hsp)
+              cur_locals = [hn] + cur_locals
+              unit
+            _
+              unit
+        cur_id = hw.2
+        rewrites = rewrites + inner.2 + hw.3
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        ry = licm_stmts(yes, cur_locals, cur_id, reserved)
+        rn = licm_stmts(no, cur_locals, ry.1, reserved)
+        out = [IrIf(cond, ry.0, rn.0, vt, sp)] + out
+        cur_id = rn.1
+        rewrites = rewrites + ry.2 + rn.2
+        unit
+      IrMatch(target, arms, vt, sp)
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          ra = licm_stmts(arm.body, arm.bindings + cur_locals, cur_id, reserved)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          cur_id = ra.1
+          rewrites = rewrites + ra.2
+        out = [IrMatch(target, list_reverse(narms), vt, sp)] + out
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = licm_stmts(body, params, cur_id, reserved)
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        cur_id = rb.1
+        rewrites = rewrites + rb.2
+        unit
+      _
+        out = [st] + out
+        unit
+  (list_reverse(out), cur_id, rewrites)
+
+licm_stmts_have_while(stmts: List[IrStmt]) -> Bool
+  for st in stmts
+    match st
+      IrWhile(cond, body, vt, sp)
+        return true
+      IrIf(cond, yes, no, vt, sp)
+        if licm_stmts_have_while(yes) or licm_stmts_have_while(no)
+          return true
+        unit
+      IrMatch(target, arms, vt, sp)
+        for arm in arms
+          if licm_stmts_have_while(arm.body)
+            return true
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        if licm_stmts_have_while(body)
+          return true
+        unit
+      _
+        unit
+  false
+
+licm_program(program: IrProgram) -> OptimizationResult
+  pinfo = general_collect_prefix_info(program.statements, "__licm_")
+  mut cur_id = pinfo.max_id + 1
+  mut out: List[IrStmt] = []
+  mut rewrites = 0
+  for st in program.statements
+    match st
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        if licm_stmts_have_while(body)
+          rb = licm_stmts(body, params, cur_id, pinfo.reserved)
+          out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+          cur_id = rb.1
+          rewrites = rewrites + rb.2
+        else
+          out = [st] + out
+        unit
+      _
+        out = [st] + out
+        unit
+  OptimizationResult(IrProgram(list_reverse(out), program.state), rewrites)
+
+// ============================================================================
+// Local Basic-Block CSE (Common Subexpression Elimination)
+// ============================================================================
+// Reuses already-bound pure expressions (`IrFieldAccess`, pure `IrBinary`,
+// `IrUnary`, `len(x)`, `wrapping_*`, and `Array`/`String`/`List` `IrIndex` with
+// identical local/literal index) within straight-line blocks, plus binds
+// repeated pure trap-free subexpressions within a single statement.
+// Strictly invalidates on reassignment (deps or bound name), invalidates array
+// indices on any non-pure call (`array_write` / user calls), and treats
+// bare-metal intrinsics, C FFI, and control-flow joins as full barriers.
+
+class CseEntry
+  expr: IrExpr
+  bound_name: String
+  deps: List[String]
+  is_array_index: Bool
+
+cse_is_non_mutating_builtin(name: String, locals: List[String]) -> Bool
+  if name == "" or licm_has_name(locals, name)
+    false
+  elif thea_bare_metal_name(name) or thea_c_foreign_name(name) or thea_typed_storage_name(name)
+    false
+  elif thea_numeric_conversion_name(name) or thea_math_name(name) or thea_bit_cast_name(name) or thea_static_bytes_builtin_name(name)
+    true
+  else
+    name == "len" or name == "byte_at" or name == "byte_code" or name == "head" or name == "tail" or name == "wrapping_add" or name == "wrapping_sub" or name == "wrapping_mul"
+
+cse_is_fixed_array_type(vt: TypeNode) -> Bool
+  match vt
+    FixedArrayType(el, n)
+      true
+    _
+      false
+
+cse_collect_deps(expr: IrExpr, acc: List[String]) -> List[String]
+  match expr
+    IrName(name, vt, sp)
+      if licm_has_name(acc, name) then acc else [name] + acc
+    IrUnary(op, right, vt, sp)
+      cse_collect_deps(right, acc)
+    IrBinary(op, left, right, vt, sp)
+      cse_collect_deps(right, cse_collect_deps(left, acc))
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      cse_collect_deps(target, acc)
+    IrIndex(seq, target, idx, vt, sp)
+      cse_collect_deps(idx, cse_collect_deps(target, acc))
+    IrSlice(seq, target, s, e, vt, sp)
+      mut out = cse_collect_deps(target, acc)
+      match s
+        SomeIrExpr(se)
+          out = cse_collect_deps(se, out)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          out = cse_collect_deps(ee, out)
+          unit
+        NoIrExpr()
+          unit
+      out
+    IrConditional(c, y, n, vt, sp)
+      cse_collect_deps(n, cse_collect_deps(y, cse_collect_deps(c, acc)))
+    IrList(elems, vt, sp)
+      mut out = acc
+      for el in elems
+        out = cse_collect_deps(el, out)
+      out
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut out = acc
+      match base
+        SomeIrExpr(be)
+          out = cse_collect_deps(be, out)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        out = cse_collect_deps(nv.value, out)
+      out
+    IrCall(callee, args, vt, sp)
+      mut out = acc
+      for a in args
+        out = cse_collect_deps(a, out)
+      out
+    _
+      acc
+
+cse_expr_has_array_index(expr: IrExpr) -> Bool
+  match expr
+    IrIndex(seq, target, idx, vt, sp)
+      seq == IR_SEQUENCE_ARRAY or cse_expr_has_array_index(target) or cse_expr_has_array_index(idx)
+    IrUnary(op, right, vt, sp)
+      cse_expr_has_array_index(right)
+    IrBinary(op, left, right, vt, sp)
+      cse_expr_has_array_index(left) or cse_expr_has_array_index(right)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      cse_expr_has_array_index(target)
+    IrSlice(seq, target, s, e, vt, sp)
+      if cse_expr_has_array_index(target)
+        return true
+      match s
+        SomeIrExpr(se)
+          if cse_expr_has_array_index(se)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          if cse_expr_has_array_index(ee)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      false
+    IrConditional(c, y, n, vt, sp)
+      cse_expr_has_array_index(c) or cse_expr_has_array_index(y) or cse_expr_has_array_index(n)
+    IrList(elems, vt, sp)
+      for el in elems
+        if cse_expr_has_array_index(el)
+          return true
+      false
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      match base
+        SomeIrExpr(be)
+          if cse_expr_has_array_index(be)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if cse_expr_has_array_index(nv.value)
+          return true
+      false
+    IrCall(callee, args, vt, sp)
+      for a in args
+        if cse_expr_has_array_index(a)
+          return true
+      false
+    _
+      false
+
+cse_operand_ok(expr: IrExpr, locals: List[String]) -> Bool
+  match expr
+    IrNumber(n, vt, sp)
+      true
+    IrFloat(t, vt, sp)
+      true
+    IrBool(f, vt, sp)
+      true
+    IrString(t, vt, sp)
+      true
+    IrName(name, vt, sp)
+      licm_has_name(locals, name)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      licm_hoistable_type(vt) and cse_operand_ok(target, locals)
+    IrUnary(op, right, vt, sp)
+      (op == TOKEN_NOT or op == TOKEN_TILDE or op == TOKEN_MINUS) and cse_operand_ok(right, locals)
+    IrBinary(op, left, right, vt, sp)
+      ok_op = op != IR_CONCAT_STRING and op != IR_CONCAT_LIST and op != IR_AND and op != IR_OR and op != IR_POWER_NUMBER and op != IR_POWER_FLOAT and op != IR_REMAINDER_FLOAT and op != IR_POWER_F32 and op != IR_REMAINDER_F32
+      ok_op and cse_operand_ok(left, locals) and cse_operand_ok(right, locals)
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if cname == "" or licm_has_name(locals, cname) or thea_bare_metal_name(cname) or thea_c_foreign_name(cname)
+        return false
+      if cname == "len" and len(args) == 1
+        cse_operand_ok(args[0], locals)
+      elif (cname == "wrapping_add" or cname == "wrapping_sub" or cname == "wrapping_mul") and len(args) == 2
+        cse_operand_ok(args[0], locals) and cse_operand_ok(args[1], locals)
+      elif (cname == "Float" or cname == "F32" or cname == "I64" or cname == "Int" or cname == "abs_float" or exact_width_kind(cname) >= 0 or thea_bit_cast_name(cname) or cname == "static_bytes_ptr") and len(args) == 1
+        cse_operand_ok(args[0], locals)
+      else
+        false
+    IrIndex(seq, target, idx, vt, sp)
+      if not licm_hoistable_type(vt) or cse_is_fixed_array_type(ir_expr_type(target))
+        return false
+      tname = native_local_operand_name(target)
+      if tname == "" or not licm_has_name(locals, tname)
+        return false
+      match idx
+        IrName(iname, ivt, isp)
+          licm_has_name(locals, iname)
+        IrNumber(ival, ivt, isp)
+          true
+        _
+          false
+    _
+      false
+
+cse_expr_eligible(expr: IrExpr, locals: List[String]) -> Bool
+  licm_worth_hoisting(expr) and cse_operand_ok(expr, locals)
+
+cse_is_commutative_op(op: Int, vt: TypeNode) -> Bool
+  if op == IR_ADD_NUMBER or op == IR_MUL_NUMBER or op == IR_ADD_FIXED or op == IR_MUL_FIXED or op == IR_BIT_AND or op == IR_BIT_OR or op == IR_BIT_XOR
+    true
+  elif (op == IR_EQUAL or op == IR_NOT_EQUAL) and (vt == NumberType() or vt == BoolType() or native_immediate_integer_kind(vt) >= 0)
+    true
+  else
+    false
+
+cse_expr_matches(a: IrExpr, b: IrExpr) -> Bool
+  if ir_expr_structural_eq(a, b)
+    return true
+  match a
+    IrBinary(opa, la, ra, vta, _)
+      match b
+        IrBinary(opb, lb, rb, vtb, _)
+          opa == opb and vta == vtb and cse_is_commutative_op(opa, ir_expr_type(la)) and opt_is_pure_leaf(la) and opt_is_pure_leaf(ra) and ir_expr_structural_eq(la, rb) and ir_expr_structural_eq(ra, lb)
+        _
+          false
+    _
+      false
+
+cse_lookup(expr: IrExpr, table: List[CseEntry]) -> String
+  for entry in table
+    if cse_expr_matches(expr, entry.expr)
+      return entry.bound_name
+  ""
+
+cse_kill_name(table: List[CseEntry], target: String) -> List[CseEntry]
+  mut out: List[CseEntry] = []
+  for entry in table
+    if entry.bound_name != target and not licm_has_name(entry.deps, target)
+      out = [entry] + out
+  list_reverse(out)
+
+cse_kill_names(table: List[CseEntry], names: List[String]) -> List[CseEntry]
+  mut cur = table
+  for n in names
+    cur = cse_kill_name(cur, n)
+  cur
+
+cse_kill_arrays(table: List[CseEntry]) -> List[CseEntry]
+  mut out: List[CseEntry] = []
+  for entry in table
+    if not entry.is_array_index
+      out = [entry] + out
+  list_reverse(out)
+
+cse_expr_has_bare_metal(expr: IrExpr) -> Bool
+  match expr
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if thea_bare_metal_name(cname) or thea_c_foreign_name(cname)
+        return true
+      if cse_expr_has_bare_metal(callee)
+        return true
+      for a in args
+        if cse_expr_has_bare_metal(a)
+          return true
+      false
+    IrUnary(op, right, vt, sp)
+      cse_expr_has_bare_metal(right)
+    IrBinary(op, left, right, vt, sp)
+      cse_expr_has_bare_metal(left) or cse_expr_has_bare_metal(right)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      cse_expr_has_bare_metal(target)
+    IrIndex(seq, target, idx, vt, sp)
+      cse_expr_has_bare_metal(target) or cse_expr_has_bare_metal(idx)
+    IrConditional(c, y, n, vt, sp)
+      cse_expr_has_bare_metal(c) or cse_expr_has_bare_metal(y) or cse_expr_has_bare_metal(n)
+    IrList(elems, vt, sp)
+      for el in elems
+        if cse_expr_has_bare_metal(el)
+          return true
+      false
+    IrSlice(seq, target, s, e, vt, sp)
+      if cse_expr_has_bare_metal(target)
+        return true
+      match s
+        SomeIrExpr(se)
+          if cse_expr_has_bare_metal(se)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          if cse_expr_has_bare_metal(ee)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      false
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      match base
+        SomeIrExpr(be)
+          if cse_expr_has_bare_metal(be)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if cse_expr_has_bare_metal(nv.value)
+          return true
+      false
+    IrBlockExpr(body, vt, sp)
+      true
+    _
+      false
+
+cse_expr_has_mutating_call(expr: IrExpr, locals: List[String]) -> Bool
+  match expr
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if not cse_is_non_mutating_builtin(cname, locals)
+        return true
+      if cse_expr_has_mutating_call(callee, locals)
+        return true
+      for a in args
+        if cse_expr_has_mutating_call(a, locals)
+          return true
+      false
+    IrUnary(op, right, vt, sp)
+      cse_expr_has_mutating_call(right, locals)
+    IrBinary(op, left, right, vt, sp)
+      cse_expr_has_mutating_call(left, locals) or cse_expr_has_mutating_call(right, locals)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      cse_expr_has_mutating_call(target, locals)
+    IrIndex(seq, target, idx, vt, sp)
+      cse_expr_has_mutating_call(target, locals) or cse_expr_has_mutating_call(idx, locals)
+    IrSlice(seq, target, s, e, vt, sp)
+      if cse_expr_has_mutating_call(target, locals)
+        return true
+      match s
+        SomeIrExpr(se)
+          if cse_expr_has_mutating_call(se, locals)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          if cse_expr_has_mutating_call(ee, locals)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      false
+    IrConditional(c, y, n, vt, sp)
+      cse_expr_has_mutating_call(c, locals) or cse_expr_has_mutating_call(y, locals) or cse_expr_has_mutating_call(n, locals)
+    IrList(elems, vt, sp)
+      for el in elems
+        if cse_expr_has_mutating_call(el, locals)
+          return true
+      false
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      match base
+        SomeIrExpr(be)
+          if cse_expr_has_mutating_call(be, locals)
+            return true
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        if cse_expr_has_mutating_call(nv.value, locals)
+          return true
+      false
+    IrBlockExpr(body, vt, sp)
+      true
+    _
+      false
+
+cse_rewrite_expr(expr: IrExpr, table: List[CseEntry], locals: List[String], cur_id: Int, reserved: SymbolMap) -> (IrExpr, List[CseEntry], Int, Int)
+  if len(table) > 0 and not licm_is_trivial(expr)
+    hit = cse_lookup(expr, table)
+    if hit != ""
+      return (IrName(hit, ir_expr_type(expr), opt_expr_span(expr)), table, cur_id, 1)
+  match expr
+    IrUnary(op, right, vt, sp)
+      r = cse_rewrite_expr(right, table, locals, cur_id, reserved)
+      (IrUnary(op, r.0, vt, sp), r.1, r.2, r.3)
+    IrBinary(op, left, right, vt, sp)
+      r1 = cse_rewrite_expr(left, table, locals, cur_id, reserved)
+      if op == IR_AND or op == IR_OR
+        r2 = cse_rewrite_expr(right, r1.1, locals, r1.2, reserved)
+        out_tbl = if cse_expr_has_bare_metal(right) then [] elif cse_expr_has_mutating_call(right, locals) then cse_kill_arrays(r1.1) else r1.1
+        (IrBinary(op, r1.0, r2.0, vt, sp), out_tbl, r2.2, r1.3 + r2.3)
+      else
+        r2 = cse_rewrite_expr(right, r1.1, locals, r1.2, reserved)
+        (IrBinary(op, r1.0, r2.0, vt, sp), r2.1, r2.2, r1.3 + r2.3)
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if thea_bare_metal_name(cname) or thea_c_foreign_name(cname)
+        return (expr, [], cur_id, 0)
+      rc = cse_rewrite_expr(callee, table, locals, cur_id, reserved)
+      mut cur_tbl = rc.1
+      mut cid = rc.2
+      mut rew = rc.3
+      mut nargs: List[IrExpr] = []
+      for a in args
+        ra = cse_rewrite_expr(a, cur_tbl, locals, cid, reserved)
+        nargs = [ra.0] + nargs
+        cur_tbl = ra.1
+        cid = ra.2
+        rew = rew + ra.3
+      final_tbl = if cse_is_non_mutating_builtin(cname, locals) then cur_tbl else cse_kill_arrays(cur_tbl)
+      (IrCall(rc.0, list_reverse(nargs), vt, sp), final_tbl, cid, rew)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = cse_rewrite_expr(target, table, locals, cur_id, reserved)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1, r.2, r.3)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = cse_rewrite_expr(target, table, locals, cur_id, reserved)
+      r2 = cse_rewrite_expr(idx, r1.1, locals, r1.2, reserved)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r2.1, r2.2, r1.3 + r2.3)
+    IrSlice(seq, target, s, e, vt, sp)
+      rt = cse_rewrite_expr(target, table, locals, cur_id, reserved)
+      mut cur_tbl = rt.1
+      mut cid = rt.2
+      mut rew = rt.3
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          rs = cse_rewrite_expr(se, cur_tbl, locals, cid, reserved)
+          ns = SomeIrExpr(rs.0)
+          cur_tbl = rs.1
+          cid = rs.2
+          rew = rew + rs.3
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          re = cse_rewrite_expr(ee, cur_tbl, locals, cid, reserved)
+          ne = SomeIrExpr(re.0)
+          cur_tbl = re.1
+          cid = re.2
+          rew = rew + re.3
+          unit
+        NoIrExpr()
+          unit
+      (IrSlice(seq, rt.0, ns, ne, vt, sp), cur_tbl, cid, rew)
+    IrConditional(c, y, n, vt, sp)
+      r1 = cse_rewrite_expr(c, table, locals, cur_id, reserved)
+      r2 = cse_rewrite_expr(y, r1.1, locals, r1.2, reserved)
+      r3 = cse_rewrite_expr(n, r1.1, locals, r2.2, reserved)
+      out_tbl = if cse_expr_has_bare_metal(y) or cse_expr_has_bare_metal(n) then [] elif cse_expr_has_mutating_call(y, locals) or cse_expr_has_mutating_call(n, locals) then cse_kill_arrays(r1.1) else r1.1
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), out_tbl, r3.2, r1.3 + r2.3 + r3.3)
+    IrList(elems, vt, sp)
+      mut cur_tbl = table
+      mut cid = cur_id
+      mut rew = 0
+      mut nel: List[IrExpr] = []
+      for el in elems
+        re = cse_rewrite_expr(el, cur_tbl, locals, cid, reserved)
+        nel = [re.0] + nel
+        cur_tbl = re.1
+        cid = re.2
+        rew = rew + re.3
+      (IrList(list_reverse(nel), vt, sp), cur_tbl, cid, rew)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur_tbl = table
+      mut cid = cur_id
+      mut rew = 0
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          rb = cse_rewrite_expr(be, cur_tbl, locals, cid, reserved)
+          nb = SomeIrExpr(rb.0)
+          cur_tbl = rb.1
+          cid = rb.2
+          rew = rew + rb.3
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        rv = cse_rewrite_expr(nv.value, cur_tbl, locals, cid, reserved)
+        nvals = [IrNamedValue(nv.name, nv.index, rv.0, nv.span)] + nvals
+        cur_tbl = rv.1
+        cid = rv.2
+        rew = rew + rv.3
+      (IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp), cur_tbl, cid, rew)
+    IrBlockExpr(body, vt, sp)
+      rb = cse_stmts(body, locals, [], cur_id, reserved)
+      (IrBlockExpr(rb.0, vt, sp), [], rb.1, rb.2)
+    _
+      (expr, table, cur_id, 0)
+
+// Collect pure trap-free non-trivial subexpressions appearing unconditionally
+// within a single expression, and find the first one appearing >= 2 times.
+cse_collect_uncond_pure(expr: IrExpr, locals: List[String], acc: List[IrExpr]) -> List[IrExpr]
+  mut out = acc
+  if licm_worth_hoisting(expr) and licm_expr_invariant_safe(expr, locals, [])
+    out = [expr] + out
+  match expr
+    IrUnary(op, right, vt, sp)
+      cse_collect_uncond_pure(right, locals, out)
+    IrBinary(op, left, right, vt, sp)
+      o1 = cse_collect_uncond_pure(left, locals, out)
+      if op == IR_AND or op == IR_OR
+        o1
+      else
+        cse_collect_uncond_pure(right, locals, o1)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      cse_collect_uncond_pure(target, locals, out)
+    IrIndex(seq, target, idx, vt, sp)
+      cse_collect_uncond_pure(idx, locals, cse_collect_uncond_pure(target, locals, out))
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if thea_bare_metal_name(cname) or thea_c_foreign_name(cname)
+        out
+      else
+        mut cur = out
+        for a in args
+          cur = cse_collect_uncond_pure(a, locals, cur)
+        cur
+    IrConditional(c, y, n, vt, sp)
+      cse_collect_uncond_pure(c, locals, out)
+    _
+      out
+
+cse_expr_may_have_dup(expr: IrExpr) -> Bool
+  match expr
+    IrNumber(n, vt, sp)
+      false
+    IrFloat(t, vt, sp)
+      false
+    IrBool(f, vt, sp)
+      false
+    IrString(t, vt, sp)
+      false
+    IrName(name, vt, sp)
+      false
+    IrUnary(op, right, vt, sp)
+      cse_expr_may_have_dup(right)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      not licm_is_trivial(target)
+    IrBinary(op, left, right, vt, sp)
+      not licm_is_trivial(left) or not licm_is_trivial(right)
+    IrIndex(seq, target, idx, vt, sp)
+      not licm_is_trivial(target) or not licm_is_trivial(idx)
+    IrCall(callee, args, vt, sp)
+      len(args) >= 2 or (len(args) == 1 and not licm_is_trivial(head(args)))
+    _
+      true
+
+cse_find_duplicate_pure(expr: IrExpr, locals: List[String]) -> IrOptionalExpr
+  if not cse_expr_may_have_dup(expr) or cse_expr_has_bare_metal(expr)
+    return NoIrExpr()
+  cands = list_reverse(cse_collect_uncond_pure(expr, locals, []))
+  n = len(cands)
+  if n < 2
+    return NoIrExpr()
+  mut i = 0
+  while i < n
+    ci = cands[i]
+    mut j = i + 1
+    while j < n
+      if ir_expr_structural_eq(ci, cands[j])
+        return SomeIrExpr(ci)
+      j = j + 1
+    i = i + 1
+  NoIrExpr()
+
+cse_bind_repeated_in_expr(expr: IrExpr, table: List[CseEntry], locals: List[String], cur_id: Int, reserved: SymbolMap) -> (List[IrStmt], IrExpr, List[CseEntry], List[String], Int, Int)
+  mut cur_expr = expr
+  mut cur_tbl = table
+  mut cur_locals = locals
+  mut cid = cur_id
+  mut binds: List[IrStmt] = []
+  mut rew = 0
+  mut rounds = 0
+  while rounds < 4
+    match cse_find_duplicate_pure(cur_expr, cur_locals)
+      SomeIrExpr(dup)
+        alloc_id = general_alloc_id(cid, reserved)
+        fresh = "__cse_" + number_text(alloc_id)
+        rep = licm_replace_matching_expr(cur_expr, dup, fresh)
+        if rep.1 >= 2
+          vt = ir_expr_type(dup)
+          sp = opt_expr_span(dup)
+          binds = [IrBind(fresh, dup, vt, sp)] + binds
+          cur_expr = rep.0
+          cur_locals = [fresh] + cur_locals
+          cur_tbl = [CseEntry(dup, fresh, cse_collect_deps(dup, []), cse_expr_has_array_index(dup))] + cur_tbl
+          cid = alloc_id + 1
+          rew = rew + rep.1
+          rounds = rounds + 1
+        else
+          rounds = 4
+        unit
+      NoIrExpr()
+        rounds = 4
+        unit
+  (list_reverse(binds), cur_expr, cur_tbl, cur_locals, cid, rew)
+
+cse_stmts(stmts: List[IrStmt], locals: List[String], init_table: List[CseEntry], counter: Int, reserved: SymbolMap) -> (List[IrStmt], Int, Int)
+  mut cur_locals = locals
+  mut cur_tbl = init_table
+  mut cur_id = counter
+  mut rewrites = 0
+  mut out: List[IrStmt] = []
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        r = cse_rewrite_expr(expr, cur_tbl, cur_locals, cur_id, reserved)
+        dup = cse_bind_repeated_in_expr(r.0, r.1, cur_locals, r.2, reserved)
+        for bs in dup.0
+          out = [bs] + out
+        cur_locals = dup.3
+        cur_id = dup.4
+        rewrites = rewrites + r.3 + dup.5
+        out = [IrBind(name, dup.1, vt, sp)] + out
+        cur_tbl = cse_kill_name(dup.2, name)
+        cur_locals = [name] + cur_locals
+        if cse_expr_eligible(dup.1, cur_locals)
+          deps = cse_collect_deps(dup.1, [])
+          if not licm_has_name(deps, name) and len(cur_tbl) < 32
+            cur_tbl = [CseEntry(dup.1, name, deps, cse_expr_has_array_index(dup.1))] + cur_tbl
+        unit
+      IrAssign(name, expr, vt, sp)
+        r = cse_rewrite_expr(expr, cur_tbl, cur_locals, cur_id, reserved)
+        dup = cse_bind_repeated_in_expr(r.0, r.1, cur_locals, r.2, reserved)
+        for bs in dup.0
+          out = [bs] + out
+        cur_locals = dup.3
+        cur_id = dup.4
+        rewrites = rewrites + r.3 + dup.5
+        out = [IrAssign(name, dup.1, vt, sp)] + out
+        cur_tbl = cse_kill_name(dup.2, name)
+        if licm_has_name(cur_locals, name) and cse_expr_eligible(dup.1, cur_locals)
+          deps = cse_collect_deps(dup.1, [])
+          if not licm_has_name(deps, name) and len(cur_tbl) < 32
+            cur_tbl = [CseEntry(dup.1, name, deps, cse_expr_has_array_index(dup.1))] + cur_tbl
+        unit
+      IrExprStmt(expr, vt, sp)
+        r = cse_rewrite_expr(expr, cur_tbl, cur_locals, cur_id, reserved)
+        dup = cse_bind_repeated_in_expr(r.0, r.1, cur_locals, r.2, reserved)
+        for bs in dup.0
+          out = [bs] + out
+        cur_locals = dup.3
+        cur_tbl = dup.2
+        cur_id = dup.4
+        rewrites = rewrites + r.3 + dup.5
+        out = [IrExprStmt(dup.1, vt, sp)] + out
+        unit
+      IrReturn(expr, vt, sp)
+        r = cse_rewrite_expr(expr, cur_tbl, cur_locals, cur_id, reserved)
+        dup = cse_bind_repeated_in_expr(r.0, r.1, cur_locals, r.2, reserved)
+        for bs in dup.0
+          out = [bs] + out
+        cur_locals = dup.3
+        cur_tbl = []
+        cur_id = dup.4
+        rewrites = rewrites + r.3 + dup.5
+        out = [IrReturn(dup.1, vt, sp)] + out
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        rc = cse_rewrite_expr(cond, cur_tbl, cur_locals, cur_id, reserved)
+        ry = cse_stmts(yes, cur_locals, rc.1, rc.2, reserved)
+        rn = cse_stmts(no, cur_locals, rc.1, ry.1, reserved)
+        out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+        cur_tbl = []
+        cur_id = rn.1
+        rewrites = rewrites + rc.3 + ry.2 + rn.2
+        unit
+      IrWhile(cond, body, vt, sp)
+        rb = cse_stmts(body, cur_locals, [], cur_id, reserved)
+        out = [IrWhile(cond, rb.0, vt, sp)] + out
+        cur_tbl = []
+        cur_id = rb.1
+        rewrites = rewrites + rb.2
+        unit
+      IrMatch(target, arms, vt, sp)
+        rt = cse_rewrite_expr(target, cur_tbl, cur_locals, cur_id, reserved)
+        mut cid = rt.2
+        rewrites = rewrites + rt.3
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          arm_tbl = cse_kill_names(rt.1, arm.bindings)
+          ra = cse_stmts(arm.body, arm.bindings + cur_locals, arm_tbl, cid, reserved)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          cid = ra.1
+          rewrites = rewrites + ra.2
+        out = [IrMatch(rt.0, list_reverse(narms), vt, sp)] + out
+        cur_tbl = []
+        cur_id = cid
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = cse_stmts(body, params, [], cur_id, reserved)
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        cur_id = rb.1
+        rewrites = rewrites + rb.2
+        unit
+      _
+        out = [st] + out
+        unit
+  (list_reverse(out), cur_id, rewrites)
+
+cse_program(program: IrProgram) -> OptimizationResult
+  pinfo = general_collect_prefix_info(program.statements, "__cse_")
+  mut cur_id = pinfo.max_id + 1
+  mut out: List[IrStmt] = []
+  mut rewrites = 0
+  for st in program.statements
+    match st
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = cse_stmts(body, params, [], cur_id, pinfo.reserved)
+        if rb.2 > 0
+          pr = prop_stmts(rb.0, params, [])
+          out = [IrFunction(name, params, pr.0, vt, fn_no_alloc, sp)] + out
+          rewrites = rewrites + rb.2 + pr.1
+        else
+          out = [st] + out
+        cur_id = rb.1
+        unit
+      _
+        out = [st] + out
+        unit
+  OptimizationResult(IrProgram(list_reverse(out), program.state), rewrites)
+
+// ============================================================================
+// Sound Local Copy & Constant Propagation
+// ============================================================================
+// Propagates scalar literals and immutable local aliases within straight-line
+// blocks (and non-written outer constants/aliases into loops and branches).
+// Strictly kills invalidated entries on mutation, shadowing, loop/branch joins,
+// and never propagates globals or touches bare-metal `asm(...)` calls.
+
+class PropEntry
+  name: String
+  replacement: IrExpr
+  src_name: String
+
+prop_lookup(name: String, env: List[PropEntry]) -> IrOptionalExpr
+  for entry in env
+    if entry.name == name
+      return SomeIrExpr(entry.replacement)
+  NoIrExpr()
+
+prop_kill_name(env: List[PropEntry], target: String) -> List[PropEntry]
+  if len(env) == 0
+    return env
+  mut hit = false
+  for entry in env
+    if entry.name == target or entry.src_name == target
+      hit = true
+      break
+  if not hit
+    return env
+  mut out: List[PropEntry] = []
+  for entry in env
+    if entry.name != target and entry.src_name != target
+      out = [entry] + out
+  list_reverse(out)
+
+prop_kill_names(env: List[PropEntry], names: List[String]) -> List[PropEntry]
+  if len(names) == 0 or len(env) == 0
+    return env
+  mut out: List[PropEntry] = []
+  for entry in env
+    if not licm_has_name(names, entry.name) and (entry.src_name == "" or not licm_has_name(names, entry.src_name))
+      out = [entry] + out
+  list_reverse(out)
+
+prop_with_span(expr: IrExpr, sp: Span) -> IrExpr
+  match expr
+    IrNumber(n, vt, _)
+      IrNumber(n, vt, sp)
+    IrFloat(t, vt, _)
+      IrFloat(t, vt, sp)
+    IrBool(f, vt, _)
+      IrBool(f, vt, sp)
+    IrString(t, vt, _)
+      IrString(t, vt, sp)
+    IrName(n, vt, _)
+      IrName(n, vt, sp)
+    _
+      expr
+
+prop_try_bind(name: String, expr: IrExpr, vt: TypeNode, locals: List[String], env: List[PropEntry]) -> List[PropEntry]
+  if len(env) >= 48
+    return env
+  match expr
+    IrNumber(n, rvt, _)
+      if rvt == vt then [PropEntry(name, expr, "")] + env else env
+    IrFloat(t, rvt, _)
+      if rvt == vt then [PropEntry(name, expr, "")] + env else env
+    IrBool(f, rvt, _)
+      if rvt == vt then [PropEntry(name, expr, "")] + env else env
+    IrString(t, rvt, _)
+      if rvt == vt then [PropEntry(name, expr, "")] + env else env
+    IrName(src, rvt, _)
+      if src != name and rvt == vt and licm_hoistable_type(vt) and licm_has_name(locals, src)
+        [PropEntry(name, expr, src)] + env
+      else
+        env
+    _
+      env
+
+prop_rewrite_expr(expr: IrExpr, env: List[PropEntry], locals: List[String]) -> (IrExpr, List[PropEntry], Int)
+  match expr
+    IrName(name, vt, sp)
+      if len(env) == 0
+        (expr, env, 0)
+      else
+        match prop_lookup(name, env)
+          SomeIrExpr(repl)
+            if ir_expr_type(repl) == vt
+              (prop_with_span(repl, sp), env, 1)
+            else
+              (expr, env, 0)
+          NoIrExpr()
+            (expr, env, 0)
+    IrUnary(op, right, vt, sp)
+      r = prop_rewrite_expr(right, env, locals)
+      (IrUnary(op, r.0, vt, sp), r.1, r.2)
+    IrBinary(op, left, right, vt, sp)
+      r1 = prop_rewrite_expr(left, env, locals)
+      if op == IR_AND or op == IR_OR
+        r2 = prop_rewrite_expr(right, r1.1, locals)
+        out_env = if len(r1.1) == 0 then r1.1 else prop_kill_names(r1.1, licm_collect_writes_expr(right, []))
+        (IrBinary(op, r1.0, r2.0, vt, sp), out_env, r1.2 + r2.2)
+      else
+        r2 = prop_rewrite_expr(right, r1.1, locals)
+        (IrBinary(op, r1.0, r2.0, vt, sp), r2.1, r1.2 + r2.2)
+    IrCall(callee, args, vt, sp)
+      cname = native_local_operand_name(callee)
+      if cname == "asm"
+        return (expr, env, 0)
+      rc = prop_rewrite_expr(callee, env, locals)
+      mut cur_env = rc.1
+      mut rew = rc.2
+      mut nargs: List[IrExpr] = []
+      for a in args
+        ra = prop_rewrite_expr(a, cur_env, locals)
+        nargs = [ra.0] + nargs
+        cur_env = ra.1
+        rew = rew + ra.2
+      (IrCall(rc.0, list_reverse(nargs), vt, sp), cur_env, rew)
+    IrFieldAccess(target, idx, fname, layout, vt, sp)
+      r = prop_rewrite_expr(target, env, locals)
+      (IrFieldAccess(r.0, idx, fname, layout, vt, sp), r.1, r.2)
+    IrIndex(seq, target, idx, vt, sp)
+      r1 = prop_rewrite_expr(target, env, locals)
+      r2 = prop_rewrite_expr(idx, r1.1, locals)
+      (IrIndex(seq, r1.0, r2.0, vt, sp), r2.1, r1.2 + r2.2)
+    IrSlice(seq, target, s, e, vt, sp)
+      rt = prop_rewrite_expr(target, env, locals)
+      mut cur_env = rt.1
+      mut rew = rt.2
+      mut ns: IrOptionalExpr = NoIrExpr()
+      match s
+        SomeIrExpr(se)
+          rs = prop_rewrite_expr(se, cur_env, locals)
+          ns = SomeIrExpr(rs.0)
+          cur_env = rs.1
+          rew = rew + rs.2
+          unit
+        NoIrExpr()
+          unit
+      mut ne: IrOptionalExpr = NoIrExpr()
+      match e
+        SomeIrExpr(ee)
+          re = prop_rewrite_expr(ee, cur_env, locals)
+          ne = SomeIrExpr(re.0)
+          cur_env = re.1
+          rew = rew + re.2
+          unit
+        NoIrExpr()
+          unit
+      (IrSlice(seq, rt.0, ns, ne, vt, sp), cur_env, rew)
+    IrConditional(c, y, n, vt, sp)
+      r1 = prop_rewrite_expr(c, env, locals)
+      r2 = prop_rewrite_expr(y, r1.1, locals)
+      r3 = prop_rewrite_expr(n, r1.1, locals)
+      out_env = if len(r1.1) == 0 then r1.1 else prop_kill_names(r1.1, licm_collect_writes_expr(y, licm_collect_writes_expr(n, [])))
+      (IrConditional(r1.0, r2.0, r3.0, vt, sp), out_env, r1.2 + r2.2 + r3.2)
+    IrList(elems, vt, sp)
+      mut cur_env = env
+      mut rew = 0
+      mut nel: List[IrExpr] = []
+      for el in elems
+        re = prop_rewrite_expr(el, cur_env, locals)
+        nel = [re.0] + nel
+        cur_env = re.1
+        rew = rew + re.2
+      (IrList(list_reverse(nel), vt, sp), cur_env, rew)
+    IrRecordBuild(base, owner, rname, fields, vals, layout, vt, sp)
+      mut cur_env = env
+      mut rew = 0
+      mut nb: IrOptionalExpr = NoIrExpr()
+      match base
+        SomeIrExpr(be)
+          rb = prop_rewrite_expr(be, cur_env, locals)
+          nb = SomeIrExpr(rb.0)
+          cur_env = rb.1
+          rew = rew + rb.2
+          unit
+        NoIrExpr()
+          unit
+      mut nvals: List[IrNamedValue] = []
+      for nv in vals
+        rv = prop_rewrite_expr(nv.value, cur_env, locals)
+        nvals = [IrNamedValue(nv.name, nv.index, rv.0, nv.span)] + nvals
+        cur_env = rv.1
+        rew = rew + rv.2
+      (IrRecordBuild(nb, owner, rname, fields, list_reverse(nvals), layout, vt, sp), cur_env, rew)
+    IrBlockExpr(body, vt, sp)
+      rb = prop_stmts(body, locals, env)
+      out_env = if len(env) == 0 then env else prop_kill_names(env, licm_collect_writes(body, []))
+      (IrBlockExpr(rb.0, vt, sp), out_env, rb.1)
+    _
+      (expr, env, 0)
+
+prop_stmts(stmts: List[IrStmt], locals: List[String], init_env: List[PropEntry]) -> (List[IrStmt], Int)
+  mut cur_locals = locals
+  mut cur_env = init_env
+  mut rewrites = 0
+  mut out: List[IrStmt] = []
+  for st in stmts
+    match st
+      IrBind(name, expr, vt, sp)
+        r = prop_rewrite_expr(expr, cur_env, cur_locals)
+        rewrites = rewrites + r.2
+        out = [IrBind(name, r.0, vt, sp)] + out
+        killed = prop_kill_name(r.1, name)
+        cur_env = prop_try_bind(name, r.0, vt, cur_locals, killed)
+        cur_locals = [name] + cur_locals
+        unit
+      IrAssign(name, expr, vt, sp)
+        r = prop_rewrite_expr(expr, cur_env, cur_locals)
+        rewrites = rewrites + r.2
+        out = [IrAssign(name, r.0, vt, sp)] + out
+        killed = prop_kill_name(r.1, name)
+        cur_env = if licm_has_name(cur_locals, name) then prop_try_bind(name, r.0, vt, cur_locals, killed) else killed
+        unit
+      IrExprStmt(expr, vt, sp)
+        r = prop_rewrite_expr(expr, cur_env, cur_locals)
+        rewrites = rewrites + r.2
+        cur_env = r.1
+        out = [IrExprStmt(r.0, vt, sp)] + out
+        unit
+      IrReturn(expr, vt, sp)
+        r = prop_rewrite_expr(expr, cur_env, cur_locals)
+        rewrites = rewrites + r.2
+        cur_env = []
+        out = [IrReturn(r.0, vt, sp)] + out
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        rc = prop_rewrite_expr(cond, cur_env, cur_locals)
+        ry = prop_stmts(yes, cur_locals, rc.1)
+        rn = prop_stmts(no, cur_locals, rc.1)
+        rewrites = rewrites + rc.2 + ry.1 + rn.1
+        out = [IrIf(rc.0, ry.0, rn.0, vt, sp)] + out
+        cur_env = if len(rc.1) == 0 then rc.1 else prop_kill_names(rc.1, licm_collect_writes(yes, licm_collect_writes(no, [])))
+        unit
+      IrWhile(cond, body, vt, sp)
+        loop_env = if len(cur_env) == 0 then cur_env else prop_kill_names(cur_env, licm_collect_writes_expr(cond, licm_collect_writes(body, [])))
+        rc = prop_rewrite_expr(cond, loop_env, cur_locals)
+        rb = prop_stmts(body, cur_locals, loop_env)
+        rewrites = rewrites + rc.2 + rb.1
+        out = [IrWhile(rc.0, rb.0, vt, sp)] + out
+        cur_env = loop_env
+        unit
+      IrMatch(target, arms, vt, sp)
+        rt = prop_rewrite_expr(target, cur_env, cur_locals)
+        rewrites = rewrites + rt.2
+        mut narms: List[IrMatchArm] = []
+        mut arm_writes: List[String] = []
+        track_writes = len(rt.1) > 0
+        for arm in arms
+          arm_env = prop_kill_names(rt.1, arm.bindings)
+          ra = prop_stmts(arm.body, arm.bindings + cur_locals, arm_env)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          rewrites = rewrites + ra.1
+          if track_writes
+            arm_writes = licm_collect_writes(arm.body, arm_writes)
+        out = [IrMatch(rt.0, list_reverse(narms), vt, sp)] + out
+        cur_env = if track_writes then prop_kill_names(rt.1, arm_writes) else rt.1
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = prop_stmts(body, params, [])
+        rewrites = rewrites + rb.1
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        unit
+      _
+        out = [st] + out
+        unit
+  (list_reverse(out), rewrites)
+
+prop_program(program: IrProgram) -> OptimizationResult
+  mut out: List[IrStmt] = []
+  mut rewrites = 0
+  for st in program.statements
+    match st
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = prop_stmts(body, params, [])
+        out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+        rewrites = rewrites + rb.1
+        unit
+      _
+        out = [st] + out
+        unit
+  OptimizationResult(IrProgram(list_reverse(out), program.state), rewrites)
+
+// ============================================================================
+// Pure Dead-Binding Elimination (Backward Liveness, Strictly Trap-Safe)
+// ============================================================================
+// Removes non-tail local `IrBind`s whose bound name is never read or assigned
+// in subsequent statements AND whose initializer is strictly pure & trap-free
+// (`licm_expr_invariant_safe(expr, locals_at_bind, [])`). Never touches top-level
+// globals, tail value statements, or potentially trapping operations.
+
+dead_is_live(live: SymbolMap, name: String) -> Bool
+  match symbol_map_lookup_at(symbol_hash(0, name), 0, name, live)
+    SymbolFound(val)
+      match val
+        IndexSymbol(flag)
+          flag != 0
+        _
+          false
+    SymbolMissing()
+      false
+
+dead_mark_live(live: SymbolMap, name: String) -> SymbolMap
+  h = symbol_hash(0, name)
+  match symbol_map_lookup_at(h, 0, name, live)
+    SymbolFound(val)
+      match val
+        IndexSymbol(flag)
+          if flag != 0 then live else symbol_map_put_at(h, SymbolEntry(0, name, IndexSymbol(1)), live)
+        _
+          symbol_map_put_at(h, SymbolEntry(0, name, IndexSymbol(1)), live)
+    SymbolMissing()
+      symbol_map_put_at(h, SymbolEntry(0, name, IndexSymbol(1)), live)
+
+dead_mark_dead(live: SymbolMap, name: String) -> SymbolMap
+  h = symbol_hash(0, name)
+  match symbol_map_lookup_at(h, 0, name, live)
+    SymbolFound(val)
+      match val
+        IndexSymbol(flag)
+          if flag != 0 then symbol_map_put_at(h, SymbolEntry(0, name, IndexSymbol(0)), live) else live
+        _
+          live
+    SymbolMissing()
+      live
+
+dead_collect_refs_expr(expr: IrExpr, acc: SymbolMap) -> SymbolMap
+  match expr
+    IrName(name, _, _)
+      dead_mark_live(acc, name)
+    IrUnary(_, right, _, _)
+      dead_collect_refs_expr(right, acc)
+    IrBinary(_, left, right, _, _)
+      dead_collect_refs_expr(right, dead_collect_refs_expr(left, acc))
+    IrCall(callee, args, _, _)
+      mut out = dead_collect_refs_expr(callee, acc)
+      for a in args
+        out = dead_collect_refs_expr(a, out)
+      out
+    IrFieldAccess(target, _, _, _, _, _)
+      dead_collect_refs_expr(target, acc)
+    IrIndex(_, target, idx, _, _)
+      dead_collect_refs_expr(idx, dead_collect_refs_expr(target, acc))
+    IrSlice(_, target, s, e, _, _)
+      mut out = dead_collect_refs_expr(target, acc)
+      match s
+        SomeIrExpr(se)
+          out = dead_collect_refs_expr(se, out)
+          unit
+        NoIrExpr()
+          unit
+      match e
+        SomeIrExpr(ee)
+          out = dead_collect_refs_expr(ee, out)
+          unit
+        NoIrExpr()
+          unit
+      out
+    IrConditional(c, y, n, _, _)
+      dead_collect_refs_expr(n, dead_collect_refs_expr(y, dead_collect_refs_expr(c, acc)))
+    IrList(elems, _, _)
+      mut out = acc
+      for el in elems
+        out = dead_collect_refs_expr(el, out)
+      out
+    IrRecordBuild(base, _, _, _, vals, _, _, _)
+      mut out = acc
+      match base
+        SomeIrExpr(be)
+          out = dead_collect_refs_expr(be, out)
+          unit
+        NoIrExpr()
+          unit
+      for nv in vals
+        out = dead_collect_refs_expr(nv.value, out)
+      out
+    IrBlockExpr(body, _, _)
+      dead_collect_refs_stmts(body, acc)
+    _
+      acc
+
+dead_collect_refs_stmts(stmts: List[IrStmt], acc: SymbolMap) -> SymbolMap
+  mut out = acc
+  for st in stmts
+    match st
+      IrBind(_, expr, _, _)
+        out = dead_collect_refs_expr(expr, out)
+        unit
+      IrAssign(name, expr, _, _)
+        out = dead_collect_refs_expr(expr, dead_mark_live(out, name))
+        unit
+      IrExprStmt(expr, _, _)
+        out = dead_collect_refs_expr(expr, out)
+        unit
+      IrReturn(expr, _, _)
+        out = dead_collect_refs_expr(expr, out)
+        unit
+      IrIf(cond, yes, no, _, _)
+        out = dead_collect_refs_stmts(no, dead_collect_refs_stmts(yes, dead_collect_refs_expr(cond, out)))
+        unit
+      IrWhile(cond, body, _, _)
+        out = dead_collect_refs_stmts(body, dead_collect_refs_expr(cond, out))
+        unit
+      IrMatch(target, arms, _, _)
+        out = dead_collect_refs_expr(target, out)
+        for arm in arms
+          out = dead_collect_refs_stmts(arm.body, out)
+        unit
+      IrFunction(_, _, body, _, _, _)
+        out = dead_collect_refs_stmts(body, out)
+        unit
+      _
+        unit
+  out
+
+dead_bind_stmts(stmts: List[IrStmt], outer_locals: List[String]) -> (List[IrStmt], Int)
+  n = len(stmts)
+  if n == 0
+    return (stmts, 0)
+  // Step 1: Forward pass to optimize nested regions and check if any non-tail pure IrBind exists.
+  mut cur_locals = outer_locals
+  mut locals_before: List[List[String]] = []
+  mut processed: List[IrStmt] = []
+  mut rewrites = 0
+  mut has_candidate_bind = false
+  mut idx = 0
+  while idx < n
+    st = stmts[idx]
+    locals_before = [cur_locals] + locals_before
+    match st
+      IrBind(name, expr, vt, sp)
+        if idx < n - 1 and not has_candidate_bind and licm_expr_invariant_safe(expr, cur_locals, [])
+          has_candidate_bind = true
+        processed = [st] + processed
+        cur_locals = [name] + cur_locals
+        unit
+      IrIf(cond, yes, no, vt, sp)
+        ry = dead_bind_stmts(yes, cur_locals)
+        rn = dead_bind_stmts(no, cur_locals)
+        if ry.1 + rn.1 > 0
+          rewrites = rewrites + ry.1 + rn.1
+          processed = [IrIf(cond, ry.0, rn.0, vt, sp)] + processed
+        else
+          processed = [st] + processed
+        unit
+      IrWhile(cond, body, vt, sp)
+        rb = dead_bind_stmts(body, cur_locals)
+        if rb.1 > 0
+          rewrites = rewrites + rb.1
+          processed = [IrWhile(cond, rb.0, vt, sp)] + processed
+        else
+          processed = [st] + processed
+        unit
+      IrMatch(target, arms, vt, sp)
+        mut arm_rew = 0
+        mut narms: List[IrMatchArm] = []
+        for arm in arms
+          ra = dead_bind_stmts(arm.body, arm.bindings + cur_locals)
+          narms = [IrMatchArm(arm.variant, arm.bindings, ra.0, arm.span)] + narms
+          arm_rew = arm_rew + ra.1
+        if arm_rew > 0
+          rewrites = rewrites + arm_rew
+          processed = [IrMatch(target, list_reverse(narms), vt, sp)] + processed
+        else
+          processed = [st] + processed
+        unit
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = dead_bind_stmts(body, params)
+        if rb.1 > 0
+          rewrites = rewrites + rb.1
+          processed = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + processed
+        else
+          processed = [st] + processed
+        unit
+      _
+        processed = [st] + processed
+        unit
+    idx = idx + 1
+
+  if not has_candidate_bind
+    return (if rewrites == 0 then stmts else list_reverse(processed), rewrites)
+
+  // Step 2: O(N) backward liveness walk over `processed` (already in reverse order!).
+  mut out: List[IrStmt] = [head(processed)]
+  mut live = dead_collect_refs_stmts([head(processed)], EmptySymbolMap())
+  mut rem_stmts = tail(processed)
+  mut rem_locals = tail(locals_before)
+  while len(rem_stmts) > 0
+    st = head(rem_stmts)
+    locs = head(rem_locals)
+    rem_stmts = tail(rem_stmts)
+    rem_locals = tail(rem_locals)
+    match st
+      IrBind(name, expr, vt, sp)
+        if not dead_is_live(live, name) and licm_expr_invariant_safe(expr, locs, [])
+          rewrites = rewrites + 1
+        else
+          out = [st] + out
+          live = dead_collect_refs_expr(expr, dead_mark_dead(live, name))
+        unit
+      _
+        out = [st] + out
+        live = dead_collect_refs_stmts([st], live)
+        unit
+  (out, rewrites)
+
+dead_bind_program(program: IrProgram) -> OptimizationResult
+  mut out: List[IrStmt] = []
+  mut rewrites = 0
+  for st in program.statements
+    match st
+      IrFunction(name, params, body, vt, fn_no_alloc, sp)
+        rb = dead_bind_stmts(body, params)
+        if rb.1 > 0
+          out = [IrFunction(name, params, rb.0, vt, fn_no_alloc, sp)] + out
+          rewrites = rewrites + rb.1
+        else
+          out = [st] + out
+        unit
+      _
+        out = [st] + out
+        unit
+  OptimizationResult(IrProgram(list_reverse(out), program.state), rewrites)
+
+optimize_ir_program(program)
+  match program
+    IrProgram(statements, state)
+      match optimize_statement_list(statements, [], 0)
+        OptimizedStmtList(optimized, rewrites)
+          inlined = inline_scalar_ir_program(IrProgram(optimized, state))
+          gen_inlined = inline_general_ir_program(inlined.program)
+          inl_rew = inlined.rewrites + gen_inlined.rewrites
+          propped1 = prop_program(gen_inlined.program)
+          folded = if inl_rew + propped1.rewrites == 0
+            OptimizedStmtList(propped1.program.statements, 0)
+          else
+            optimize_statement_list(propped1.program.statements, [], 0)
+          match folded
+            OptimizedStmtList(post_inl_stmts, post_inl_rew)
+              tails = eliminate_self_tail_calls(IrProgram(post_inl_stmts, state))
+              dced = dce_cfg_program(tails.program)
+              licmed = licm_program(dced.program)
+              csed = cse_program(licmed.program)
+              dead_cleaned = dead_bind_program(csed.program)
+              total_mid = inl_rew + propped1.rewrites + post_inl_rew + tails.functions + dced.rewrites + licmed.rewrites + csed.rewrites + dead_cleaned.rewrites
+              if csed.rewrites == 0
+                OptimizationResult(dead_cleaned.program, rewrites + total_mid)
+              else
+                match optimize_statement_list(dead_cleaned.program.statements, [], 0)
+                  OptimizedStmtList(final, more)
+                    OptimizationResult(IrProgram(final, state), rewrites + total_mid + more)
+
+optimize_ir_program_for_debug(program)
+  match program
+    IrProgram(statements, state)
+      match optimize_statement_list(statements, [], 0)
+        OptimizedStmtList(optimized, rewrites)
+          inlined = inline_scalar_ir_program(IrProgram(optimized, state))
+          if inlined.rewrites == 0
+            OptimizationResult(inlined.program, rewrites)
+          else
+            match optimize_statement_list(inlined.program.statements, [], 0)
+              OptimizedStmtList(final, more)
+                OptimizationResult(IrProgram(final, state), rewrites + inlined.rewrites + more)

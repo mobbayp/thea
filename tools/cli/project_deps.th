@@ -1,0 +1,1444 @@
+// Workspace resolution, transitive/diamond dependency solver, hardened git
+// fetching, injective `thea-pkg-v1` SHA-256 checksums, canonical `thea.lock`,
+// and atomic `.thea/lib` staging.
+from option import Optional, Some, None, Result, Ok, Err
+import io
+import os
+import strings
+import crypto
+import toml
+import process
+import platform
+from thea.language.program.library_layout import shipped_module_names
+import project_manifest as pm
+import project_paths as pp
+from bytes import byte_buffer
+from collections.lists import stable_sort_by
+
+// ============================================================================
+// Data Models
+// ============================================================================
+
+public
+class WorkspaceMember
+  name: String
+  rel_dir: String
+  root_dir: String
+  manifest: pm.PackageManifest
+
+class WorkspaceContext
+  root_dir: String
+  manifest: pm.PackageManifest
+  members: List[WorkspaceMember]
+  default_members: List[WorkspaceMember]
+
+class LockEntry
+  name: String
+  version: String
+  source: String
+  rev: Optional[String]
+  checksum: Optional[String]
+  dependencies: List[String]
+
+class ResolvedPackage
+  name: String
+  version: String
+  root_dir: String
+  source: String
+  rev: Optional[String]
+  checksum: Optional[String]
+  dependencies: List[String]
+  entry_file: Optional[String]
+  is_git: Bool
+  public_paths: List[String]
+  manifest: Optional[pm.PackageManifest]
+  cached: Bool
+
+class ProjectContext
+  manifest: pm.PackageManifest
+  root_dir: String
+  entry_path: Optional[String]
+  staged_lib_root: String
+  lockfile_path: String
+  packages: List[(String, ResolvedPackage)]
+  extra_linker_args: List[String]
+  library_root: String
+  host_os: String
+  lockfile_exists: Bool
+  lockfile_in_sync: Bool
+
+// ============================================================================
+// Workspace Resolution & Inter-Member Topological Ordering
+// ============================================================================
+
+private
+class WsTopoState
+  visited: List[String]
+  ordered: List[String]
+
+ws_idx_of(xs: List[String], target: String) -> Int
+  mut i = 0
+  for x in xs
+    if x == target
+      return i
+    i += 1
+  -1
+
+ws_dfs_member(mname: String, parsed: List[(String, WorkspaceMember)], by_dir: List[(String, WorkspaceMember)], stack: List[String], st: WsTopoState, is_win: Bool) -> Result[WsTopoState, pm.ProjectErr]
+  cidx = ws_idx_of(stack, mname)
+  if cidx >= 0
+    cycle = strings.join(stack[cidx:] + [mname], " -> ")
+    return Err(pm.perr("circular workspace member dependency detected: " + cycle))
+  if pm.list_has(st.visited, mname)
+    return Ok(st)
+  wm = match pm.assoc_get(parsed, mname)
+    Some(m) => m
+    None()
+      return Ok(st)
+  mut cur = st
+  next_stack = stack + [mname]
+  dep_names = pm.sort_strings(pm.assoc_keys(wm.manifest.dependencies))
+  for dep_name in dep_names
+    match pm.assoc_get(wm.manifest.dependencies, dep_name)
+      Some(dep_spec)
+        match dep_spec.path_val
+          Some(dp)
+            base = match dep_spec.base_dir
+              Some(b) => b
+              None() => wm.root_dir
+            dep_dir = pm.realpath_loose(platform.path_join(base, platform.to_slashes(dp), is_win), is_win)?
+            match pm.assoc_get(by_dir, dep_dir)
+              Some(dep_wm)
+                cur = ws_dfs_member(dep_wm.name, parsed, by_dir, next_stack, cur, is_win)?
+              None() => unit
+          None() => unit
+      None() => unit
+  Ok(WsTopoState([mname] + cur.visited, cur.ordered + [mname]))
+
+public
+resolve_workspace(workspace_dir: String, stdlib_root: String, is_win: Bool) -> Result[WorkspaceContext, pm.ProjectErr]
+  ws_root = pm.realpath_loose(workspace_dir, is_win)?
+  ws_manifest = pm.parse_manifest(ws_root, stdlib_root, is_win, false, None())?
+  ws_cfg = match ws_manifest.workspace
+    Some(c) => c
+    None()
+      return Err(pm.perr(ws_manifest.manifest_path + ": manifest does not declare [workspace]"))
+
+  raw_matches = pp.expand_contained_patterns(ws_cfg.members, ws_root, ws_manifest.manifest_path + " [workspace].members", false, ws_cfg.exclude, is_win)?
+  mut member_dirs: List[String] = []
+  for p in raw_matches
+    if io.is_dir(p)
+      rel_p = pm.relpath_posix(p, ws_root, is_win)
+      if len(ws_cfg.exclude) == 0 or not pp.relpath_matches_any(rel_p, ws_cfg.exclude)
+        if not pm.list_has(member_dirs, p)
+          member_dirs = member_dirs + [p]
+
+  for raw_pat in ws_cfg.members
+    norm = pp.normalize_glob_pattern(raw_pat)
+    if not pm.has_glob_magic(norm)
+      cand = pm.realpath_loose(if norm == "." then ws_root else platform.path_join(ws_root, norm, is_win), is_win)?
+      rel_p = pm.relpath_posix(cand, ws_root, is_win)
+      if len(ws_cfg.exclude) > 0 and pp.relpath_matches_any(rel_p, ws_cfg.exclude)
+        continue
+      if not io.is_dir(cand)
+        return Err(pm.perr(ws_manifest.manifest_path + ": [workspace].members entry '" + raw_pat + "' is not a directory"))
+
+  if not ws_manifest.is_virtual_workspace and not pm.list_has(member_dirs, ws_root)
+    member_dirs = [ws_root] + member_dirs
+
+  mut parsed: List[(String, WorkspaceMember)] = []
+  mut by_dir: List[(String, WorkspaceMember)] = []
+  ws_ov = Some(pm.WorkspaceOverride(ws_root, ws_cfg, ws_manifest.profiles))
+
+  for mdir in member_dirs
+    m_rel = if mdir == ws_root then "." else pm.relpath_posix(mdir, ws_root, is_win)
+    toml_file = platform.path_join(mdir, "thea.toml", is_win)
+    if not io.is_file(toml_file)
+      return Err(pm.perr(ws_manifest.manifest_path + ": workspace member directory '" + m_rel + "' is missing a thea.toml manifest"))
+    m_manifest = if mdir == ws_root then ws_manifest else pm.parse_manifest(mdir, stdlib_root, is_win, true, ws_ov)?
+    if mdir != ws_root and m_manifest.is_virtual_workspace
+      return Err(pm.perr(ws_manifest.manifest_path + ": workspace member '" + m_rel + "' cannot be a virtual workspace"))
+    match pm.assoc_get(parsed, m_manifest.name)
+      Some(other)
+        return Err(pm.perr(ws_manifest.manifest_path + ": duplicate workspace member name '" + m_manifest.name + "' in '" + other.rel_dir + "' and '" + m_rel + "'"))
+      None() => unit
+    wm = WorkspaceMember(m_manifest.name, m_rel, mdir, m_manifest)
+    parsed = pm.assoc_set(parsed, wm.name, wm)
+    by_dir = pm.assoc_set(by_dir, mdir, wm)
+
+  mut topo = WsTopoState([], [])
+  for mname in pm.sort_strings(pm.assoc_keys(parsed))
+    topo = ws_dfs_member(mname, parsed, by_dir, [], topo, is_win)?
+
+  mut ordered_members: List[WorkspaceMember] = []
+  for n in topo.ordered
+    match pm.assoc_get(parsed, n)
+      Some(wm)
+        ordered_members = ordered_members + [wm]
+      None() => unit
+
+  mut default_members: List[WorkspaceMember] = ordered_members
+  if len(ws_cfg.default_members) > 0
+    mut by_rel: List[(String, WorkspaceMember)] = []
+    for wm in ordered_members
+      by_rel = pm.assoc_set(by_rel, wm.rel_dir, wm)
+    mut sel_names: List[String] = []
+    for entry in ws_cfg.default_members
+      norm_e = pp.normalize_glob_pattern(entry)
+      found = match pm.assoc_get(parsed, entry)
+        Some(wm) => Some(wm)
+        None() => pm.assoc_get(by_rel, norm_e)
+      match found
+        Some(wm)
+          if not pm.list_has(sel_names, wm.name)
+            sel_names = [wm.name] + sel_names
+        None()
+          return Err(pm.perr(ws_manifest.manifest_path + ": [workspace].default_members references unknown member '" + entry + "'"))
+    mut filtered: List[WorkspaceMember] = []
+    for wm in ordered_members
+      if pm.list_has(sel_names, wm.name)
+        filtered = filtered + [wm]
+    default_members = filtered
+
+  Ok(WorkspaceContext(ws_root, ws_manifest, ordered_members, default_members))
+
+// ============================================================================
+// Exact `thea-pkg-v1` Injective SHA-256 Package Checksum
+// ============================================================================
+
+private
+class PkgWalkEntry
+  rel: String
+  kind: String
+  payload: String
+
+pkg_entry_less(a: PkgWalkEntry, b: PkgWalkEntry) -> Bool = a.rel < b.rel
+
+walk_package_entries(pkg_dir: String, pkg_name: String, is_git: Bool, is_win: Bool) -> Result[List[PkgWalkEntry], pm.ProjectErr]
+  label = if pkg_name != "" then " in package '" + pkg_name + "'" else ""
+  root_resolved = match pm.realpath_strict(pkg_dir)
+    Ok(r) => platform.path_norm(r, is_win)
+    Err(_)
+      return Err(pm.perr("failed to resolve package directory '" + pkg_dir + "'" + label))
+  mut stack: List[String] = [root_resolved]
+  mut entries: List[PkgWalkEntry] = []
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    names = match io.list_dir(cur)
+      Ok(ns) => pm.sort_strings(ns)
+      Err(e)
+        return Err(pm.perr("failed listing '" + cur + "'" + label + ": " + e))
+    mut subs: List[String] = []
+    for name in names
+      if name == "." or name == ".."
+        continue
+      child = platform.path_join(cur, name, is_win)
+      st = match io.lstat(child)
+        Ok(s) => s
+        Err(e)
+          return Err(pm.perr("failed to stat '" + child + "'" + label + ": " + e))
+      rel = pm.relpath_posix(child, root_resolved, is_win)
+      if st.is_symlink
+        _ = pm.resolve_contained_symlink(child, root_resolved, label, is_win)?
+        target = match io.readlink(child)
+          Ok(t) => t
+          Err(e)
+            return Err(pm.perr("failed to readlink '" + child + "'" + label + ": " + e))
+        entries = [PkgWalkEntry(rel, "L", target)] + entries
+      elif st.is_dir
+        if is_git
+          if cur == root_resolved and name == ".git"
+            continue
+        elif pm.is_skip_walk_dir(name)
+          continue
+        subs = [child] + subs
+      elif st.is_file
+        data = match io.read(child)
+          io.FileRead(raw) => raw
+          io.ReadError(_, m)
+            return Err(pm.perr("failed to read '" + child + "'" + label + ": " + m))
+        entries = [PkgWalkEntry(rel, "F", data)] + entries
+      else
+        return Err(pm.perr("unsupported special file '" + child + "'" + label + " (only regular files and contained symlinks are allowed)"))
+    for sd in subs
+      stack = [sd] + stack
+  Ok(stable_sort_by(entries, pkg_entry_less))
+
+public
+compute_package_checksum(pkg_dir: String, pkg_name: String, is_git: Bool, is_win: Bool) -> Result[String, pm.ProjectErr]
+  entries = walk_package_entries(pkg_dir, pkg_name, is_git, is_win)?
+  mut h = crypto.sha256_new()
+  nul = byte_text(0)
+  h.update("thea-pkg-v1" + nul)
+  for e in entries
+    h.update(e.kind)
+    h.update(nul)
+    h.update(number_text(len(e.rel)) + ":" + e.rel)
+    h.update(nul)
+    h.update(number_text(len(e.payload)) + ":")
+    h.update(e.payload)
+    h.update(nul)
+  Ok("sha256:" + h.finalize())
+
+// ============================================================================
+// Hardened Git Execution & Atomic Checkout
+// ============================================================================
+
+private
+build_git_env(allow_file_protocol: Bool) -> List[(String, String)]
+  mut out: List[(String, String)] = []
+  for pair in os.env_all()
+    if pair.0 != "GIT_TERMINAL_PROMPT" and pair.0 != "GIT_ALLOW_PROTOCOL"
+      out = [pair] + out
+  proto = if allow_file_protocol then "https:http:ssh:git:file" else "https:http:ssh:git"
+  out = [("GIT_ALLOW_PROTOCOL", proto), ("GIT_TERMINAL_PROMPT", "0")] + out
+  list_reverse(out)
+
+public
+run_git(args: List[String], cwd: String, dep_name: String, allow_file_protocol: Bool) -> Result[String, pm.ProjectErr]
+  git_exe = match os.which("git")
+    Some(g) => g
+    None()
+      return Err(pm.perr("git executable not found on PATH (required for git dependencies)"))
+  hardened = [
+    "-c", "protocol.ext.allow=never",
+    "-c", "protocol.fd.allow=never",
+    "-c", "submodule.recurse=false",
+    "-c", "core.fsmonitor=false"
+  ] + args
+  env = build_git_env(allow_file_protocol)
+  cap = process.run_with(process.ProcessSpec(git_exe, hardened, env, false, cwd, ""))
+  if not cap.status.success()
+    detail = strings.trim(if cap.stderr != "" then cap.stderr else cap.stdout)
+    msg_d = if detail != "" then detail else "exit " + number_text(cap.status.exit_code)
+    pref = if dep_name != "" then "git dependency '" + dep_name + "': " else ""
+    cmd_hint = if len(args) > 0 then args[0] else "cmd"
+    return Err(pm.perr(pref + "git " + cmd_hint + " failed: " + msg_d))
+  Ok(strings.trim(cap.stdout))
+
+git_clone_checkout(git_url: String, dest: String, dep_name: String, rev: Optional[String], tag: Optional[String], branch: Optional[String], is_win: Bool) -> Result[String, pm.ProjectErr]
+  ctx_label = if dep_name != "" then "git dependency '" + dep_name + "'" else "git dependency"
+  safe_url = pm.validate_git_url(git_url, ctx_label)?
+  eff_rev = match rev
+    Some(r) => Some(pm.validate_git_ref(r, "rev", ctx_label)?)
+    None() => None()
+  eff_tag = match tag
+    Some(t) => Some(pm.validate_git_ref(t, "tag", ctx_label)?)
+    None() => None()
+  eff_branch = match branch
+    Some(b) => Some(pm.validate_git_ref(b, "branch", ctx_label)?)
+    None() => None()
+  if io.is_symlink(dest)
+    return Err(pm.perr("path escape: git cache path " + dest + " must not be a symbolic link"))
+  dest_parent = platform.path_parent(dest, is_win)
+  if io.is_symlink(dest_parent)
+    return Err(pm.perr("path escape: git cache directory " + dest_parent + " must not be a symbolic link"))
+  allow_file = strings.starts_with(platform.ascii_lower(safe_url), "file://")
+  tmp_dir = pp.make_sibling_temp_dir(dest_parent, ".tmp-" + dep_name + "-", is_win)?
+
+  match run_git(["clone", "--quiet", "--no-checkout", "--", safe_url, tmp_dir], "", dep_name, allow_file)
+    Err(e)
+      pp.remove_path(tmp_dir)
+      return Err(e)
+    Ok(_) => unit
+
+  target_ref = match eff_rev
+    Some(r) => r
+    None()
+      match eff_tag
+        Some(t) => "refs/tags/" + t
+        None()
+          match eff_branch
+            Some(b) => "refs/remotes/origin/" + b
+            None() => "HEAD"
+
+  match run_git(["checkout", "--quiet", "--detach", "--end-of-options", target_ref, "--"], tmp_dir, dep_name, allow_file)
+    Err(e)
+      pp.remove_path(tmp_dir)
+      return Err(e)
+    Ok(_) => unit
+
+  sha = match run_git(["rev-parse", "--verify", "--end-of-options", "HEAD"], tmp_dir, dep_name, allow_file)
+    Err(e)
+      pp.remove_path(tmp_dir)
+      return Err(e)
+    Ok(s) => s
+
+  // Verify symlink containment BEFORE publishing into `.thea/git/<dep>`!
+  match walk_package_entries(tmp_dir, dep_name, true, is_win)
+    Err(e)
+      pp.remove_path(tmp_dir)
+      return Err(e)
+    Ok(_) => unit
+
+  match pp.replace_dir_atomically(tmp_dir, dest, is_win)
+    Err(e)
+      pp.remove_path(tmp_dir)
+      return Err(e)
+    Ok(_) => Ok(sha)
+
+// ============================================================================
+// Canonical `thea.lock` v1 Serializer, Strict Validator & Integrity Checks
+// ============================================================================
+
+public
+toml_quote(value: String) -> String
+  mut buf = byte_buffer().append("\"")
+  for i in 0..len(value)
+    b = byte_at(value, i)
+    if b == 92
+      buf = buf.append("\\\\")
+    elif b == 34
+      buf = buf.append("\\\"")
+    elif b == 8
+      buf = buf.append("\\b")
+    elif b == 9
+      buf = buf.append("\\t")
+    elif b == 10
+      buf = buf.append("\\n")
+    elif b == 12
+      buf = buf.append("\\f")
+    elif b == 13
+      buf = buf.append("\\r")
+    else
+      buf = buf.append_byte(b)
+  buf.append("\"").finish()
+
+format_lockfile(packages: List[(String, ResolvedPackage)]) -> String
+  mut buf = byte_buffer()
+  buf = buf.append("# This file is automatically @generated by Thea.\n")
+  buf = buf.append("# It is not intended for manual editing.\n")
+  buf = buf.append("version = 1\n")
+  for name in pm.sort_strings(pm.assoc_keys(packages))
+    match pm.assoc_get(packages, name)
+      None() => unit
+      Some(pkg)
+        buf = buf.append("\n[[package]]\n")
+        buf = buf.append("name = ").append(toml_quote(pkg.name)).append("\n")
+        buf = buf.append("version = ").append(toml_quote(pkg.version)).append("\n")
+        buf = buf.append("source = ").append(toml_quote(pkg.source)).append("\n")
+        match pkg.rev
+          Some(r)
+            buf = buf.append("rev = ").append(toml_quote(r)).append("\n")
+          None() => unit
+        match pkg.checksum
+          Some(c)
+            buf = buf.append("checksum = ").append(toml_quote(c)).append("\n")
+          None() => unit
+        mut qdeps: List[String] = []
+        for d in pm.sort_strings(pkg.dependencies)
+          qdeps = [toml_quote(d)] + qdeps
+        buf = buf.append("dependencies = [").append(strings.join(list_reverse(qdeps), ", ")).append("]\n")
+  buf.finish()
+
+read_lockfile(lock_path: String) -> Result[List[(String, LockEntry)], pm.ProjectErr]
+  if io.is_symlink(lock_path)
+    return Err(pm.perr("path escape: lockfile " + lock_path + " must not be a symbolic link"))
+  if not io.is_file(lock_path)
+    return Ok([])
+  raw = match io.read(lock_path)
+    io.FileRead(s) => s
+    io.ReadError(_, m)
+      return Err(pm.perr(lock_path + ": invalid lockfile: " + m))
+  doc = match toml.parse(raw)
+    Ok(d) => d
+    Err(e)
+      return Err(pm.perr(lock_path + ": invalid lockfile: " + e))
+  top_es = match doc
+    toml.TomlTable(es) => es
+    _
+      return Err(pm.perr(lock_path + ": invalid lockfile root"))
+  for e in top_es
+    if e.key != "version" and e.key != "package"
+      return Err(pm.perr(lock_path + ": unknown top-level lockfile key(s): " + e.key))
+  match toml.toml_get_int(doc, "version")
+    Some(v)
+      if v != 1
+        return Err(pm.perr(lock_path + ": unsupported lockfile version " + number_text(v) + " (expected 1)"))
+    None()
+      return Err(pm.perr(lock_path + ": unsupported lockfile version (expected 1)"))
+  pkgs = match toml.toml_get(doc, "package")
+    None() => []
+    Some(toml.TomlArray(xs)) => xs
+    Some(_)
+      return Err(pm.perr(lock_path + ": 'package' must be an array of tables"))
+  mut out: List[(String, LockEntry)] = []
+  for item in pkgs
+    match item
+      toml.TomlTable(_) => unit
+      _
+        return Err(pm.perr(lock_path + ": invalid [[package]] entry"))
+    raw_name = match toml.toml_get_str(item, "name")
+      Some(s) => s
+      None() => ""
+    name = pm.validate_package_name(raw_name, lock_path + " [[package]]")?
+    match pm.assoc_get(out, name)
+      Some(_)
+        return Err(pm.perr(lock_path + ": duplicate [[package]] entry for '" + name + "'"))
+      None() => unit
+    ver = match toml.toml_get_str(item, "version")
+      Some(s) => s
+      None()
+        return Err(pm.perr(lock_path + ": package '" + name + "' missing string 'version'"))
+    source = match toml.toml_get_str(item, "source")
+      Some(s) => s
+      None()
+        return Err(pm.perr(lock_path + ": package '" + name + "' missing string 'source'"))
+    mut deps: List[String] = []
+    match toml.toml_get(item, "dependencies")
+      None() => unit
+      Some(toml.TomlArray(ds))
+        for d in ds
+          match d
+            toml.TomlString(s)
+              deps = [s] + deps
+            _
+              return Err(pm.perr(lock_path + ": package '" + name + "' has invalid 'dependencies'"))
+        deps = list_reverse(deps)
+      Some(_)
+        return Err(pm.perr(lock_path + ": package '" + name + "' has invalid 'dependencies'"))
+    rev_opt = toml.toml_get_str(item, "rev")
+    chk_opt = toml.toml_get_str(item, "checksum")
+    if strings.starts_with(source, "git+")
+      _ = pm.validate_git_url(source[4:], lock_path + " package '" + name + "'")?
+      match rev_opt
+        Some(r)
+          if not pm.is_hex_sha(r)
+            return Err(pm.perr(lock_path + ": git package '" + name + "' missing valid 'rev'"))
+        None()
+          return Err(pm.perr(lock_path + ": git package '" + name + "' missing valid 'rev'"))
+      match chk_opt
+        Some(c)
+          if not pm.is_valid_checksum(c)
+            return Err(pm.perr(lock_path + ": git package '" + name + "' missing valid 'checksum'"))
+        None()
+          return Err(pm.perr(lock_path + ": git package '" + name + "' missing valid 'checksum'"))
+    elif strings.starts_with(source, "path+")
+      match chk_opt
+        Some(c)
+          if not pm.is_valid_checksum(c)
+            return Err(pm.perr(lock_path + ": package '" + name + "' missing valid 'checksum'"))
+        None()
+          return Err(pm.perr(lock_path + ": package '" + name + "' missing valid 'checksum'"))
+    elif source != "root"
+      return Err(pm.perr(lock_path + ": package '" + name + "' has invalid source '" + source + "'"))
+    out = pm.assoc_set(out, name, LockEntry(name, ver, source, rev_opt, chk_opt, deps))
+  Ok(out)
+
+private
+locked_git_matches_spec(le: LockEntry, spec: pm.DependencySpec, cache_dir: String, is_win: Bool) -> Bool
+  gurl = match spec.git_url
+    Some(u) => u
+    None()
+      return false
+  if le.source != "git+" + gurl
+    return false
+  locked_rev = match le.rev
+    Some(r) => r
+    None()
+      return false
+  if not pm.is_hex_sha(locked_rev)
+    return false
+  match spec.rev
+    Some(req_r)
+      return strings.starts_with(platform.ascii_lower(locked_rev), platform.ascii_lower(req_r))
+    None() => unit
+  git_meta = platform.path_join(cache_dir, ".git", is_win)
+  has_git = io.is_dir(git_meta) and not io.is_symlink(git_meta)
+  match spec.tag
+    Some(t)
+      if has_git
+        match run_git(["rev-parse", "--verify", "--end-of-options", "refs/tags/" + t + "^{commit}"], cache_dir, spec.name, true)
+          Ok(tag_sha)
+            return platform.ascii_lower(tag_sha) == platform.ascii_lower(locked_rev)
+          Err(_)
+            return false
+    None() => unit
+  match spec.branch
+    Some(b)
+      if has_git
+        bref = "refs/remotes/origin/" + b
+        match run_git(["rev-parse", "--verify", "--end-of-options", bref + "^{commit}"], cache_dir, spec.name, true)
+          Err(_)
+            return false
+          Ok(_) => unit
+        match run_git(["merge-base", "--is-ancestor", "--end-of-options", locked_rev, bref], cache_dir, spec.name, true)
+          Ok(_)
+            return true
+          Err(_)
+            return false
+    None() => unit
+  true
+
+verify_cached_git_integrity(dep_name: String, cache_dir: String, le: LockEntry, stdlib_root: String, is_win: Bool) -> Result[(pm.PackageManifest, String, String), pm.ProjectErr]
+  exp_rev = match le.rev
+    Some(r) => r
+    None()
+      return Err(pm.perr("integrity check failed for cached git dependency '" + dep_name + "': missing rev"))
+  exp_chk = match le.checksum
+    Some(c) => c
+    None()
+      return Err(pm.perr("integrity check failed for cached git dependency '" + dep_name + "': missing checksum"))
+  if io.is_symlink(cache_dir)
+    return Err(pm.perr("path escape: cached git dependency '" + dep_name + "' at " + cache_dir + " must not be a symbolic link"))
+  if not io.is_dir(cache_dir)
+    return Err(pm.perr("cached git dependency '" + dep_name + "' is missing at " + cache_dir))
+  git_meta = platform.path_join(cache_dir, ".git", is_win)
+  if io.is_symlink(git_meta) or not io.is_dir(git_meta)
+    return Err(pm.perr("integrity check failed for cached git dependency '" + dep_name + "': missing or invalid .git metadata at " + cache_dir))
+  actual_rev = run_git(["rev-parse", "--verify", "--end-of-options", "HEAD"], cache_dir, dep_name, true)?
+  if platform.ascii_lower(actual_rev) != platform.ascii_lower(exp_rev)
+    return Err(pm.perr("integrity check failed for cached git dependency '" + dep_name + "': HEAD rev mismatch (expected " + exp_rev + ", got " + actual_rev + ")"))
+  actual_chk = compute_package_checksum(cache_dir, dep_name, true, is_win)?
+  if actual_chk != exp_chk
+    return Err(pm.perr("SHA-256 checksum mismatch (possible tampering) for git dependency '" + dep_name + "': expected " + exp_chk + ", got " + actual_chk + " (cached at " + cache_dir + ")"))
+  dirty = run_git(["status", "--porcelain", "--untracked-files=all"], cache_dir, dep_name, true)?
+  if dirty != ""
+    return Err(pm.perr("integrity check failed (possible tampering) for git dependency '" + dep_name + "': working tree or index has local modifications at " + cache_dir))
+  m = pm.parse_manifest(cache_dir, stdlib_root, is_win, false, None())?
+  if m.version != le.version
+    return Err(pm.perr("integrity check failed for cached git dependency '" + dep_name + "': version mismatch (expected " + le.version + ", got " + m.version + ")"))
+  if strings.join(pm.sort_strings(pm.assoc_keys(m.dependencies)), ",") != strings.join(pm.sort_strings(le.dependencies), ",")
+    return Err(pm.perr("integrity check failed for cached git dependency '" + dep_name + "': manifest dependencies differ from thea.lock"))
+  Ok((m, exp_rev, actual_chk))
+
+opt_eq(a: Optional[String], b: Optional[String]) -> Bool
+  match a
+    Some(sa)
+      match b
+        Some(sb) => sa == sb
+        None() => false
+    None()
+      match b
+        Some(_) => false
+        None() => true
+
+opt_show(a: Optional[String]) -> String
+  match a
+    Some(s) => s
+    None() => "none"
+
+describe_lock_drift(existing: List[(String, LockEntry)], current: List[(String, ResolvedPackage)]) -> String
+  all_names = pm.sort_strings(pm.dedup_strings(pm.assoc_keys(existing) + pm.assoc_keys(current)))
+  mut diffs: List[String] = []
+  for name in all_names
+    o_opt = pm.assoc_get(existing, name)
+    n_opt = pm.assoc_get(current, name)
+    match o_opt
+      None()
+        match n_opt
+          Some(nw)
+            diffs = diffs + ["added package '" + name + "' (" + nw.version + ")"]
+          None() => unit
+      Some(old)
+        match n_opt
+          None()
+            diffs = diffs + ["removed package '" + name + "' (" + old.version + ")"]
+          Some(nw)
+            if old.version != nw.version
+              diffs = diffs + ["package '" + name + "' version changed (" + old.version + " -> " + nw.version + ")"]
+            if old.source != nw.source
+              diffs = diffs + ["package '" + name + "' source changed (" + old.source + " -> " + nw.source + ")"]
+            if not opt_eq(old.rev, nw.rev)
+              diffs = diffs + ["package '" + name + "' rev changed (" + opt_show(old.rev) + " -> " + opt_show(nw.rev) + ")"]
+            if not opt_eq(old.checksum, nw.checksum)
+              diffs = diffs + ["package '" + name + "' checksum changed (" + opt_show(old.checksum) + " -> " + opt_show(nw.checksum) + ")"]
+            if strings.join(pm.sort_strings(old.dependencies), ",") != strings.join(pm.sort_strings(nw.dependencies), ",")
+              diffs = diffs + ["package '" + name + "' dependencies changed"]
+  if len(diffs) == 0 then "formatting/content drift" else strings.join(diffs, "; ")
+
+// ============================================================================
+// Target, Root & Library Entrypoint Resolvers
+// ============================================================================
+
+public
+select_dependency_lib_target(manifest: pm.PackageManifest, host_os: String) -> Optional[pm.TargetSpec]
+  if len(manifest.targets) == 0
+    return None()
+  mut libs: List[pm.TargetSpec] = []
+  for pair in manifest.targets
+    eff = pm.effective_target_spec(pair.1, host_os)
+    if eff.kind == "lib"
+      if eff.name == manifest.name
+        return Some(eff)
+      libs = libs + [eff]
+  if len(libs) == 1 then Some(libs[0]) else None()
+
+collect_dependency_public_paths(manifest: pm.PackageManifest, host_os: String) -> Result[List[String], pm.ProjectErr]
+  is_win = host_os == "windows"
+  root_resolved = pm.realpath_loose(manifest.root_dir, is_win)?
+  mut raw_pats: List[String] = []
+  match select_dependency_lib_target(manifest, host_os)
+    Some(lib_tgt)
+      if len(lib_tgt.public_paths) > 0
+        raw_pats = raw_pats + lib_tgt.public_paths
+      elif len(lib_tgt.paths) == 0
+        match lib_tgt.entry
+          Some(ent_raw)
+            match pp.resolve_entry_path(root_resolved, ent_raw, lib_tgt.name, "lib", false, "", is_win)?
+              Some(ef)
+                raw_pats = raw_pats + [pm.relpath_posix(platform.path_parent(ef, is_win), root_resolved, is_win)]
+              None() => unit
+          None() => unit
+        raw_pats = raw_pats + lib_tgt.sources
+    None() => unit
+  raw_pats = raw_pats + manifest.paths
+  if len(raw_pats) == 0
+    return Ok([])
+  expanded = pp.expand_contained_patterns(pm.dedup_strings(raw_pats), root_resolved, "dependency '" + manifest.name + "' paths", true, [], is_win)?
+  mut dirs: List[String] = []
+  for p in expanded
+    if io.is_dir(p)
+      dirs = dirs + [p]
+    elif io.is_file(p) and (strings.ends_with(p, ".th") or strings.ends_with(p, ".thea"))
+      dirs = dirs + [platform.path_parent(p, is_win)]
+  Ok(pm.dedup_strings(dirs))
+
+resolve_target_entry(manifest: pm.PackageManifest, spec: pm.TargetSpec, require: Bool, host_os: String) -> Result[Optional[String], pm.ProjectErr]
+  is_win = host_os == "windows"
+  label = " in target '" + spec.name + "'"
+  match spec.entry
+    Some(eraw)
+      return pp.resolve_entry_path(manifest.root_dir, eraw, spec.name, spec.kind, require, label, is_win)
+    None() => unit
+  if len(spec.sources) > 0
+    sf_pair = pp.expand_target_sources(manifest.root_dir, spec, is_win)?
+    src_files = sf_pair.0
+    if len(src_files) > 0
+      prefs = if spec.kind == "bin" then ["main.th", "main.thea", spec.name + ".th", spec.name + ".thea"] else ["lib.th", "lib.thea", spec.name + ".th", spec.name + ".thea", "mod.th", "mod.thea"]
+      for pn in prefs
+        for f in src_files
+          if platform.path_name(f) == pn
+            return Ok(Some(f))
+      if len(src_files) == 1
+        return Ok(Some(src_files[0]))
+  if not spec.explicit
+    if spec.kind == "lib"
+      return resolve_library_entry(manifest, require, host_os)
+    return resolve_root_entry(manifest, require, false, host_os)
+  if spec.kind == "bin"
+    mut cands: List[String] = []
+    if spec.name == manifest.name
+      match manifest.entry
+        Some(me)
+          match pp.resolve_entry_path(manifest.root_dir, me, spec.name, "bin", false, label, is_win)?
+            Some(f)
+              return Ok(Some(f))
+            None() => unit
+        None() => unit
+      cands = ["src/main.th", "main.th", "src/main.thea", "main.thea"]
+    cands = cands + ["src/" + spec.name + ".th", "src/bin/" + spec.name + ".th", spec.name + "/main.th", spec.name + ".th"]
+    for rel in cands
+      raw_c = platform.path_join(manifest.root_dir, rel, is_win)
+      if io.is_symlink(raw_c)
+        _ = pm.resolve_contained_symlink(raw_c, manifest.root_dir, label, is_win)?
+      if io.is_file(raw_c)
+        cand = pm.realpath_loose(raw_c, is_win)?
+        if pm.is_relative_to(cand, manifest.root_dir, is_win)
+          return Ok(Some(cand))
+    if require
+      return Err(pm.perr("target '" + spec.name + "' (kind='bin') has no entry file (specify [target." + spec.name + "].entry or sources)"))
+    return Ok(None())
+  for rel in ["src/" + spec.name + ".th", spec.name + "/lib.th", spec.name + "/" + spec.name + ".th", "src/lib.th"]
+    raw_c = platform.path_join(manifest.root_dir, rel, is_win)
+    if io.is_symlink(raw_c)
+      _ = pm.resolve_contained_symlink(raw_c, manifest.root_dir, label, is_win)?
+    if io.is_file(raw_c)
+      cand = pm.realpath_loose(raw_c, is_win)?
+      if pm.is_relative_to(cand, manifest.root_dir, is_win)
+        return Ok(Some(cand))
+  if require and spec.kind == "shared"
+    return Err(pm.perr("target '" + spec.name + "' (kind='shared') requires a Thea entry file (specify [target." + spec.name + "].entry)"))
+  Ok(None())
+
+resolve_root_entry(manifest: pm.PackageManifest, require_entry: Bool, allow_lib_fallback: Bool, host_os: String) -> Result[Optional[String], pm.ProjectErr]
+  is_win = host_os == "windows"
+  label = " in '" + manifest.name + "'"
+  match manifest.entry
+    Some(eraw)
+      return pp.resolve_entry_path(manifest.root_dir, eraw, manifest.name, "bin", require_entry, label, is_win)
+    None() => unit
+  if len(manifest.targets) > 0
+    mut eff_list: List[pm.TargetSpec] = []
+    for pair in manifest.targets
+      eff_list = eff_list + [pm.effective_target_spec(pair.1, host_os)]
+    mut ordered: List[pm.TargetSpec] = []
+    if len(manifest.default_targets) > 0
+      for tn in manifest.default_targets
+        for s in eff_list
+          if s.name == tn
+            ordered = ordered + [s]
+    else
+      for s in eff_list
+        if s.default_val
+          ordered = ordered + [s]
+    if len(ordered) == 0
+      ordered = eff_list
+    for ts in ordered
+      if ts.kind == "bin"
+        match resolve_target_entry(manifest, ts, false, host_os)?
+          Some(f)
+            return Ok(Some(f))
+          None() => unit
+    if allow_lib_fallback
+      for ts in ordered
+        match resolve_target_entry(manifest, ts, false, host_os)?
+          Some(f)
+            return Ok(Some(f))
+          None() => unit
+  for rel in ["src/main.th", "main.th", "src/main.thea", "main.thea"]
+    raw_c = platform.path_join(manifest.root_dir, rel, is_win)
+    if io.is_symlink(raw_c)
+      _ = pm.resolve_contained_symlink(raw_c, manifest.root_dir, label, is_win)?
+    if io.is_file(raw_c)
+      cand = pm.realpath_loose(raw_c, is_win)?
+      if not pm.is_relative_to(cand, manifest.root_dir, is_win)
+        return Err(pm.perr("path escape: entry '" + rel + "' escapes " + manifest.root_dir))
+      return Ok(Some(cand))
+  if allow_lib_fallback
+    match resolve_library_entry(manifest, false, host_os)?
+      Some(f)
+        return Ok(Some(f))
+      None() => unit
+  if require_entry
+    return Err(pm.perr("no entry source file found in " + manifest.root_dir + " (expected [project].entry, [target.<name>].entry, src/main.th, or main.th)"))
+  Ok(None())
+
+resolve_library_entry(manifest: pm.PackageManifest, required: Bool, host_os: String) -> Result[Optional[String], pm.ProjectErr]
+  is_win = host_os == "windows"
+  label = " in '" + manifest.name + "'"
+  match manifest.entry
+    Some(eraw)
+      match pp.resolve_entry_path(manifest.root_dir, eraw, manifest.name, "lib", required, label, is_win)?
+        Some(f)
+          return Ok(Some(f))
+        None() => unit
+    None() => unit
+  match select_dependency_lib_target(manifest, host_os)
+    Some(lt)
+      match resolve_target_entry(manifest, lt, false, host_os)?
+        Some(f)
+          return Ok(Some(f))
+        None() => unit
+    None() => unit
+  pub_dirs = collect_dependency_public_paths(manifest, host_os)?
+  search_dirs = pm.dedup_strings([platform.path_join(manifest.root_dir, "src", is_win), manifest.root_dir] + pub_dirs)
+  for bdir in search_dirs
+    if io.is_dir(bdir)
+      for fname in [manifest.name + ".th", manifest.name + ".thea", "lib.th", "lib.thea", "mod.th", "mod.thea"]
+        raw_c = platform.path_join(bdir, fname, is_win)
+        if io.is_symlink(raw_c)
+          _ = pm.resolve_contained_symlink(raw_c, manifest.root_dir, label, is_win)?
+        if io.is_file(raw_c)
+          cand = pm.realpath_loose(raw_c, is_win)?
+          if not pm.is_relative_to(cand, manifest.root_dir, is_win)
+            return Err(pm.perr("path escape: package '" + manifest.name + "' entry '" + fname + "' escapes " + manifest.root_dir))
+          return Ok(Some(cand))
+  if required
+    if len(pub_dirs) > 0
+      return Ok(None())
+    return Err(pm.perr("dependency '" + manifest.name + "' at " + manifest.root_dir + " has no library entry file (expected src/lib.th, src/" + manifest.name + ".th, lib.th, or " + manifest.name + ".th)"))
+  Ok(None())
+
+collect_target_public_path_patterns(manifest: pm.PackageManifest, spec: pm.TargetSpec, host_os: String) -> Result[List[String], pm.ProjectErr]
+  is_win = host_os == "windows"
+  if len(spec.public_paths) > 0
+    return Ok(spec.public_paths)
+  if spec.kind == "lib" and len(spec.paths) == 0
+    mut auto: List[String] = []
+    match resolve_target_entry(manifest, spec, false, host_os)?
+      Some(ef)
+        auto = auto + [pm.relpath_posix(platform.path_parent(ef, is_win), manifest.root_dir, is_win)]
+      None() => unit
+    if len(spec.sources) > 0
+      sf = pp.expand_target_sources(manifest.root_dir, spec, is_win)?
+      for d in sf.1
+        auto = auto + [pm.relpath_posix(d, manifest.root_dir, is_win)]
+    return Ok(pm.dedup_strings(auto))
+  Ok([])
+
+// ============================================================================
+// Atomic `.thea/lib` Staging (Stdlib + Dependencies + Root Library)
+// ============================================================================
+
+private
+collect_library_files(pkg_dir: String, entry_file: String, pkg_name: String, is_win: Bool) -> Result[(String, List[(String, String)]), pm.ProjectErr]
+  root_resolved = pm.realpath_loose(pkg_dir, is_win)?
+  src_sub = platform.path_join(root_resolved, "src", is_win)
+  if io.is_symlink(src_sub)
+    _ = pm.resolve_contained_symlink(src_sub, root_resolved, " in '" + pkg_name + "'", is_win)?
+  src_res = pm.realpath_loose(src_sub, is_win)?
+  ent_res = pm.realpath_loose(entry_file, is_win)?
+  src_base = if pm.is_relative_to(ent_res, src_res, is_win) then src_res else platform.path_parent(ent_res, is_win)
+  label = " in '" + pkg_name + "'"
+  mut stack: List[String] = [src_base]
+  mut files: List[(String, String)] = []
+  while len(stack) > 0
+    cur = head(stack)
+    stack = tail(stack)
+    names = match io.list_dir(cur)
+      Ok(ns) => pm.sort_strings(ns)
+      Err(_) => []
+    mut subs: List[String] = []
+    for name in names
+      if name == "." or name == ".."
+        continue
+      fp = platform.path_join(cur, name, is_win)
+      st = match io.lstat(fp)
+        Ok(s) => s
+        Err(_)
+          continue
+      if st.is_symlink
+        res = pm.resolve_contained_symlink(fp, root_resolved, label, is_win)?
+        if not strings.starts_with(name, ".") and (strings.ends_with(name, ".th") or strings.ends_with(name, ".thea")) and io.is_file(res)
+          files = [(pm.relpath_posix(fp, src_base, is_win), res)] + files
+      elif st.is_dir
+        skip_t = src_base == root_resolved and name == "tests"
+        if not pm.is_skip_walk_dir(name) and not strings.starts_with(name, ".") and not skip_t
+          subs = [fp] + subs
+      elif st.is_file
+        res = pm.realpath_loose(fp, is_win)?
+        if not pm.is_relative_to(res, root_resolved, is_win)
+          return Err(pm.perr("path escape: library file '" + fp + "'" + label + " resolves outside '" + root_resolved + "'"))
+        if not strings.starts_with(name, ".") and (strings.ends_with(name, ".th") or strings.ends_with(name, ".thea"))
+          files = [(pm.relpath_posix(fp, src_base, is_win), res)] + files
+    for sd in subs
+      stack = [sd] + stack
+  Ok((src_base, list_reverse(files)))
+
+stage_package_into_lib(stage_dir: String, pkg_name: String, pkg_dir: String, entry_file: String, is_win: Bool) -> Result[String, pm.ProjectErr]
+  pair = collect_library_files(pkg_dir, entry_file, pkg_name, is_win)?
+  files = pair.1
+  ent_res = pm.realpath_loose(entry_file, is_win)?
+  if len(files) <= 1
+    top_name = pkg_name + platform.path_ext(ent_res)
+    pp.stage_link_or_copy(ent_res, platform.path_join(stage_dir, top_name, is_win), is_win)?
+    return Ok(top_name)
+  pkg_stage_dir = platform.path_join(stage_dir, pkg_name, is_win)
+  if io.is_symlink(pkg_stage_dir) or io.is_file(pkg_stage_dir)
+    _ = io.remove(pkg_stage_dir)
+  _ = io.mkdir_all(pkg_stage_dir)
+  mut has_alias = false
+  alias_name = pkg_name + platform.path_ext(ent_res)
+  for f in files
+    if f.0 == alias_name
+      has_alias = true
+    pp.stage_link_or_copy(f.1, platform.path_join(pkg_stage_dir, f.0, is_win), is_win)?
+  if not has_alias
+    pp.stage_link_or_copy(ent_res, platform.path_join(pkg_stage_dir, alias_name, is_win), is_win)?
+  Ok(pkg_name)
+
+stage_library_root(project_root: String, stdlib_root: String, packages: List[(String, ResolvedPackage)], root_manifest: pm.PackageManifest, host_os: String) -> Result[String, pm.ProjectErr]
+  is_win = host_os == "windows"
+  thea_dir = platform.path_join(project_root, ".thea", is_win)
+  if io.is_symlink(thea_dir)
+    return Err(pm.perr("path escape: " + thea_dir + " must not be a symbolic link"))
+  _ = io.mkdir_all(thea_dir)
+  gi = platform.path_join(thea_dir, ".gitignore", is_win)
+  if io.is_symlink(gi)
+    return Err(pm.perr("path escape: " + gi + " must not be a symbolic link"))
+  if not io.exists(gi)
+    _ = io.write_atomic(gi, "*\n")
+  stage_dir = platform.path_join(thea_dir, "lib", is_win)
+  if io.is_symlink(stage_dir)
+    return Err(pm.perr("path escape: " + stage_dir + " must not be a symbolic link"))
+  if not io.is_dir(stdlib_root)
+    return Err(pm.perr("Thea standard library directory not found: " + stdlib_root))
+
+  tmp_stage = pp.make_sibling_temp_dir(thea_dir, ".lib-staging-", is_win)?
+  mut expected_low = shipped_module_names()
+  std_items = match io.list_dir(stdlib_root)
+    Ok(ns) => pm.sort_strings(ns)
+    Err(e)
+      pp.remove_path(tmp_stage)
+      return Err(pm.perr("failed reading stdlib dir " + stdlib_root + ": " + e))
+  for item in std_items
+    if not strings.starts_with(item, ".")
+      expected_low = [platform.ascii_lower(item)] + expected_low
+      src_item = pm.realpath_loose(platform.path_join(stdlib_root, item, is_win), is_win)?
+      match pp.stage_link_or_copy(src_item, platform.path_join(tmp_stage, item, is_win), is_win)
+        Ok(_) => unit
+        Err(e)
+          pp.remove_path(tmp_stage)
+          return Err(e)
+
+  for name in pm.sort_strings(pm.assoc_keys(packages))
+    match pm.assoc_get(packages, name)
+      None() => unit
+      Some(pkg)
+        if pkg.source != "root"
+          match pkg.entry_file
+            None() => unit
+            Some(ef)
+              nl = platform.ascii_lower(name)
+              if pm.list_has(expected_low, nl) or pm.list_has(expected_low, nl + ".th") or pm.list_has(expected_low, nl + ".thea")
+                pp.remove_path(tmp_stage)
+                return Err(pm.perr("dependency '" + name + "' collides with a standard library module or another staged package"))
+              top_name = match stage_package_into_lib(tmp_stage, name, pkg.root_dir, ef, is_win)
+                Ok(t) => t
+                Err(e)
+                  pp.remove_path(tmp_stage)
+                  return Err(e)
+              expected_low = [platform.ascii_lower(top_name)] + expected_low
+
+  // Also stage root library entry if present and non-colliding (for `tests/*.th`)
+  mut root_lib: Optional[String] = None()
+  match select_dependency_lib_target(root_manifest, host_os)
+    Some(lt)
+      root_lib = resolve_target_entry(root_manifest, lt, false, host_os)?
+    None() => unit
+  match root_lib
+    Some(_) => unit
+    None()
+      match root_manifest.entry
+        Some(me)
+          mn = platform.path_name(me)
+          if mn == "lib.th" or mn == "lib.thea"
+            raw_c = platform.path_join(root_manifest.root_dir, platform.to_slashes(me), is_win)
+            if io.is_symlink(raw_c)
+              _ = pm.resolve_contained_symlink(raw_c, root_manifest.root_dir, " in '" + root_manifest.name + "'", is_win)?
+            if io.is_file(raw_c)
+              cand = pm.realpath_loose(raw_c, is_win)?
+              if not pm.is_relative_to(cand, root_manifest.root_dir, is_win)
+                pp.remove_path(tmp_stage)
+                return Err(pm.perr("path escape: library entry '" + me + "' escapes " + root_manifest.root_dir))
+              root_lib = Some(cand)
+        None() => unit
+  match root_lib
+    Some(_) => unit
+    None()
+      for rel in ["src/lib.th", "src/lib.thea", "lib.th", "lib.thea"]
+        raw_c = platform.path_join(root_manifest.root_dir, rel, is_win)
+        if io.is_symlink(raw_c)
+          _ = pm.resolve_contained_symlink(raw_c, root_manifest.root_dir, " in '" + root_manifest.name + "'", is_win)?
+        if io.is_file(raw_c)
+          cand = pm.realpath_loose(raw_c, is_win)?
+          if not pm.is_relative_to(cand, root_manifest.root_dir, is_win)
+            pp.remove_path(tmp_stage)
+            return Err(pm.perr("path escape: library entry '" + rel + "' escapes " + root_manifest.root_dir))
+          root_lib = Some(cand)
+          break
+  match root_lib
+    Some(rle)
+      rnl = platform.ascii_lower(root_manifest.name)
+      if not pm.list_has(expected_low, rnl) and not pm.list_has(expected_low, rnl + ".th") and not pm.list_has(expected_low, rnl + ".thea")
+        match stage_package_into_lib(tmp_stage, root_manifest.name, root_manifest.root_dir, rle, is_win)
+          Ok(_) => unit
+          Err(e)
+            pp.remove_path(tmp_stage)
+            return Err(e)
+    None() => unit
+
+  match pp.replace_dir_atomically(tmp_stage, stage_dir, is_win)
+    Ok(_) => Ok(stage_dir)
+    Err(e)
+      pp.remove_path(tmp_stage)
+      Err(e)
+
+// ============================================================================
+// Transitive & Diamond Dependency Resolver (`resolve_and_stage_project`)
+// ============================================================================
+
+private
+class ResolveEnv
+  root_dir: String
+  stdlib_path: String
+  lock_path: String
+  git_cache_root: String
+  existing_lock: List[(String, LockEntry)]
+  locked: Bool
+  read_only: Bool
+  host_os: String
+  is_win: Bool
+
+class ResolveState
+  resolved: List[(String, ResolvedPackage)]
+  resolved_lower: List[(String, String)]
+
+verify_existing_diamond(env: ResolveEnv, spec: pm.DependencySpec, existing: ResolvedPackage, path_base: String, git_conf: Optional[String], forbid_file_git: Bool) -> Result[Unit, pm.ProjectErr]
+  match spec.path_val
+    Some(sp)
+      raw_p = platform.to_slashes(sp)
+      cand_dir = pm.realpath_loose(if platform.path_is_abs(raw_p, env.is_win) then raw_p else platform.path_join(path_base, raw_p, env.is_win), env.is_win)?
+      match git_conf
+        Some(gc)
+          if not pm.is_relative_to(cand_dir, gc, env.is_win)
+            return Err(pm.perr("path escape: git dependency cannot depend on external path '" + sp + "'"))
+        None() => unit
+      if existing.is_git or existing.root_dir != cand_dir
+        mut cand_ver = ""
+        if io.is_file(platform.path_join(cand_dir, "thea.toml", env.is_win))
+          match pm.parse_manifest(cand_dir, env.stdlib_path, env.is_win, true, None())
+            Ok(cm)
+              cand_ver = cm.version
+            Err(_) => unit
+        cand_rel = pm.relpath_posix(cand_dir, env.root_dir, env.is_win)
+        if cand_ver != "" and cand_ver != existing.version
+          return Err(pm.perr("conflicting versions for dependency '" + spec.name + "': " + existing.version + " (" + existing.source + ") vs " + cand_ver + " (path+" + cand_rel + ")"))
+        return Err(pm.perr("conflicting sources for dependency '" + spec.name + "': " + existing.source + " vs path+" + cand_rel))
+      match spec.version
+        Some(rv)
+          if existing.version != rv
+            return Err(pm.perr("conflicting versions for dependency '" + spec.name + "': already resolved " + existing.version + ", but required " + rv))
+        None() => unit
+      return Ok(unit)
+    None() => unit
+  gurl = match spec.git_url
+    Some(u) => u
+    None()
+      return Ok(unit)
+  if forbid_file_git and strings.starts_with(platform.ascii_lower(gurl), "file://")
+    return Err(pm.perr("security: remote git dependency cannot depend on local file:// git URL ('" + gurl + "')"))
+  cand_src = "git+" + gurl
+  if not existing.is_git or existing.source != cand_src
+    return Err(pm.perr("conflicting sources for dependency '" + spec.name + "': " + existing.source + " vs " + cand_src))
+  match spec.rev
+    Some(req_r)
+      match existing.rev
+        Some(er)
+          if not strings.starts_with(platform.ascii_lower(er), platform.ascii_lower(req_r))
+            return Err(pm.perr("conflicting git revisions for dependency '" + spec.name + "': " + er + " vs " + req_r))
+        None()
+          return Err(pm.perr("conflicting git revisions for dependency '" + spec.name + "': missing rev vs " + req_r))
+    None() => unit
+  match spec.tag
+    Some(t)
+      if io.is_dir(platform.path_join(existing.root_dir, ".git", env.is_win))
+        tag_sha = run_git(["rev-parse", "--verify", "--end-of-options", "refs/tags/" + t + "^{commit}"], existing.root_dir, spec.name, true)?
+        match existing.rev
+          Some(er)
+            if platform.ascii_lower(tag_sha) != platform.ascii_lower(er)
+              return Err(pm.perr("conflicting git revisions for dependency '" + spec.name + "': " + er + " vs tag " + t + " (" + tag_sha + ")"))
+          None()
+            return Err(pm.perr("conflicting git revisions for dependency '" + spec.name + "': missing rev vs tag " + t))
+    None() => unit
+  match spec.branch
+    Some(b)
+      if io.is_dir(platform.path_join(existing.root_dir, ".git", env.is_win))
+        bref = "refs/remotes/origin/" + b
+        _ = run_git(["rev-parse", "--verify", "--end-of-options", bref + "^{commit}"], existing.root_dir, spec.name, true)?
+        er = match existing.rev
+          Some(r) => r
+          None()
+            return Err(pm.perr("conflicting git revisions for dependency '" + spec.name + "': missing rev vs branch " + b))
+        match run_git(["merge-base", "--is-ancestor", "--end-of-options", er, bref], existing.root_dir, spec.name, true)
+          Ok(_) => unit
+          Err(_)
+            return Err(pm.perr("conflicting git revisions for dependency '" + spec.name + "': " + er + " vs branch " + b))
+    None() => unit
+  match spec.version
+    Some(rv)
+      if existing.version != rv
+        return Err(pm.perr("conflicting versions for dependency '" + spec.name + "': already resolved " + existing.version + ", but required " + rv))
+    None() => unit
+  Ok(unit)
+
+resolve_dep_rec(env: ResolveEnv, st0: ResolveState, spec: pm.DependencySpec, declaring_dir: String, stack: List[String], git_conf: Optional[String], forbid_file_git: Bool) -> Result[ResolveState, pm.ProjectErr]
+  cidx = ws_idx_of(stack, spec.name)
+  if cidx >= 0
+    cycle = strings.join(stack[cidx:] + [spec.name], " -> ")
+    return Err(pm.perr("circular dependency detected: " + cycle))
+  nlow = platform.ascii_lower(spec.name)
+  match pm.assoc_get(st0.resolved_lower, nlow)
+    Some(prev)
+      if prev != spec.name
+        return Err(pm.perr("case-colliding package names in dependency graph: '" + prev + "' and '" + spec.name + "'"))
+    None() => unit
+  path_base = match spec.base_dir
+    Some(b) => b
+    None() => declaring_dir
+  match pm.assoc_get(st0.resolved, spec.name)
+    Some(existing)
+      verify_existing_diamond(env, spec, existing, path_base, git_conf, forbid_file_git)?
+      return Ok(st0)
+    None() => unit
+
+  mut dep_dir = ""
+  mut source_id = ""
+  mut dep_rev: Optional[String] = None()
+  mut dep_chk: Optional[String] = None()
+  mut dep_entry: Optional[String] = None()
+  mut dep_pub_paths: List[String] = []
+  mut is_git = false
+  mut child_git_conf = git_conf
+  mut child_forbid_file = forbid_file_git
+  mut dep_manifest_opt: Optional[pm.PackageManifest] = None()
+
+  match spec.path_val
+    Some(sp)
+      raw_p = platform.to_slashes(sp)
+      dep_dir = pm.realpath_loose(if platform.path_is_abs(raw_p, env.is_win) then raw_p else platform.path_join(path_base, raw_p, env.is_win), env.is_win)?
+      match git_conf
+        Some(gc)
+          if not pm.is_relative_to(dep_dir, gc, env.is_win)
+            return Err(pm.perr("path escape: git dependency cannot depend on external path '" + sp + "'"))
+        None() => unit
+      if dep_dir == platform.path_parent(dep_dir, env.is_win)
+        return Err(pm.perr("dependency '" + spec.name + "' path '" + sp + "' resolves to filesystem root"))
+      if not io.exists(dep_dir)
+        return Err(pm.perr("dependency '" + spec.name + "' path does not exist: " + dep_dir + " (declared as '" + sp + "')"))
+      if not io.is_dir(dep_dir)
+        return Err(pm.perr("dependency '" + spec.name + "' path is not a directory: " + dep_dir))
+      if not io.is_file(platform.path_join(dep_dir, "thea.toml", env.is_win))
+        return Err(pm.perr("dependency '" + spec.name + "' at " + dep_dir + " is missing a thea.toml manifest"))
+      inh_ws = match git_conf
+        Some(_) => false
+        None() => true
+      dm = pm.parse_manifest(dep_dir, env.stdlib_path, env.is_win, inh_ws, None())?
+      if dm.name != spec.name
+        return Err(pm.perr("dependency '" + spec.name + "' points to package named '" + dm.name + "' at " + dep_dir))
+      match spec.version
+        Some(rv)
+          if dm.version != rv
+            return Err(pm.perr("dependency '" + spec.name + "' version mismatch: required " + rv + ", found " + dm.version + " at " + dep_dir))
+        None() => unit
+      source_id = "path+" + pm.relpath_posix(dep_dir, env.root_dir, env.is_win)
+      dep_chk = Some(compute_package_checksum(dep_dir, spec.name, false, env.is_win)?)
+      dep_entry = resolve_library_entry(dm, true, env.host_os)?
+      dep_pub_paths = collect_dependency_public_paths(dm, env.host_os)?
+      dep_manifest_opt = Some(dm)
+    None()
+      gurl = match spec.git_url
+        Some(u) => u
+        None()
+          return Err(pm.perr("dependency '" + spec.name + "' missing path or git"))
+      if forbid_file_git and strings.starts_with(platform.ascii_lower(gurl), "file://")
+        return Err(pm.perr("security: remote git dependency cannot depend on local file:// git URL ('" + gurl + "')"))
+      cache_dir = platform.path_join(env.git_cache_root, spec.name, env.is_win)
+      if io.is_symlink(cache_dir)
+        return Err(pm.perr("path escape: cached git dependency '" + spec.name + "' at " + cache_dir + " must not be a symbolic link"))
+      le_opt = pm.assoc_get(env.existing_lock, spec.name)
+      source_id = "git+" + gurl
+      is_git = true
+
+      if env.read_only and not io.exists(cache_dir)
+        matches_lock = match le_opt
+          Some(le) => locked_git_matches_spec(le, spec, cache_dir, env.is_win)
+          None() => false
+        if env.locked
+          match le_opt
+            None()
+              return Err(pm.perr_code("THP011", "thea.lock is missing git dependency '" + spec.name + "' (refusing to update under --locked)", env.lock_path))
+            Some(_)
+              if not matches_lock
+                return Err(pm.perr_code("THP011", "thea.lock is out of date for git dependency '" + spec.name + "' (refusing to update under --locked)", env.lock_path))
+        if matches_lock
+          match le_opt
+            Some(le)
+              match spec.version
+                Some(rv)
+                  if le.version != rv
+                    return Err(pm.perr("git dependency '" + spec.name + "' version mismatch: required " + rv + ", locked " + le.version))
+                None() => unit
+              ldeps = pm.sort_strings(le.dependencies)
+              pkg = ResolvedPackage(spec.name, le.version, cache_dir, source_id, le.rev, le.checksum, ldeps, None(), true, [], None(), false)
+              mut res_m = pm.assoc_set(st0.resolved, pkg.name, pkg)
+              mut low_m = pm.assoc_set(st0.resolved_lower, nlow, pkg.name)
+              mut q: List[String] = ldeps
+              while len(q) > 0
+                sub = head(q)
+                q = tail(q)
+                match pm.assoc_get(res_m, sub)
+                  Some(_) => unit
+                  None()
+                    match pm.assoc_get(env.existing_lock, sub)
+                      Some(se)
+                        sdeps = pm.sort_strings(se.dependencies)
+                        spkg = ResolvedPackage(sub, se.version, platform.path_join(env.git_cache_root, sub, env.is_win), se.source, se.rev, se.checksum, sdeps, None(), strings.starts_with(se.source, "git+"), [], None(), false)
+                        res_m = pm.assoc_set(res_m, sub, spkg)
+                        low_m = pm.assoc_set(low_m, platform.ascii_lower(sub), sub)
+                        q = q + sdeps
+                      None() => unit
+              return Ok(ResolveState(res_m, low_m))
+            None() => unit
+        ver_u = match spec.version
+          Some(v) => v
+          None() => ""
+        upkg = ResolvedPackage(spec.name, ver_u, cache_dir, source_id, spec.rev, None(), [], None(), true, [], None(), false)
+        return Ok(ResolveState(pm.assoc_set(st0.resolved, upkg.name, upkg), pm.assoc_set(st0.resolved_lower, nlow, upkg.name)))
+
+      matches_lock = match le_opt
+        Some(le) => locked_git_matches_spec(le, spec, cache_dir, env.is_win)
+        None() => false
+      if matches_lock
+        le = match le_opt
+          Some(x) => x
+          None()
+            return Err(pm.perr("internal lock state error"))
+        exp_rev = match le.rev
+          Some(r) => r
+          None()
+            return Err(pm.perr("missing locked rev for '" + spec.name + "'"))
+        mut rehydrated_changed = false
+        if not io.exists(cache_dir)
+          checked_sha = git_clone_checkout(gurl, cache_dir, spec.name, Some(exp_rev), None(), None(), env.is_win)?
+          if platform.ascii_lower(checked_sha) != platform.ascii_lower(exp_rev)
+            return Err(pm.perr("git dependency '" + spec.name + "' rev mismatch on re-fetch: expected " + exp_rev + ", got " + checked_sha))
+          has_tb = match spec.tag
+            Some(_) => true
+            None()
+              match spec.branch
+                Some(_) => true
+                None() => false
+          if has_tb and not locked_git_matches_spec(le, spec, cache_dir, env.is_win)
+            if env.locked
+              return Err(pm.perr("thea.lock is out of date for git dependency '" + spec.name + "' (ref no longer matches locked rev " + exp_rev + ")"))
+            rehydrated_changed = true
+        if rehydrated_changed
+          sha = git_clone_checkout(gurl, cache_dir, spec.name, None(), spec.tag, spec.branch, env.is_win)?
+          dm = pm.parse_manifest(cache_dir, env.stdlib_path, env.is_win, false, None())?
+          chk = compute_package_checksum(cache_dir, spec.name, true, env.is_win)?
+          dep_rev = Some(sha)
+          dep_chk = Some(chk)
+          dep_manifest_opt = Some(dm)
+        else
+          ver_res = verify_cached_git_integrity(spec.name, cache_dir, le, env.stdlib_path, env.is_win)?
+          dep_manifest_opt = Some(ver_res.0)
+          dep_rev = Some(ver_res.1)
+          dep_chk = Some(ver_res.2)
+      else
+        if env.locked
+          match le_opt
+            Some(_)
+              return Err(pm.perr_code("THP011", "thea.lock is out of date for git dependency '" + spec.name + "' (refusing to update under --locked)", env.lock_path))
+            None()
+              return Err(pm.perr_code("THP011", "thea.lock is missing git dependency '" + spec.name + "' (refusing to update under --locked)", env.lock_path))
+        if env.read_only and io.is_dir(cache_dir) and io.is_dir(platform.path_join(cache_dir, ".git", env.is_win))
+          sha = run_git(["rev-parse", "--verify", "--end-of-options", "HEAD"], cache_dir, spec.name, true)?
+          dm = pm.parse_manifest(cache_dir, env.stdlib_path, env.is_win, false, None())?
+          chk = compute_package_checksum(cache_dir, spec.name, true, env.is_win)?
+          dep_rev = Some(sha)
+          dep_chk = Some(chk)
+          dep_manifest_opt = Some(dm)
+        else
+          sha = git_clone_checkout(gurl, cache_dir, spec.name, spec.rev, spec.tag, spec.branch, env.is_win)?
+          dm = pm.parse_manifest(cache_dir, env.stdlib_path, env.is_win, false, None())?
+          chk = compute_package_checksum(cache_dir, spec.name, true, env.is_win)?
+          dep_rev = Some(sha)
+          dep_chk = Some(chk)
+          dep_manifest_opt = Some(dm)
+
+      dm = match dep_manifest_opt
+        Some(m) => m
+        None()
+          return Err(pm.perr("missing manifest for git dependency '" + spec.name + "'"))
+      if dm.name != spec.name
+        return Err(pm.perr("git dependency '" + spec.name + "' contains package named '" + dm.name + "'"))
+      match spec.version
+        Some(rv)
+          if dm.version != rv
+            return Err(pm.perr("git dependency '" + spec.name + "' version mismatch: required " + rv + ", found " + dm.version))
+        None() => unit
+      dep_dir = pm.realpath_loose(cache_dir, env.is_win)?
+      dep_entry = resolve_library_entry(dm, true, env.host_os)?
+      dep_pub_paths = collect_dependency_public_paths(dm, env.host_os)?
+      child_git_conf = Some(dep_dir)
+      child_forbid_file = forbid_file_git or not strings.starts_with(platform.ascii_lower(gurl), "file://")
+
+  dm = match dep_manifest_opt
+    Some(m) => m
+    None()
+      return Err(pm.perr("internal error: unresolved manifest for '" + spec.name + "'"))
+  mut st = st0
+  next_stack = stack + [spec.name]
+  mut child_names: List[String] = []
+  for cname in pm.sort_strings(pm.assoc_keys(dm.dependencies))
+    match pm.assoc_get(dm.dependencies, cname)
+      Some(cspec)
+        st = resolve_dep_rec(env, st, cspec, dep_dir, next_stack, child_git_conf, child_forbid_file)?
+        child_names = child_names + [cname]
+      None() => unit
+
+  pkg = ResolvedPackage(dm.name, dm.version, dep_dir, source_id, dep_rev, dep_chk, child_names, dep_entry, is_git, dep_pub_paths, Some(dm), true)
+  Ok(ResolveState(pm.assoc_set(st.resolved, pkg.name, pkg), pm.assoc_set(st.resolved_lower, nlow, pkg.name)))
+
+public
+resolve_and_stage_project(project_dir: String, stdlib_root: String, locked: Bool, host_os: String, require_entry: Bool, allow_lib_fallback: Bool, ws_override: Optional[pm.WorkspaceOverride], write_lockfile_in: Bool, read_only: Bool) -> Result[ProjectContext, pm.ProjectErr]
+  write_lockfile = if read_only then false else write_lockfile_in
+  is_win = host_os == "windows"
+  root_dir = pm.realpath_loose(project_dir, is_win)?
+  stdlib_path = pm.realpath_loose(stdlib_root, is_win)?
+  root_manifest = pm.parse_manifest(root_dir, stdlib_path, is_win, true, ws_override)?
+  if root_manifest.is_virtual_workspace
+    return Err(pm.perr(root_manifest.manifest_path + " is a virtual [workspace]; select a workspace member"))
+  entry_path = resolve_root_entry(root_manifest, require_entry, allow_lib_fallback, host_os)?
+
+  lock_path = platform.path_join(root_dir, "thea.lock", is_win)
+  if io.is_symlink(lock_path)
+    return Err(pm.perr("path escape: lockfile " + lock_path + " must not be a symbolic link"))
+  mut existing_lock: List[(String, LockEntry)] = []
+  if io.is_file(lock_path)
+    existing_lock = read_lockfile(lock_path)?
+  elif locked
+    return Err(pm.perr_code("THP011", lock_path + " is missing (required by --locked); run `thea build` without --locked to generate it", lock_path))
+
+  thea_dir = platform.path_join(root_dir, ".thea", is_win)
+  if io.is_symlink(thea_dir)
+    return Err(pm.perr("path escape: " + thea_dir + " must not be a symbolic link"))
+  git_cache_root = platform.path_join(thea_dir, "git", is_win)
+  if io.is_symlink(git_cache_root)
+    return Err(pm.perr("path escape: " + git_cache_root + " must not be a symbolic link"))
+
+  env = ResolveEnv(root_dir, stdlib_path, lock_path, git_cache_root, existing_lock, locked, read_only, host_os, is_win)
+  mut st = ResolveState([], [(platform.ascii_lower(root_manifest.name), root_manifest.name)])
+  mut root_dep_names: List[String] = []
+  for dep_name in pm.sort_strings(pm.assoc_keys(root_manifest.dependencies))
+    match pm.assoc_get(root_manifest.dependencies, dep_name)
+      Some(dspec)
+        st = resolve_dep_rec(env, st, dspec, root_dir, [root_manifest.name], None(), false)?
+        root_dep_names = root_dep_names + [dep_name]
+      None() => unit
+
+  root_pkg = ResolvedPackage(root_manifest.name, root_manifest.version, root_dir, "root", None(), None(), root_dep_names, entry_path, false, [], Some(root_manifest), true)
+  resolved = pm.assoc_set(st.resolved, root_manifest.name, root_pkg)
+
+  new_lock_text = format_lockfile(resolved)
+  mut lock_exists = io.is_file(lock_path)
+  existing_text = if lock_exists
+    match io.read(lock_path)
+      io.FileRead(s) => Some(s)
+      io.ReadError(_, _) => None()
+  else
+    None()
+  mut lock_in_sync = match existing_text
+    Some(et) => et == new_lock_text
+    None() => false
+  if locked
+    if not lock_in_sync
+      drift = describe_lock_drift(existing_lock, resolved)
+      return Err(pm.perr_full("THP011", "thea.lock is out of date (refusing to update under --locked): " + drift, lock_path, "", [], Some("Run `thea build` without --locked to regenerate thea.lock")))
+  elif write_lockfile and not lock_in_sync
+    match io.write_atomic(lock_path, new_lock_text)
+      io.WriteError(_, m)
+        return Err(pm.perr("failed writing " + lock_path + ": " + m))
+      io.FileWritten(_)
+        lock_exists = true
+        lock_in_sync = true
+
+  staged_lib = if read_only then platform.path_join(thea_dir, "lib", is_win) else stage_library_root(root_dir, stdlib_path, resolved, root_manifest, host_os)?
+  extra_linker = pp.resolve_extra_linker_args(root_dir, root_manifest.build.extra_libs, is_win)?
+
+  mut dep_extra_dirs: List[String] = []
+  mut dep_dir_roots: List[(String, String)] = []
+  for pkg_name in pm.sort_strings(pm.assoc_keys(resolved))
+    match pm.assoc_get(resolved, pkg_name)
+      Some(pkg)
+        if pkg.source != "root" and len(pkg.public_paths) > 0
+          pkg_src_dir = pm.realpath_loose(platform.path_join(pkg.root_dir, "src", is_win), is_win)?
+          has_entry = match pkg.entry_file
+            Some(_) => true
+            None() => false
+          for d in pkg.public_paths
+            dr = pm.realpath_loose(d, is_win)?
+            if not has_entry or dr != pkg_src_dir
+              dep_extra_dirs = dep_extra_dirs + [d]
+              dep_dir_roots = pm.assoc_set(dep_dir_roots, d, pkg.root_dir)
+      None() => unit
+
+  mut root_entries: List[(String, String)] = []
+  for p in root_manifest.paths
+    root_entries = root_entries + [(root_dir, p)]
+  proj_lib_root = pp.stage_target_search_paths(root_dir, "_project", root_entries, dep_extra_dirs, staged_lib, host_os, [], read_only, dep_dir_roots)?
+
+  Ok(ProjectContext(root_manifest, root_dir, entry_path, staged_lib, lock_path, resolved, extra_linker, proj_lib_root, host_os, lock_exists, lock_in_sync))
